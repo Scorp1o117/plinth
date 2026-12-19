@@ -227,6 +227,27 @@ pub fn require_same_identity(engine: EngineId, kind: &str, ready: &Ready, record
     )))
 }
 
+/// Every output must be a plain relative path below the derived folder: no `..`, no root and no
+/// drive prefix, so a record cannot link or stamp outside the folder Plinth owns.
+fn validate_artifact_rel(rel: &Path) -> Result<()> {
+    let mut parts = 0usize;
+    for c in rel.components() {
+        match c {
+            std::path::Component::Normal(_) => parts += 1,
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "Output path {} is not a plain relative path inside the derived folder; nothing stamped.",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    if parts == 0 {
+        return Err(Error::Unsupported("An output path is empty; nothing stamped.".into()));
+    }
+    Ok(())
+}
+
 /// Brings one prototype artifact into the library, stamped. See the module description.
 #[allow(clippy::too_many_arguments)]
 pub fn adopt(
@@ -250,6 +271,9 @@ pub fn adopt(
         report.files = outs.len();
         report.bytes = outs.iter().map(|o| o.size).sum();
         return Ok(report);
+    }
+    for o in outs {
+        validate_artifact_rel(&o.rel)?;
     }
 
     // 1. the prototype's files must be what its record says
@@ -275,49 +299,86 @@ pub fn adopt(
         sink.event(ProgressEvent { task: task.clone(), done_bytes: done, total_bytes: Some(total), message: Some(o.rel.to_string_lossy().into_owned()) });
     }
 
-    // 2. link
-    let mut made: Vec<PathBuf> = Vec::new();
-    for o in outs {
-        let target = dir.join(&o.rel);
-        if let Some(p) = target.parent() {
-            std::fs::create_dir_all(p).at(p)?;
-        }
-        if target.exists() {
-            if std::fs::metadata(&target).is_ok_and(|m| m.len() == o.size) {
-                continue;
-            }
-            return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
-        }
-        if let Err(e) = std::fs::hard_link(&o.from, &target) {
-            for m in &made {
-                let _ = std::fs::remove_file(m);
-            }
-            return Err(Error::Unsupported(format!(
-                "could not hardlink {} into the library ({e}); the library must be on the same drive. Nothing was copied.",
-                o.from.display()
-            )));
-        }
-        made.push(target);
-    }
-    let copy = dir.join("prototype-ready.json");
-    std::fs::copy(&ready.path, &copy).at(&copy)?;
-
-    // 3. stamp last: a folder without a stamp is never used
-    let artifacts: Vec<PathBuf> = outs.iter().map(|o| o.rel.clone()).collect();
-    fingerprint::write_stamp(&dir, expected, &artifacts).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
-    let note = dir.join("adopted.json");
-    let body = serde_json::json!({
+    // 2. link and 3. stamp; roll back everything this call created when any later step fails.
+    // Removing a hardlink only removes the new directory entry; the external source is untouched.
+    let body = serde_json::to_vec_pretty(&serde_json::json!({
         "adopted_at": utc_iso(std::time::SystemTime::now()),
         "from": ready.dir(),
         "engine": engine.as_str(),
         "kind": kind,
         "outputs_hash_verified": verify_hash,
-        "notes": report.notes,
-    });
-    std::fs::write(&note, serde_json::to_vec_pretty(&body).expect("json")).at(&note)?;
-    match fingerprint::check(&dir, expected) {
-        Ok(Status::Fresh { .. }) => {}
-        other => return Err(Error::Unsupported(format!("the stamp written to {} does not check as fresh: {other:?}", dir.display()))),
+        "notes": &report.notes,
+    }))
+    .expect("json");
+    let dir_existed = dir.exists();
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    let result: Result<()> = (|| {
+        for o in outs {
+            let target = dir.join(&o.rel);
+            if let Some(p) = target.parent() {
+                let mut missing = Vec::new();
+                let mut cur = p;
+                while !cur.exists() {
+                    missing.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(parent) if parent != cur => cur = parent,
+                        _ => break,
+                    }
+                }
+                created_dirs.extend(missing);
+                std::fs::create_dir_all(p).at(p)?;
+            }
+            if target.exists() {
+                if std::fs::metadata(&target).is_ok_and(|m| m.len() == o.size) {
+                    continue;
+                }
+                return Err(Error::Unsupported(format!("{} already exists with a different size; remove the folder {} and retry.", target.display(), dir.display())));
+            }
+            if let Err(e) = std::fs::hard_link(&o.from, &target) {
+                return Err(Error::Unsupported(format!(
+                    "could not hardlink {} into the library ({e}); the library must be on the same drive. Nothing was copied.",
+                    o.from.display()
+                )));
+            }
+            created_files.push(target);
+        }
+        let copy = dir.join("prototype-ready.json");
+        if !copy.exists() {
+            created_files.push(copy.clone());
+        }
+        std::fs::copy(&ready.path, &copy).at(&copy)?;
+
+        let artifacts: Vec<PathBuf> = outs.iter().map(|o| o.rel.clone()).collect();
+        let stamp_path = dir.join(plinth_core::fingerprint::STAMP_FILE);
+        if !stamp_path.exists() {
+            created_files.push(stamp_path);
+        }
+        fingerprint::write_stamp(&dir, expected, &artifacts).map_err(|e| Error::Unsupported(format!("could not write the stamp: {e}")))?;
+        let note = dir.join("adopted.json");
+        if !note.exists() {
+            created_files.push(note.clone());
+        }
+        std::fs::write(&note, &body).at(&note)?;
+        match fingerprint::check(&dir, expected) {
+            Ok(Status::Fresh { .. }) => Ok(()),
+            other => Err(Error::Unsupported(format!("the stamp written to {} does not check as fresh: {other:?}", dir.display()))),
+        }
+    })();
+    if let Err(e) = result {
+        for f in created_files.iter().rev() {
+            let _ = std::fs::remove_file(f);
+        }
+        let _ = std::fs::remove_file(dir.join(format!("{}.tmp", plinth_core::fingerprint::STAMP_FILE)));
+        // Remove descendants before their parents even when several outputs created folders.
+        created_dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
+        for d in &created_dirs {
+            let _ = std::fs::remove_dir(d);
+        }
+        if !dir_existed {
+            let _ = std::fs::remove_dir(&dir);
+        }
+        return Err(e);
     }
     report.files = outs.len();
     report.bytes = total;
@@ -430,6 +491,42 @@ mod tests {
         assert!(!lib.root().join("derived").exists(), "no folder is made before the files check out");
         outs[0].size += 1;
         assert!(adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, false, vec![], &NoProgress).is_err());
+    }
+
+    #[test]
+    fn adopt_refuses_an_output_path_outside_the_derived_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (ready, mut outs) = fixture(t.path(), b"abc");
+        outs[0].rel = PathBuf::from("../escaped.gguf");
+        let inp = inputs(A);
+        let e = adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, true, vec![], &NoProgress).unwrap_err().to_string();
+        assert!(e.contains("Output path") && e.contains("nothing stamped"), "{e}");
+        assert!(!lib.root().join("derived").exists(), "nothing is created for an unsafe output path");
+    }
+
+    #[test]
+    fn adopt_rolls_back_links_and_created_folders_when_copying_the_record_fails() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let src = t.path().join("proto/key");
+        std::fs::create_dir_all(&src).unwrap();
+        let a = src.join("a.bin");
+        let b = src.join("b.bin");
+        std::fs::write(&a, b"first bytes").unwrap();
+        std::fs::write(&b, b"second bytes").unwrap();
+        let sha = |p: &Path| plinth_core::hash::sha256_file(p).unwrap().0;
+        let outs = vec![
+            OutFile { from: a.clone(), rel: PathBuf::from("a.bin"), size: 11, sha256: Some(sha(&a)) },
+            OutFile { from: b.clone(), rel: PathBuf::from("pack/b.bin"), size: 12, sha256: Some(sha(&b)) },
+        ];
+        // The record path does not exist, so copying it fails after both hardlinks were made.
+        let ready = Ready { path: src.join("missing-ready.json"), json: Value::Null, prepared_ms: None };
+        let inp = inputs(A);
+        assert!(adopt(&lib, EngineId::Strata, "gguf", &inp, &inp, &ready, &outs, true, vec![], &NoProgress).is_err());
+        assert!(!lib.root().join("derived").exists(), "created links and folders are rolled back");
+        assert_eq!(std::fs::read(&a).unwrap(), b"first bytes", "source files are untouched");
+        assert_eq!(std::fs::read(&b).unwrap(), b"second bytes", "source files are untouched");
     }
 
     #[test]

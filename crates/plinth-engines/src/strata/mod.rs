@@ -318,13 +318,14 @@ impl StrataAdapter {
     }
 
     /// Adopts the GGUF-derived files an earlier build left (a prototype `ready.json`): checks that
-    /// they were made from the pinned shards with the tools and control version in use now, links
-    /// them into the library and stamps them. Nothing is rebuilt; an identity that cannot be
-    /// confirmed is returned as an error and nothing is stamped.
+    /// they were made from matching source shards (the pinned verified set, or any other model's
+    /// shards re-hashed and compared with the record) and the tools and control version in use
+    /// now, links them into the library and stamps them. Nothing is rebuilt; an identity that
+    /// cannot be confirmed is returned as an error and nothing is stamped or cached.
     pub fn adopt_gguf(&self, ready_json: &Path, verify_output_hash: bool, sink: &dyn Progress) -> Result<AdoptReport> {
         let build = self.pick_build(&LaunchOptions::default())?;
         let ready = Ready::load(ready_json)?;
-        let expected = self.gguf_inputs(&build)?;
+        let base = self.gguf_inputs(&build)?;
 
         // identity as recorded by the earlier build
         let str_of = |p: &str| ready.str_at(p).map(str::to_string);
@@ -337,41 +338,130 @@ impl StrataAdapter {
         }
         flags.push(format!("experts-bin={}", opt("expertsBin").and_then(Value::as_bool) == Some(true)));
         flags.push(format!("profile={profile}"));
-        let mut sources = Vec::new();
         let recorded_sources = ready.get("/identity/source").and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut notes = Vec::new();
-        for (i, rec) in recorded_sources.iter().enumerate() {
-            let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
-            sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), sha));
-        }
+        let mut recorded_tools = Vec::new();
         if let Some(t) = ready.get("/identity/tools").and_then(Value::as_object) {
             for (k, v) in t {
-                sources.push(SourceInput::new(format!("tool:{k}"), v.as_str().unwrap_or("")));
+                recorded_tools.push(SourceInput::new(format!("tool:{k}"), v.as_str().unwrap_or("")));
             }
         }
-        let recorded = Inputs { engine_id: "strata".into(), engine_version: format!("strata-control {product}"), format_version: 1, prep_flags: flags, sources };
+        let mut notes = Vec::new();
+        // The prototype's record was written for the pinned verified two-shard set. A ready.json
+        // made for another GGUF (same layout, its own content hashes) is adopted under the same
+        // rule: the source files must hash to the recorded digests, and the conversion tools and
+        // Control version must match this build. The stamped identity uses the content roles the
+        // current plan computes for any non-pinned file set.
+        let pinned_set = recorded_sources.len() == GGUF_SHARDS.len()
+            && recorded_sources.iter().enumerate().all(|(i, rec)| {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let size = rec.get("size").and_then(Value::as_u64);
+                qwen4::accepted_hash(i, sha).is_some() && size == Some(GGUF_SHARDS[i].size)
+            });
+        let mut pending_digests: Vec<(PathBuf, (u64, i64), String)> = Vec::new();
+        let (recorded, expected) = if pinned_set {
+            let mut sources = Vec::new();
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+                sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), sha));
+            }
+            sources.extend(recorded_tools.iter().cloned());
+            let recorded = Inputs { engine_id: "strata".into(), engine_version: format!("strata-control {product}"), format_version: 1, prep_flags: flags, sources };
+            (recorded, base)
+        } else {
+            if recorded_sources.is_empty() {
+                return Err(Error::Unsupported("The record names no source shards; identity not confirmed, nothing stamped.".into()));
+            }
+            let mut actual = Vec::new();
+            let mut recorded_content = Vec::new();
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let role = format!("content:shard-{}", i + 1);
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+                if !plinth_core::hash::is_valid_sha256(&sha) {
+                    return Err(Error::Unsupported(format!("{role}: the record has no valid SHA-256; identity not confirmed, nothing stamped.")));
+                }
+                let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+                let have = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| Error::Unsupported(format!("{role}: {} cannot be read ({e}); identity not confirmed, nothing stamped.", path.display())))?;
+                let want_size = rec.get("size").and_then(Value::as_u64).unwrap_or(have);
+                if have != want_size {
+                    return Err(Error::Unsupported(format!("{role}: {} is {have} bytes, the record says {want_size}; identity not confirmed, nothing stamped.", path.display())));
+                }
+                sink.event(crate::adapter::ProgressEvent {
+                    task: format!("hash {role}"),
+                    done_bytes: 0,
+                    total_bytes: Some(have),
+                    message: Some(format!("Hashing {} to confirm it is the source the external conversion was made from", path.display())),
+                });
+                let before = crate::model_digest::stat(&path);
+                let (got, _) = sha256_file(&path).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", path.display())))?;
+                if crate::model_digest::stat(&path) != before || !got.eq_ignore_ascii_case(&sha) {
+                    return Err(Error::Unsupported(format!("{role}: {} hashes to {got}, the record says {sha}; identity not confirmed, nothing stamped.", path.display())));
+                }
+                if let Some(at) = before {
+                    pending_digests.push((path.clone(), at, got.clone()));
+                }
+                notes.push(format!("{role}: re-hashed; equals the digest recorded for the converted files"));
+                recorded_content.push(SourceInput::new(role, sha));
+                actual.push(SourceInput::new(format!("content:shard-{}", i + 1), got));
+            }
+            let current_tools: Vec<SourceInput> = base.sources.iter().filter(|s| s.role.starts_with("tool:")).cloned().collect();
+            let recorded = Inputs {
+                engine_id: "strata".into(),
+                engine_version: format!("strata-control {product}"),
+                format_version: 1,
+                prep_flags: flags,
+                sources: recorded_content.into_iter().chain(recorded_tools.iter().cloned()).collect(),
+            };
+            let expected = Inputs {
+                engine_id: base.engine_id.clone(),
+                engine_version: base.engine_version.clone(),
+                format_version: base.format_version,
+                prep_flags: base.prep_flags.clone(),
+                sources: actual.into_iter().chain(current_tools).collect(),
+            };
+            (recorded, expected)
+        };
 
         derived::require_same_identity(EngineId::Strata, GGUF_KIND, &ready, &recorded, &expected)?;
-        // the shards the record names must be the pinned files
-        for (i, pin) in GGUF_SHARDS.iter().enumerate() {
-            let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
-            let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
-            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-            // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
-            if let Some(at) = c.hashed_at {
-                model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+        if pinned_set {
+            // the shards the record names must be the pinned files
+            for (i, pin) in GGUF_SHARDS.iter().enumerate() {
+                let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
+                let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+                let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
+                // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
+                if let Some(at) = c.hashed_at {
+                    model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+                }
+                notes.push(format!("{}: {}", c.role, c.how));
             }
-            notes.push(format!("{}: {}", c.role, c.how));
         }
 
-        // outputs: `<uuid>\<relative path>` below the record's folder
-        let mut outs = Vec::new();
+        // outputs: `<folder>/<relative path>` below the record's folder; every component must be
+        // a plain name, so a record cannot link or stamp outside its folder or the derived folder.
+        let mut outs: Vec<OutFile> = Vec::new();
         for o in ready.get("/outputs").and_then(Value::as_array).cloned().unwrap_or_default() {
-            let name = o.get("name").and_then(Value::as_str).unwrap_or("").replace('\\', "/");
-            let rel = name.split_once('/').map(|(_, r)| r.to_string()).ok_or_else(|| Error::Unsupported(format!("Unexpected output name {name:?} in the record.")))?;
+            let raw_name = o.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = raw_name.replace('\\', "/");
+            let mut parts = name.split('/');
+            let top = parts.next().unwrap_or("");
+            let rest: Vec<&str> = parts.collect();
+            if !safe_output_segment(top) || rest.is_empty() || rest.iter().any(|p| !safe_output_segment(p)) {
+                return Err(Error::Unsupported(format!(
+                    "Unexpected output name {raw_name:?} in the record: an output must be <folder>/<relative path> with plain path names inside the record's folder; nothing stamped."
+                )));
+            }
+            let mut rel = PathBuf::new();
+            let mut from = ready.dir().join(top);
+            for part in &rest {
+                rel.push(part);
+                from.push(part);
+            }
+            if outs.iter().any(|o| o.rel == rel) {
+                return Err(Error::Unsupported(format!("The record lists the output {raw_name:?} more than once; nothing stamped.")));
+            }
             outs.push(OutFile {
-                from: ready.dir().join(name.replace('/', "\\")),
-                rel: PathBuf::from(rel),
+                from,
+                rel,
                 size: o.get("size").and_then(Value::as_u64).unwrap_or(0),
                 sha256: o.get("sha256").and_then(Value::as_str).map(str::to_string),
             });
@@ -381,7 +471,15 @@ impl StrataAdapter {
                 return Err(Error::Unsupported(format!("The record lists no {need}; the files are incomplete and are not stamped.")));
             }
         }
-        derived::adopt(&self.library, EngineId::Strata, GGUF_KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
+        let mut report = derived::adopt(&self.library, EngineId::Strata, GGUF_KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)?;
+        // The source digests are cached only after the adoption succeeded: a refused record leaves
+        // no cache entry, folder, link or stamp behind.
+        for (path, at, sha) in pending_digests {
+            if let Err(e) = model_digest::record_at(&self.library, &path, &sha, model_digest::Origin::Import, at) {
+                report.notes.push(format!("{}: content was verified, but its digest could not be cached ({e})", path.display()));
+            }
+        }
+        Ok(report)
     }
 
     /// The conversion that makes the tokenizer folder of a native pack: Strata's own converter reads the four tokenizer files next
@@ -540,6 +638,16 @@ impl StrataAdapter {
         (out, rejected)
     }
 }
+/// One plain path component from a prototype record's output name: no parent/current directory,
+/// no separator, no drive or stream prefix.
+fn safe_output_segment(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\\') || part.contains(':') {
+        return false;
+    }
+    let mut comps = Path::new(part).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 /// `device_args` is the card (or cards) the engine is told to use, decided by [`device_plan`] from the person's
 /// [`HardwareFacts::select_gpus`] choice and the engine's own `--help`: `--device <n>`, or the whole set when this build's help says
 /// its `--device` takes several numbers. `t` holds the person's tuning, each value from `settings.json`/the model profile or from
