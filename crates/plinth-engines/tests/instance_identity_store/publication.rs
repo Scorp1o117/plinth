@@ -98,7 +98,7 @@ async fn explicit_model_alias_cannot_degrade_to_engine_default() {
 }
 
 #[cfg(windows)]
-fn deny_delete(p: &Path) -> fs::File {
+pub(super) fn deny_delete(p: &Path) -> fs::File {
     use std::os::windows::fs::OpenOptionsExt;
     fs::OpenOptions::new()
         .read(true)

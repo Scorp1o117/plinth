@@ -511,3 +511,6 @@ async fn redirected_directory_cannot_put_schema_two_into_legacy_storage() {
 
 #[path = "instance_identity_store/publication.rs"]
 mod publication;
+
+#[path = "instance_identity_store/live.rs"]
+mod live;

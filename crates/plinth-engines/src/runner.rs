@@ -882,8 +882,29 @@ impl InstanceRunner {
 
     /// Hold the state across the final receipt commit, never across staging or fsync.
     pub(crate) fn publication_guard(&self, generation: u64) -> Option<impl Drop + '_> {
+        self.published_state(generation)
+    }
+
+    fn published_state(&self, generation: u64) -> Option<std::sync::MutexGuard<'_, Shared>> {
         let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         (s.generation == generation && s.published && s.state == RunnerState::Running).then_some(s)
+    }
+
+    /// Check the actual endpoint and consume it without releasing the generation lock.
+    pub(crate) fn with_publication(
+        &self,
+        generation: u64,
+        pid: u32,
+        port: u16,
+        dir: &Path,
+        consume: impl FnOnce(),
+    ) -> Option<()> {
+        let s = self.published_state(generation)?;
+        if s.pid != Some(pid) || s.port != Some(port) || s.run_dir.as_deref() != Some(dir) {
+            return None;
+        }
+        consume();
+        Some(())
     }
 
     /// Only the spawn that passed this call's gate owns a new spec and generation.

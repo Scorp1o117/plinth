@@ -900,6 +900,23 @@ impl InstanceRegistry {
         self.inner.entries.lock().await.get(&key).cloned()
     }
 
+    /// A busy or detached entry cannot confirm a plan. Avoid holding the map over disk I/O.
+    pub(super) fn with_current_plan(
+        &self,
+        expected: &Instance,
+        spec: &LaunchSpec,
+        consume: impl FnOnce(&Arc<InstanceRunner>) -> Option<()>,
+    ) -> Option<()> {
+        let entries = self.inner.entries.try_lock().ok()?;
+        let entry = entries.get(&expected.alias.to_ascii_lowercase())?.clone();
+        let _lifecycle = entry.lifecycle.try_lock().ok()?;
+        drop(entries);
+        if entry.definition() != *expected || entry.started()?.spec != *spec {
+            return None;
+        }
+        consume(&entry.runner)
+    }
+
     /// Use the published launch, never an edited definition for the next launch.
     pub(crate) async fn launch_context(&self, alias: &str, port: u16) -> Option<u32> {
         let entry = self.entry(alias).await?;

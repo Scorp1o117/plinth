@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     instances::{
+        gateway_lock::{self, GatewayLock},
         resolve_model_identity, Instance, InstanceLaunch, InstanceRegistry, InstanceStore,
     },
     manage::ManageError,
@@ -95,6 +96,8 @@ fn checksum(store: &InstanceStore, record: &Record) -> Result<String, String> {
     Ok(sha256_bytes(&data))
 }
 
+/// Historical comparison only. Even a clean stopped match can predate a
+/// launch whose diagnostics and revocation both failed. Never act on it.
 /// Compare against *both* the caller's current selection and the disk
 /// definition under the legacy writer lock. Every error requires re-planning.
 /// The caller must independently supply approval and current content hashes.
@@ -353,6 +356,107 @@ impl Publications {
             )
             .and_then(|_| sync_parent(&revoked));
         }
+    }
+}
+
+/// Watch one alias from the beginning of this host's ownership. No disk
+/// receipt or prior publication can establish a new session.
+pub struct HostWatch<'host> {
+    registry: &'host InstanceRegistry,
+    _owner: &'host GatewayLock,
+    alias: String,
+    previous: Weak<Publication>,
+}
+
+impl<'host> HostWatch<'host> {
+    /// Begin before publishing. Acquiring a new library lock while keeping
+    /// an old registry alive must not re-certify its still-running child.
+    pub fn begin(
+        registry: &'host InstanceRegistry,
+        owner: &'host GatewayLock,
+        alias: &str,
+    ) -> Option<Self> {
+        if owner.path() != gateway_lock::path(registry.library()) {
+            return None;
+        }
+        let previous = registry.store().publications.current(alias);
+        Some(Self {
+            registry,
+            _owner: owner,
+            alias: alias.to_owned(),
+            previous: previous.as_ref().map(Arc::downgrade).unwrap_or_default(),
+        })
+    }
+
+    /// Observe an exact in-process publication. This alone is never an
+    /// authorization. A replacement runner may repeat the numeric generation.
+    pub fn observe(&self) -> Option<LiveGeneration<'_>> {
+        let publication = self.registry.store().publications.current(&self.alias)?;
+        if !publication.recorded
+            || publication.committed.load(Ordering::Relaxed) == 0
+            || self.previous.ptr_eq(&Arc::downgrade(&publication))
+        {
+            return None;
+        }
+        Some(LiveGeneration {
+            registry: self.registry,
+            publication: Arc::downgrade(&publication),
+        })
+    }
+}
+
+/// An observation cannot outlive its host or keep a retired publication alive.
+pub struct LiveGeneration<'host> {
+    registry: &'host InstanceRegistry,
+    publication: Weak<Publication>,
+}
+
+impl LiveGeneration<'_> {
+    /// On a blocking thread, supply a freshly resolved, approved preparation
+    /// with its input locks. None means unconfirmed: keep the ordinary user
+    /// start path available. The callback must be short and synchronous. Do
+    /// not re-enter the registry, perform I/O, or defer use of the endpoint.
+    pub fn consume(
+        self,
+        launch: &InstanceLaunch,
+        fresh: &LaunchIdentity,
+        approved: &InputIdentity,
+        now: &InputIdentity,
+        consume: impl FnOnce(u32, u16),
+    ) -> Option<()> {
+        let proof = self.publication.upgrade()?;
+        let expected = proof.planned.instance();
+        let store = self.registry.store();
+        let run = expected.last_run.as_ref()?;
+        let (pid, port) = (run.pid?, expected.port?);
+        if run.state != "running" || !approved.same_inputs(now) {
+            return None;
+        }
+        proof.planned.recheck(expected, fresh, now).ok()?;
+        check_prepared(store, expected, launch, fresh).ok()?;
+        // Rebuild only the adapter's spec, using the published port. Match
+        // the runner's canonicalization before comparing argv, env and files.
+        let mut spec = launch
+            .engine
+            .launch(&launch.prepared, &launch.preset, &launch.hw, port)
+            .ok()?;
+        spec.executable = spec.validate(&launch.prepared.build.build_dir, port).ok()?;
+        let dir = store.library().root().join(&run.run_dir);
+        self.registry.with_current_plan(expected, &spec, |runner| {
+            if !proof.runner.ptr_eq(&Arc::downgrade(runner)) {
+                return None;
+            }
+            check_legacy_paths(store, &expected.alias).ok()?;
+            let _writer = store.lock_write().ok()?;
+            if store.get(&expected.alias).ok()? != *expected {
+                return None;
+            }
+            let active = store.publications.0.lock().ok()?;
+            if !Arc::ptr_eq(active.get(&expected.alias)?, &proof) {
+                return None;
+            }
+            runner.with_publication(proof.generation, pid, port, &dir, || consume(pid, port))
+        })
     }
 }
 
