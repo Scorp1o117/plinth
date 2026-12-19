@@ -876,7 +876,24 @@ impl InstanceRunner {
     /// `engine.launch(.., port)`, and released on every failure path. A `launch` error starts no
     /// child: the reservation is released and the engine's text kept verbatim
     /// ([`RunnerFailure::LaunchRefused`]).
-    pub async fn start(&self, mut req: LaunchRequest<'_>) -> RunnerOutcome {
+    pub async fn start(&self, req: LaunchRequest<'_>) -> RunnerOutcome {
+        self.start_captured(req, &mut None).await
+    }
+
+    /// Hold the state across the final receipt commit, never across staging or fsync.
+    pub(crate) fn publication_guard(&self, generation: u64) -> Option<impl Drop + '_> {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (s.generation == generation && s.published && s.state == RunnerState::Running).then_some(s)
+    }
+
+    /// Only the spawn that passed this call's gate owns a new spec and generation.
+    /// An idempotent start or a joined crash restart must never claim another plan.
+    pub(crate) async fn start_captured(
+        &self,
+        mut req: LaunchRequest<'_>,
+        published: &mut Option<(u64, ContractLaunchSpec)>,
+    ) -> RunnerOutcome {
+        *published = None;
         let _op = self.op.lock().await;
         let current = self.view();
         if current.state == RunnerState::Running && current.is_published() {
@@ -995,6 +1012,7 @@ impl InstanceRunner {
             match outcome {
                 GateOutcome::Published => {
                     self.emit(RunnerEvent::Running { view: self.view() });
+                    *published = Some((spawned.generation, spec));
                     return RunnerOutcome {
                         alias: self.alias.clone(),
                         published: true,

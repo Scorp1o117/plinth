@@ -401,3 +401,17 @@ fn adapter_content_identity_and_resolved_options_survive_the_codec() {
     );
     assert!(decoded.recheck(&instance, &identity, &approved).is_err());
 }
+
+#[test]
+fn explicit_alias_missing_from_effective_is_rejected() {
+    let mut data = recorded();
+    data["instance"]["model_alias"] = json!("wanted-route");
+    let ok = |d: &Value| Definition::decode(&serde_json::to_vec(d).unwrap()).is_ok();
+    let missing = ok(&data);
+    data["identity"]["effective"]["alias"] = json!("different");
+    let wrong = ok(&data);
+    data["identity"]["effective"]["alias"] = json!("wanted-route");
+    let correct = ok(&data);
+    eprintln!("model_alias=wanted-route missing_accepted={missing} wrong_accepted={wrong} correct_accepted={correct}");
+    assert!(correct && !missing && !wrong);
+}

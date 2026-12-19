@@ -58,6 +58,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::contract::{Engine, LaunchSpec, Prepared};
 use crate::hardware::HardwareFacts;
+use crate::instances::identity::{store::PublishedLaunch, Definition};
 use crate::instances::{EngineRef, Instance, InstanceStore, QueueParams};
 use crate::library::Library;
 use crate::manage::ManageError;
@@ -1149,6 +1150,18 @@ impl InstanceRegistry {
         args: InstanceStart<'_>,
         expected: Option<&Instance>,
     ) -> Result<RunnerOutcome, ManageError> {
+        self.start_with_plan(alias, args, expected, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(super) async fn start_with_plan(
+        &self,
+        alias: &str,
+        args: InstanceStart<'_>,
+        expected: Option<&Instance>,
+        plan: Option<Definition>,
+    ) -> Result<(RunnerOutcome, Option<PublishedLaunch>), ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1188,11 +1201,10 @@ impl InstanceRegistry {
             // The one exception of section 1.3: a `--no-hash` record gets the hash of the file it
             // resolved, written into the record under the store's write lock. From then on a
             // replaced file is a mismatch, not a new model.
-            definition.model.sha256 = Some(identity.sha256.clone());
-            self.inner.store.put(&definition)?;
-            let stored = self.inner.store.get(&definition.alias)?;
-            entry.set_definition(stored.clone());
-            definition = stored;
+            definition = self.inner.store.update_current(&definition, |disk| {
+                disk.model.sha256 = Some(identity.sha256.clone());
+            })?;
+            entry.set_definition(definition.clone());
         }
         let mut req = LaunchRequest::new(
             args.engine.clone(),
@@ -1205,29 +1217,30 @@ impl InstanceRegistry {
         req.ready_timeout = args.ready_timeout;
         req.poll_interval = args.poll_interval;
         req.restart = definition.restart.clone();
-        let outcome = entry.runner.start(req).await;
+        let mut spawned = None;
+        let outcome = entry.runner.start_captured(req, &mut spawned).await;
+        let store = &self.inner.store;
         match (outcome.published, outcome.port) {
-            (true, Some(port)) => {
-                // The spec this launch was started with, rebuilt on the port the runner
-                // allocated (the contract's launch is a pure function of prepared+port).
-                let spec = args
-                    .engine
-                    .launch(args.prepared, args.preset, args.hw, port)
-                    .map_err(|e| {
-                        let detail = match &e {
-                            crate::contract::ContractError::Blocked(b) => b.message.clone(),
-                            crate::contract::ContractError::Failed(f) => f.message.clone(),
-                        };
-                        mem_err(502, Code::EngineError, detail)
-                    })?;
+            (true, Some(_)) => {
+                let Some((generation, spec)) = spawned else {
+                    // Idempotent return or joined restart. Keep the real stop
+                    // spec, context, queue and on-disk diagnostics untouched.
+                    let receipt = plan
+                        .map(|p| PublishedLaunch::reuse(store, &entry.runner, &outcome, p))
+                        .transpose()?;
+                    return Ok((outcome, receipt));
+                };
                 *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
                     context: args.prepared.options.context,
                     engine: args.engine.clone(),
                     spec,
                 });
                 entry.queue.reset();
-                self.write_back_diagnostics(&entry, &outcome);
-                Ok(outcome)
+                let recorded = self.write_back_diagnostics(&entry, &definition, &outcome);
+                let receipt = plan.map(|p| {
+                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded)
+                });
+                Ok((outcome, receipt))
             }
             _ => {
                 let line = outcome
@@ -1239,10 +1252,10 @@ impl InstanceRegistry {
                 // A failed start leaves its own diagnostics on the record, exactly as a crash
                 // leaves its last line: `instance show`/`list` can say why even when the run
                 // folder is gone, instead of an empty `last_exit`.
-                self.write_back_failure(&entry, &outcome);
+                self.write_back_failure(&entry, &definition, &outcome);
                 match outcome.error.clone() {
                     Some(f) => Err(f.manage_error()),
-                    None => Ok(outcome),
+                    None => Ok((outcome, None)),
                 }
             }
         }
@@ -1478,8 +1491,13 @@ impl InstanceRegistry {
 
     /// Best-effort diagnostics write-back after a publish (section 1.2): the port and the run
     /// folder, so `last_run` names the launch a person can open. Never fails the start.
-    fn write_back_diagnostics(&self, entry: &Entry, outcome: &RunnerOutcome) {
-        let mut def = entry.definition();
+    fn write_back_diagnostics(
+        &self,
+        entry: &Entry,
+        expected: &Instance,
+        outcome: &RunnerOutcome,
+    ) -> Option<Instance> {
+        let mut def = expected.clone();
         if let Some(port) = outcome.port {
             def.port = Some(port);
         }
@@ -1495,21 +1513,51 @@ impl InstanceRegistry {
                 state: "running".to_string(),
             });
         }
-        if self.inner.store.put(&def).is_ok() {
-            if let Ok(stored) = self.inner.store.get(&def.alias) {
-                entry.set_definition(stored);
+        self.record_diagnostics(entry, expected, def)
+    }
+
+    fn record_diagnostics(
+        &self,
+        entry: &Entry,
+        expected: &Instance,
+        def: Instance,
+    ) -> Option<Instance> {
+        let store = &self.inner.store;
+        match store.update_current(expected, |disk| {
+            disk.port = def.port;
+            disk.last_run = def.last_run;
+            disk.last_exit = def.last_exit;
+        }) {
+            Ok(stored) => {
+                entry.set_definition(stored.clone());
+                Some(stored)
+            }
+            Err(_) => {
+                store.publications.invalidate(store, expected);
+                None
             }
         }
     }
 
     fn write_back_exit(&self, entry: &Entry, outcome: &RunnerOutcome) {
-        let mut def = entry.definition();
-        def.port = None;
-        if let Some(lr) = &mut def.last_run {
-            lr.state = "stopped".to_string();
-            let _ = outcome;
+        let expected = entry.definition();
+        let Some(run) = &expected.last_run else { return };
+        // A stop without our own successful running write-back cannot
+        // promote a different, older run to cleanly stopped history.
+        if run.state != "running"
+            || outcome.run_dir.as_ref() != Some(&self.inner.library.root().join(&run.run_dir))
+        {
+            return;
         }
-        let _ = self.inner.store.put(&def);
+        if let Ok(stored) = self.inner.store.update_current(&expected, |disk| {
+            disk.port = None;
+            if let Some(lr) = &mut disk.last_run {
+                lr.state = "stopped".to_string();
+            }
+        }) {
+            entry.set_definition(stored);
+            self.inner.store.publications.retire(&entry.runner);
+        }
     }
 
     /// A failed start's diagnostics (sections 1.2 and 2.5), written the way a crash leaves its own:
@@ -1519,7 +1567,7 @@ impl InstanceRegistry {
     /// why the start failed even after the run folder is gone. `last_run` names this attempt's
     /// folder, which is where the whole log still is. Best effort: a failed start's outcome never
     /// depends on this write, and a start that never reached a run folder writes nothing.
-    fn write_back_failure(&self, entry: &Entry, outcome: &RunnerOutcome) {
+    fn write_back_failure(&self, entry: &Entry, expected: &Instance, outcome: &RunnerOutcome) {
         if outcome.error.is_none() {
             return;
         }
@@ -1527,7 +1575,7 @@ impl InstanceRegistry {
             return;
         };
         let view = entry.runner.view();
-        let mut def = entry.definition();
+        let mut def = expected.clone();
         def.port = None;
         let rel = run_dir
             .strip_prefix(self.inner.library.root())
@@ -1548,11 +1596,7 @@ impl InstanceRegistry {
                 .as_deref()
                 .map(crate::runner::capped_exit_line),
         });
-        if self.inner.store.put(&def).is_ok() {
-            if let Ok(stored) = self.inner.store.get(&def.alias) {
-                entry.set_definition(stored);
-            }
-        }
+        self.record_diagnostics(entry, expected, def);
     }
 }
 

@@ -30,7 +30,7 @@ use std::{
 
 // Give the loopback helper a real instance engine key without a product exception
 // for fake builds. All readiness and failure handling remains the runner's.
-struct CpuFixture(FakeEngine, EngineManifest);
+struct CpuFixture(FakeEngine, EngineManifest, PathBuf);
 impl Engine for CpuFixture {
     fn manifest(&self) -> &EngineManifest {
         &self.1
@@ -53,6 +53,15 @@ impl Engine for CpuFixture {
         Ok(spec)
     }
     fn health<'a>(&'a self, s: &'a contract::LaunchSpec) -> contract::Fut<'a, contract::Health> {
+        if self.2.join("edit").is_file() && !self.2.join("seen").exists() {
+            let store = InstanceStore::new(&Library::new(&self.2));
+            let mut inst = store.get("local").unwrap();
+            inst.launch.profile = Some("revised".into());
+            store.put(&inst).unwrap();
+            if store.get("local").unwrap().launch.profile.as_deref() == Some("revised") {
+                fs::write(self.2.join("seen"), b"").unwrap();
+            }
+        }
         self.0.health(s)
     }
     fn stop(&self, s: &contract::LaunchSpec) -> Option<contract::StopPlan> {
@@ -156,7 +165,7 @@ fn prepare(
         fingerprint: approval().id,
     };
     let launch = InstanceLaunch {
-        engine: Arc::new(CpuFixture(fake, manifest)),
+        engine: Arc::new(CpuFixture(fake, manifest, root.to_owned())),
         prepared,
         preset: Preset {
             id: PresetId::Balanced,
@@ -499,3 +508,6 @@ async fn redirected_directory_cannot_put_schema_two_into_legacy_storage() {
     assert_eq!(fs::read(legacy).unwrap(), bytes);
     reg.stop("local").await.unwrap();
 }
+
+#[path = "instance_identity_store/publication.rs"]
+mod publication;

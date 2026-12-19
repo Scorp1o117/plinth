@@ -202,7 +202,8 @@ impl LaunchIdentity {
             || requested.n_cpu_moe.is_some() && requested.n_cpu_moe != effective.n_cpu_moe
             || requested.embedding != effective.embedding
             || requested.extra_args != effective.extra_args
-            || effective.alias.is_some() && requested.alias != effective.alias
+            || (instance.model_alias.is_some() || effective.alias.is_some())
+                && requested.alias != effective.alias
         {
             return Err("effective options replaced explicit instance parameters".into());
         }

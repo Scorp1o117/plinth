@@ -7,10 +7,14 @@
 //! convert, open a cached path, or bypass adapter checks.
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 use plinth_core::{hash::sha256_bytes, msg::Code};
@@ -110,6 +114,8 @@ pub fn recheck(
         return Err("missing launch identity or instance".into());
     }
     let _lock = store.lock_write().map_err(|e| e.message)?;
+    let revoked = path.with_extension("revoked");
+    plain(&revoked, false)?;
     let bytes = fs::read(&path).map_err(detail)?;
     let Saved {
         checksum: expected,
@@ -124,20 +130,45 @@ pub fn recheck(
     saved.recheck(&disk, fresh, now)?;
     let old = saved.instance();
     let run = old.last_run.as_ref().ok_or("no launch recorded")?;
+    if revoked.try_exists().map_err(detail)?
+        && fs::read(&revoked).map_err(detail)? == sha256_bytes(run.run_dir.as_bytes()).as_bytes()
+    {
+        return Err("a later launch could not record diagnostics".into());
+    }
     // A clean stop clears the port and changes state. A failed or different
     // run, or recreation of the alias, invalidates the evidence.
     if old.created_at != disk.created_at
         || old.created_at != current.created_at
         || !disk.last_run.as_ref().is_some_and(|r| {
-            matches!(r.state.as_str(), "running" | "stopped")
-                && r.run_dir == run.run_dir
-                && r.pid == run.pid
-                && r.started_at == run.started_at
+            r.run_dir == run.run_dir && r.pid == run.pid && r.started_at == run.started_at
         })
     {
         return Err("the recorded instance or launch was replaced".into());
     }
-    Ok(())
+    let active = store.publications.current(&current.alias);
+    match disk.last_run.as_ref().map(|r| r.state.as_str()) {
+        Some("stopped") if disk.port.is_none() && active.is_none() => Ok(()),
+        Some("running")
+            if disk.port.is_some() && old.port == disk.port && current.port == disk.port =>
+        {
+            let proof = active.ok_or("no live launch evidence")?;
+            let runner = proof.runner.upgrade().ok_or("runner disappeared")?;
+            if !proof.recorded
+                || proof.committed.load(Ordering::Relaxed) == 0
+                || proof.planned.instance().last_run != disk.last_run
+                || proof.planned.instance().port != disk.port
+                || current.last_run != disk.last_run
+            {
+                return Err("no committed identity for this generation".into());
+            }
+            proof.planned.recheck(&disk, fresh, now)?;
+            runner
+                .publication_guard(proof.generation)
+                .map(|_| ())
+                .ok_or_else(|| "runner changed".into())
+        }
+        _ => Err("launch diagnostics changed".into()),
+    }
 }
 
 // Resolve names and roles in the adapter, never by joining an untrusted stamp
@@ -266,16 +297,143 @@ fn check_prepared(
     Ok(())
 }
 
+// The host store and its clones share publication evidence. A weak runner
+// identifies the actual runner object without keeping it (or its job) alive.
+#[derive(Debug, Clone, Default)]
+pub(in crate::instances) struct Publications(Arc<Mutex<BTreeMap<String, Arc<Publication>>>>);
+
+#[derive(Debug)]
+struct Publication {
+    runner: Weak<InstanceRunner>,
+    generation: u64,
+    planned: Definition,
+    recorded: bool,
+    issued: AtomicU64,
+    committed: AtomicU64,
+}
+
+impl Publications {
+    fn current(&self, alias: &str) -> Option<Arc<Publication>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(alias)
+            .cloned()
+    }
+
+    pub(in crate::instances) fn retire(&self, runner: &Arc<InstanceRunner>) {
+        let mut active = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if active
+            .get(runner.alias())
+            .is_some_and(|p| p.runner.ptr_eq(&Arc::downgrade(runner)))
+        {
+            active.remove(runner.alias());
+        }
+    }
+
+    // A failed schema-one replacement can leave a perfectly readable stopped
+    // predecessor on disk. Fence that specific run for independent readers
+    // too. Do not remove, truncate or promote the existing receipt.
+    pub(in crate::instances) fn invalidate(&self, store: &InstanceStore, previous: &Instance) {
+        let Some(run) = &previous.last_run else {
+            return;
+        };
+        let Ok(path) = location(store, &previous.alias) else {
+            return;
+        };
+        if !path.is_file() {
+            return;
+        }
+        let revoked = path.with_extension("revoked");
+        if plain(&revoked, false).is_ok() {
+            let _ = replace(
+                &revoked,
+                sha256_bytes(run.run_dir.as_bytes()).as_bytes(),
+                || Ok(()),
+            );
+        }
+    }
+}
+
 /// Single-use proof tied to the actual launch. Callers cannot construct one
 /// from a saved definition, a PID, or a separately supplied runner outcome.
 pub struct PublishedLaunch {
     store: InstanceStore,
-    runner: Arc<InstanceRunner>,
     outcome: RunnerOutcome,
-    planned: Definition,
+    publication: Arc<Publication>,
+    sequence: u64,
 }
 
 impl PublishedLaunch {
+    pub(in crate::instances) fn bind(
+        store: &InstanceStore,
+        runner: &Arc<InstanceRunner>,
+        outcome: &RunnerOutcome,
+        generation: u64,
+        mut planned: Definition,
+        diagnostics: Option<Instance>,
+    ) -> Self {
+        // Only the registry's locked compare-and-update may supply the
+        // first-shard hash and launch diagnostics for this exact plan.
+        let recorded = diagnostics.is_some();
+        if let (Wire::Recorded(record), Some(stored)) = (&mut planned.0, diagnostics) {
+            record.instance = stored;
+        }
+        let publication = Arc::new(Publication {
+            runner: Arc::downgrade(runner),
+            generation,
+            planned,
+            recorded,
+            issued: AtomicU64::new(1),
+            committed: AtomicU64::new(0),
+        });
+        store
+            .publications
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(outcome.alias.clone(), publication.clone());
+        Self {
+            store: store.clone(),
+            outcome: outcome.clone(),
+            publication,
+            sequence: 1,
+        }
+    }
+
+    pub(in crate::instances) fn reuse(
+        store: &InstanceStore,
+        runner: &Arc<InstanceRunner>,
+        outcome: &RunnerOutcome,
+        requested: Definition,
+    ) -> Result<Self, ManageError> {
+        let mismatch = || {
+            ManageError::new(
+                409,
+                Code::InstanceInvalid,
+                "the running launch has no matching published plan; re-plan before reuse",
+            )
+        };
+        let publication = store
+            .publications
+            .current(&outcome.alias)
+            .ok_or_else(mismatch)?;
+        if !publication.recorded
+            || !publication.runner.ptr_eq(&Arc::downgrade(runner))
+            || publication.planned != requested
+            || runner.publication_guard(publication.generation).is_none()
+        {
+            return Err(mismatch());
+        }
+        let sequence = publication.issued.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(Self {
+            store: store.clone(),
+            outcome: outcome.clone(),
+            publication,
+            sequence,
+        })
+    }
+
     /// Use only for a user-approved preparation. Validation and hashing run
     /// before the existing checked start, outside the instance writer lock.
     pub async fn start_for(
@@ -290,11 +448,7 @@ impl PublishedLaunch {
         let planned =
             Definition::record(expected.clone(), identity, approved, now).map_err(invalid)?;
         let store = registry.store().clone();
-        let runner = registry
-            .runner_handle(&expected.alias)
-            .await
-            .ok_or_else(|| invalid("instance disappeared".into()))?;
-        let (launch, planned, store) = tokio::task::spawn_blocking(move || {
+        let (mut launch, planned) = tokio::task::spawn_blocking(move || {
             let inst = planned.instance();
             let id = planned.identity().expect("fresh record");
             check_legacy_paths(&store, &inst.alias)?;
@@ -308,21 +462,20 @@ impl PublishedLaunch {
             {
                 return Err("instance changed before launch".to_string());
             }
-            Ok((launch, planned, store))
+            Ok((launch, planned))
         })
         .await
         .map_err(|e| invalid(detail(e)))?
         .map_err(invalid)?;
-        let outcome = launch.start_for(registry, expected).await?;
-        if !outcome.published || outcome.error.is_some() {
-            return Err(invalid("the runner did not publish this launch".into()));
-        }
-        Ok(Self {
-            store,
-            runner,
-            outcome,
-            planned,
-        })
+        let (_, receipt) = registry
+            .start_with_plan(
+                &expected.alias,
+                launch.arguments(),
+                Some(expected),
+                Some(planned),
+            )
+            .await?;
+        receipt.ok_or_else(|| invalid("the runner did not publish this launch".into()))
     }
 
     pub fn outcome(&self) -> &RunnerOutcome {
@@ -335,26 +488,30 @@ impl PublishedLaunch {
     pub fn save(self, fresh: &LaunchIdentity, now: &InputIdentity) -> Result<(), String> {
         let Self {
             store,
-            runner,
             outcome,
-            planned,
+            publication,
+            sequence,
         } = self;
+        let runner = publication.runner.upgrade().ok_or("runner disappeared")?;
+        let planned = &publication.planned;
         let before = planned.instance();
         planned.recheck(before, fresh, now)?;
         let path = location(&store, &before.alias)?;
         let _lock = store.lock_write().map_err(|e| e.message)?;
         let mut disk = store.get(&before.alias).map_err(|e| e.message)?;
-        // The registry fills an absent first-shard hash on first start.
-        // No other change to the planned selection is accepted.
-        let mut selected = disk.clone();
-        if before.model.sha256.is_none()
-            && disk.model.sha256.as_ref() == Some(&fresh.shards[0].sha256)
+        if !publication.recorded
+            || !store
+                .publications
+                .current(&before.alias)
+                .is_some_and(|p| Arc::ptr_eq(&p, &publication))
+            || publication.committed.load(Ordering::Relaxed) >= sequence
         {
-            selected.model.sha256 = None;
+            return Err("launch diagnostics failed or a newer receipt superseded this one".into());
         }
-        planned.recheck(&selected, fresh, now)?;
+        planned.recheck(&disk, fresh, now)?;
         let run = disk.last_run.as_ref().ok_or("missing launch diagnostics")?;
         if before.created_at != disk.created_at
+            || before.last_run != disk.last_run
             || outcome.alias != disk.alias
             || run.state != "running"
             || outcome.pid.is_none()
@@ -366,7 +523,7 @@ impl PublishedLaunch {
             return Err("the published instance changed before saving".into());
         }
         disk.last_exit = None;
-        let Wire::Recorded(mut record) = planned.0 else {
+        let Wire::Recorded(mut record) = planned.0.clone() else {
             unreachable!()
         };
         record.instance = disk;
@@ -379,31 +536,27 @@ impl PublishedLaunch {
         fs::create_dir_all(dir).map_err(detail)?;
         plain(dir, true)?;
         replace(&path, &bytes, || {
-            let view = runner.view();
-            if !view.is_published()
-                || view.alias != outcome.alias
-                || view.pid != outcome.pid
-                || view.port != outcome.port
-                || view.run_dir != outcome.run_dir
-            {
-                return Err("the runner stopped or switched before saving".into());
-            }
-            Ok(())
-        })
+            runner
+                .publication_guard(publication.generation)
+                .ok_or_else(|| "the runner stopped or switched before saving".to_string())
+        })?;
+        publication.committed.store(sequence, Ordering::Relaxed);
+        Ok(())
     }
 }
 
-fn replace(
+fn replace<G>(
     path: &Path,
     bytes: &[u8],
-    still_current: impl FnOnce() -> Result<(), String>,
+    still_current: impl FnOnce() -> Result<G, String>,
 ) -> Result<(), String> {
     let dir = path.parent().expect("sidecar directory");
     let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(detail)?;
     tmp.write_all(bytes).map_err(detail)?;
     tmp.as_file().sync_all().map_err(detail)?;
-    still_current()?;
+    let guard = still_current()?;
     plinth_runtime::filelock::replace_file(tmp.path(), path).map_err(detail)?;
+    drop(guard);
     #[cfg(unix)]
     fs::File::open(dir)
         .and_then(|d| d.sync_all())
@@ -420,7 +573,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("local.json");
         replace(&path, b"first", || Ok(())).unwrap();
-        let result = replace(&path, b"second", || Err("publication changed".into()));
+        let result = replace(&path, b"second", || {
+            Err::<(), _>("publication changed".into())
+        });
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"first");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
