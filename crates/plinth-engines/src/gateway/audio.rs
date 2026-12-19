@@ -66,7 +66,7 @@ impl AudioHosts {
             );
         };
         g.entry.backend_port = Some(port);
-        g.start_recording(0, None);
+        g.start_recording(Inference::Audio, 0, None);
         let bytes = match axum::body::to_bytes(body, max_body).await {
             Ok(b) => b,
             Err(_) => {
@@ -135,4 +135,109 @@ fn unavailable(status: u16, detail: &str, g: &mut LogGuard) -> Response {
         "engine_unavailable",
         g,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::autoload::{AutoLoadAnswer, AutoLoadAsk};
+    use crate::manage::{BoxFut, LibraryModel, LoadOutcome, LoadRequest};
+    use std::result::Result;
+
+    #[derive(Default)]
+    struct SwitchChecks(Mutex<Vec<u64>>);
+
+    impl Management for SwitchChecks {
+        fn auto_load(&self, ask: AutoLoadAsk) -> BoxFut<'_, AutoLoadAnswer> {
+            self.0.lock().unwrap().push(ask.others_in_flight);
+            Box::pin(async { AutoLoadAnswer::NotApplicable })
+        }
+
+        fn list_models(&self) -> BoxFut<'_, Result<Vec<LibraryModel>, ManageError>> {
+            unreachable!()
+        }
+        fn load(&self, _: LoadRequest) -> BoxFut<'_, Result<LoadOutcome, ManageError>> {
+            unreachable!()
+        }
+        fn stop(&self) -> BoxFut<'_, Result<(), ManageError>> {
+            unreachable!()
+        }
+        fn load_state(&self) -> Value {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_upload_counts_for_metrics_but_not_for_text_switches() {
+        let gw = Gateway::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let checks = Arc::new(SwitchChecks::default());
+        gw.set_management(Some(checks.clone()));
+        let metrics = MetricsService::start(metrics::MetricsConfig {
+            gpu: metrics::GpuMode::Off,
+            probe_engine: false,
+            ..Default::default()
+        })
+        .unwrap();
+        gw.set_metrics(Some(metrics.clone()));
+        let host = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = host.local_addr().unwrap().port();
+        gw.set_audio_hosts(Some(port), Some(port)).unwrap();
+
+        let post = |path: &str, body| {
+            let req = Request::post(path)
+                .header(header::HOST, "127.0.0.1")
+                .body(body)
+                .unwrap();
+            handle(State(gw.state.clone()), ConnectInfo(gw.addr()), req)
+        };
+        let pending =
+            || Body::from_stream(futures_util::stream::pending::<std::io::Result<Bytes>>());
+        let chat = "/v1/chat/completions";
+        let switch = || post(chat, Body::from(r#"{"model":"other"}"#));
+
+        // Poll up to the body read. Dropping a pending request simulates a cancelled upload.
+        let last_text = || gw.state.activity.lock().unwrap().last_text;
+        let before_upload = last_text();
+        let mut audio = Box::pin(post("/v1/audio/speech", pending()));
+        assert!(futures_util::poll!(&mut audio).is_pending());
+        assert_eq!(gw.activity().in_flight, 1);
+        assert_eq!(metrics.live_requests().len(), 1);
+        assert_eq!(gw.text_activity().in_flight, 0);
+        assert_eq!(last_text(), before_upload);
+        switch().await;
+        let mut text = Box::pin(post(chat, pending()));
+        assert!(futures_util::poll!(&mut text).is_pending());
+        assert_eq!(gw.activity().in_flight, 2);
+        switch().await;
+        drop(text);
+        switch().await;
+        let after_switch = last_text();
+        drop(audio);
+        assert_eq!(last_text(), after_switch);
+        assert_eq!(gw.activity().in_flight, 0);
+        assert!(metrics.live_requests().is_empty());
+        assert_eq!(
+            metrics.recent_requests(1)[0].result,
+            RequestResult::Cancelled
+        );
+        assert_eq!(*checks.0.lock().unwrap(), [0, 1, 0]);
+
+        // An upload error also runs the guard, without resetting the idle timer.
+        let broken = Body::from_stream(futures_util::stream::once(async {
+            Err::<Bytes, _>(std::io::Error::other("broken upload"))
+        }));
+        assert_eq!(post("/v1/audio/transcriptions", broken).await.status(), 413);
+        assert_eq!(last_text(), after_switch);
+        assert_eq!(gw.activity().in_flight, 0);
+        assert_eq!(gw.text_activity().in_flight, 0);
+        assert!(metrics.live_requests().is_empty());
+        assert_eq!(metrics.recent_requests(1)[0].result, RequestResult::Error);
+        metrics.shutdown();
+        gw.shutdown().await;
+    }
 }
