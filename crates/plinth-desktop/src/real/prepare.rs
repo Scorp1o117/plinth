@@ -3046,6 +3046,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let (app, lib, _inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
         let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let automatic_file = lib.root().join("models/local/alpha/main/mmproj-F16.gguf");
+        std::fs::write(&automatic_file, arch_gguf_bytes("clip", "automatic file removed before publication")).unwrap();
         let store = plinth_engines::modelmeta::ModelStore::new(&lib);
         let gate = app.test_gate("adopted.after.start");
         let task = tokio::spawn({
@@ -3057,12 +3059,13 @@ mod tests {
             panic!("automatic launch did not reach publication: {outcome:?}");
         }
         store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        std::fs::remove_file(&automatic_file).unwrap();
         gate.open();
         tokio::time::timeout(Duration::from_secs(20), task).await.expect("automatic adopted start finishes").expect("join").expect("automatic adopted start succeeds");
 
         let page = app.instance.lock().unwrap().clone();
         assert_eq!(page.mmproj, None, "prepared automatic remains automatic, not the later saved Off");
-        assert_eq!(host.running().unwrap().options.mmproj, None, "host RunInfo keeps the prepared automatic choice");
+        assert_eq!(host.running().unwrap().options.mmproj, None, "host and monitor RunInfo keep the prepared automatic choice even after Off and fixture removal");
         let _gate = app.switch_gate.lock().await;
         crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("automatic alpha stops");
     }
