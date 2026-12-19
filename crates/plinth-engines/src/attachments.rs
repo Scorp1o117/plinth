@@ -252,7 +252,9 @@ pub fn parse_attachments(message: &Value, images: bool, model: &str) -> Result<V
                     return Err(Refusal::Unsupported { name });
                 }
                 // The page reports the size; the payload is measured too, so a page that lies cannot send more.
-                let bytes = payload.len() as u64 / 4 * 3;
+                // base64 padding is not decoded bytes: 70-byte PNG -> 96 chars with "==" -> 70, not 72.
+                let pad = payload.bytes().rev().take_while(|b| *b == b'=').count().min(2) as u64;
+                let bytes = (payload.len() as u64 / 4 * 3).saturating_sub(pad);
                 if bytes > MAX_IMAGE_BYTES {
                     return Err(Refusal::TooLarge { name, size: bytes, limit: MAX_IMAGE_BYTES });
                 }
@@ -544,7 +546,8 @@ mod tests {
         assert_eq!((PNG_B64.len(), pad, bytes), (96, 2, 70));
         let msg = json!({ "role": "user", "content": "look", "attachments": [image(bytes)] });
         let atts = parse_attachments(&msg, true, "m").unwrap();
-        assert!(atts[0].size >= bytes && atts[0].body == url, "the real PNG bytes travel unchanged: {atts:?}");
+        assert_eq!(atts[0].size, bytes, "base64 padding is not counted as picture bytes: {atts:?}");
+        assert_eq!(atts[0].body, url, "the real PNG bytes travel unchanged: {atts:?}");
         // a picture is refused when the run may not carry pictures, whatever its bytes are
         assert_eq!(parse_attachments(&msg, false, "Qwen").unwrap_err(), Refusal::ImagesRefused { model: "Qwen".into() });
     }
