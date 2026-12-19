@@ -316,17 +316,6 @@ pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     plan_install_for_platform(lib, engine, HostPlatform::host())
 }
 
-/// The Strata packages of one platform (the CUDA pair on Linux, the full Windows set there).
-fn strata_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
-    match platform {
-        HostPlatform::Linux => &[
-            assets::Package { backend: Backend::Cuda13, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA13 },
-            assets::Package { backend: Backend::Cuda12, version: "0.1.77", asset: assets::STRATA_ENGINE_LINUX_CUDA12 },
-        ],
-        _ => assets::STRATA_PACKAGES,
-    }
-}
-
 /// The PolyStrata packages of one platform (CUDA 13 only on Linux).
 fn poly_packages_for(platform: HostPlatform) -> &'static [assets::Package] {
     match platform {
@@ -353,11 +342,13 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
     let (mut items, note) = match engine {
         EngineId::Strata => (
             vec![comp(strata_control_component())],
-            Some(
+            Some(if platform == HostPlatform::Linux {
+                "Strata ships CUDA 12/13 and HIP (RDNA 2-4, Strix Halo) packages on Linux. Plinth installs the one this PC's card needs.".to_string()
+            } else {
                 "Strata ships one engine package per card family: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a \
                  driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. Plinth installs the one this PC's card needs."
-                    .to_string(),
-            ),
+                    .to_string()
+            }),
         ),
         EngineId::Polystrata => (vec![comp(strata_control_component()), comp(Component::PolyControl)], None),
         EngineId::Basalt => (
@@ -367,7 +358,7 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
     };
     let extra = match engine {
-        EngineId::Strata => packages(strata_packages_for(HostPlatform::host())),
+        EngineId::Strata => packages(assets::strata_packages_for(HostPlatform::host())),
         EngineId::Polystrata => {
             // The CUDA package needs NVIDIA's three runtime libraries next to the executable; a HIP package carries its own
             // ROCm runtime and fetches nothing.
@@ -1370,21 +1361,33 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
         pinned_upstream(crate::update::STRATA_REPO, &[pkg.asset, control_asset, assets::STRATA_MAKE_PROFILE]),
         &|archive, staging| extract::extract_tar_gz(archive, staging, "unpack strata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ()),
         &|staging| {
-            let info = crate::strata::detect_engine(staging).ok_or_else(|| {
-                Error::Unsupported("The downloaded Strata engine folder does not match its own engine-component.json (size or SHA-256 of an executable); it was not installed.".into())
+            let info = crate::strata::detect_engine_checked(staging).map_err(|p| {
+                let kind = match p.kind {
+                    crate::strata::EngineProblemKind::Layout => "uses an unsupported package layout",
+                    crate::strata::EngineProblemKind::Validation => "failed validation",
+                };
+                Error::Unsupported(format!("The downloaded Strata engine folder {kind}: {}; it was not installed.", p.reason))
             })?;
             if info.backend != backend {
                 return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend.label(), backend.label())));
             }
-            for exe in ["strata-q4-lite", "strata", "strata-vision"] {
-                platform::make_executable(&staging.join(exe));
+            if let Some(required) = &info.min_runtime {
+                let actual = crate::control::control_version_from_release(&ctl.join("BUNDLE.json"));
+                crate::strata::check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))
+                    .map_err(|why| Error::Unsupported(format!("The installed Strata Control does not satisfy the engine package: {why}; it was not installed.")))?;
+            }
+            for exe in [info.exe.as_str(), "strata-q4-lite", "strata", "strata-vision"] {
+                let p = staging.join(exe);
+                if p.is_file() {
+                    platform::make_executable(&p);
+                }
             }
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Strata, version: info.version, backend },
                 commit: info.commit,
-                server_exe_rel: PathBuf::from(platform::exe_file("strata-q4-lite")),
-                linked_components: vec![("gguf_exe".into(), PathBuf::from(platform::exe_file("strata")))],
+                server_exe_rel: PathBuf::from(&info.exe),
+                linked_components: info.gguf_exe.map(|gguf| vec![("gguf_exe".into(), PathBuf::from(gguf))]).unwrap_or_default(),
                 external_components: vec![],
                 library_components: vec![
                     ("python".into(), rel(&control_python(&ctl))),
@@ -1551,8 +1554,9 @@ mod tests {
             let s = plan_install_for_platform(&lib, EngineId::Strata, HostPlatform::Linux).unwrap();
             assert_eq!(s.items[0].name, "strata-control-linux");
             let engines: Vec<&Asset> = s.items.iter().filter(|i| i.name == "engine").flat_map(|i| i.assets.iter()).collect();
-            assert_eq!(engines.len(), 2, "only the two CUDA packages are offered on Linux");
-            assert!(engines.contains(&&assets::STRATA_ENGINE_LINUX_CUDA13));
+            assert_eq!(engines.len(), assets::STRATA_LINUX_PACKAGES.len());
+            assert!(engines.contains(&&assets::STRATA_ENGINE_LINUX_HIP_RDNA3));
+            assert!(engines.iter().all(|a| a.name.contains("-linux-x86_64-")));
             let p = plan_install_for_platform(&lib, EngineId::Polystrata, HostPlatform::Linux).unwrap();
             assert!(p.all_assets().contains(&assets::POLY_ENGINE_LINUX));
             assert!(!p.all_assets().contains(&assets::POLY_ENGINE));

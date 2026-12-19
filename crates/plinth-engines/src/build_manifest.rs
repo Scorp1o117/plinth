@@ -22,7 +22,8 @@
 //! answers the question the update has to ask: is this folder still what Plinth installed from that release?
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -106,7 +107,7 @@ fn list_files(dir: &Path) -> std::result::Result<Vec<(String, std::path::PathBuf
                 walk(base, &path, out)?;
             } else if ty.is_file() {
                 let rel = path.strip_prefix(base).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
-                if rel != MANIFEST_FILE && !crate::caps::record::is_record_name(&rel) {
+                if rel != MANIFEST_FILE && rel != format!("{MANIFEST_FILE}.tmp") && !crate::caps::record::is_record_name(&rel) {
                     out.push((rel, path));
                 }
             } else {
@@ -121,14 +122,33 @@ fn list_files(dir: &Path) -> std::result::Result<Vec<(String, std::path::PathBuf
     Ok(out)
 }
 
-fn describe(dir: &Path) -> std::result::Result<Vec<ManifestFile>, String> {
-    let mut files = Vec::new();
+fn describe_with(dir: &Path, changes: &BTreeMap<String, Option<Vec<u8>>>) -> std::result::Result<Vec<ManifestFile>, String> {
+    let mut by_path: BTreeMap<String, ManifestFile> = BTreeMap::new();
     for (rel, path) in list_files(dir)? {
-        let size = std::fs::metadata(&path).map_err(|e| format!("{rel} cannot be read: {e}"))?.len();
-        let sha256 = sha256_file(&path).map_err(|e| format!("{rel} cannot be read: {e}"))?;
-        files.push(ManifestFile { path: rel, size, sha256 });
+        match changes.get(&rel) {
+            Some(Some(bytes)) => {
+                by_path.insert(rel.clone(), ManifestFile { path: rel, size: bytes.len() as u64, sha256: plinth_core::hash::sha256_bytes(bytes) });
+            }
+            Some(None) => {}
+            None => {
+                let size = std::fs::metadata(&path).map_err(|e| format!("{rel} cannot be read: {e}"))?.len();
+                let sha256 = sha256_file(&path).map_err(|e| format!("{rel} cannot be read: {e}"))?;
+                by_path.insert(rel.clone(), ManifestFile { path: rel, size, sha256 });
+            }
+        }
     }
-    Ok(files)
+    for (rel, change) in changes {
+        if let Some(bytes) = change {
+            if !by_path.contains_key(rel) {
+                by_path.insert(rel.clone(), ManifestFile { path: rel.clone(), size: bytes.len() as u64, sha256: plinth_core::hash::sha256_bytes(bytes) });
+            }
+        }
+    }
+    Ok(by_path.into_values().collect())
+}
+
+fn describe(dir: &Path) -> std::result::Result<Vec<ManifestFile>, String> {
+    describe_with(dir, &BTreeMap::new())
 }
 
 /// Records the files now in `dir` and where they came from. Call it when the folder is complete and before anything in it is run.
@@ -136,7 +156,269 @@ pub fn write(dir: &Path, engine: EngineId, version: &str, upstream: Upstream) ->
     let files = describe(dir).map_err(Error::Unsupported)?;
     let m = BuildManifest { schema: SCHEMA, engine, version: version.to_string(), upstream, files, created_at: utc_iso(std::time::SystemTime::now()) };
     let path = dir.join(MANIFEST_FILE);
-    std::fs::write(&path, serde_json::to_vec_pretty(&m).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
+    let tmp = dir.join(format!("{MANIFEST_FILE}.tmp"));
+    let payload = serde_json::to_vec_pretty(&m).map_err(|source| Error::Json { path: path.clone(), source })?;
+    if let Err(source) = std::fs::write(&tmp, payload).at(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(source);
+    }
+    if let Err(source) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path, source });
+    }
+    Ok(())
+}
+
+/// Renders the manifest `dir` would have after the named record files are replaced (or removed when `None`), without
+/// writing anything. Used by the companion-repair transaction so both records are prepared before either is applied.
+pub(crate) fn render_with_changes(
+    dir: &Path,
+    engine: EngineId,
+    version: &str,
+    upstream: Upstream,
+    changes: &BTreeMap<String, Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let files = describe_with(dir, changes).map_err(Error::Unsupported)?;
+    let m = BuildManifest { schema: SCHEMA, engine, version: version.to_string(), upstream, files, created_at: utc_iso(std::time::SystemTime::now()) };
+    serde_json::to_vec_pretty(&m).map_err(|source| Error::Json { path: dir.join(MANIFEST_FILE), source })
+}
+
+const RECORD_JOURNAL_SCHEMA: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+struct RecordJournalEntry {
+    path: String,
+    old: Option<String>,
+    new: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordJournal {
+    schema: u32,
+    dir_name: String,
+    entries: Vec<RecordJournalEntry>,
+}
+
+fn record_change_allowed(path: &str) -> bool {
+    matches!(path, "engine.json" | "derived-identity.json" | "plinth-caps.json") || path == MANIFEST_FILE
+}
+
+fn record_journal_path(dir: &Path) -> Option<PathBuf> {
+    let name = dir.file_name()?;
+    let mut file = OsString::from(".plinth-build-record-journal-");
+    file.push(name);
+    file.push(".json");
+    Some(dir.parent()?.join(file))
+}
+
+fn record_lock_path(dir: &Path) -> Option<PathBuf> {
+    // Record transactions and model-file locks have different lifetimes. Keep this reusable lock below the library's
+    // own lock folder, never in the model-lock directory whose stale-file sweep may unlink an opened-but-not-yet-flocked
+    // path. The canonical build identity still makes aliases of one build share a lock across processes.
+    let engines = dir.parent()?.parent()?;
+    if engines.file_name().is_some_and(|name| name == "engines") {
+        if let Some(library_root) = engines.parent() {
+            let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+            let key = plinth_core::hash::sha256_bytes(canonical.to_string_lossy().as_bytes());
+            return Some(library_root.join(".locks").join("build-records").join(format!("{key}.lock")));
+        }
+    }
+    record_journal_path(dir).map(|p| p.with_extension("lock"))
+}
+
+/// Held while a build-record journal is read, recovered, written or removed, so concurrent readers and writers of the
+/// same build folder see one transaction at a time.
+struct RecordLock {
+    _file: std::fs::File,
+}
+
+fn lock_record_changes(dir: &Path) -> std::result::Result<RecordLock, String> {
+    let path = record_lock_path(dir).ok_or_else(|| format!("{} has no usable build-record lock path", dir.display()))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("the build-record lock folder {} cannot be created ({e})", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("the build-record lock {} cannot be opened ({e})", path.display()))?;
+    file.lock().map_err(|e| format!("the build-record lock {} cannot be taken ({e})", path.display()))?;
+    Ok(RecordLock { _file: file })
+}
+
+fn record_temp_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn atomic_replace_in_build(dir: &Path, rel: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let path = dir.join(rel);
+    let name = dir.file_name().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "the build folder has no name"))?;
+    let mut tmp_name = OsString::from(".plinth-build-record-tmp-");
+    tmp_name.push(name);
+    tmp_name.push("-");
+    tmp_name.push(record_temp_token());
+    let tmp = dir.parent().unwrap_or(dir).join(tmp_name);
+    if let Err(e) = std::fs::write(&tmp, bytes) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn apply_record_changes(dir: &Path, entries: &[(String, Option<Vec<u8>>)]) -> std::io::Result<()> {
+    for (rel, change) in entries {
+        match change {
+            Some(bytes) => atomic_replace_in_build(dir, rel, bytes)?,
+            None => match std::fs::remove_file(dir.join(rel)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    Ok(())
+}
+
+/// Replaces several build records (engine.json, derived-identity.json, the install manifest, plinth-caps.json) as one
+/// journaled change: the pending old and new bytes are written to a sibling journal first, then the new files are applied
+/// atomically in the given order. A process exit between any two writes leaves the journal behind, and the next
+/// [`read`]/[`verify`] finishes the prepared new state (or restores the old one if applying the new state fails), so the
+/// build never remains half changed without a way back. A failure while applying restores the old records in-process.
+pub(crate) fn commit_record_changes(dir: &Path, changes: &[(String, Option<Vec<u8>>)]) -> Result<()> {
+    commit_record_changes_until(dir, changes, None)
+}
+
+/// [`commit_record_changes`] with the test-only fault injection point: with `interrupt_before = Some(rel)`, the prepared
+/// journal stays behind with the earlier records written and `rel` not yet written, exactly like a process exit before
+/// that record is replaced.
+pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option<Vec<u8>>)], interrupt_before: Option<&str>) -> Result<()> {
+    let journal_path = record_journal_path(dir).ok_or_else(|| Error::Unsupported(format!("{} has no parent folder for its record journal", dir.display())))?;
+    let _lock = lock_record_changes(dir).map_err(|why| Error::Unsupported(format!("the build-record lock for {} could not be taken: {why}", dir.display())))?;
+    if let Err(why) = recover_pending_record_changes_locked(dir, &journal_path) {
+        return Err(Error::Unsupported(format!("an earlier build record change could not be recovered before writing new records: {why}")));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for (rel, _) in changes {
+        if !record_change_allowed(rel) || !seen.insert(rel.as_str()) {
+            return Err(Error::Unsupported(format!("{} is not a build record file this operation may write", rel)));
+        }
+    }
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).ok_or_else(|| Error::Unsupported(format!("{} has no usable folder name", dir.display())))?;
+    let mut entries = Vec::with_capacity(changes.len());
+    let mut old_changes: Vec<(String, Option<Vec<u8>>)> = Vec::with_capacity(changes.len());
+    for (rel, new) in changes {
+        let old = match std::fs::read(dir.join(rel)) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(Error::Io { path: dir.join(rel), source: e }),
+        };
+        old_changes.push((rel.clone(), old.clone()));
+        entries.push(RecordJournalEntry { path: rel.clone(), old: old.map(hex::encode), new: new.as_ref().map(hex::encode) });
+    }
+    let journal = RecordJournal { schema: RECORD_JOURNAL_SCHEMA, dir_name: dir_name.to_string(), entries };
+    let payload = serde_json::to_vec_pretty(&journal).map_err(|source| Error::Json { path: journal_path.clone(), source })?;
+    let mut tmp_name = OsString::from(".plinth-build-record-journal-tmp-");
+    tmp_name.push(record_temp_token());
+    let tmp = journal_path.with_file_name(tmp_name);
+    if let Err(source) = std::fs::write(&tmp, &payload).map_err(|source| Error::Io { path: tmp.clone(), source }) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(source);
+    }
+    if let Err(source) = std::fs::rename(&tmp, &journal_path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path: journal_path, source });
+    }
+    for (rel, change) in changes {
+        if interrupt_before == Some(rel.as_str()) {
+            return Err(Error::Unsupported(format!("simulated interruption before {rel} was written")));
+        }
+        if let Err(e) = apply_record_changes(dir, &std::slice::from_ref(&(rel.clone(), change.clone()))) {
+            let restored = apply_record_changes(dir, &old_changes).is_ok();
+            if restored {
+                let _ = std::fs::remove_file(&journal_path);
+            }
+            return Err(Error::Io { path: dir.join(rel), source: e });
+        }
+    }
+    let _ = std::fs::remove_file(&journal_path);
+    Ok(())
+}
+
+/// Finishes (or rolls back) a journaled build-record change left behind by an interrupted repair. Called by [`read`] and
+/// before companion checks so every verifier sees a consistent build and the next update heals instead of answering
+/// `AlreadyLatest` on a half-written record.
+pub(crate) fn recover_pending_record_changes(dir: &Path) -> std::result::Result<(), String> {
+    let Some(journal_path) = record_journal_path(dir) else { return Ok(()) };
+    match std::fs::symlink_metadata(&journal_path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
+            return Err(format!("the record journal {} is not a regular file", journal_path.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("the record journal {} cannot be read ({e})", journal_path.display())),
+    }
+    let _lock = lock_record_changes(dir)?;
+    recover_pending_record_changes_locked(dir, &journal_path)
+}
+
+/// Finishes (or rolls back) a journaled change with the record lock already held, after checking the journal path.
+fn recover_pending_record_changes_locked(dir: &Path, journal_path: &Path) -> std::result::Result<(), String> {
+    let meta = match std::fs::symlink_metadata(journal_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("the record journal {} cannot be read ({e})", journal_path.display())),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!("the record journal {} is not a regular file", journal_path.display()));
+    }
+    let raw = std::fs::read(journal_path).map_err(|e| format!("the record journal {} cannot be read ({e})", journal_path.display()))?;
+    let journal: RecordJournal = serde_json::from_slice(&raw).map_err(|e| format!("the record journal {} is not valid JSON ({e})", journal_path.display()))?;
+    if journal.schema != RECORD_JOURNAL_SCHEMA {
+        return Err(format!("the record journal {} says schema {}, and this Plinth writes {RECORD_JOURNAL_SCHEMA}", journal_path.display(), journal.schema));
+    }
+    let dir_name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if journal.dir_name != dir_name {
+        return Err(format!("the record journal {} is for another folder ({})", journal_path.display(), journal.dir_name));
+    }
+    let mut entries = Vec::with_capacity(journal.entries.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for e in journal.entries {
+        if !record_change_allowed(&e.path) || !seen.insert(e.path.clone()) {
+            return Err(format!("the record journal names an unsupported or repeated path {:?}", e.path));
+        }
+        let decode = |what: &str, s: Option<String>| -> std::result::Result<Option<Vec<u8>>, String> {
+            s.map(|v| hex::decode(v).map_err(|err| format!("{what} for {} is not valid hex ({err})", e.path))).transpose()
+        };
+        let old = decode("the old record", e.old)?;
+        let new = decode("the new record", e.new)?;
+        entries.push((e.path, old, new));
+    }
+    let new_state: Vec<(String, Option<Vec<u8>>)> = entries.iter().map(|(p, _, n)| (p.clone(), n.clone())).collect();
+    match apply_record_changes(dir, &new_state) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(journal_path);
+            Ok(())
+        }
+        Err(new_err) => {
+            let old_state: Vec<(String, Option<Vec<u8>>)> = entries.iter().map(|(p, o, _)| (p.clone(), o.clone())).collect();
+            match apply_record_changes(dir, &old_state) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(journal_path);
+                    Ok(())
+                }
+                Err(old_err) => Err(format!("the pending record change could not be applied ({new_err}) or rolled back ({old_err}); the journal is kept at {}", journal_path.display())),
+            }
+        }
+    }
 }
 
 /// What a build folder's manifest file is. The three cases are told apart because they mean different things: no manifest is an
@@ -154,6 +436,9 @@ pub enum ManifestState {
 
 /// The manifest of a build folder: missing, present, or present but unusable.
 pub fn read(dir: &Path) -> ManifestState {
+    if let Err(why) = recover_pending_record_changes(dir) {
+        return ManifestState::Bad(format!("an unfinished build-record update cannot be recovered ({why})"));
+    }
     let path = dir.join(MANIFEST_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -348,6 +633,101 @@ mod tests {
         Upstream::new("o/r", "v1", vec![UpstreamAsset { name: "a.zip".into(), size: 3, sha256: "ab".repeat(32) }], ChecksumTrust::GithubOfficial)
     }
 
+    fn library_build(t: &tempfile::TempDir) -> PathBuf {
+        let dir = t.path().join("lib").join("engines").join("strata").join("0.1.84-hip_rdna4");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn record_locks_live_outside_the_model_lock_sweep() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let path = record_lock_path(&dir).unwrap();
+        let model_locks = plinth_runtime::filelock::lock_directory().expect("the isolated test lock directory");
+        assert!(!path.starts_with(model_locks), "a model-lock sweep must never manage build-record locks: {}", path.display());
+    }
+
+    /// A planner can open its record lock and be descheduled before taking flock. Sweeping model locks in that window
+    /// must not unlink the record-lock path and let an updater lock a replacement inode for the same transaction.
+    #[cfg(unix)]
+    #[test]
+    fn record_lock_survives_model_lock_sweep_before_flock() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let path = record_lock_path(&dir).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let planner = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).unwrap();
+        let report = plinth_runtime::filelock::sweep_stale_locks();
+        assert!(path.is_file(), "the model-lock sweep removed the record lock before it was taken: {report:?}");
+        planner.lock().unwrap();
+        let updater = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path).unwrap();
+        assert!(updater.try_lock().is_err(), "two handles must not hold exclusive locks for one record transaction");
+    }
+
+    /// Child mode of `record_recovery_is_cross_process_and_survives_concurrent_sweeping`; ordinary test runs skip it.
+    #[test]
+    fn record_recovery_child() {
+        let Ok(dir) = std::env::var("PLINTH_TEST_RECORD_RECOVERY_DIR") else { return };
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_READY").unwrap(), b"ready").unwrap();
+        recover_pending_record_changes(Path::new(&dir)).unwrap();
+        std::fs::write(std::env::var_os("PLINTH_TEST_RECORD_RECOVERY_DONE").unwrap(), b"done").unwrap();
+    }
+
+    /// A real second process cannot recover a journal while this process holds its record lock, even with a model-lock
+    /// sweep in the wait window. Once released, that same process completes the one recovery and removes the journal.
+    #[test]
+    fn record_recovery_is_cross_process_and_survives_concurrent_sweeping() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = library_build(&t);
+        let old_engine = b"old engine record".to_vec();
+        let new_engine = b"new engine record".to_vec();
+        std::fs::write(dir.join("engine.json"), &old_engine).unwrap();
+        std::fs::write(dir.join(MANIFEST_FILE), b"old manifest").unwrap();
+        let changes = vec![
+            ("engine.json".to_string(), Some(new_engine.clone())),
+            (MANIFEST_FILE.to_string(), Some(b"new manifest".to_vec())),
+        ];
+        assert!(commit_record_changes_until(&dir, &changes, Some(MANIFEST_FILE)).is_err());
+        let journal = record_journal_path(&dir).unwrap();
+        assert!(journal.is_file());
+        let ready = t.path().join("child-ready");
+        let done = t.path().join("child-done");
+        let held = lock_record_changes(&dir).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["build_manifest::tests::record_recovery_child", "--exact", "--test-threads=1"])
+            .env("PLINTH_TEST_RECORD_RECOVERY_DIR", &dir)
+            .env("PLINTH_TEST_RECORD_RECOVERY_READY", &ready)
+            .env("PLINTH_TEST_RECORD_RECOVERY_DONE", &done)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready.is_file() {
+            assert!(child.try_wait().unwrap().is_none(), "the recovery child exited before becoming ready");
+            assert!(std::time::Instant::now() < deadline, "the recovery child did not become ready");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        plinth_runtime::filelock::sweep_stale_locks();
+        assert!(!done.is_file(), "the second process recovered while the first held the transaction lock");
+        assert!(child.try_wait().unwrap().is_none(), "the second process is waiting for the record lock");
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "the recovery child failed: {status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the recovery child stayed blocked after lock release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(done.is_file());
+        assert_eq!(std::fs::read(dir.join("engine.json")).unwrap(), new_engine);
+        assert_eq!(std::fs::read(dir.join(MANIFEST_FILE)).unwrap(), b"new manifest");
+        assert!(!journal.exists(), "the cross-process recovery removed the completed journal");
+    }
+
     #[test]
     fn a_folder_that_is_as_recorded_verifies_and_every_difference_is_named() {
         let t = folder();
@@ -515,6 +895,56 @@ mod tests {
         assert!(verify(t.path()).unwrap_err().contains("no install manifest"));
         std::fs::write(t.path().join(MANIFEST_FILE), b"not json").unwrap();
         assert!(verify(t.path()).is_err());
+    }
+
+    #[test]
+    fn an_interrupted_record_change_recovers_to_the_prepared_state_and_is_idempotent() {
+        let t = folder();
+        write(t.path(), EngineId::Basalt, "v1", up()).unwrap();
+        let old_manifest = std::fs::read(t.path().join(MANIFEST_FILE)).unwrap();
+        let new_engine = br#"{"engine":"basalt","version":"v1","changed":true}"#.to_vec();
+        let identity = br#"{"control_version":"strata-control 0.1.83"}"#.to_vec();
+        let mut changes = BTreeMap::new();
+        changes.insert("engine.json".to_string(), Some(new_engine.clone()));
+        changes.insert("derived-identity.json".to_string(), Some(identity.clone()));
+        let new_manifest = render_with_changes(t.path(), EngineId::Basalt, "v1", up(), &changes).unwrap();
+        let ordered = vec![
+            ("derived-identity.json".to_string(), Some(identity.clone())),
+            ("engine.json".to_string(), Some(new_engine.clone())),
+            (MANIFEST_FILE.to_string(), Some(new_manifest)),
+        ];
+        assert!(commit_record_changes_until(t.path(), &ordered, Some(MANIFEST_FILE)).is_err(), "the fault injection stops before the manifest");
+        assert_eq!(std::fs::read(t.path().join("engine.json")).unwrap(), new_engine, "the earlier record was written");
+        assert_eq!(std::fs::read(t.path().join(MANIFEST_FILE)).unwrap(), old_manifest, "the manifest was not yet written");
+        assert!(record_journal_path(t.path()).unwrap().is_file(), "the recovery journal is left behind");
+        // read()/verify() completes the prepared change from the journal and removes it.
+        let state = read(t.path());
+        assert!(matches!(state, ManifestState::Present(_)), "{state:?}");
+        assert!(!record_journal_path(t.path()).unwrap().exists(), "the journal is removed after recovery");
+        let m = verify(t.path()).expect("the recovered build verifies");
+        assert_eq!(m.files.iter().find(|f| f.path == "engine.json").unwrap().sha256, plinth_core::hash::sha256_bytes(&new_engine));
+        assert_eq!(m.files.iter().find(|f| f.path == "derived-identity.json").unwrap().sha256, plinth_core::hash::sha256_bytes(&identity));
+        assert_eq!(std::fs::read(t.path().join("engine.json")).unwrap(), new_engine);
+        // Reading or verifying again changes nothing.
+        assert!(verify(t.path()).is_ok());
+        assert_eq!(std::fs::read(t.path().join("engine.json")).unwrap(), new_engine);
+    }
+
+    #[test]
+    fn a_normal_record_change_removes_an_absent_identity_and_verifies() {
+        let t = folder();
+        write(t.path(), EngineId::Basalt, "v1", up()).unwrap();
+        let mut changes = BTreeMap::new();
+        changes.insert("derived-identity.json".to_string(), None);
+        let new_manifest = render_with_changes(t.path(), EngineId::Basalt, "v1", up(), &changes).unwrap();
+        let ordered = vec![
+            ("derived-identity.json".to_string(), None),
+            (MANIFEST_FILE.to_string(), Some(new_manifest)),
+        ];
+        commit_record_changes(t.path(), &ordered).unwrap();
+        assert!(!record_journal_path(t.path()).unwrap().exists());
+        assert!(!t.path().join("derived-identity.json").exists());
+        assert!(verify(t.path()).is_ok());
     }
 
     #[test]

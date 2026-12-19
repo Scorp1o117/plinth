@@ -253,6 +253,14 @@ pub struct UpdateOptions {
     pub prune_old: bool,
     /// For the proof only: the start-up test of an update of Strata, PolyStrata or Basalt is made to fail.
     pub test_fail_smoke: bool,
+    /// For the proof only: the Strata companion repair stops after rewriting engine.json and before rewriting the
+    /// install manifest, leaving its recovered journal in place exactly as a process exit between the two writes would.
+    #[doc(hidden)]
+    pub test_interrupt_repair_before_manifest: bool,
+    /// For the proof only: the Strata companion repair stops after rewriting derived-identity.json and before replacing
+    /// engine.json, leaving its recovered journal in place exactly as a process exit between the two writes would.
+    #[doc(hidden)]
+    pub test_interrupt_repair_before_engine_json: bool,
 }
 
 impl Default for UpdateOptions {
@@ -267,6 +275,8 @@ impl Default for UpdateOptions {
             smoke_timeout: Duration::from_secs(180),
             prune_old: true,
             test_fail_smoke: false,
+            test_interrupt_repair_before_manifest: false,
+            test_interrupt_repair_before_engine_json: false,
         }
     }
 }
@@ -930,15 +940,17 @@ pub fn asset_matches_backend_for(engine: EngineId, backend: Backend, name: &str,
     };
     match engine {
         EngineId::Strata => {
-            // Upstream's Linux archive names use RX-family suffixes for these two builds.
+            // Upstream's Linux archive names use RX-family suffixes for these builds.
             // Keep the generic names valid but never treat an RDNA2 archive as RDNA3, or
             // let the Linux aliases select a Windows package.
             let linux_variant = platform == HostPlatform::Linux && match backend {
                 Backend::HipRdna2 => name.ends_with("-hip-rx6000.tar.gz"),
                 Backend::HipRdna3 => name.ends_with("-hip-rx7900.tar.gz"),
+                Backend::HipIgpu => name.ends_with("-hip-halo.tar.gz"),
                 _ => false,
             };
-            if strata.is_empty() || !name.starts_with("strata-q4-lite-") || !(name.ends_with(strata) || linux_variant) {
+            let generic = !strata.is_empty() && name.ends_with(strata);
+            if !name.starts_with("strata-q4-lite-") || !(generic || linux_variant) {
                 return false;
             }
             match platform {
@@ -1278,6 +1290,18 @@ mod tests {
         assert!(!asset_matches_backend_for(EngineId::Strata, Backend::Cuda12, "strata-q4-lite-0.1.77-windows-x86_64-cuda-cuda12.tar.gz", HostPlatform::Linux));
         assert!(asset_matches_backend_for(EngineId::Polystrata, Backend::Cuda13, "strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz", HostPlatform::Linux));
         assert!(!asset_matches_backend_for(EngineId::Polystrata, Backend::HipRdna3, "strata-poly-linux-x64-hip-rdna3-12b1aa6eb62bc3af.tar.gz", HostPlatform::Linux));
+    }
+
+    #[test]
+    fn strata_linux_halo_archive_is_the_strix_halo_package_only() {
+        use crate::platform::HostPlatform::{Linux, Windows};
+        let halo = "strata-q4-lite-0.1.79-linux-x86_64-hip-halo.tar.gz";
+        assert!(asset_matches_backend_for(EngineId::Strata, Backend::HipIgpu, halo, Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::HipRdna3, halo, Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::HipIgpu, halo, Windows));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::HipIgpu, "strata-q4-lite-0.1.79-linux-x86_64-hip-rx7900.tar.gz", Linux));
+        assert!(!asset_matches_backend_for(EngineId::Strata, Backend::HipIgpu, "strata-engine-0.1.81-linux-x86_64-hip-halo.tar.gz", Linux));
+        assert!(asset_matches_backend_for(EngineId::Strata, Backend::HipRdna4, "strata-q4-lite-0.1.79-linux-x86_64-hip-rx9070.tar.gz", Linux));
     }
 
     #[test]

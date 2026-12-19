@@ -1742,7 +1742,7 @@ fn switch_after_smoke(lib: &EngLibrary, id: EngineId, build: InstalledBuild, smo
 /// must be the same file on disk, not merely another folder with the same version, backend and shape.
 fn existing_found_build(id: EngineId, existing: InstalledBuild, found: &FoundBuild) -> Result<InstalledBuild, UiErr> {
     if id == EngineId::Strata {
-        if let Some(err) = plinth_engines::strata::package_shape_conflict(&found.version, found.backend.as_str(), &existing.server_exe, &found.root, &found.server_exe) {
+        if let Some(err) = plinth_engines::strata::package_shape_conflict(&found.version, found.backend.as_str(), &existing.root, &existing.server_exe, &found.root, &found.server_exe) {
             return Err(errors::from_engines(&err));
         }
     }

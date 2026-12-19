@@ -458,8 +458,9 @@ pub struct UpdateAndRestart {
     pub restarted: Option<bool>,
     pub restart_error: Option<String>,
     /// The restart on the new build failed after the update had switched to it, so the switch was undone: the old
-    /// active pointer is back (`Some(true)`), or could not be put back (`Some(false)`, see `rollback_error`).
-    /// `None` when nothing needed undoing. The update report then says the update failed at step `restart`.
+    /// active pointer and any in-place build records are back (`Some(true)`), or could not be fully put back
+    /// (`Some(false)`, see `rollback_error`). `None` when nothing needed undoing. A completed undo reports the update
+    /// as failed at step `restart`; an incomplete one keeps the update in place and names the failure.
     pub rolled_back: Option<bool>,
     pub rollback_error: Option<String>,
     /// After a rollback, whether the original model runs again on the old build.
@@ -1712,6 +1713,16 @@ impl EngineHost {
             let first = if engine == EngineId::LlamaCpp { crate::llama_cpp::builds::installed(&self.library) } else { crate::engine_build::installed_builds(&self.library, engine) }.into_iter().next()?;
             Some(crate::active::ActivePointer { active: crate::active::dir_name(&first), previous: None, switched_at: String::new(), note: String::new() })
         });
+        // A same-version Control repair rewrites the active build's small record files in place; keep their previous bytes
+        // so a failed restart can restore the old activation's Control references before starting the model again.
+        let repair_snapshot = if engine == EngineId::Strata {
+            crate::engine_build::installed_builds(&self.library, engine)
+                .into_iter()
+                .next()
+                .and_then(|b| crate::update::other::snapshot_build_records(&b.root).map(|snapshot| (b.root, snapshot)))
+        } else {
+            None
+        };
         let update = blocking(|| updater.update(engine, &opts, sink));
         let (update, update_error) = match update {
             Ok(r) => (Some(r), None),
@@ -1736,13 +1747,47 @@ impl EngineHost {
                         let note = format!("restored after the model did not start on {to}");
                         match old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into())).and_then(|p| crate::active::restore(&self.library, engine, p, &note)) {
                             Ok(()) => {
-                                rolled_back = Some(true);
-                                mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.from.is_some() && rep.from == rep.to;
+                                let restore_error = if in_place_repair {
+                                    match repair_snapshot.as_ref() {
+                                        Some((root, snapshot)) => {
+                                            crate::update::other::restore_build_records(root, snapshot)
+                                                .err()
+                                                .map(|err| format!("the previous build records could not be restored: {err}"))
+                                        }
+                                        None => Some("the previous build records could not be saved before the in-place repair, so they cannot be restored".into()),
+                                    }
+                                } else {
+                                    None
+                                };
+                                // A completed undo needs the old active pointer and, for an in-place repair, the old build
+                                // records restored. A record-restoration failure is reported as a rollback failure and does not
+                                // mark the update undone: the repaired records, the old Control folder, the engine files and
+                                // the user's data all remain where a later rollback or update can recover from them.
+                                if let Some(err) = restore_error.clone() {
+                                    rolled_back = Some(false);
+                                    rollback_error = Some(err.clone());
+                                    mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), false);
+                                    rep.message = format!(
+                                        "{} {to} passed the start-up test, but your model did not start on it ({why}); the update could not be fully undone: {err}. The repaired build records stay in place and your previous build and Control are kept; run `rollback` to return to {from}.",
+                                        rep.engine.label(),
+                                        why = e,
+                                        from = rep.from.clone().unwrap_or_default()
+                                    );
+                                } else {
+                                    rolled_back = Some(true);
+                                    mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                }
                                 match self.switch_locked(r.adapter.clone(), &r.model, &r.opts, r.preset, &r.hw, &start, sink, r.origin, Conversions::SmallRebuildOnly, None, None, None).await {
-                                    Ok(_) => old_build_restarted = Some(true),
+                                    Ok(_) => {
+                                        old_build_restarted = Some(true);
+                                    }
                                     Err(e2) => {
                                         old_build_restarted = Some(false);
-                                        old_build_restart_error = Some(e2.to_string());
+                                        old_build_restart_error = Some(match restore_error {
+                                            Some(err) => format!("{e2}; {err}"),
+                                            None => e2.to_string(),
+                                        });
                                     }
                                 }
                             }

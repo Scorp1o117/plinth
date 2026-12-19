@@ -116,7 +116,7 @@ impl AmdFamily {
             return AmdFamily::Rdna4;
         }
         // RDNA 3: RX 7000, the PRO W7000 series.
-        if n.contains("rx 7") || n.contains("w7900") || n.contains("w7800") || n.contains("w7700") || n.contains("w7600") {
+        if n.contains("rx 7") || n.contains("w7900") || n.contains("w7800") || n.contains("w7700") || n.contains("w7600") || n.split(|c: char| !c.is_ascii_alphanumeric()).any(|p| p == "v710") {
             return AmdFamily::Rdna3;
         }
         // RDNA 2: RX 6000, the PRO W6000 series.
@@ -422,6 +422,7 @@ mod tests {
             ("AMD Radeon RX 7900 XTX", AmdFamily::Rdna3),
             ("AMD Radeon RX 7800 XT", AmdFamily::Rdna3),
             ("AMD Radeon PRO W7900", AmdFamily::Rdna3),
+            ("AMD Radeon PRO V710", AmdFamily::Rdna3),
             ("AMD Radeon RX 6800 XT", AmdFamily::Rdna2),
             ("AMD Radeon RX 6600", AmdFamily::Rdna2),
             ("AMD Radeon RX 5700 XT", AmdFamily::Rdna1),
@@ -430,6 +431,7 @@ mod tests {
             ("AMD Radeon 890M", AmdFamily::Unknown),
             ("AMD Radeon(TM) Graphics", AmdFamily::Unknown),
             ("AMD Ryzen AI Max+ 395 w/ Radeon 8060S", AmdFamily::Igpu),
+            ("AMD Radeon Graphics (Strix Halo)", AmdFamily::Igpu),
             // a gfx target reads the same way, and the vendor's own strings are accepted
             ("gfx1201", AmdFamily::Rdna4),
             ("gfx1100", AmdFamily::Rdna3),
@@ -440,11 +442,38 @@ mod tests {
             ("gfx1150", AmdFamily::Unknown),
             // no Radeon model number and no integrated pattern: the family is not guessed
             ("AMD Radeon Pro V520", AmdFamily::Unknown),
+            ("ATI Radeon HD 4650 (RV710)", AmdFamily::Unknown),
+            ("AMD Radeon PRO V7100", AmdFamily::Unknown),
             ("", AmdFamily::Unknown),
         ];
         for (name, want) in cases {
             assert_eq!(AmdFamily::of_name(name), want, "{name}");
             assert_eq!(AmdFamily::of_name(name).hip().is_some(), want != AmdFamily::Unknown, "{name}");
+        }
+    }
+
+    #[test]
+    fn linux_pci_ids_name_their_amd_family() {
+        use plinth_runtime::hardware::{linux::marketing_name, GpuVendor as Vendor};
+        let cases = [
+            (0x7550, AmdFamily::Rdna4, false),
+            (0x744c, AmdFamily::Rdna3, false),
+            (0x747e, AmdFamily::Rdna3, false),
+            (0x7480, AmdFamily::Rdna3, false),
+            (0x73bf, AmdFamily::Rdna2, false),
+            (0x73df, AmdFamily::Rdna2, false),
+            (0x73ff, AmdFamily::Rdna2, false),
+            (0x1586, AmdFamily::Igpu, true),
+            (0x7421, AmdFamily::Unknown, false),
+            (0x743f, AmdFamily::Unknown, false),
+            (0x7460, AmdFamily::Rdna3, false),
+            (0x7461, AmdFamily::Rdna3, false),
+            (0x9999, AmdFamily::Unknown, false),
+        ];
+        for (id, want, integrated) in cases {
+            let (name, igpu) = marketing_name(Vendor::Amd, id);
+            assert_eq!(AmdFamily::of_name(&name), want, "{id:04x} {name}");
+            assert_eq!(igpu, integrated, "{id:04x} {name}");
         }
     }
 
