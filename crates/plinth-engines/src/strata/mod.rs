@@ -248,6 +248,15 @@ impl StrataAdapter {
     /// tools in the order the prototype ran them. The sizes are measured for the verified file set and upper bounds for any
     /// other file (see [`crate::write_estimate`]).
     pub fn gguf_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+        // This job uses the Qwen4-only splitter. Reject a known mismatch before
+        // estimating writes or constructing a job; cached conversions and the
+        // independent PolyStrata route do not pass through this check.
+        if let Some(arch) = model.facts.architecture.as_deref().filter(|arch| !arch.is_empty() && *arch != qwen4::ARCH) {
+            return Err(Error::Unsupported(format!(
+                "Strata's GGUF conversion requires the {} architecture, but this model declares {arch}. No conversion was started.",
+                qwen4::ARCH
+            )));
+        }
         let env = PyEnv::from_build(build)?;
         let tool = |n: &str| env.tools_dir().join(n).to_string_lossy().into_owned();
         let step = |name: &'static str, label: &str, tool_name: &str, args: &[&str], est: u64, outputs: &[&'static str]| Step {
@@ -3568,6 +3577,32 @@ mod tests {
             ..Default::default()
         };
         assert!(a.plan(&m, &o).is_ok());
+    }
+
+    #[test]
+    fn gguf_conversion_plan_refuses_a_known_wrong_architecture_before_estimating_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = engine_with_reader(&lib, t.path());
+        let a = StrataAdapter::new(lib);
+        let model_dir = t.path().join("model");
+        std::fs::create_dir(&model_dir).unwrap();
+        let incompatible = model_dir.join("qwen35moe.gguf");
+        std::fs::write(
+            &incompatible,
+            crate::gguf::testutil::Builder::new().str("general.architecture", "qwen35moe").tensor("t").build(),
+        ).unwrap();
+        let mut m = ModelFiles::from_gguf(&incompatible).unwrap();
+        assert_eq!(m.facts.architecture.as_deref(), Some("qwen35moe"));
+        assert!(matches!(a.plan(&m, &LaunchOptions::default()), Err(Error::Unsupported(reason))
+            if reason.contains("qwen35moe") && reason.contains("qwen4exp")));
+        assert!(matches!(a.gguf_job(&build, &m), Err(Error::Unsupported(_))));
+
+        // Missing architecture information keeps the existing advisory path.
+        m.facts.architecture = None;
+        assert!(a.gguf_job(&build, &m).is_ok());
+        let compatible = qwen4_set(&t.path().join("qwen4"), "UD-Q4_K_XL");
+        assert!(a.plan(&compatible, &LaunchOptions::default()).is_ok());
     }
 
     #[test]
