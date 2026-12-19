@@ -683,4 +683,6 @@ pub(super) async fn run(
 }
 
 #[cfg(test)]
+mod adopted_tests;
+#[cfg(test)]
 mod tests;
