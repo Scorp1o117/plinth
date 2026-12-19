@@ -1931,7 +1931,7 @@ pub(super) async fn start_adopted_inner(
     });
     let result: Result<(), UiErr> = async {
         let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
-        let effective_mmproj = launch.prepared.options.mmproj.clone();
+        let effective_mmproj = Some(launch.prepared.options.mmproj.clone());
         let prepared = super::instances::PreparedStart { definition, launch };
         let row = super::instances::start_prepared(&layer, prepared).await?;
         #[cfg(test)]
@@ -3036,6 +3036,35 @@ mod tests {
 
         let _gate = app.switch_gate.lock().await;
         crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("Off alpha stops after the check");
+    }
+
+    /// A prepared automatic mmproj=None is part of the launch snapshot too. Changing the saved
+    /// setting to Off after the runner starts must not rewrite that live launch to Off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopted_automatic_projector_is_not_replaced_by_a_later_saved_off() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, _inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        if tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.is_err() {
+            let outcome = task.await;
+            panic!("automatic launch did not reach publication: {outcome:?}");
+        }
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("automatic adopted start finishes").expect("join").expect("automatic adopted start succeeds");
+
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.mmproj, None, "prepared automatic remains automatic, not the later saved Off");
+        assert_eq!(host.running().unwrap().options.mmproj, None, "host RunInfo keeps the prepared automatic choice");
+        let _gate = app.switch_gate.lock().await;
+        crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("automatic alpha stops");
     }
 
     /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)

@@ -408,14 +408,28 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
     if !model_was_up {
         return;
     }
+    // Update/rollback returned with the operation lock released. Take it again while reading and
+    // committing the page so a desktop start cannot replace the host between the adopted snapshot
+    // and the commit. Runner-exit events do not take this lock, so the generation is checked again
+    // under the page lock as well.
+    let _operation = host.operation().await;
     // An adopted registry runner has no supervisor status. Update/rollback may have been
     // refused, or its exact stop may have failed: while that adoption is still published, restore
     // the truthful running state without discarding the page's model, projector or run metadata.
     // Once the exact runner really stops, its adopted-exit watch clears the publication and the
     // ordinary status path below is allowed to stop the page too.
     if let Some(info) = host.running().filter(|_| host.adopted_run().is_some()) {
+        let generation = info.generation;
+        let instance = info.instance.clone();
+        #[cfg(test)]
+        app.cross_test_gate("engupd.sync.snapshot").await;
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let current = host.adopted_run().is_some_and(|ad| ad.generation == generation)
+            && host.running().is_some_and(|run| run.generation == generation && run.instance == instance);
+        if !current {
+            return;
+        }
         {
-            let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
             let mut g = app.instance.lock().unwrap();
             g.state = "running";
             g.alias = info.alias;
@@ -692,6 +706,38 @@ mod tests {
         let successor = app.instance.lock().unwrap().clone();
         assert_eq!(successor.state, "running");
         assert_eq!(successor.instance_id, host.running().unwrap().instance);
+
+        // Pause after reading an adopted snapshot, then replace it before the page lock. The
+        // stale alpha must not overwrite beta's identity, route or projector.
+        let gate = app.test_gate("engupd.sync.snapshot");
+        let mut alpha = run_info("stale-alpha", 9);
+        alpha.port = 111;
+        alpha.options.mmproj = Some(plinth_engines::MmprojChoice::Off);
+        host.adopt_run_for(alpha, 13);
+        let (app2, handle2, host2) = (app.clone(), handle.clone(), host.clone());
+        let task = tokio::spawn(async move { sync_instance(&app2, &handle2, &host2, true).await });
+        gate.reached().await;
+        let mut beta = run_info("live-beta", 10);
+        beta.port = 222;
+        host.adopt_run_for(beta, 14);
+        let live = host.running().unwrap();
+        *app.instance.lock().unwrap() = Instance {
+            state: "running",
+            repo: "live/beta".into(),
+            file: "beta.gguf".into(),
+            port: 222,
+            instance_id: live.instance,
+            mmproj: None,
+            ..Instance::stopped()
+        };
+        gate.open();
+        task.await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.repo, "live/beta");
+        assert_eq!(page.file, "beta.gguf");
+        assert_eq!(page.port, 222);
+        assert_eq!(page.instance_id, host.running().unwrap().instance);
+        assert_eq!(page.mmproj, None);
     }
 
     #[test]

@@ -521,7 +521,9 @@ pub(super) async fn publish_instance_inner(
     alias: &str,
     port: Option<u64>,
     watch: Option<instances::AdoptionWatch>,
-    effective_mmproj: Option<plinth_engines::types::MmprojChoice>,
+    // Outer None: no prepared snapshot (an already-running publication). Inner None is a real
+    // prepared automatic choice and must not be replaced by a later saved Off/file setting.
+    effective_mmproj: Option<Option<plinth_engines::types::MmprojChoice>>,
 ) -> Result<(), UiErr> {
     let port = match port {
         Some(p) if p != 0 => p as u16,
@@ -550,7 +552,10 @@ pub(super) async fn publish_instance_inner(
     let pid = view.pid.unwrap_or(0);
     let lib = plinth_engines::library::Library::new(&root);
     let mut info = plinth_engines::manage::run_info_for_instance(&lib, &def, port).map_err(|e| UiErr::of(e.coded()))?;
-    let mmproj = effective_mmproj.or_else(|| info.options.mmproj.clone());
+    let mmproj = match effective_mmproj {
+        Some(prepared) => prepared,
+        None => info.options.mmproj.clone(),
+    };
     info.options.mmproj = mmproj.clone();
     let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance exited before it could be published")));
@@ -823,7 +828,7 @@ pub(super) async fn instances_start_inner(app: &Arc<App>, handle: Option<&AppHan
     }
     let watch = instances::subscribe_adoption(&layer, alias).await;
     let effective_mmproj = match &prepared {
-        instances::PreparedStartOutcome::Prepared(prepared) => prepared.launch.prepared.options.mmproj.clone(),
+        instances::PreparedStartOutcome::Prepared(prepared) => Some(prepared.launch.prepared.options.mmproj.clone()),
         instances::PreparedStartOutcome::AlreadyRunning { .. } => None,
     };
     let outcome = engine::stop_current_adopted_for_start(app, handle, alias, false).await?;
@@ -965,7 +970,7 @@ pub(super) async fn instances_restart_inner(app: &Arc<App>, handle: Option<&AppH
     let stopped = instances::stop(&layer, alias).await?;
     drop(library_guard);
     instances::refresh_launch_hardware(&host, &mut prepared.launch).await;
-    let effective_mmproj = prepared.launch.prepared.options.mmproj.clone();
+    let effective_mmproj = Some(prepared.launch.prepared.options.mmproj.clone());
     let started = instances::start_prepared(&layer, prepared).await?;
     let active_after_start = app.library_root().await;
     if !same_instance_root(&active_after_start, &root) {
