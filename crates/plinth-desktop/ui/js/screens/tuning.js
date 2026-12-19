@@ -352,7 +352,7 @@ function setCtx(n) {
  * Strata engines and Basalt can only start on a card, so the CPU line is not offered for them (the plan would say it is not applied).
  */
 function devicesControl(v, c, d) {
-  const all = cardsOf(), mode = deviceMode(v), picked = chosenOf(v);
+  const all = cardsOf(), mode = deviceMode(v.devices), picked = chosenOf(v.devices);
   const llama = c && S.current?.engine === 'llama_cpp';
   const label = (g) => th('tuning.device_card', { n: g.n, name: g.name, vram: raw(Number(g.vram_gb || 0).toFixed(1)) });
   const boxes = all.length

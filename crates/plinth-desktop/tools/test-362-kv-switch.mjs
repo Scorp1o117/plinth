@@ -131,7 +131,7 @@ const freshTuning = () => import(new URL(`${file(path.join('screens', 'tuning.js
 const presetsOf = (kv, extra = {}) => ({ [REPO]: { [FILE]: { ctx: 8192, ngl: 99, cpu_moe: false, kv, fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', projector_on_cpu: '', drafting: '', devices: '', extra_args: [], ...extra } } });
 
 /** Opens the older surface on a model with no launch file; a fresh screen each time. */
-async function open({ engine = 'llama_cpp', presets = {}, library = [ROW] } = {}) {
+async function open({ engine = 'llama_cpp', presets = {}, library = [ROW], gpus = [] } = {}) {
   settings = { presets };
   viewEl.innerHTML = '';
   calls.length = 0;
@@ -141,7 +141,7 @@ async function open({ engine = 'llama_cpp', presets = {}, library = [ROW] } = {}
   S.current = { repo: REPO, file: FILE, engine, revision: REV };
   S.settings = settings;
   S.instance = { state: 'stopped' };
-  S.hw = { gpus: [] };
+  S.hw = { gpus };
   S.cards = new Map([[REPO, CARD]]);
   hub.H.meta.clear(); hub.H.models.clear(); hub.H.ready = false; hub.H.loading = false; hub.H.error = null; hub.H.fits.clear();
   const screen = await freshTuning();
@@ -157,6 +157,9 @@ const lacks = (needle, label) => assert.ok(!html().includes(needle), `${label}: 
 const text = () => html().replace(/<[^>]*>/g, ' ').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&').replace(/\s+/g, ' ').trim();
 const kvSelected = () => (html().match(/<select class="input" id="p-kv"[^>]*>([\s\S]*?)<\/select>/) || [])[1]?.match(/<option value="([^"]*)" selected/) ?.[1] ?? null;
 const preview = () => (html().match(/<pre class="code"[^>]*>([\s\S]*?)<\/pre>/) || [])[1] || '';
+const deviceSelect = () => (html().match(/<select class="input" id="p-devices-mode"[^>]*>([\s\S]*?)<\/select>/) || [])[1] || '';
+const selectedDevice = () => deviceSelect().match(/<option value="([^"]*)" selected/)?.[1] ?? null;
+const pickedDevices = () => [...html().matchAll(/<input type="checkbox" data-p="devices" value="(\d+)" checked/g)].map((m) => Number(m[1]));
 const kvNotice = () => (html().match(/id="p-kv-not-for-engine"[^>]*>([\s\S]*?)<\/p>/) || [])[1] || '';
 const localUnknown = () => html().includes('id="est-unknown"');
 const localCard = () => (html().match(/<section class="card" aria-labelledby="h-est">([\s\S]*?)<\/section>/) || [])[1] || '';
@@ -251,6 +254,36 @@ test('every engine either takes the word or says why, and never silently guesses
   // Basalt's own default words are accepted even though its control offers only nvfp4
   await open({ engine: 'basalt', presets: presetsOf('q8_0') });
   assert.equal(kvNotice(), '', 'q8_0 is Basalt int8: accepted, not an incompatibility');
+});
+
+test('the older surface also preserves saved device choices and simulated multiple cards', async () => {
+  const gpus = [
+    { name: 'Synthetic card A', engine_index: 0, vram_gb: 8 },
+    { name: 'Synthetic card B', engine_index: 1, vram_gb: 8 },
+    { name: 'Synthetic card C', engine_index: 2, vram_gb: 8 },
+  ];
+  for (const c of [
+    { devices: 'cpu', mode: 'cpu', picked: [] },
+    { devices: '', mode: '', picked: [] },
+    { devices: [0, 2], mode: 'chosen', picked: [0, 2] },
+  ]) {
+    let screen = await open({ presets: presetsOf('', { devices: c.devices }), gpus });
+    assert.equal(selectedDevice(), c.mode, `saved ${JSON.stringify(c.devices)} is drawn as itself`);
+    assert.deepEqual(pickedDevices(), c.picked);
+    await screen.actions['tune-save'](btn());
+    assert.deepEqual(settings.presets[REPO][FILE].devices, c.devices, 'an unchanged direct save keeps the original value and format');
+    screen = await open({ presets: JSON.parse(JSON.stringify(settings.presets)), gpus });
+    assert.equal(selectedDevice(), c.mode, 'a fresh screen reads back the same mode');
+    assert.deepEqual(pickedDevices(), c.picked, 'a fresh screen reads back the same cards');
+  }
+
+  I.setLanguage('zh-CN');
+  try {
+    await open({ presets: presetsOf('', { devices: [0, 2] }), gpus });
+    assert.equal(selectedDevice(), 'chosen');
+    assert.ok(deviceSelect().includes(ZH['tuning.device_chosen']), 'Chinese draws the explicit-cards choice');
+    assert.deepEqual(pickedDevices(), [0, 2]);
+  } finally { I.setLanguage('en'); }
 });
 
 test('a hand-typed -c is one -c, and the fit question carries the typed arguments', async () => {

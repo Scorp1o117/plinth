@@ -234,6 +234,57 @@ const primary = () => (html().match(/class="btn btn-primary"[^>]*data-action="(\
 const hasAction = (a) => html().includes(`data-action="${a}"`);
 /** A field the page will take for its own: `onInput` only accepts a target the view contains. */
 const field = (props) => { const box = { dataset: {}, classList: { add() {}, remove() {}, contains: () => false }, ...props }; viewEl.contains = (x) => x === box; return box; };
+const deviceSelect = () => (html().match(/<select class="input" id="p-devices-mode"[^>]*>([\s\S]*?)<\/select>/) || [])[1] || '';
+const selectedDevice = () => deviceSelect().match(/<option value="([^"]*)" selected/)?.[1] ?? null;
+const pickedDevices = () => [...html().matchAll(/<input type="checkbox" data-p="devices" value="(\d+)" checked/g)].map((m) => Number(m[1]));
+
+test('saved device choices stay selected through save and reentry, including simulated multiple cards', async () => {
+  S.hw = { gpus: [
+    { name: 'Synthetic card A', engine_index: 0, vram_gb: 8 },
+    { name: 'Synthetic card B', engine_index: 1, vram_gb: 8 },
+    { name: 'Synthetic card C', engine_index: 2, vram_gb: 8 },
+  ] };
+  const cases = [
+    { devices: 'cpu', mode: 'cpu', picked: [] },
+    { devices: '', mode: '', picked: [] },
+    { devices: [0, 2], mode: 'chosen', picked: [0, 2] },
+  ];
+  for (const [i, c] of cases.entries()) {
+    const f = FILES[i];
+    const disk = launchFile(ID(f), { context: 4096, tuning: c.devices === '' ? {} : { devices: c.devices } });
+    await open(f, { disk });
+    assert.equal(selectedDevice(), c.mode, `saved ${JSON.stringify(c.devices)} is drawn as itself`);
+    assert.deepEqual(pickedDevices(), c.picked, 'exactly the saved synthetic cards are ticked');
+    await params.actions['params-save'](btn());
+    assert.equal(saveCalls.length, 1, 'an unchanged page can be saved directly');
+    assert.deepEqual(saveCalls[0].file.tuning?.devices, c.devices === '' ? undefined : c.devices, 'a direct save does not drop or change the device value');
+    await params.actions['params-reload']();
+    assert.equal(selectedDevice(), c.mode, 'rereading the saved file keeps the same mode');
+    assert.deepEqual(pickedDevices(), c.picked, 'rereading keeps the same cards');
+    S.instance = { state: 'running', repo: REPO, file: f, engine: 'llama_cpp', port: 18081 };
+    await params.render();
+    assert.equal(selectedDevice(), c.mode, 'reentry while running keeps the same mode');
+  }
+
+  const f = FILES[3];
+  await open(f, { disk: launchFile(ID(f), { context: 4096 }) });
+  params.onInput({ target: field({ id: 'p-devices-mode', value: 'cpu' }) });
+  assert.equal(selectedDevice(), 'cpu', 'choosing Processor only is not redrawn as Automatic');
+  assert.match(html(), /-ngl 0/, 'the preview still records the explicit CPU choice');
+  await params.actions['params-save'](btn());
+  assert.equal(saveCalls[0].file.tuning.devices, 'cpu');
+  await params.actions['params-reload']();
+  assert.equal(selectedDevice(), 'cpu', 'the newly saved CPU choice survives a reopen');
+
+  I.setLanguage('zh-CN');
+  try {
+    await open(f, { disk: launchFile(ID(f), { context: 4096, tuning: { devices: [0, 2] } }) });
+    await params.actions['params-reload']();
+    assert.equal(selectedDevice(), 'chosen', 'Chinese draws the same explicit cards');
+    assert.ok(deviceSelect().includes(ZH['params.device_chosen']), 'the selected mode uses the Chinese catalog');
+    assert.deepEqual(pickedDevices(), [0, 2]);
+  } finally { I.setLanguage('en'); }
+});
 
 test('the deep link names one model, and the page draws that model\'s file and command', async () => {
   const f = FILES[0];
