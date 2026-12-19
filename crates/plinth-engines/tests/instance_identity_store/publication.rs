@@ -171,7 +171,16 @@ async fn missing_successor_diagnostics_can_leave_a_stale_hit() {
     drop(guard);
     reg.stop("local").await.unwrap();
     eprintln!("legacy_deny_share_delete different_run={new_dir} live={live} save_err={rejected} old_hit={older} new_hit={newer}");
-    assert!(!older);
+    assert!(new_dir && live && rejected && !older && !newer);
+    let fresh = InstanceRegistry::new(
+        InstanceStore::new(reg.library()),
+        Arc::new(PortRegistry::new()),
+    );
+    assert!(!matches(&fresh, &a));
+    let (next, c) = start(&fresh, 2048).await;
+    next.save(&c, &approval()).unwrap();
+    fresh.stop("local").await.unwrap();
+    assert!(matches(&fresh, &c));
 }
 
 #[tokio::test]

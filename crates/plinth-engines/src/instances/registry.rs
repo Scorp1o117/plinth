@@ -1194,6 +1194,14 @@ impl InstanceRegistry {
                 format!("instance {alias:?} changed during preparation; retry the start"))
                 .with("alias", alias.to_string()));
         }
+        // Even a host that tolerates diagnostic changes while preparing
+        // must not transfer the approved plan to a recreated alias.
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.instance().created_at != definition.created_at)
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "instance was replaced"));
+        }
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
         let identity = self.model_identity(&definition).await?;
@@ -1541,7 +1549,9 @@ impl InstanceRegistry {
 
     fn write_back_exit(&self, entry: &Entry, outcome: &RunnerOutcome) {
         let expected = entry.definition();
-        let Some(run) = &expected.last_run else { return };
+        let Some(run) = &expected.last_run else {
+            return;
+        };
         // A stop without our own successful running write-back cannot
         // promote a different, older run to cleanly stopped history.
         if run.state != "running"

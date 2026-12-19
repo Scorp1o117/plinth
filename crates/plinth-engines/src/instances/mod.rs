@@ -1256,10 +1256,15 @@ impl InstanceStore {
         let _lock = self.lock_write()?;
         let mut disk = self.get(&expected.alias)?;
         if &disk != expected {
-            return Err(mem_err(409, Code::InstanceInvalid, "instance changed on disk"));
+            return Err(mem_err(
+                409,
+                Code::InstanceInvalid,
+                "instance changed on disk",
+            ));
         }
         update(&mut disk);
-        disk.validate().map_err(|reason| mem_err(400, Code::InstanceInvalid, reason))?;
+        disk.validate()
+            .map_err(|reason| mem_err(400, Code::InstanceInvalid, reason))?;
         self.check_conflicts(&disk)?;
         self.write_locked(&disk)?;
         self.get(&disk.alias)

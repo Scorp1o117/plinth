@@ -350,7 +350,8 @@ impl Publications {
                 &revoked,
                 sha256_bytes(run.run_dir.as_bytes()).as_bytes(),
                 || Ok(()),
-            );
+            )
+            .and_then(|_| sync_parent(&revoked));
         }
     }
 }
@@ -540,8 +541,10 @@ impl PublishedLaunch {
                 .publication_guard(publication.generation)
                 .ok_or_else(|| "the runner stopped or switched before saving".to_string())
         })?;
+        // The rename is visible even if syncing the directory then fails.
+        // From this point on, an older writer must never supersede it.
         publication.committed.store(sequence, Ordering::Relaxed);
-        Ok(())
+        sync_parent(&path)
     }
 }
 
@@ -557,8 +560,12 @@ fn replace<G>(
     let guard = still_current()?;
     plinth_runtime::filelock::replace_file(tmp.path(), path).map_err(detail)?;
     drop(guard);
+    Ok(())
+}
+
+fn sync_parent(_path: &Path) -> Result<(), String> {
     #[cfg(unix)]
-    fs::File::open(dir)
+    fs::File::open(_path.parent().expect("sidecar directory"))
         .and_then(|d| d.sync_all())
         .map_err(detail)?;
     Ok(())
