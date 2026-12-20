@@ -13,10 +13,19 @@ use plinth_engines::{
         },
         EngineRef, Instance as DefinitionV1, InstanceLaunch, LaunchParams, ModelRef,
     },
-    llama_cpp::bridge::{self, LlamaCppEngine},
+    llama_cpp::bridge::LlamaCppEngine,
+    polystrata::bridge::{PolystrataEngine, workbench_context},
     supervisor::InstanceStatus,
     types::{ApprovedShard, InputIdentity, LaunchSpec, Preset},
 };
+
+mod polystrata;
+
+#[derive(Clone)]
+pub(super) enum Route {
+    Llama(Arc<LlamaCppAdapter>),
+    Polystrata(Arc<dyn EngineAdapter>, Option<InputIdentity>),
+}
 
 fn changed(detail: impl ToString) -> UiErr {
     UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", detail.to_string()))
@@ -24,7 +33,7 @@ fn changed(detail: impl ToString) -> UiErr {
 
 #[derive(Clone)]
 pub(super) struct Request {
-    pub adapter: Arc<LlamaCppAdapter>,
+    pub route: Route,
     pub library: EngLibrary,
     pub id: String,
     pub model: ModelFiles,
@@ -49,7 +58,10 @@ impl Request {
     // Run on the blocking pool with both desktop operation guards held. Re-open the actual
     // resolved row and check the same locked shard approval used by the supervisor.
     fn prepare(&self) -> Result<Option<Plan>, UiErr> {
-        let adapter = &self.adapter;
+        let adapter: &dyn EngineAdapter = match &self.route {
+            Route::Llama(a) => a.as_ref(),
+            Route::Polystrata(a, _) => a.as_ref(),
+        };
         let lib = &self.library;
         let map = |e| errors::from_engines(&e);
         let (model, inputs) =
@@ -58,7 +70,7 @@ impl Request {
             return Err(changed("the selected model files changed during preparation"));
         }
         let paths = inputs.lock_paths();
-        let locks = plinth_engines::mtp::lock_paths(&paths).map_err(map)?;
+        let mut locks = plinth_engines::mtp::lock_paths(&paths).map_err(map)?;
         if let Some(reason) = plinth_engines::mtp::start_refusal_for(&paths) {
             return Err(map(plinth_engines::Error::Unsupported(reason)));
         }
@@ -140,10 +152,21 @@ impl Request {
             .collect::<Result<Vec<_>, _>>()?;
         let plan = adapter.plan_for_hardware(&model, &opts, &self.hw).map_err(map)?;
         let plan = adapter.resolve_inputs(plan, &NoProgress).map_err(map)?;
-        if plan.derived.is_some() || plan.extra_disk_bytes != 0 {
-            return Ok(None);
-        }
-        let prepared = adapter.prepare(&plan, &NoProgress).map_err(map)?;
+        let mut prepared = match &self.route {
+            Route::Llama(_) => {
+                if plan.derived.is_some() || plan.extra_disk_bytes != 0 {
+                    return Ok(None);
+                }
+                adapter.prepare(&plan, &NoProgress).map_err(map)?
+            }
+            Route::Polystrata(_, approved) => {
+                if let Some(approved) = approved {
+                    plinth_engines::qwen4::check_against_approved(approved, &plan).map_err(map)?;
+                }
+                // Even a restart following an update must not run the tokenizer converter.
+                adapter.prepared_readonly(&plan).map_err(map)?
+            }
+        };
         if prepared.artifacts.get("mmproj").map(PathBuf::as_path) != inputs.projector() {
             return Err(changed("the prepared projector changed"));
         }
@@ -167,18 +190,25 @@ impl Request {
             ple_override: false,
             artifacts: Artifacts::Direct,
         };
-        // Llama.cpp has no conversion approval. Content binds this explicit direct start;
-        // an opaque conversion approval must never be manufactured from it.
         let hash = |v: Value| plinth_core::hash::sha256_bytes(&serde_json::to_vec(&v).expect("identity"));
         let warnings = inputs.warnings().to_vec();
-        let inputs = InputIdentity {
-            id: hash(json!([
-                identity.shards,
-                identity.companions,
-                identity.vision,
-                identity.draft
-            ])),
-            hashed: true,
+        let (inputs, engine): (_, Arc<dyn contract::Engine>) = match &self.route {
+            Route::Llama(a) => {
+                // This direct launch has no conversion approval.
+                let inputs = InputIdentity {
+                    id: hash(json!([identity.shards, identity.companions, identity.vision, identity.draft])),
+                    hashed: true,
+                };
+                (inputs, Arc::new(LlamaCppEngine::for_workbench(
+                    a.clone(), &prepared.build, Arc::new(ProcessProbeRunner::new()),
+                )))
+            }
+            Route::Polystrata(a, _) => {
+                let inputs = plan.input_identity.clone().filter(InputIdentity::approvable)
+                    .ok_or_else(|| changed("missing verified PolyStrata input identity"))?;
+                polystrata::bind(lib.root(), &mut prepared, &mut identity, &mut locks)?;
+                (inputs, Arc::new(PolystrataEngine::for_workbench(a.clone(), &prepared.build)))
+            }
         };
         let alias = format!("workbench-{}", &hash(json!(identity))[..20]);
         opts.alias.get_or_insert_with(|| alias.clone());
@@ -203,21 +233,18 @@ impl Request {
         if Definition::record(def.clone(), identity.clone(), &inputs, &inputs).is_err() {
             return Ok(None);
         }
-        let engine = LlamaCppEngine::for_workbench(
-            adapter.clone(), &prepared.build, Arc::new(ProcessProbeRunner::new()),
-        );
         // Resolve before either replacement can stop a resident. A referenced
         // import may have a local build record but an external executable.
-        contract::Engine::manifest(&engine).resolve(lib.root()).map_err(|e| changed(e.message))?;
+        engine.manifest().resolve(lib.root()).map_err(|e| changed(e.message))?;
         let mut launch_opts = opts.clone();
         // The adapter launches the frozen artifact; preserve Auto(None/Some) vs explicit
         // Off/File in the contract as well as the effective File/Off in the page.
         launch_opts.mmproj = self.opts.mmproj.clone();
         let launch = InstanceLaunch {
-            engine: Arc::new(engine),
+            engine,
             prepared: contract::Prepared {
                 build: contract::EngineBuild::of(&prepared.build),
-                model: bridge::model_ref(&prepared.model),
+                model: contract::ModelRef::of_model_files(&prepared.model, contract::ModelFormat::Gguf),
                 options: launch_opts,
                 artifacts: prepared.artifacts,
                 fingerprint: prepared.fingerprint,
@@ -236,6 +263,14 @@ impl Request {
             ready_timeout: Some(StartOptions::configured().ready_timeout),
             poll_interval: None,
         };
+        if adapter.id() == EngineId::Polystrata {
+            // Validate the recorded interpreter and control command before relinquishing a
+            // resident. No process or port is acquired here. The runner validates again.
+            let port = prepared.port;
+            let spec = launch.engine.launch(&launch.prepared, &launch.preset, &launch.hw, port)
+                .map_err(|e| changed(e.to_string()))?;
+            spec.validate(&launch.prepared.build.build_dir, port).map_err(|e| changed(e.message))?;
+        }
         let mut notes = plan.warnings;
         notes.extend(warnings);
         Ok(Some(Plan {
@@ -272,6 +307,7 @@ pub(in crate::real) struct Restart {
     ad: AdoptedRun,
     req: Request,
     inputs: InputIdentity,
+    identity: LaunchIdentity,
 }
 
 impl Restart {
@@ -311,14 +347,16 @@ impl Restart {
         req.opts.build = build;
         req.hw = host.hardware_after_stop(&req.hw);
         let Some(Outcome::Started(report, watch, restart)) =
-            start(app, req, host, layer, Some(&self.inputs), || Ok(true)).await?
+            start(app, req, host, layer, Some(self), || Ok(true)).await?
         else {
             return Err(changed("could not restore the approved workbench launch"));
         };
         page.instance_id = adopted_page_token(&restart.ad);
         page.pid = report.status.pid.unwrap_or_default();
         // Auto can choose a different context on the replacement build.
-        if let Some(ctx) = arg_after(&report.spec.args, "-c").and_then(|v| v.parse().ok()) {
+        if report.spec.engine == EngineId::Polystrata {
+            page.ctx = workbench_context(&report.spec.files).unwrap_or_default();
+        } else if let Some(ctx) = arg_after(&report.spec.args, "-c").and_then(|v| v.parse().ok()) {
             page.ctx = ctx;
         }
         page.alias = report.spec.endpoint.alias.clone();
@@ -371,7 +409,7 @@ pub(super) async fn start(
     req: Request,
     host: &Arc<EngineHost>,
     layer: Arc<Instances>,
-    previous_inputs: Option<&InputIdentity>,
+    previous: Option<&Restart>,
     current_options: impl Fn() -> Result<bool, UiErr>,
 ) -> Result<Option<Outcome>, UiErr> {
     if !Arc::ptr_eq(&instances::layer(app)?, &layer) {
@@ -381,8 +419,17 @@ pub(super) async fn start(
     let Some(mut plan) = req.resolve().await? else {
         return Ok(None);
     };
-    if previous_inputs.is_some_and(|prior| !prior.same_inputs(&plan.inputs)) {
-        return Err(changed("the inputs of the updated model changed"));
+    if let Some(prior) = previous {
+        let old = &prior.identity;
+        let new = &plan.identity;
+        if !prior.inputs.same_inputs(&plan.inputs)
+            || (new.build.id == EngineId::Polystrata && (
+                old.shards != new.shards || old.companions != new.companions || old.vision != new.vision
+                || (old.build == new.build && old.artifacts != new.artifacts)
+            ))
+        {
+            return Err(changed("the inputs of the updated model changed"));
+        }
     }
     if !current_options()? {
         return Err(changed("launch settings changed during preparation"));
@@ -403,7 +450,7 @@ pub(super) async fn start(
         }
     }
     let existing = registry.get(&alias).await;
-    if previous_inputs.is_some() && existing.is_some() {
+    if previous.is_some() && existing.is_some() {
         return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
     }
     if existing.is_some() && !registry.is_workbench(&alias).await {
@@ -548,7 +595,7 @@ pub(super) async fn start(
         }
         let status = InstanceStatus {
             id: adopted_page_token(&ad),
-            engine: EngineId::LlamaCpp,
+            engine: fresh.identity.build.id,
             alias: alias.clone(),
             port,
             pid: view.pid,
@@ -557,7 +604,7 @@ pub(super) async fn start(
             state: InstanceState::Ready,
         };
         let spec = LaunchSpec {
-            engine: EngineId::LlamaCpp,
+            engine: fresh.identity.build.id,
             command: spec.executable,
             args: spec.args,
             env: spec.env,
@@ -573,7 +620,7 @@ pub(super) async fn start(
             native_messages: false,
             options: fresh.effective,
         };
-        Ok(Outcome::Started(report, watch, Restart { ad, req, inputs }))
+        Ok(Outcome::Started(report, watch, Restart { ad, req, inputs, identity: fresh.identity }))
     }
     .await;
     if result.is_err() && existing.is_none() {

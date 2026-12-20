@@ -863,20 +863,29 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     if !old_serving {
         set_instance(app, handle, |i| i.message = Some(Coded::new(Code::InstLoading)));
     }
-    // Only a successfully attached, explicitly routed host owns session routes. Q4
-    // conversions, opaque approvals and rows without a verified id keep the host path.
+    // Only a successfully attached, explicitly routed host owns session routes.
+    // PolyStrata rechecks its own approval and requires an already prepared tokenizer.
     let mut adoption = None;
-    let routed = if let (Some(adapter), None) = (llama, approved.as_ref()) {
+    let route = match (llama, q4) {
+        (Some(adapter), None) if approved.is_none() => Some(workbench::Route::Llama(adapter)),
+        (None, Some(EngineId::Polystrata)) => Some(workbench::Route::Polystrata(adapter_dyn.clone(), approved.clone())),
+        _ => None,
+    };
+    let routed = if let Some(route) = route {
         match (super::instances::layer(app).ok(), model_id.as_ref()) {
             (Some(layer), Some(id)) if layer.routing && layer.lock.is_some()
                 && same_host_root(layer.library.root(), &root) => {
                 let req = workbench::Request {
-                    adapter, library: lib.clone(), id: id.clone(), model: model.clone(),
+                    route, library: lib.clone(), id: id.clone(), model: model.clone(),
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
                     hw: facts.clone(), shards: parsed_shards.clone(),
                 };
-                workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
-                    .await.map_err(|u| fail_with(u, offer.clone()))?
+                let outcome = workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
+                    .await.map_err(|u| fail_with(u, offer.clone()))?;
+                if outcome.is_none() && q4 == Some(EngineId::Polystrata) {
+                    return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!("could not verify the selected PolyStrata launch"))], &[])));
+                }
+                outcome
             }
             _ => None,
         }
@@ -913,7 +922,11 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     };
     let pid = rep.status.pid.unwrap_or(0);
     let ram = tokio::task::spawn_blocking(move || proc_mem_mb(pid)).await.unwrap_or(0);
-    let ctx = ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0);
+    let ctx = if adoption.is_some() && rep.spec.engine == EngineId::Polystrata {
+        plinth_engines::polystrata::bridge::workbench_context(&rep.spec.files).unwrap_or_default()
+    } else {
+        ["-c", "--max-ctx", "--max-context", "--max_context"].iter().find_map(|f| arg_after(&rep.spec.args, f)).and_then(|c| c.parse().ok()).unwrap_or(0)
+    };
     // Commit the complete successor identity in one page write, after the host published it and
     // before any old adopted callback can clear the page. A monitor takeover that landed during
     // the start is replaced here; later monitor events see this exact instance id as UI-owned.

@@ -990,13 +990,14 @@ impl InstanceRegistry {
     }
 
     /// Register a temporary route without creating, modifying or removing a preset.
-    /// The caller supplies a fully resolved local llama.cpp plan, never a disk receipt.
+    /// The caller supplies a fully resolved local plan, never a disk receipt.
     pub async fn register_workbench(
         &self, owner: &super::GatewayLock, def: Instance,
     ) -> Result<RunnerToken, ManageError> {
         def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
         if owner.path() != super::gateway_lock::path(self.library())
-            || def.engine.id != crate::EngineId::LlamaCpp || !def.engine.has_build_selected()
+            || !matches!(def.engine.id, crate::EngineId::LlamaCpp | crate::EngineId::Polystrata)
+            || !def.engine.has_build_selected()
             || def.model.sha256.is_none()
             || !def.alias.starts_with("workbench-")
             || def.auto_load != super::AutoLoad::Deny || def.restart != Default::default()
@@ -1422,7 +1423,11 @@ impl InstanceRegistry {
                     return Ok((outcome, receipt));
                 };
                 *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
-                    context: args.prepared.options.context,
+                    context: if entry.session.is_some() && definition.engine.id == crate::EngineId::Polystrata {
+                        crate::polystrata::bridge::workbench_context(&spec.files)
+                    } else {
+                        args.prepared.options.context
+                    },
                     engine: args.engine.clone(),
                     spec,
                 });

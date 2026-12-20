@@ -584,7 +584,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let workbench = if model_up && engine == EngineId::LlamaCpp {
+    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata) {
         engine::workbench::Restart::capture(app, &host).await?
     } else { None };
     let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };
