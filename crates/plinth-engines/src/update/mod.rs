@@ -377,7 +377,7 @@ pub struct Updater {
     pub(crate) dl: Arc<dyn Downloader>,
     /// The signed engine list, loaded at most once per updater (four engines are checked in a row, and an update then
     /// asks for the same document).
-    pub(crate) manifest: crate::engine_manifest::Cache,
+    pub(crate) manifest: crate::engine_manifest::TrustedCache,
     /// The keys and the accepted sequence, kept for the life of this updater (a rotation applies at once).
     pub(crate) manifest_trust: std::sync::Mutex<Option<crate::engine_manifest::Trust>>,
     /// A document a test hands in, instead of loading one.
@@ -417,7 +417,7 @@ impl Updater {
             basalt_converter_pins: Vec::new(),
             converter_cache: Default::default(),
             polystrata_switch: Default::default(),
-            manifest: crate::engine_manifest::Cache::default(),
+            manifest: crate::engine_manifest::TrustedCache::default(),
             manifest_trust: std::sync::Mutex::new(None),
             manifest_override: None,
         })
@@ -463,12 +463,37 @@ impl Updater {
         self
     }
 
-    /// Uses this verified signed engine list instead of loading one. For tests, and for a caller that has just checked
-    /// one (the desktop check and the update it offers then use the same document).
+    /// Uses this document instead of loading one in the legacy [`Self::signed_manifest`] DTO. This is a test-only /
+    /// legacy check override: it is deliberately NOT accepted by [`Self::trusted_manifest`] or the type-safe package
+    /// installation interfaces, because it has no signature-verified [`crate::engine_manifest::TrustedManifest`].
     #[doc(hidden)]
     pub fn with_signed_manifest(mut self, doc: crate::engine_manifest::Doc) -> Self {
         self.manifest_override = Some(crate::engine_manifest::Verified { doc, via: "the signed engine list".into(), notes: vec![] });
         self
+    }
+
+    fn load_trusted_manifest(&self) -> std::result::Result<crate::engine_manifest::TrustedManifest, crate::engine_manifest::Problem> {
+        let (value, problem) = self.manifest.get(|| {
+            let mut guard = self.manifest_trust.lock().unwrap_or_else(|p| p.into_inner());
+            let trust = guard.get_or_insert_with(|| crate::engine_manifest::Trust::in_library(&self.lib));
+            crate::engine_manifest::load_trusted(&self.gh, trust)
+        });
+        match value {
+            Some(v) => Ok(v),
+            None => Err(problem.unwrap_or_else(|| crate::engine_manifest::Problem::Unreachable(vec![]))),
+        }
+    }
+
+    /// The signed engine list as the existing Trust path loaded it, in an opaque type that the
+    /// type-safe installation APIs consume. A test-only [`Self::with_signed_manifest`] override is
+    /// refused here; it can only affect the legacy [`Self::signed_manifest`] display DTO.
+    pub fn trusted_manifest(&self) -> std::result::Result<crate::engine_manifest::TrustedManifest, crate::engine_manifest::Problem> {
+        if self.manifest_override.is_some() {
+            return Err(crate::engine_manifest::Problem::Malformed(
+                "the test-only signed manifest override is not a signature-verified Trust result".into(),
+            ));
+        }
+        self.load_trusted_manifest()
     }
 
     /// The signed engine list of this updater: the document with its signature checked, or the reason there is none.
@@ -477,16 +502,14 @@ impl Updater {
         if let Some(v) = &self.manifest_override {
             return SignedManifest { doc: Some(v.doc.clone()), via: Some(v.via.clone()), notes: v.notes.clone(), problem: None };
         }
-        let (value, problem) = self.manifest.get(|| {
-            let mut guard = self.manifest_trust.lock().unwrap_or_else(|p| p.into_inner());
-            let trust = guard.get_or_insert_with(|| crate::engine_manifest::Trust::in_library(&self.lib));
-            crate::engine_manifest::load(&self.gh, trust)
-        });
-        SignedManifest {
-            doc: value.as_ref().map(|v| v.doc.clone()),
-            via: value.as_ref().map(|v| v.via.clone()),
-            notes: value.as_ref().map(|v| v.notes.clone()).unwrap_or_default(),
-            problem,
+        match self.load_trusted_manifest() {
+            Ok(trusted) => SignedManifest {
+                doc: Some(trusted.doc().clone()),
+                via: Some(trusted.via().unwrap_or("the signed engine list").to_string()),
+                notes: trusted.notes().to_vec(),
+                problem: None,
+            },
+            Err(problem) => SignedManifest { doc: None, via: None, notes: Vec::new(), problem: Some(problem) },
         }
     }
 

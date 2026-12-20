@@ -270,6 +270,46 @@ impl Problem {
     }
 }
 
+/// An engine manifest accepted by [`Trust`] after the signature, schema, expiry and replay checks.
+///
+/// Fields are private on purpose. Installation-side code can consume this value without
+/// re-verifying bytes, and it cannot be built from a public `Doc` or a test-only manifest
+/// override: production paths obtain it only from [`Trust::accept_trusted`],
+/// [`load_with_trusted`], [`load_trusted`], or [`crate::update::Updater::trusted_manifest`].
+#[derive(Debug, Clone)]
+pub struct TrustedManifest {
+    doc: Doc,
+    via: Option<String>,
+    notes: Vec<String>,
+}
+
+impl TrustedManifest {
+    /// The accepted document.
+    pub fn doc(&self) -> &Doc {
+        &self.doc
+    }
+
+    /// The sequence the accepted signature covered.
+    pub fn sequence(&self) -> u64 {
+        self.doc.sequence
+    }
+
+    /// The source the document came from, when it was loaded through a fetch walk.
+    pub fn via(&self) -> Option<&str> {
+        self.via.as_deref()
+    }
+
+    /// What earlier sources said or why they were skipped, when loaded through a fetch walk.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
+    }
+
+    /// Give up the wrapper (an internal convenience; still only reachable through a Trust result).
+    pub fn into_doc(self) -> Doc {
+        self.doc
+    }
+}
+
 /// The document a signature's trusted comment must name (see [`plinth_core::appupdate::trust`]: the app's channel does
 /// the same for `latest.json`).
 pub const FILE: &str = "engine-manifest.json";
@@ -396,6 +436,15 @@ impl Trust {
     /// A returned `Ok` means the document is authentic and may be read. Every `Err` names the source problem, and
     /// [`Problem::stops_the_walk`] says whether the caller may ask another source.
     pub fn accept(&mut self, bytes: &[u8], signature: &str) -> Result<Doc, Problem> {
+        Ok(self.accept_trusted(bytes, signature)?.into_doc())
+    }
+
+    /// Verifies `bytes` against `signature` and returns an opaque [`TrustedManifest`].
+    ///
+    /// This is the same verification and state update as [`Trust::accept`], but the result
+    /// cannot be constructed from a public document DTO and can therefore be consumed by
+    /// installation-side APIs that must not accept a test double as trusted.
+    pub fn accept_trusted(&mut self, bytes: &[u8], signature: &str) -> Result<TrustedManifest, Problem> {
         // The same verifier the app's own signed update channel uses (`plinth_core::appupdate::trust`): the bytes are
         // proven before a single field of the document is read, by any key Plinth trusts.
         let comment = match verify_detached(bytes, signature, &self.keys) {
@@ -430,7 +479,7 @@ impl Trust {
             }
         }
         self.save();
-        Ok(doc)
+        Ok(TrustedManifest { doc, via: None, notes: Vec::new() })
     }
 }
 
@@ -459,7 +508,18 @@ pub struct Verified {
 /// The walk stops at once on [`Problem::Signature`]. Everything else is a note and the next source is asked; when no
 /// source produced a document the `Err` carries every note, so the caller can say which sources were asked and what
 /// each said.
-pub fn load_with(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, String>, trust: &mut Trust) -> Result<Verified, Problem> {
+pub fn load_with(urls: &[String], fetch: impl FnMut(&str) -> Result<String, String>, trust: &mut Trust) -> Result<Verified, Problem> {
+    let trusted = load_with_trusted(urls, fetch, trust)?;
+    Ok(Verified {
+        doc: trusted.doc,
+        via: trusted.via.unwrap_or_default(),
+        notes: trusted.notes,
+    })
+}
+
+/// Like [`load_with`], but returns the opaque [`TrustedManifest`] that installation-side
+/// code consumes. The signature, expiry, replay and comment checks are the same.
+pub fn load_with_trusted(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, String>, trust: &mut Trust) -> Result<TrustedManifest, Problem> {
     let mut notes: Vec<String> = Vec::new();
     for url in urls {
         let body = match fetch(url) {
@@ -477,10 +537,11 @@ pub fn load_with(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, 
                 continue;
             }
         };
-        match trust.accept(body.as_bytes(), &sig) {
-            Ok(doc) => {
-                let via = crate::mirrors::source_label(url);
-                return Ok(Verified { doc, via, notes });
+        match trust.accept_trusted(body.as_bytes(), &sig) {
+            Ok(mut trusted) => {
+                trusted.via = Some(crate::mirrors::source_label(url));
+                trusted.notes = notes;
+                return Ok(trusted);
             }
             Err(p) if p.stops_the_walk() => return Err(p),
             Err(p) => notes.push(format!("{}: {}", crate::mirrors::source_label(url), p.sentence())),
@@ -492,11 +553,20 @@ pub fn load_with(urls: &[String], mut fetch: impl FnMut(&str) -> Result<String, 
 /// Fetch a document and its signature from the same origin. A reachable stale mirror
 /// cannot mask the current list. Signature rejection still stops the walk.
 pub fn load(gh: &crate::update::GithubClient, trust: &mut Trust) -> Result<Verified, Problem> {
+    load_with(&sources_for(gh), |url| gh.get_text_exact(url), trust)
+}
+
+/// Like [`load`], but returns the opaque [`TrustedManifest`].
+pub fn load_trusted(gh: &crate::update::GithubClient, trust: &mut Trust) -> Result<TrustedManifest, Problem> {
+    load_with_trusted(&sources_for(gh), |url| gh.get_text_exact(url), trust)
+}
+
+fn sources_for(gh: &crate::update::GithubClient) -> Vec<String> {
     let mut sources = urls(&gh.web);
     for url in urls(&gh.web) {
         sources.extend(gh.download_urls(&url).into_iter().filter(|s| s != &url));
     }
-    load_with(&sources, |url| gh.get_text_exact(url), trust)
+    sources
 }
 
 /// The verified document of this process, loaded once and kept (an update asks about four engines in a row).
@@ -524,6 +594,32 @@ impl Cache {
 
     /// Forgets what was loaded (a `--refresh` check).
     pub fn clear(&self) {
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+}
+
+/// Cache of an opaque [`TrustedManifest`], used by the updater so legacy display and the
+/// type-safe installation path share one verified load without exposing a forgeable DTO.
+#[derive(Debug, Default)]
+pub(crate) struct TrustedCache {
+    state: Mutex<Option<(Option<TrustedManifest>, Option<Problem>)>>,
+}
+
+impl TrustedCache {
+    pub(crate) fn get(&self, load: impl FnOnce() -> Result<TrustedManifest, Problem>) -> (Option<TrustedManifest>, Option<Problem>) {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(done) = guard.as_ref() {
+            return done.clone();
+        }
+        let done = match load() {
+            Ok(v) => (Some(v), None),
+            Err(p) => (None, Some(p)),
+        };
+        *guard = Some(done.clone());
+        done
+    }
+
+    pub(crate) fn clear(&self) {
         *self.state.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 }
