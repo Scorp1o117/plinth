@@ -5,8 +5,8 @@
 //! command line (through its Strata control server, `control_spec`), so this module only reshapes
 //! the adapter's answers into the contract's [`Engine`]:
 //!
-//! * `launch` takes the adapter's passive preview command line (`launch_spec_preview`, which runs
-//!   no program) and returns it on the **caller's** port;
+//! * `launch` builds the control config on the **caller's** port. Only the opt-in workbench
+//!   asks the installed build about devices, before launch. Rechecks run no program;
 //! * `health` is one GET of the manifest's readiness path (`/health`, the control server's own);
 //! * `stop` is `None`: the pinned `strata-poly` has no graceful stop request, Plinth kills the
 //!   process tree.
@@ -35,17 +35,29 @@ use crate::types::{
 pub struct PolystrataEngine {
     adapter: Arc<dyn EngineAdapter>,
     manifest: EngineManifest,
+    workbench: Option<InstalledBuild>,
 }
 
 impl PolystrataEngine {
     pub fn from_shared(adapter: Arc<dyn EngineAdapter>, manifest: EngineManifest) -> Self {
-        Self { adapter, manifest }
+        Self { adapter, manifest, workbench: None }
     }
 
     /// The bridge for an installed PolyStrata build: the manifest is the built-in description of
     /// that folder, and the adapter is the existing one a factory hands over.
     pub fn for_build_shared(adapter: Arc<dyn EngineAdapter>, build: &InstalledBuild) -> Self {
         Self::from_shared(adapter, manifest_for(build))
+    }
+
+    /// Capture the exact control tree and interpreter picked by the workbench.
+    /// The normal instance and passive preview paths retain their existing policy.
+    pub fn for_workbench(adapter: Arc<dyn EngineAdapter>, build: &InstalledBuild) -> Self {
+        Self { adapter, manifest: manifest_for(build), workbench: Some(build.clone()) }
+    }
+
+    fn replay_plan(build: &InstalledBuild, prepared: &Prepared, hw: &HardwareFacts) -> crate::GpuPlan {
+        let answer = crate::multigpu::known_help_in(&build.root, &build.server_exe);
+        super::plan_with_answer(build, &prepared.options, hw, true, answer.as_ref())
     }
 
     /// Turn the port-free prepared value into the existing adapter's prepared value, with `port` as
@@ -114,6 +126,16 @@ impl PolystrataEngine {
             companions: prepared.model.companions.clone(),
         };
         let build = self.types_build(prepared);
+        if let Some(expected) = &self.workbench {
+            if expected != &build || prepared.build != EngineBuild::of(expected) {
+                return Err(ContractError::blocked(BlockCode::NoMatchingBuild,
+                    "The selected PolyStrata build or its control components changed."));
+            }
+            if !prepared.artifacts.get("tokenizer").is_some_and(|dir| dir.join("tokenizer.json").is_file()) {
+                return Err(ContractError::blocked(BlockCode::RequiredFileMissing,
+                    "The prepared PolyStrata tokenizer is missing."));
+            }
+        }
         Ok(crate::types::Prepared {
             engine: EngineId::Polystrata,
             model,
@@ -184,7 +206,26 @@ impl Engine for PolystrataEngine {
         }
     }
 
-    fn device_set(&self, prepared: &Prepared, _hw: &HardwareFacts) -> DeviceSet {
+    fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        if let Some(build) = &self.workbench {
+            if prepared.build == EngineBuild::of(build)
+                && crate::engine_build::installed_from(&build.root).as_ref() == Some(build)
+                && self.manifest.resolve(&build.root).is_ok()
+            {
+                crate::multigpu::read_help_in(&build.root, &build.server_exe);
+            }
+        }
+        self.device_set_readonly(prepared, hw)
+    }
+
+    fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
+        if let Some(build) = &self.workbench {
+            let plan = Self::replay_plan(build, prepared, hw);
+            return match plan.unknown {
+                Some(why) => DeviceSet::unknown(plan.requested, why),
+                None => DeviceSet::cards(plan.requested, plan.effective.indices),
+            };
+        }
         // Diagnostics only (never a gate). The cards are decided by the adapter's own plan when the
         // command line is built; this bridge runs no program here, so it answers an honest unknown.
         DeviceSet::unknown(
@@ -198,11 +239,6 @@ impl Engine for PolystrataEngine {
         )
     }
 
-    fn device_set_readonly(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
-        // Deliberately does not fall back to `device_set`: a preview must run nothing.
-        self.device_set(prepared, hw)
-    }
-
     fn launch(
         &self,
         prepared: &Prepared,
@@ -211,9 +247,21 @@ impl Engine for PolystrataEngine {
         port: u16,
     ) -> ContractResult<LaunchSpec> {
         let types_prepared = self.types_prepared(prepared, port)?;
-        // The preview path is the passive one: it reads the hardware alone and runs nothing.
-        let preview = self.adapter.launch_spec_preview(&types_prepared, preset, hw);
-        let spec = preview.spec;
+        let spec = if let Some(build) = &self.workbench {
+            let env = crate::control::PyEnv::from_build(build)
+                .map_err(|e| ContractError::blocked(BlockCode::RequiredFileMissing, e.to_string()))?;
+            if !env.python.is_absolute() || !env.python.is_file()
+                || !env.server_py().is_absolute() || !env.server_py().is_file()
+            {
+                return Err(ContractError::blocked(BlockCode::RequiredFileMissing,
+                    "PolyStrata requires the recorded Python interpreter and control server files."));
+            }
+            super::PolyStrataAdapter::control_launch(
+                &types_prepared, preset, hw, env, Self::replay_plan(build, prepared, hw),
+            )
+        } else {
+            self.adapter.launch_spec_preview(&types_prepared, preset, hw).spec
+        };
         Ok(LaunchSpec {
             engine_id: EngineKey::from(EngineId::Polystrata),
             executable: spec.command,
@@ -300,4 +348,13 @@ pub fn manifest_for(build: &InstalledBuild) -> EngineManifest {
         arch: std::env::consts::ARCH.into(),
         trust: ManifestTrust::BuiltIn,
     }
+}
+
+/// Context actually written into the control config. The Python argv carries only
+/// the config path. Respect the same last-option rule as the engine adapter.
+pub fn workbench_context(files: &[crate::types::SpecFile]) -> Option<u32> {
+    let file = files.iter().find(|f| f.name == "strata-run.json")?;
+    let cfg: serde_json::Value = serde_json::from_str(&file.contents).ok()?;
+    let args: Vec<String> = serde_json::from_value(cfg.get("args")?.clone()).ok()?;
+    crate::control::extra_context(&args)?.parse().ok()
 }

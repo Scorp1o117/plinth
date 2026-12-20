@@ -398,14 +398,22 @@ pub(crate) fn engine_args(shard1: &Path, ctx: u32, device_args: &[String], t: &c
 ///
 /// Nothing is refused. `ask` is `false` for a preview, which runs no program and reads what a start already wrote down.
 fn device_plan(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, ask: bool) -> crate::gpuplan::GpuPlan {
+    let help = if ask {
+        crate::multigpu::read_help_in(&build.root, &build.server_exe)
+    } else {
+        crate::multigpu::known_help_in(&build.root, &build.server_exe)
+    };
+    plan_with_answer(build, options, hw, ask, help.as_ref())
+}
+
+// A published workbench run replays the start decision without executing the build again.
+// An unanswered probe still needs the single-card visibility binding, unlike a preview.
+fn plan_with_answer(build: &InstalledBuild, options: &LaunchOptions, hw: &HardwareFacts, ask: bool, answered: Option<&crate::multigpu::HelpFlags>) -> crate::gpuplan::GpuPlan {
     use crate::gpuplan::{GpuPlan, Supported};
     use crate::hardware::{Devices, GpuSet};
     use crate::multigpu::{self, Help, Policy, Route, ValueForm};
     let requested = options.tuning.devices.clone().unwrap_or(Devices::Auto);
     let (cards, cpu_ignored) = hw.launch_gpus(&requested, build.build.backend.gpu_vendor(), options.force_cpu, true);
-    let exe = build.server_exe.clone();
-    let help = if ask { multigpu::read_help_in(&build.root, &exe) } else { multigpu::known_help_in(&build.root, &exe) };
-    let answered = help.as_ref();
     let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
     let policy = multigpu::policy(Route::PolyStrata, help_arg);
     let form = answered.and_then(|h| h.device);
@@ -898,9 +906,13 @@ impl PolyStrataAdapter {
     /// [`EngineAdapter::launch_spec`] with the graphics cards decided (`ask_help`: whether this start may run the engine's `--help`).
     fn spec_of(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, ask_help: bool) -> LaunchSpec {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
-        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
-        // the cards first, so the context is sized from the effective set's free video memory (never the request's sum)
         let device = device_plan(&prepared.build, &prepared.options, hw, ask_help);
+        Self::control_launch(prepared, preset, hw, env, device)
+    }
+
+    fn control_launch(prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, env: PyEnv, device: crate::gpuplan::GpuPlan) -> LaunchSpec {
+        let t = control::EngineTuning::for_engine(EngineId::Polystrata, &prepared.options, hw);
+        // Size context from the effective set, never from the requested sum.
         let ctx = control::engine_context_on(preset.id, &prepared.options, &prepared.model, hw, &t, prepared.build.build.backend.gpu_vendor(), Some(&device));
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
         // speculative decoding (issue #135): PolyStrata's control server turns `off` into `--no-draft` and leaves `auto` / `mtp` to the

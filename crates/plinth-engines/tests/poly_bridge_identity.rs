@@ -349,3 +349,38 @@ fn a_missing_pinned_build_is_refused_and_never_falls_back_to_the_installed_one()
     assert_eq!(err.code, "instance_invalid");
     assert!(err.message.contains("0.0.0-cuda13"), "{}", err.message);
 }
+
+#[test]
+fn workbench_replays_an_unanswered_probe_and_refuses_a_replaced_control_record() {
+    use plinth_engines::{GpuFacts, GpuVendor};
+    let fx = fixture();
+    let engine = PolystrataEngine::for_workbench(Arc::new(PolyStrataAdapter::new(fx.lib.clone())), &fx.build);
+    let mut prepared = contract_prepared(&fx, ModelFormat::Gguf);
+    let dir = fx.control_dir.join("tokenizer");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("tokenizer.json"), "{}").unwrap();
+    prepared.artifacts.insert("tokenizer".into(), dir);
+    let mut hw = test_hardware();
+    hw.gpus = [10000, 1000].into_iter().map(|free| GpuFacts {
+        name: "fixture".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 12000,
+        vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None,
+    }).collect();
+    prepared.options.tuning.devices = Some(Devices::Cards(vec![1]));
+    prepared.options.extra_args = vec!["--max-ctx=3072".into()];
+    let devices = engine.device_set_readonly(&prepared, &hw);
+    assert_eq!(devices.effective_cards(), Some(&[1][..]));
+    let spec = engine.launch(&prepared, &preset(), &hw, PORT).unwrap();
+    assert_eq!(spec.env["CUDA_VISIBLE_DEVICES"], "1");
+    assert_eq!(plinth_engines::polystrata::bridge::workbench_context(&spec.files), Some(3072));
+    assert_eq!(spec.validate(&fx.build_dir, PORT).unwrap(), fx.python.canonicalize().unwrap());
+
+    // Even a new interpreter containing identical bytes is a different launch.
+    let other = fx.control_dir.join("another-python.exe");
+    std::fs::copy(&fx.python, &other).unwrap();
+    let record = fx.build_dir.join("engine.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    json["components"]["python"] = serde_json::json!(other);
+    std::fs::write(record, json.to_string()).unwrap();
+    let err = engine.launch(&prepared, &preset(), &hw, PORT).unwrap_err();
+    assert_eq!(err.block().unwrap().code, BlockCode::NoMatchingBuild);
+}
