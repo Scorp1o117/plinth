@@ -91,7 +91,11 @@ export function renderAudioWorkbench({ copy, catalog = {}, idPrefix = 'audio-wor
           <div class="field"><label for="${esc(idPrefix)}-speech-model">${esc(copy.model)}</label>${options(catalog.speechModels, `${idPrefix}-speech-model`, 'speech-model', copy.engine_default_model, `${idPrefix}-speech-model-hint`)}<span class="hint" id="${esc(idPrefix)}-speech-model-hint">${esc(copy.model_hint)}</span></div>
           <div class="field"><label for="${esc(idPrefix)}-voice">${esc(copy.voice)}</label>${options(catalog.voices, `${idPrefix}-voice`, 'speech-voice', copy.engine_default_voice, `${idPrefix}-voice-hint`)}<span class="hint" id="${esc(idPrefix)}-voice-hint">${esc(copy.voice_hint)}</span></div>
           <div class="field"><label for="${esc(idPrefix)}-speech-text">${esc(copy.text)}</label><textarea class="input" id="${esc(idPrefix)}-speech-text" data-audio-field="speech-text" aria-describedby="${esc(idPrefix)}-text-hint ${esc(idPrefix)}-char-count"></textarea><div class="audio-field-meta"><span class="hint" id="${esc(idPrefix)}-text-hint">${esc(copy.text_hint)}</span><span class="hint" id="${esc(idPrefix)}-char-count" data-audio-char-count>${esc(say(copy, 'characters', { count: 0 }))}</span></div></div>
-          <div class="chips"><button class="btn btn-primary" type="submit" data-audio-action="start-speech">${ico('start', true)}${esc(copy.read_aloud)}</button><button class="btn btn-outline" type="button" data-audio-action="stop-speech" hidden>${ico('stop', true)}${esc(copy.stop_speech)}</button></div>
+          <div class="chips">
+            <button class="btn btn-primary" type="submit" data-audio-action="start-speech">${ico('start', true)}${esc(copy.read_aloud)}</button>
+            <button class="btn btn-outline" type="button" data-audio-action="replay-speech" hidden>${ico('start', true)}${esc(copy.replay_speech)}</button>
+            <button class="btn btn-outline" type="button" data-audio-action="stop-speech" hidden>${ico('stop', true)}${esc(copy.stop_speech)}</button>
+          </div>
         </form>
         <div class="bar indet" data-audio-progress="speech" role="progressbar" aria-label="${esc(copy.loading_speech)}" hidden><i></i></div>
         <div class="audio-status" data-audio-status="speech" aria-live="polite">${audioStatusHtml('speech', { status: 'idle' }, copy)}</div>
@@ -190,8 +194,11 @@ export function mountAudioWorkbench(root, {
         if (invalid === 'invalid_text') textField.setAttribute('aria-invalid', 'true');
         else textField.removeAttribute('aria-invalid');
       }
-      q('[data-audio-action="stop-speech"]').hidden = !['loading', 'ready', 'reading'].includes(current.status);
-      audio.hidden = !current.audio || player.usesAudioElement === false;
+      const memory = player.usesAudioElement === false;
+      const canReplay = memory && current.audio && current.status === 'ready' && !current.playbackPending;
+      q('[data-audio-action="replay-speech"]').hidden = !canReplay;
+      q('[data-audio-action="stop-speech"]').hidden = !!canReplay || !['loading', 'ready', 'reading'].includes(current.status);
+      audio.hidden = !current.audio || memory;
       patchText(q('[data-audio-char-count]'), say(copy, 'characters', { count: [...current.input].length }));
     }
   };
@@ -223,9 +230,10 @@ export function mountAudioWorkbench(root, {
     const button = event.target.closest?.('[data-audio-action]');
     if (!button || button.getAttribute('aria-disabled') === 'true') return;
     const action = button.dataset.audioAction;
-    if (action === 'start-speech' || action === 'retry-speech' || action === 'stop-speech') player.preparePlayback?.();
+    if (action === 'start-speech' || action === 'retry-speech') player.preparePlayback?.();
     if (action === 'cancel-transcription') session.cancelTranscription();
     if (action === 'stop-speech') session.stopSpeech();
+    if (action === 'replay-speech') session.replaySpeech();
     if (action === 'retry-transcription') session.retryTranscription();
     if (action === 'retry-speech') session.retrySpeech();
     if (action.startsWith('retry-') || action === 'cancel-transcription') {

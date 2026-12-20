@@ -16,7 +16,7 @@ export function createAudioSession({ client, playback = null, onChange = () => {
   if (!client?.transcribe || !client?.speech) throw new TypeError('An audio client is required');
   const state = {
     transcription: idle({ file: null, model: '', result: '' }),
-    speech: idle({ input: '', model: '', voice: '', audio: null, playbackError: false }),
+    speech: idle({ input: '', model: '', voice: '', audio: null, playbackPending: false, playbackError: false }),
   };
   const controllers = { transcription: null, speech: null };
   let destroyed = false;
@@ -36,7 +36,7 @@ export function createAudioSession({ client, playback = null, onChange = () => {
     if (mode.status === 'loading') return false;
     playback?.stop?.();
     playback?.clear?.();
-    Object.assign(mode, idle({ input: mode.input, model: mode.model, voice: mode.voice, audio: null, playbackError: false }), { run: mode.run });
+    Object.assign(mode, idle({ input: mode.input, model: mode.model, voice: mode.voice, audio: null, playbackPending: false, playbackError: false }), { run: mode.run + 1 });
     notify('speech');
     return true;
   }
@@ -66,6 +66,27 @@ export function createAudioSession({ client, playback = null, onChange = () => {
     }
   }
 
+  async function playGenerated(run) {
+    const mode = state.speech;
+    mode.status = 'ready';
+    mode.playbackPending = !!playback?.play;
+    mode.playbackError = false;
+    notify('speech');
+    if (!playback?.play || !current('speech', run)) return false;
+    try {
+      await playback.play(mode.audio);
+      if (!current('speech', run)) return false;
+      mode.status = 'reading';
+    } catch (error) {
+      // Playback refusal keeps the generated WAV available without another request.
+      if (!current('speech', run)) return false;
+      mode.playbackError = asError(error);
+    }
+    mode.playbackPending = false;
+    notify('speech');
+    return !mode.playbackError;
+  }
+
   async function runSpeech(request) {
     const mode = state.speech;
     const run = mode.run + 1;
@@ -73,29 +94,14 @@ export function createAudioSession({ client, playback = null, onChange = () => {
     controllers.speech = controller;
     playback?.stop?.();
     playback?.clear?.();
-    Object.assign(mode, { status: 'loading', error: null, request, audio: null, playbackError: false, run });
+    Object.assign(mode, { status: 'loading', error: null, request, audio: null, playbackPending: false, playbackError: false, run });
     notify('speech');
     try {
       const audio = await client.speech(request, { signal: controller.signal });
       if (!current('speech', run)) return false;
       controllers.speech = null;
       mode.audio = audio;
-      mode.status = 'ready';
-      notify('speech');
-      if (!playback?.play) return true;
-      try {
-        await playback.play(audio);
-        if (!current('speech', run)) return true;
-        mode.status = 'reading';
-        mode.playbackError = false;
-        notify('speech');
-      } catch (error) {
-        // The valid result stays available in the native audio controls. A playback
-        // refusal is not a synthesis failure and must not trigger another generation.
-        if (!current('speech', run)) return true;
-        mode.playbackError = asError(error);
-        notify('speech');
-      }
+      await playGenerated(run);
       return true;
     } catch (error) {
       if (!current('speech', run)) return false;
@@ -180,6 +186,14 @@ export function createAudioSession({ client, playback = null, onChange = () => {
       if (destroyed || mode.status === 'loading' || !mode.request) return Promise.resolve(false);
       return runSpeech(mode.request);
     },
+    replaySpeech() {
+      const mode = state.speech;
+      if (destroyed || mode.status !== 'ready' || mode.playbackPending || !mode.audio || !playback?.play) {
+        return Promise.resolve(false);
+      }
+      playback.preparePlayback?.();
+      return playGenerated(++mode.run);
+    },
     stopSpeech() {
       const mode = state.speech;
       if (destroyed || !['loading', 'ready', 'reading'].includes(mode.status)) return false;
@@ -195,6 +209,7 @@ export function createAudioSession({ client, playback = null, onChange = () => {
         // Stopping playback never destroys the generated audio or claims to stop the host.
         mode.status = 'ready';
       }
+      mode.playbackPending = false;
       mode.playbackError = false;
       notify('speech');
       return true;

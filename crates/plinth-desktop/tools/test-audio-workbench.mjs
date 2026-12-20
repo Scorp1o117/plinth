@@ -550,3 +550,82 @@ test('module styles use normal-text tokens for caution details and a single-colu
   assert.match(css, /\.audio-workbench \.page-head \.audio-connection \{ align-self: flex-start; \}/);
   assert.doesNotMatch(css, /#[0-9a-f]{3,8}\b|rgba?\(/i, 'module styles must stay on theme tokens, not literal colors');
 });
+
+for (const copy of [en, zh]) {
+  test('memory replay after refusal, stop and natural end reuses one WAV in ' + copy._locale, async () => {
+    const nodes = new Map(), events = new Map(), played = [];
+    const root = {
+      querySelector(selector) {
+        if (!nodes.has(selector)) nodes.set(selector, {
+          ...fakeEl(), setAttribute() {}, removeAttribute() {}, removeEventListener() {},
+        });
+        return nodes.get(selector);
+      },
+      addEventListener(name, fn) { events.set(name, fn); },
+      removeEventListener(name) { events.delete(name); },
+    };
+    let generations = 0, ended;
+    const blob = new Blob([WAV], { type: 'audio/wav' });
+    const client = { ...unusedClient(), async speech() { generations += 1; return blob; } };
+    const playback = {
+      usesAudioElement: false,
+      onEnded(fn) { ended = fn; },
+      async play(value) {
+        played.push(value);
+        if (played.length === 1) throw new Error('autoplay refused');
+      },
+    };
+    const mounted = view.mountAudioWorkbench(root, { client, playback, copy });
+    const replay = root.querySelector('[data-audio-action="replay-speech"]');
+    const click = async (audioAction) => {
+      events.get('click')({ target: { closest: () => ({ dataset: { audioAction }, getAttribute() {} }) } });
+      await Promise.resolve();
+    };
+    assert.match(root.innerHTML, /type="button" data-audio-action="replay-speech" hidden/);
+    assert.ok(copy.replay_speech && root.innerHTML.includes(copy.replay_speech));
+    assert.equal(replay.hidden, true);
+    const { session } = mounted;
+    session.setSpeechText('fixture');
+    await session.startSpeech();
+    assert.equal(session.state.speech.playbackError.message, 'autoplay refused');
+    for (const action of ['stop', 'ended', 'edit']) {
+      assert.equal(replay.hidden, false);
+      await click('replay-speech');
+      assert.equal(session.state.speech.status, 'reading');
+      assert.equal(session.state.speech.playbackError, false);
+      assert.equal(replay.hidden, true);
+      if (action === 'stop') await click('stop-speech');
+      if (action === 'ended') ended();
+      if (action === 'edit') session.setSpeechVoice('another voice');
+    }
+    assert.equal(replay.hidden, true);
+    assert.equal(session.state.speech.audio, null);
+    assert.equal(root.querySelector('[data-audio-playback]').hidden, true);
+    assert.equal(generations, 1);
+    assert.equal(played.length, 4);
+    for (const value of played) assert.equal(value, blob);
+    mounted.destroy();
+  });
+}
+
+test('memory replay cannot restore obsolete state after edit or stop during decode', async () => {
+  for (const edit of [false, true]) {
+    let finish;
+    const client = { ...unusedClient(), async speech() { return audioFile(); } };
+    let plays = 0;
+    const playback = { usesAudioElement: false, async play() {
+      if (++plays === 2) await new Promise((resolve) => { finish = resolve; });
+    } };
+    const session = createAudioSession({ client, playback });
+    session.setSpeechText('fixture');
+    await session.startSpeech();
+    session.stopSpeech();
+    const pending = session.replaySpeech();
+    if (edit) session.setSpeechText('changed');
+    else session.stopSpeech();
+    finish();
+    await pending;
+    assert.equal(session.state.speech.status, edit ? 'idle' : 'ready');
+    session.destroy();
+  }
+});
