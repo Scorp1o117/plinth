@@ -16,7 +16,7 @@ import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../../audio-workbench/host-options.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioHostError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -144,14 +144,21 @@ function audioHostRouteBlock(kind, status, candidates) {
   const heading = t(kind === 'transcriptions' ? 'audio.host_kind_transcription' : 'audio.host_kind_speech');
   const operation = T.audioHostOps.get(kind);
   const starting = operation?.starting === true;
+  const managed = status?.managed === true;
+  const error = managed && T.audioStopErrors.get(kind);
+  const state = ready ? 'ready' : starting ? 'starting' : managed ? status.state : 'unconfigured';
+  const label = starting ? t('audio.host_starting') : state === 'offline' ? t('audio.host_offline')
+    : managed ? t('audio.host_pending') : t('audio.host_status_unconfigured');
   const pill = ready
     ? `<span class="badge sage plain">${ico('check', true)}${t('audio.host_status_ready')}</span>`
-    : `<span class="badge sand">${ico('info', true)}${t(starting ? 'audio.host_starting' : 'audio.host_status_unconfigured')}</span>`;
-  if (ready || starting) {
-    return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="${ready ? 'ready' : 'starting'}">
+    : `<span class="badge sand">${ico('info', true)}${label}</span>`;
+  if (ready || managed || starting) {
+    return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="${esc(state)}">
       <p class="t-item">${esc(heading)} ${pill}</p>
       ${ready ? `<p class="t-meta">${t('audio.host_ready_detail')}</p>` : ''}
-      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-stop" data-kind="${esc(kind)}" ${operation?.stopping ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('audio.host_stop')}</button></div>
+      ${managed && !ready ? `<p class="t-meta">${t('audio.host_stop_help')}</p>` : ''}
+      ${error ? `<p class="t-meta" role="alert">${esc(error)}</p>` : ''}
+      ${managed || starting ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-stop" data-kind="${esc(kind)}" ${operation?.stopping ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${error ? t('audio.host_retry_stop') : t('audio.host_stop')}</button></div>` : ''}
     </div>`;
   }
   const chooser = engines.length && models.length
@@ -172,9 +179,11 @@ function audioHostRouteBlock(kind, status, candidates) {
 function audioEntryCard() {
   const view = T.audioHosts;
   const ready = view?.transcriptions?.ready === true || view?.speech?.ready === true;
+  const managed = view?.transcriptions?.managed || view?.speech?.managed;
+  const inactive = managed ? (view.listening ? t('audio.host_pending') : t('audio.host_offline')) : t('audio.host_status_unconfigured');
   const badge = ready
     ? `<span class="badge sage plain">${ico('check', true)}${t('audio.host_status_ready')}</span>`
-    : `<span class="badge mist">${ico('pulse', true)}${t('audio.host_status_unconfigured')}</span>`;
+    : `<span class="badge mist">${ico('pulse', true)}${inactive}</span>`;
   const body = !view
     ? `<p class="t-meta" role="status">${esc(T.audioHostsLoading ? t('common.reading') : t('audio.entry_note'))}</p>`
     : `${audioHostRouteBlock('transcriptions', view.transcriptions, view.candidates)}
@@ -235,6 +244,9 @@ async function loadAudioHosts(force = false) {
     const hosts = await api.audioHosts();
     if (T.audioHostsLoading !== load) return;
     T.audioHosts = hosts; T.audioHostError = null;
+    for (const kind of T.audioStopErrors.keys()) {
+      if (!hosts?.[kind]?.managed) T.audioStopErrors.delete(kind);
+    }
   } catch (e) {
     if (T.audioHostsLoading !== load) return;
     T.audioHosts = null; T.audioHostError = e.message || String(e);
@@ -912,9 +924,10 @@ export const actions = {
     const operation = { starting: true };
     T.audioHostOps.set(kind, operation); T.audioHostError = null; render();
     try {
-      await api.audioHostStart({ kind, engine_id, model_id, ...options });
+      const result = await api.audioHostStart({ kind, engine_id, model_id, ...options });
       if (T.audioHostOps.get(kind) !== operation) return;
-      toast(t('audio.host_started'), 'success');
+      if (result?.[kind]?.ready) toast(t('audio.host_started'), 'success');
+      else toast(result?.listening ? t('audio.host_pending') : t('audio.host_offline'));
     } catch (e) {
       if (T.audioHostOps.get(kind) !== operation) return;
       T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error');
@@ -925,9 +938,10 @@ export const actions = {
     const kind = b.dataset.kind === 'speech' ? 'speech' : 'transcriptions';
     const active = T.audioHostOps.get(kind);
     if (active?.stopping) return;
-    T.audioHostOps.set(kind, { starting: !!active, stopping: true }); T.audioHostError = null; render();
+    T.audioStopErrors.delete(kind);
+    T.audioHostOps.set(kind, { starting: active?.starting === true, stopping: true }); T.audioHostError = null; render();
     try { await api.audioHostStop({ kind }); toast(t('audio.host_stopped'), 'success'); }
-    catch (e) { T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error'); }
+    catch (e) { const message = e.message || String(e); T.audioStopErrors.set(kind, message); toast(message, 'error'); }
     T.audioHostOps.delete(kind); await loadAudioHosts(true);
   },
   'settings-jump'(b) {

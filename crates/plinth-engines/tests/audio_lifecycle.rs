@@ -685,3 +685,41 @@ async fn confirmation_late_stop_cannot_revoke_a_successor_after_natural_exit() {
     gw.shutdown().await;
     assert!(ports.is_empty());
 }
+
+#[tokio::test]
+async fn closed_listener_keeps_stop_available_through_pending_cleanup() {
+    for (kind, path, sibling) in [(Speech, TTS, Transcriptions), (Transcriptions, ASR, Speech)] {
+        let (gw, ports, tmp) = setup().await;
+        let dir = tmp.path().join("host");
+        start(&gw, &ports, &dir, kind).await.unwrap();
+        assert!(gw.managed_audio_owned(kind));
+        assert!(!gw.managed_audio_owned(sibling));
+        let addr = "127.0.0.1:0".parse().unwrap();
+        gw.fail_binding_for_tests(Some(addr));
+        assert!(gw.rebind(addr, Default::default()).await.is_err());
+        gw.close_listener();
+        assert!(!gw.is_listening());
+        assert!(gw.managed_audio_owned(kind));
+        assert!(gw.managed_audio_busy());
+
+        // Drop the stop after detach, before the current-thread watcher runs.
+        let stale = gw.audio_host_control(kind);
+        let mut first = Box::pin(gw.stop_audio_host(kind));
+        assert!(futures_util::poll!(&mut first).is_pending());
+        drop(first);
+        assert!(stale.stop().await.is_err());
+        assert!(!gw.audio_route_configured(kind));
+        assert!(gw.managed_audio_owned(kind));
+        assert!(gw.managed_audio_busy());
+        gw.audio_host_control(kind).stop().await.unwrap();
+        assert!(!gw.managed_audio_owned(kind));
+        assert!(!gw.managed_audio_busy());
+        assert!(ports.is_empty());
+
+        gw.fail_binding_for_tests(None);
+        gw.rebind(addr, Default::default()).await.unwrap();
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 404);
+        assert!(!dir.join("received").exists());
+        gw.shutdown().await;
+    }
+}

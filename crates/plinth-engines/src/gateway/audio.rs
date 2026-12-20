@@ -108,12 +108,16 @@ struct Owner {
     runner: Arc<InstanceRunner>,
 }
 
+fn cleanup_pending(runner: &InstanceRunner) -> bool {
+    // The watcher clears pid before releasing the reservation and locks.
+    runner
+        .cleanup()
+        .is_some_and(|rx| *rx.borrow() != crate::runner::CleanupPhase::Done)
+}
+
 impl Owner {
     fn pending(&self) -> bool {
-        // The watcher clears pid before releasing the reservation and locks.
-        self.runner
-            .cleanup()
-            .is_some_and(|rx| *rx.borrow() != crate::runner::CleanupPhase::Done)
+        cleanup_pending(&self.runner)
     }
 
     fn revoke(&self) {
@@ -220,6 +224,14 @@ async fn wait_stopped(runner: &InstanceRunner) -> Result<()> {
 }
 
 impl Gateway {
+    /// A managed child can outlive the listener and even its route during
+    /// cleanup. Never wait on the launch/stop mutex just to display Stop.
+    pub fn managed_audio_owned(&self, kind: AudioKind) -> bool {
+        let slot = &self.audio_slots[kind as usize];
+        let runner = slot.launches.current.lock().unwrap().upgrade();
+        runner.as_deref().is_some_and(cleanup_pending)
+    }
+
     /// A library switch must not transfer a managed child (or its pending
     /// cleanup) with the gateway. External listeners do not own library files.
     pub fn managed_audio_busy(&self) -> bool {

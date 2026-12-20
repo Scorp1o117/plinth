@@ -325,23 +325,24 @@ fn status_value(gateway: Option<(&plinth_engines::gateway::Gateway, bool)>) -> V
             (Some(s), AudioKind::Speech) => Some(&s.speech),
             _ => None,
         };
-        match entry {
-            Some(r) if listening && r.configured && r.ready => json!({
-                "state": "ready",
-                "configured": true,
-                "ready": true,
-            }),
-            Some(r) if listening && r.configured => json!({
-                "state": "starting",
-                "configured": r.configured,
-                "ready": false,
-            }),
-            _ => json!({
-                "state": "unconfigured",
-                "configured": false,
-                "ready": false,
-            }),
-        }
+        let managed = gateway.is_some_and(|(gw, _)| gw.managed_audio_owned(kind));
+        let configured = entry.is_some_and(|r| r.configured);
+        let ready = listening && configured && entry.is_some_and(|r| r.ready);
+        let state = if ready {
+            "ready"
+        } else if managed && !listening {
+            "offline"
+        } else if managed || configured {
+            "pending"
+        } else {
+            "unconfigured"
+        };
+        json!({
+            "state": state,
+            "configured": configured,
+            "ready": ready,
+            "managed": managed,
+        })
     };
     json!({
         "listening": listening,

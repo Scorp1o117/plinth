@@ -65,8 +65,62 @@ test('audio host controls allow stop during readiness without holding the deskto
   assert.match(start, /gw\.audio_host_control\(kind\)\s*\};[\s\S]*control\s*\.start\(/);
   assert.match(start, /control\.published_on\(gw\)/);
   const settings = readFileSync(path.join(desktop, 'ui/js/screens/settings.js'), 'utf8');
-  assert.match(settings, /if \(ready \|\| starting\)[\s\S]*?data-action="audio-host-stop"/);
+  assert.match(settings, /if \(ready \|\| managed \|\| starting\)[\s\S]*?data-action="audio-host-stop"/);
   assert.match(settings, /if \(active\?\.stopping\) return/);
+});
+
+test('offline managed audio retains explicit stop and retry until cleanup finishes', async () => {
+  const { runInNewContext } = await import('node:vm');
+  const src = readFileSync(path.join(desktop, 'ui/js/screens/settings.js'), 'utf8');
+  const section = (from, to) => src.slice(src.indexOf(from), src.indexOf(to, src.indexOf(from)));
+  for (const kind of ['speech', 'transcriptions']) {
+    const T = { audioHostOps: new Map(), audioStopErrors: new Map() };
+    let status = { managed: true, configured: true, ready: false, state: 'offline' };
+    let stops = 0;
+    const api = {
+      audioHosts: async () => ({ [kind]: status }),
+      async audioHostStop(req) {
+        assert.equal(req.kind, kind);
+        if (++stops === 1) {
+          status = { ...status, configured: false };
+          throw new Error('cleanup incomplete');
+        }
+        status = { managed: false, configured: false, ready: false, state: 'unconfigured' };
+      },
+    };
+    // Run the actual renderer and dispatch handlers without booting Tauri.
+    const { row, load, stop } = runInNewContext(`
+      ${section('function audioHostRouteBlock(', 'function audioEntryCard(')}
+      ${section('async function loadAudioHosts(', 'async function cliPathChange(')}
+      const actions = { ${section("async 'audio-host-stop'(", "'settings-jump'(")} };
+      ({ row: audioHostRouteBlock, load: loadAudioHosts, stop: actions['audio-host-stop'] })
+    `, { T, api, t: k => k, esc: String, ico: () => '', toast() {}, render() {}, el: () => null });
+    const button = { dataset: { kind } };
+    const html = () => row(kind, T.audioHosts[kind], {});
+    await load(true);
+    assert.match(html(), /data-action="audio-host-stop"/);
+    assert.match(html(), /audio.host_offline/);
+    assert.doesNotMatch(html(), /audio.host_status_ready|audio-host-start/);
+    assert.equal(stops, 0);
+    const first = stop(button);
+    assert.match(html(), /aria-disabled="true"/);
+    await stop(button);
+    await first;
+    assert.equal(stops, 1);
+    assert.match(html(), /cleanup incomplete/);
+    assert.match(html(), /audio.host_retry_stop/);
+    assert.doesNotMatch(html(), /aria-disabled="true"/);
+    await stop(button);
+    assert.equal(stops, 2);
+    assert.doesNotMatch(html(), /audio-host-stop|cleanup incomplete/);
+    assert.doesNotMatch(row(kind, { managed: false, configured: true, ready: true }, {}), /audio-host-stop/);
+    T.audioHostOps.set(kind, { starting: true });
+    assert.match(html(), /data-action="audio-host-stop"/);
+  }
+  for (const lang of ['en', 'zh-CN']) {
+    const copy = JSON.parse(readFileSync(path.join(desktop, 'ui/i18n', lang + '.json'), 'utf8'));
+    for (const key of ['offline', 'pending', 'stop_help', 'retry_stop']) assert.ok(copy['audio.host_' + key]);
+  }
 });
 
 test('speech host options keep explicit names and numeric IDs independent of defaults', async () => {
