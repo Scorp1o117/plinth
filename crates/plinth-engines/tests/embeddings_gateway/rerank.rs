@@ -115,6 +115,44 @@ async fn published_backends() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn standalone_discovery_tracks_only_the_current_publication() {
+    discovery(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn managed_discovery_tracks_only_the_current_publication() {
+    discovery(true).await;
+}
+
+struct Catalog;
+
+use plinth_engines::autoload::ApiModel;
+use plinth_engines::manage::{BoxFut, LibraryModel, LoadOutcome, LoadRequest, ManageError, Management};
+
+impl Management for Catalog {
+    fn list_models(&self) -> BoxFut<'_, Result<Vec<LibraryModel>, ManageError>> {
+        unreachable!()
+    }
+    fn load(&self, _: LoadRequest) -> BoxFut<'_, Result<LoadOutcome, ManageError>> {
+        panic!("rerank must not load a model")
+    }
+    fn stop(&self) -> BoxFut<'_, Result<(), ManageError>> {
+        unreachable!()
+    }
+    fn load_state(&self) -> Value {
+        Value::Null
+    }
+    fn api_models(&self, _: bool, _: bool) -> BoxFut<'_, Vec<ApiModel>> {
+        Box::pin(async {
+            vec![ApiModel {
+                id: "catalog-only".into(),
+                model: "available.gguf".into(),
+                loaded: false,
+            }]
+        })
+    }
+}
+
+async fn discovery(managed: bool) {
     use axum::{
         body::Bytes,
         routing::{get, post},
@@ -165,6 +203,9 @@ async fn standalone_discovery_tracks_only_the_current_publication() {
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let gw = gateway().await;
+    if managed {
+        gw.set_management(Some(Arc::new(Catalog)));
+    }
     let attach = || {
         gw.set_backend(Some(ActiveBackend {
             port,
@@ -187,9 +228,18 @@ async fn standalone_discovery_tracks_only_the_current_publication() {
     let models = response(list(), 200).await;
     let id = models["data"][0]["id"].as_str().unwrap();
     assert_eq!(id, "bge-reranker");
+    if managed {
+        assert_eq!(models["data"][0]["loaded"], true);
+        assert_eq!(models["data"][2]["id"], "catalog-only");
+        assert_eq!(models["data"][2]["loaded"], false);
+        assert_eq!(
+            response(post("catalog-only"), 404).await["error"]["code"],
+            "model_not_found"
+        );
+    }
     let first = post(id).send().await.unwrap();
     eprintln!(
-        "standalone alias=model discovered={id} status={} backend={:?}",
+        "managed={managed} alias=model discovered={id} status={} backend={:?}",
         first.status(),
         calls.lock().unwrap()
     );

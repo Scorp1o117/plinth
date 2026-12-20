@@ -1931,7 +1931,7 @@ async fn route(
             if let Some(mg) = &mg {
                 let extra = mg.api_models(g.entry.remote, admitted.is_some_and(|a| a.is_management())).await;
                 if !extra.is_empty() {
-                    return models_listing(st, g, backend.as_ref(), extra).await;
+                    return models_listing(st, g, backend.as_ref(), extra, query.is_empty().then_some(discovered)).await;
                 }
             }
             if backend.is_none() {
@@ -2064,14 +2064,26 @@ async fn route(
 #[allow(clippy::too_many_arguments)]
 /// `GET /v1/models` when models may start on request: what the engine lists (marked loaded) and the models that are
 /// allowed to auto-load but not loaded yet.
-async fn models_listing(st: &Arc<GwState>, mut g: LogGuard, backend: Option<&ActiveBackend>, extra: Vec<crate::autoload::ApiModel>) -> Response {
+async fn models_listing(
+    st: &Arc<GwState>,
+    mut g: LogGuard,
+    backend: Option<&ActiveBackend>,
+    extra: Vec<crate::autoload::ApiModel>,
+    discovered: Option<Arc<Mutex<DiscoveredModels>>>,
+) -> Response {
     let mut data: Vec<Value> = Vec::new();
     if let Some(b) = backend {
         let url = format!("http://127.0.0.1:{}/v1/models", b.port);
         if let Ok(r) = st.http.get(&url).timeout(Duration::from_secs(5)).send().await {
-            if let Ok(v) = r.json::<Value>().await {
-                if let Some(list) = v.get("data").and_then(Value::as_array) {
-                    data = list.clone();
+            let direct = direct_model_listing(&Method::GET, "/v1/models", &url, &r);
+            if let Ok(bytes) = r.bytes().await {
+                let list = serde_json::from_slice::<Value>(&bytes).ok();
+                // Observe the original response before adding catalog entries or marking rows loaded.
+                if let Some(state) = discovered.filter(|_| direct) {
+                    record_models(&state, g.entry.id, list.as_ref().filter(|_| bytes.len() <= MODEL_LIST_LIMIT));
+                }
+                if let Some(rows) = list.as_ref().and_then(|v| v["data"].as_array()) {
+                    data = rows.clone();
                 }
             }
         }
@@ -2870,6 +2882,18 @@ async fn translated_messages_permit(st: &Arc<GwState>, mut g: LogGuard, target: 
     stream_response_permit(StatusCode::OK, HeaderValue::from_static("text/event-stream; charset=utf-8"), body, g, Some(permit))
 }
 
+const MODEL_LIST_LIMIT: usize = 1 << 20;
+
+fn record_models(discovered: &Mutex<DiscoveredModels>, request: u64, list: Option<&Value>) {
+    let ids = list.and_then(|v| v["data"].as_array()).into_iter().flatten()
+        .filter(|row| row["loaded"] != false)
+        .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+    let mut latest = discovered.lock().unwrap();
+    if request > latest.request {
+        *latest = DiscoveredModels { request, ids };
+    }
+}
+
 /// Observe the existing upstream stream without probing, changing bytes, or delaying chunks.
 /// Only complete plain model lists can authorize additional IDs. Bound the extra copy to 1 MiB.
 fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels>>, request: u64) -> ByteStream {
@@ -2879,7 +2903,7 @@ fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels
         match &next {
             Poll::Ready(Some(Ok(chunk))) => {
                 if let Some(bytes) = &mut buf {
-                    if bytes.len() + chunk.len() <= 1 << 20 {
+                    if bytes.len() + chunk.len() <= MODEL_LIST_LIMIT {
                         bytes.extend_from_slice(chunk);
                     } else {
                         buf = None;
@@ -2888,13 +2912,7 @@ fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels
             }
             Poll::Ready(None) => {
                 let list = buf.take().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-                let ids = list.as_ref().and_then(|v| v["data"].as_array()).into_iter().flatten()
-                    .filter(|row| row["loaded"] != false)
-                    .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
-                let mut latest = discovered.lock().unwrap();
-                if request > latest.request {
-                    *latest = DiscoveredModels { request, ids };
-                }
+                record_models(&discovered, request, list.as_ref());
             }
             Poll::Ready(Some(Err(_))) => buf = None,
             Poll::Pending => {}
