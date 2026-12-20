@@ -549,9 +549,93 @@ fn probe_loopback_owner(port: u16) -> Option<u32> {
     owner
 }
 
-/// Linux: read every LISTEN row for the port. When several listeners share the port, identify
-/// the owner from the actual IPv4 loopback connection after ruling out IPv6-only wildcards with
-/// per-socket `INET_DIAG_SKV6ONLY`; ambiguous or unreadable shared listeners stay unproven.
+/// Linux precedence for listeners that can receive an IPv4 `127.0.0.1` connection. The kernel
+/// selects the most specific matching address before wildcards, and IPv4 sockets before an
+/// IPv6 dual-stack wildcard (verified on the target WSL kernel in `evidence/kernel-bind-probe.txt`).
+/// Lower numbers win.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Ipv4ListenerTier {
+    ExactV4 = 1,
+    ExactMapped = 2,
+    WildcardV4 = 3,
+    WildcardV6 = 4,
+}
+
+/// The LISTEN rows that can actually compete for an IPv4 loopback connection on `port`.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct LinuxCandidateSet<'a> {
+    /// Rows whose IPv4 capability is known, at the highest priority tier present.
+    known: Vec<&'a ListenSocket>,
+    /// IPv6 wildcard rows whose `IPV6_V6ONLY` could not be read and that can still compete.
+    unknown: Vec<&'a ListenSocket>,
+}
+
+/// Classify `/proc/net/tcp*` LISTEN rows by the address the kernel would choose for a connection
+/// to `127.0.0.1`. Sibling listeners that cannot receive that destination (`::1`, IPv6-only
+/// wildcards, other addresses) and lower-priority wildcards behind an exact listener are dropped;
+/// rows at the winning tier are all kept so distinct pids still reject as ambiguous.
+#[cfg(any(target_os = "linux", test))]
+fn select_linux_candidates<'a>(
+    rows: &'a [ListenSocket],
+    diag: Option<&HashMap<String, bool>>,
+) -> LinuxCandidateSet<'a> {
+    let mut tiers: Vec<(Ipv4ListenerTier, &'a ListenSocket)> = Vec::new();
+    let mut unknown: Vec<&'a ListenSocket> = Vec::new();
+    for row in rows {
+        let tier = if row.v6 {
+            if is_tcp6_wildcard(&row.ip) {
+                match diag.and_then(|map| map.get(&row.inode).copied()) {
+                    Some(false) => Some(Ipv4ListenerTier::WildcardV6),
+                    Some(true) => None,
+                    None => {
+                        unknown.push(row);
+                        None
+                    }
+                }
+            } else if row.ip == proc_loopback(true) {
+                Some(Ipv4ListenerTier::ExactMapped)
+            } else if row.ip == mapped_wildcard() {
+                Some(Ipv4ListenerTier::WildcardV6)
+            } else {
+                None
+            }
+        } else if row.ip == proc_loopback(false) {
+            Some(Ipv4ListenerTier::ExactV4)
+        } else if row.ip == "00000000" {
+            Some(Ipv4ListenerTier::WildcardV4)
+        } else {
+            None
+        };
+        if let Some(tier) = tier {
+            tiers.push((tier, row));
+        }
+    }
+    let Some(best) = tiers.iter().map(|(tier, _)| *tier).min() else {
+        return LinuxCandidateSet { known: Vec::new(), unknown };
+    };
+    let known: Vec<&ListenSocket> = tiers
+        .into_iter()
+        .filter(|(tier, _)| *tier == best)
+        .map(|(_, row)| row)
+        .collect();
+    // A known exact or IPv4 wildcard listener outranks an IPv6 wildcard even when its
+    // IPV6_V6ONLY flag is unknown; an unknown wildcard can only matter at the lowest tier.
+    let unknown = if best < Ipv4ListenerTier::WildcardV6 {
+        Vec::new()
+    } else {
+        unknown
+    };
+    LinuxCandidateSet { known, unknown }
+}
+
+/// Linux: read every LISTEN row for the port, keep only listeners the kernel can choose for
+/// `127.0.0.1` at the winning address-priority tier, and map those sockets to pids. A unique
+/// owner at a known tier is proven directly by inode->fd->pid without requiring the listener to
+/// accept a probe connection. Only an IPv6 wildcard whose `IPV6_V6ONLY` cannot be read still uses
+/// the bounded empty handshake to distinguish dual-stack from IPv6-only. Ambiguous or unreadable
+/// ownership stays unproven.
 #[cfg(target_os = "linux")]
 fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
     let mut rows = Vec::new();
@@ -572,88 +656,24 @@ fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
             reason: format!("no process is listening on port {port} yet"),
         };
     }
-    let any_v6 = rows.iter().any(|row| row.v6);
-    let diag = if any_v6 { ipv6_only_by_inode() } else { None };
-    let v6only_of = |row: &ListenSocket| -> Option<bool> {
-        if !row.v6 {
-            return Some(false);
-        }
-        if is_tcp6_wildcard(&row.ip) {
-            diag.as_ref().and_then(|map| map.get(&row.inode).copied())
-        } else {
-            Some(false)
-        }
-    };
-    let mut capable: Vec<&ListenSocket> = Vec::new();
-    let mut unknown_wild: Vec<&ListenSocket> = Vec::new();
-    for row in &rows {
-        if row.v6 {
-            if is_tcp6_wildcard(&row.ip) {
-                match v6only_of(row) {
-                    Some(false) => capable.push(row),
-                    Some(true) => {}
-                    None => unknown_wild.push(row),
-                }
-            } else if row.ip == proc_loopback(true) || row.ip == mapped_wildcard() {
-                capable.push(row);
-            }
-            // ::1 and other IPv6-only addresses cannot receive 127.0.0.1.
-        } else if row.ip == "00000000" || row.ip == proc_loopback(false) {
-            capable.push(row);
-        }
-    }
-    let single_listener = rows.len() == 1;
-    if !unknown_wild.is_empty() {
-        if single_listener {
-            // Without diagnostics the actual handshake still proves whether this wildcard is
-            // dual-stack (and which process accepts the IPv4 connection).
-            capable.push(unknown_wild[0]);
-        } else {
-            let mut possible_pids: Vec<u32> = Vec::new();
-            for row in &rows {
-                if row.v6
-                    && !is_tcp6_wildcard(&row.ip)
-                    && row.ip != proc_loopback(true)
-                    && row.ip != mapped_wildcard()
-                {
-                    continue;
-                }
-                match pid_holding_inode(&row.inode, claimed_pids) {
-                    Some(pid) => {
-                        if !possible_pids.contains(&pid) {
-                            possible_pids.push(pid);
-                        }
-                    }
-                    None => {
-                        return PortOwnership::Unproven {
-                            reason: format!(
-                                "listeners share port {port} and the owner of socket inode {} cannot be read, so IPv4 loopback ownership cannot be confirmed",
-                                row.inode
-                            ),
-                        }
-                    }
-                }
-            }
-            if possible_pids.len() != 1 {
-                return PortOwnership::Unproven {
-                    reason: format!(
-                        "multiple listeners share port {port} (visible pids {}), and IPV6_V6ONLY diagnostics are unavailable, so IPv4 loopback ownership cannot be confirmed",
-                        format_pids(&possible_pids)
-                    ),
-                };
-            }
-            return finish_linux_probe(port, possible_pids[0], claimed_pids);
-        }
-    }
-    if capable.is_empty() {
+    // Only an IPv6 wildcard needs the per-socket V6ONLY diagnostic; an unrelated ::1 row does not.
+    let needs_diag = rows
+        .iter()
+        .any(|row| row.v6 && is_tcp6_wildcard(&row.ip));
+    let diag = if needs_diag { ipv6_only_by_inode() } else { None };
+    let candidates = select_linux_candidates(&rows, diag.as_ref());
+    if candidates.known.is_empty() && candidates.unknown.is_empty() {
         return PortOwnership::Unproven {
             reason: format!(
                 "no IPv4 loopback listener is listening on port {port} (IPv6-only listeners cannot receive 127.0.0.1)"
             ),
         };
     }
+    let mut competing: Vec<&ListenSocket> = Vec::new();
+    competing.extend(candidates.known.iter().copied());
+    competing.extend(candidates.unknown.iter().copied());
     let mut owners: Vec<u32> = Vec::new();
-    for row in &capable {
+    for row in &competing {
         match pid_holding_inode(&row.inode, claimed_pids) {
             Some(pid) => {
                 if !owners.contains(&pid) {
@@ -671,22 +691,27 @@ fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
         }
     }
     if owners.len() > 1 {
-        return PortOwnership::Unproven {
-            reason: format!(
+        let reason = if candidates.known.is_empty() {
+            format!(
+                "multiple listeners share port {port} (visible pids {}), and IPV6_V6ONLY diagnostics are unavailable, so IPv4 loopback ownership cannot be confirmed",
+                format_pids(&owners)
+            )
+        } else {
+            format!(
                 "multiple IPv4 listeners share port {port} (pids {}); cannot prove one owner for loopback connections",
                 format_pids(&owners)
-            ),
+            )
         };
+        return PortOwnership::Unproven { reason };
     }
     let expected = owners[0];
-    let needs_probe = !single_listener
-        || rows
-            .iter()
-            .any(|row| row.v6 && is_tcp6_wildcard(&row.ip));
-    if !needs_probe {
-        return ownership_for(expected, claimed_pids);
+    // Only unclassified wildcard(s) with no known IPv4-capable listener need the handshake: it
+    // proves whether the wildcard is dual-stack and which process accepts IPv4. A known unique
+    // owner is already pinned by the kernel table and needs no accept to publish.
+    if candidates.known.is_empty() {
+        return finish_linux_probe(port, expected, claimed_pids);
     }
-    finish_linux_probe(port, expected, claimed_pids)
+    ownership_for(expected, claimed_pids)
 }
 
 #[cfg(target_os = "linux")]
@@ -706,12 +731,12 @@ fn finish_linux_probe(port: u16, expected: u32, claimed_pids: &[u32]) -> PortOwn
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn mapped_wildcard() -> String {
     format!("0000000000000000{:08X}00000000", 0xffff_u32.to_be())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 fn is_tcp6_wildcard(ip: &str) -> bool {
     ip == "00000000000000000000000000000000"
 }
@@ -1042,6 +1067,75 @@ mod tests {
             .map(|r| r.inode)
             .collect();
         assert_eq!(rows, vec!["100".to_string(), "200".to_string()]);
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    #[test]
+    fn linux_candidates_ignore_irrelevant_and_lower_priority_listeners() {
+        fn row(inode: &str, v6: bool, ip: &str) -> ListenSocket {
+            ListenSocket {
+                inode: inode.to_string(),
+                v6,
+                ip: ip.to_string(),
+            }
+        }
+        fn inodes<'a>(rows: &'a [&'a ListenSocket]) -> Vec<&'a str> {
+            rows.iter().map(|r| r.inode.as_str()).collect()
+        }
+        let v4_exact = row("v4exact", false, &proc_loopback(false));
+        let v4_wild = row("v4wild", false, "00000000");
+        let v6_loop = row("v6loop", true, "00000000000000000000000001000000");
+        let v6_wild = row("v6wild", true, "00000000000000000000000000000000");
+        let v6_only = row("v6only", true, "00000000000000000000000000000000");
+        let mapped_exact = row("mappedexact", true, &proc_loopback(true));
+        let mapped_wild = row("mappedwild", true, &mapped_wildcard());
+        let diag = HashMap::from([
+            ("v6wild".to_string(), false),
+            ("v6only".to_string(), true),
+        ]);
+
+        // Exact IPv4 loopback outranks every wildcard and ignores ::1.
+        let rows = [
+            v4_exact.clone(),
+            v4_wild.clone(),
+            v6_loop.clone(),
+            v6_wild.clone(),
+            mapped_exact.clone(),
+        ];
+        let selected = select_linux_candidates(&rows, Some(&diag));
+        assert_eq!(inodes(&selected.known), vec!["v4exact"]);
+        assert!(selected.unknown.is_empty());
+
+        // Mapped exact outranks IPv4 wildcard; IPv4 wildcard outranks dual-stack [::].
+        let rows = [v4_wild.clone(), v6_loop.clone(), mapped_exact.clone(), v6_wild.clone()];
+        let selected = select_linux_candidates(&rows, Some(&diag));
+        assert_eq!(inodes(&selected.known), vec!["mappedexact"]);
+        let rows = [v4_wild.clone(), v6_loop.clone(), v6_wild.clone()];
+        let selected = select_linux_candidates(&rows, Some(&diag));
+        assert_eq!(inodes(&selected.known), vec!["v4wild"]);
+
+        // v6only wildcard and ::1 are irrelevant; dual-stack wildcard and mapped wildcard share
+        // the lowest tier and are both kept so distinct pids still reject as ambiguous.
+        let rows = [v6_loop.clone(), v6_wild.clone(), v6_only.clone(), mapped_wild.clone()];
+        let selected = select_linux_candidates(&rows, Some(&diag));
+        assert_eq!(inodes(&selected.known), vec!["v6wild", "mappedwild"]);
+        assert!(selected.unknown.is_empty());
+
+        // Without IPV6_V6ONLY diagnostics only wildcard rows are unknown; an exact IPv4 listener
+        // still wins deterministically and drops the unknown lower-tier wildcard.
+        let rows = [v6_loop.clone(), v6_wild.clone(), v6_only.clone()];
+        let selected = select_linux_candidates(&rows, None);
+        assert!(selected.known.is_empty());
+        assert_eq!(inodes(&selected.unknown), vec!["v6wild", "v6only"]);
+        let rows = [v4_exact.clone(), v6_wild.clone()];
+        let selected = select_linux_candidates(&rows, None);
+        assert_eq!(inodes(&selected.known), vec!["v4exact"]);
+        assert!(selected.unknown.is_empty());
+
+        // Only IPv6-only rows at known flags leave no IPv4 candidate.
+        let rows = [v6_loop, v6_only];
+        let selected = select_linux_candidates(&rows, Some(&diag));
+        assert!(selected.known.is_empty() && selected.unknown.is_empty());
     }
 
     #[test]

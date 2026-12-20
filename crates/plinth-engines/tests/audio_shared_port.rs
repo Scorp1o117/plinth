@@ -25,11 +25,21 @@ import os, socket, sys, time
 
 mode, d = sys.argv[1], sys.argv[2]
 port = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1 if mode == 'v6only' else 0)
-s.bind(('::', port))
+if mode in ('exact4', 'wild4'):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    s.bind(('127.0.0.1' if mode == 'exact4' else '0.0.0.0', port))
+else:
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    if mode == 'v6loop':
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+        s.bind(('::1', port))
+    else:
+        s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1 if mode == 'v6only' else 0)
+        s.bind(('::', port))
 s.listen(64)
 port = s.getsockname()[1]
 ino = os.readlink('/proc/self/fd/%d' % s.fileno()).strip('socket:[]')
@@ -529,11 +539,14 @@ async fn shared_port_dual_and_v6only_routes_asr_tts_to_actual_owner_zero_bytes_t
 
     gw.set_audio_hosts(Some(dual_asr.port), Some(dual_tts.port))
         .unwrap();
-    // The attach-time loopback handshakes must be empty (no HTTP/business bytes).
-    let asr_log = wait_file(&dual_asr.dir.join("log"), WAIT);
-    let tts_log = wait_file(&dual_tts.dir.join("log"), WAIT);
-    assert!(asr_log.lines().next().unwrap().contains("empty 0"), "{asr_log}");
-    assert!(tts_log.lines().next().unwrap().contains("empty 0"), "{tts_log}");
+    // INET_DIAG proves the v6only sibling cannot receive IPv4 and the dual-stack listener is the
+    // unique owner, so attach does not need an accepted-connection handshake or open any socket.
+    std::thread::sleep(Duration::from_millis(120));
+    for helper in [&dual_asr, &dual_tts, &v6_asr, &v6_tts] {
+        assert_eq!(helper.accepted(), 0, "attach opened a probe connection");
+        assert_eq!(helper.bytes(), 0, "attach sent bytes");
+        assert!(helper.log().is_empty(), "unexpected attach log: {}", helper.log());
+    }
 
     let response = post(&gw, ASR, ASR_BODY).await;
     assert_eq!(response.status(), 200);
@@ -638,26 +651,145 @@ async fn shared_port_single_v6only_wildcard_refused_old_route_kept_zero_connecti
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn dual_stack_single_listener_forwards_asr_tts_with_empty_probe_only() {
+async fn dual_stack_single_listener_forwards_asr_tts_without_attach_probe() {
     let gw = setup().await;
     let asr = PyHelper::start("dual", None);
     let tts = PyHelper::start("dual", None);
     gw.set_audio_hosts(Some(asr.port), Some(tts.port)).unwrap();
-    let asr_log = wait_file(&asr.dir.join("log"), WAIT);
-    let tts_log = wait_file(&tts.dir.join("log"), WAIT);
-    assert!(asr_log.lines().next().unwrap().contains("empty 0"), "{asr_log}");
-    assert!(tts_log.lines().next().unwrap().contains("empty 0"), "{tts_log}");
+    std::thread::sleep(Duration::from_millis(120));
+    for helper in [&asr, &tts] {
+        assert_eq!(helper.accepted(), 0, "attach opened a probe connection");
+        assert_eq!(helper.bytes(), 0, "attach sent bytes");
+        assert!(helper.log().is_empty(), "unexpected attach log: {}", helper.log());
+    }
     let response = post(&gw, ASR, ASR_BODY).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), ASR_BODY);
     assert_eq!(asr.received(), ASR_BODY);
+    assert_eq!(asr.accepted(), 1);
     let response = post(&gw, TTS, TTS_BODY).await;
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), TTS_BODY);
     assert_eq!(tts.received(), TTS_BODY);
+    assert_eq!(tts.accepted(), 1);
     eprintln!("PROBE dual_single asr=200 tts=200 attach_probe_bytes=0 exact_echo=true");
     gw.set_audio_hosts(None, None).unwrap();
     gw.shutdown().await;
     asr.stop();
     tts.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn same_thread_ipv4_with_v6_loopback_sibling_attaches_without_accept() {
+    let gw = setup().await;
+    // The IPv4 listener is owned by this test/gateway thread and never accepts during attach.
+    let listener = StdListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let sibling = PyHelper::start("v6loop", Some(port));
+    assert_eq!(sibling.port, port);
+    let start = Instant::now();
+    gw.set_audio_hosts(None, Some(port)).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "same-thread attach blocked: {elapsed:?}"
+    );
+    // A direct inode->pid proof must not queue an empty probe connection on the listener.
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("unexpected probe connection on same-thread listener: {other:?}"),
+    }
+    assert_eq!(sibling.accepted(), 0, "::1 sibling accepted a connection");
+    assert_eq!(sibling.bytes(), 0);
+    assert!(sibling.log().is_empty());
+    eprintln!(
+        "PROBE same_thread_ipv4_v6sibling attached=true elapsed_ms={} connect_probe=0 sibling_conns=0 sibling_bytes=0",
+        elapsed.as_millis()
+    );
+    gw.set_audio_hosts(None, None).unwrap();
+    gw.shutdown().await;
+    sibling.stop();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn same_thread_dual_stack_listener_attaches_without_accept() {
+    let gw = setup().await;
+    // A single dual-stack [::] listener owned by this thread; no concurrent accept is possible.
+    let listener = StdListener::bind((Ipv6Addr::UNSPECIFIED, 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let start = Instant::now();
+    gw.set_audio_hosts(None, Some(port)).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "same-thread dual-stack attach blocked: {elapsed:?}"
+    );
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("unexpected probe connection on same-thread dual-stack listener: {other:?}"),
+    }
+    eprintln!(
+        "PROBE same_thread_dual_stack attached=true elapsed_ms={} connect_probe=0",
+        elapsed.as_millis()
+    );
+    gw.set_audio_hosts(None, None).unwrap();
+    gw.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn exact_loopback_over_wildcard_sibling_forwards_and_wildcard_gets_zero_bytes() {
+    for exact_first in [true, false] {
+        let gw = setup().await;
+        let (exact, wild) = if exact_first {
+            let exact = PyHelper::start("exact4", None);
+            let wild = PyHelper::start("wild4", Some(exact.port));
+            (exact, wild)
+        } else {
+            let wild = PyHelper::start("wild4", None);
+            let exact = PyHelper::start("exact4", Some(wild.port));
+            (exact, wild)
+        };
+        assert_eq!(exact.port, wild.port);
+        let exact_pid = exact.pid;
+        let wild_pid = wild.pid;
+        let port = exact.port;
+        gw.set_audio_hosts(None, Some(port)).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(exact.accepted(), 0, "attach opened a connection to exact listener");
+        assert_eq!(wild.accepted(), 0, "attach opened a connection to wildcard listener");
+        let response = post(&gw, TTS, TTS_BODY).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), TTS_BODY);
+        assert_eq!(exact.received(), TTS_BODY);
+        assert_eq!(wild.bytes(), 0, "wildcard received bytes: {}", wild.log());
+        assert!(wild.log().is_empty(), "wildcard log: {}", wild.log());
+
+        // The exact listener disappears while the wildcard sibling is still bound to the port.
+        // The old route stays pinned to the exact pid and must send the replacement zero bytes.
+        exact.stop();
+        let response = post(&gw, TTS, TTS_BODY).await;
+        assert_eq!(response.status(), 502, "old route forwarded to wildcard sibling");
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(wild.bytes(), 0, "wildcard received bytes: {}", wild.log());
+        assert!(wild.received().is_empty());
+        assert!(!wild.log().contains("http"), "HTTP reached wildcard: {}", wild.log());
+
+        // Explicitly re-attaching now pins the effective wildcard owner.
+        gw.set_audio_hosts(None, Some(port)).unwrap();
+        let response = post(&gw, TTS, TTS_BODY).await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), TTS_BODY);
+        assert_eq!(wild.received(), TTS_BODY);
+        eprintln!(
+            "PROBE exact_over_wildcard exact_first={exact_first} attach=200 exact_echo=true owner_change=502 replacement_bytes=0 reattach=200 exact_pid={exact_pid} wild_pid={wild_pid}"
+        );
+        gw.set_audio_hosts(None, None).unwrap();
+        gw.shutdown().await;
+        wild.stop();
+    }
 }
