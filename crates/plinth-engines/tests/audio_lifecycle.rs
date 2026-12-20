@@ -13,7 +13,7 @@ use plinth_engines::{
     },
     gateway::{
         AudioKind::{self, Speech, Transcriptions},
-        Gateway, GatewayConfig,
+        AudioHostControl, Gateway, GatewayConfig,
     },
     hardware::HardwareFacts,
     library::Library,
@@ -161,6 +161,15 @@ async fn start(
     dir: &Path,
     kind: AudioKind,
 ) -> plinth_engines::Result<InstanceView> {
+    start_control(&mut gw.audio_host_control(kind), ports, dir, kind).await
+}
+
+async fn start_control(
+    control: &mut AudioHostControl,
+    ports: &Arc<PortRegistry>,
+    dir: &Path,
+    kind: AudioKind,
+) -> plinth_engines::Result<InstanceView> {
     std::fs::create_dir_all(dir).unwrap();
     let engine = Fixture(
         FakeEngine::new(std::env::current_exe().unwrap()),
@@ -202,8 +211,8 @@ async fn start(
     let mut request = LaunchRequest::new(Arc::new(engine), &prepared, &preset, &hw, locks, "fake");
     request.poll_interval = Some(Duration::from_millis(20));
     request.ready_timeout = Some(WAIT);
-    let started = gw
-        .start_audio_host(kind, Library::new(dir.join("lib")), ports.clone(), request)
+    let started = control
+        .start(Library::new(dir.join("lib")), ports.clone(), request)
         .await?;
     assert_eq!(started.warnings.len(), if kind == Speech { 2 } else { 0 });
     Ok(started.view)
@@ -503,4 +512,57 @@ async fn mapped_loopback_requires_the_exact_accepted_connection() {
     assert_eq!(response.text().await.unwrap(), "mapped");
     server.abort();
     gw.shutdown().await;
+}
+
+#[tokio::test]
+async fn detached_audio_loading_does_not_hold_the_desktop_slot() {
+    let (gw, ports, tmp) = setup().await;
+    start(&gw, &ports, &tmp.path().join("asr"), Transcriptions).await.unwrap();
+    let slot = tokio::sync::Mutex::new(gw);
+    let dir = tmp.path().join("tts");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("loading"), b"").unwrap();
+    let mut control = slot.lock().await.audio_host_control(Speech);
+    let mut pending = Box::pin(start_control(&mut control, &ports, &dir, Speech));
+    tokio::select! {
+        r = &mut pending => panic!("published while loading: {r:?}"),
+        _ = until(|| dir.join("started").exists()) => {}
+    }
+    let (stop, sibling) = {
+        let gw = slot.try_lock().expect("status must not queue behind readiness");
+        assert!(gw.audio_status().transcriptions.ready);
+        assert!(!gw.audio_status().speech.ready);
+        (gw.audio_host_control(Speech), send(&gw, ASR))
+    };
+    assert_eq!(sibling.send().await.unwrap().status(), 200);
+    let (result, stopped) = timeout(Duration::from_secs(3), async {
+        tokio::join!(pending, stop.stop())
+    }).await.unwrap();
+    stopped.unwrap();
+    assert!(result.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(ports.len(), 1);
+    assert!(!slot.lock().await.audio_status().speech.ready);
+    drop(slot);
+    until(|| ports.is_empty()).await;
+}
+
+#[tokio::test]
+async fn detached_audio_cannot_cross_stop_or_gateway_generation() {
+    let (gw, ports, tmp) = setup().await;
+    let mut stale = gw.audio_host_control(Speech);
+    gw.stop_audio_host(Speech).await.unwrap();
+    assert!(start_control(&mut stale, &ports, tmp.path(), Speech).await.is_err());
+    assert!(!tmp.path().join("started").exists());
+    let mut first = gw.audio_host_control(Speech);
+    start_control(&mut first, &ports, tmp.path(), Speech).await.unwrap();
+    assert!(first.published_on(&gw));
+    let (next, other_ports, other) = setup().await;
+    start(&next, &other_ports, other.path(), Speech).await.unwrap();
+    assert!(!first.published_on(&next));
+    drop(gw);
+    until(|| ports.is_empty()).await;
+    assert!(first.stop().await.is_err());
+    assert_eq!(send(&next, TTS).send().await.unwrap().status(), 200);
+    next.shutdown().await;
+    assert!(other_ports.is_empty());
 }

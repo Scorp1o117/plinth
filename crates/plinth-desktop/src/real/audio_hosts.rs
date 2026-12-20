@@ -371,12 +371,30 @@ pub async fn audio_hosts_status(app: A<'_>) -> R<Value> {
     Ok(out)
 }
 
+fn audio_gateway(slot: &Slot) -> Result<&plinth_engines::gateway::Gateway, String> {
+    match slot {
+        Slot::Pending(gw) => Ok(gw),
+        Slot::Host(h) => Ok(&h.gateway),
+        Slot::Failed => Err("The local Plinth gateway could not start, so no audio host can be managed.".into()),
+        Slot::Empty => Err("The local Plinth gateway is still starting; try again in a moment.".into()),
+    }
+}
+
 #[tauri::command]
 pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
     let kind = parse_kind(&req.kind)?;
     validate_id(&req.engine_id)?;
     validate_id(&req.model_id)?;
     let app = app.inner().clone();
+    // Subscribe before scanning so even a stop during preparation wins.
+    let mut control = {
+        let slot = app.slot.lock().await;
+        let gw = audio_gateway(&slot)?;
+        if !gw.is_listening() {
+            return Err("The local Plinth gateway is not listening, so no audio host can be managed.".into());
+        }
+        gw.audio_host_control(kind)
+    };
     let root = app.library_root().await;
     let scan_root = root.clone();
     let candidates = tokio::task::spawn_blocking(move || scan_candidates(&scan_root))
@@ -438,20 +456,15 @@ pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
     let mut request = LaunchRequest::new(engine.clone(), &prepared, &preset, &hw, Vec::new(), "plinth_audio");
     request.poll_interval = Some(Duration::from_millis(100));
 
-    let slot = app.slot.lock().await;
-    let gw = match &*slot {
-        Slot::Pending(gw) => gw,
-        Slot::Host(h) => &h.gateway,
-        Slot::Failed => return Err("The local Plinth gateway could not start, so no audio host can be managed.".into()),
-        Slot::Empty => return Err("The local Plinth gateway is still starting; try again in a moment.".into()),
-    };
-    if !gw.is_listening() {
-        return Err("The local Plinth gateway is not listening, so no audio host can be managed.".into());
-    }
-    let started = gw
-        .start_audio_host(kind, Library::new(root), app.audio_ports.clone(), request)
+    let started = control
+        .start(Library::new(root), app.audio_ports.clone(), request)
         .await
         .map_err(|e| e.to_string())?;
+    let slot = app.slot.lock().await;
+    let gw = audio_gateway(&slot)?;
+    if !control.published_on(gw) {
+        return Err("The audio host or its gateway changed during startup.".into());
+    }
     let mut out = status_value(Some((gw, true)));
     out["ok"] = json!(true);
     out["warnings"] = json!(started.warnings);
@@ -463,13 +476,16 @@ pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
 pub async fn audio_host_stop(app: A<'_>, req: AudioHostKindReq) -> R<Value> {
     let kind = parse_kind(&req.kind)?;
     let app = app.inner().clone();
-    let slot = app.slot.lock().await;
-    let gw = match &*slot {
-        Slot::Pending(gw) => gw,
-        Slot::Host(h) => &h.gateway,
-        Slot::Failed | Slot::Empty => return Err("The local Plinth gateway is not available.".into()),
+    let control = {
+        let slot = app.slot.lock().await;
+        audio_gateway(&slot)?.audio_host_control(kind)
     };
-    gw.stop_audio_host(kind).await.map_err(|e| e.to_string())?;
+    control.stop().await.map_err(|e| e.to_string())?;
+    let slot = app.slot.lock().await;
+    let gw = audio_gateway(&slot)?;
+    if !control.belongs_to(gw) {
+        return Err("The local Plinth gateway changed during shutdown.".into());
+    }
     let mut out = status_value(Some((gw, true)));
     out["ok"] = json!(true);
     drop(slot);

@@ -3405,6 +3405,7 @@
   "audio.entry_load_failed": "音频工作台未能打开",
   "audio.host_kind_transcription": "转录宿主",
   "audio.host_kind_speech": "朗读宿主",
+  "audio.host_starting": "正在启动音频宿主…",
   "audio.host_status_ready": "可信宿主已就绪",
   "audio.host_status_unconfigured": "未配置",
   "audio.host_ready_detail": "这条固定路由只使用后端已确认的库内宿主；页面不能提供路径、URL、命令或凭据。",

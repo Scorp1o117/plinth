@@ -15,7 +15,7 @@ import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostBusy: '', audioHostError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioHostError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -141,20 +141,22 @@ function audioHostRouteBlock(kind, status, candidates) {
   const engines = Array.isArray(candidates?.engines) ? candidates.engines : [];
   const models = Array.isArray(candidates?.[kind]) ? candidates[kind] : [];
   const heading = t(kind === 'transcriptions' ? 'audio.host_kind_transcription' : 'audio.host_kind_speech');
+  const operation = T.audioHostOps.get(kind);
+  const starting = operation?.starting === true;
   const pill = ready
     ? `<span class="badge sage plain">${ico('check', true)}${t('audio.host_status_ready')}</span>`
-    : `<span class="badge sand">${ico('info', true)}${t('audio.host_status_unconfigured')}</span>`;
-  if (ready) {
-    return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="ready">
+    : `<span class="badge sand">${ico('info', true)}${t(starting ? 'audio.host_starting' : 'audio.host_status_unconfigured')}</span>`;
+  if (ready || starting) {
+    return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="${ready ? 'ready' : 'starting'}">
       <p class="t-item">${esc(heading)} ${pill}</p>
-      <p class="t-meta">${t('audio.host_ready_detail')}</p>
-      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-stop" data-kind="${esc(kind)}" ${T.audioHostBusy ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('audio.host_stop')}</button></div>
+      ${ready ? `<p class="t-meta">${t('audio.host_ready_detail')}</p>` : ''}
+      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-stop" data-kind="${esc(kind)}" ${operation?.stopping ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('audio.host_stop')}</button></div>
     </div>`;
   }
   const chooser = engines.length && models.length
     ? `<div class="field"><label for="audio-host-engine-${esc(kind)}">${t('audio.host_engine')}</label><select class="input" id="audio-host-engine-${esc(kind)}" data-audio-host-engine="${esc(kind)}">${engines.map((e) => `<option value="${esc(e.id)}">${esc(e.label)}</option>`).join('')}</select></div>
       <div class="field"><label for="audio-host-model-${esc(kind)}">${t('audio.host_model')}</label><select class="input" id="audio-host-model-${esc(kind)}" data-audio-host-model="${esc(kind)}">${models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select></div>
-      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-start" data-kind="${esc(kind)}" ${T.audioHostBusy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('audio.host_apply')}</button></div>`
+      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-start" data-kind="${esc(kind)}" ${operation ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('audio.host_apply')}</button></div>`
     : `<p class="t-meta" data-audio-host-empty="${esc(kind)}">${t('audio.host_no_candidates')}</p>`;
   return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="unconfigured">
     <p class="t-item">${esc(heading)} ${pill}</p>
@@ -222,10 +224,17 @@ async function loadCli() {
 }
 async function loadAudioHosts(force = false) {
   if (!force && T.audioHosts !== undefined) return;
-  if (T.audioHostsLoading) return;
-  T.audioHostsLoading = true;
-  try { T.audioHosts = await api.audioHosts(); T.audioHostError = null; }
-  catch (e) { T.audioHosts = null; T.audioHostError = e.message || String(e); }
+  if (T.audioHostsLoading && !force) return;
+  const load = {};
+  T.audioHostsLoading = load;
+  try {
+    const hosts = await api.audioHosts();
+    if (T.audioHostsLoading !== load) return;
+    T.audioHosts = hosts; T.audioHostError = null;
+  } catch (e) {
+    if (T.audioHostsLoading !== load) return;
+    T.audioHosts = null; T.audioHostError = e.message || String(e);
+  }
   T.audioHostsLoading = false;
   if (el()?.offsetParent !== null) render();
 }
@@ -877,23 +886,31 @@ export const actions = {
     await loadAudioHosts(true);
   },
   async 'audio-host-start'(b) {
-    if (T.audioHostBusy) return;
     const kind = b.dataset.kind === 'speech' ? 'speech' : 'transcriptions';
+    if (T.audioHostOps.has(kind)) return;
     const engine_id = document.getElementById(`audio-host-engine-${kind}`)?.value || '';
     const model_id = document.getElementById(`audio-host-model-${kind}`)?.value || '';
     if (!engine_id || !model_id) { T.audioHostError = t('audio.host_no_candidates'); render(); return; }
-    T.audioHostBusy = kind; T.audioHostError = null; render();
-    try { await api.audioHostStart({ kind, engine_id, model_id }); toast(t('audio.host_started'), 'success'); }
-    catch (e) { T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error'); }
-    T.audioHostBusy = ''; T.audioHosts = undefined; await loadAudioHosts(true);
+    const operation = { starting: true };
+    T.audioHostOps.set(kind, operation); T.audioHostError = null; render();
+    try {
+      await api.audioHostStart({ kind, engine_id, model_id });
+      if (T.audioHostOps.get(kind) !== operation) return;
+      toast(t('audio.host_started'), 'success');
+    } catch (e) {
+      if (T.audioHostOps.get(kind) !== operation) return;
+      T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error');
+    }
+    T.audioHostOps.delete(kind); await loadAudioHosts(true);
   },
   async 'audio-host-stop'(b) {
-    if (T.audioHostBusy) return;
     const kind = b.dataset.kind === 'speech' ? 'speech' : 'transcriptions';
-    T.audioHostBusy = kind; T.audioHostError = null; render();
+    const active = T.audioHostOps.get(kind);
+    if (active?.stopping) return;
+    T.audioHostOps.set(kind, { starting: !!active, stopping: true }); T.audioHostError = null; render();
     try { await api.audioHostStop({ kind }); toast(t('audio.host_stopped'), 'success'); }
     catch (e) { T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error'); }
-    T.audioHostBusy = ''; T.audioHosts = undefined; await loadAudioHosts(true);
+    T.audioHostOps.delete(kind); await loadAudioHosts(true);
   },
   'settings-jump'(b) {
     const d = document.getElementById('settings-' + b.dataset.group);

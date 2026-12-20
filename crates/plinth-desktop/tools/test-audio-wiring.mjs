@@ -58,3 +58,13 @@ test('public wiring exposes an explicit audio entry, fixed IPC only, and keeps C
   assert.match(workspace, /^\[workspace\]\s*$/m);
   assert.equal(path.relative(tree, desktop), path.join('crates', 'plinth-desktop'));
 });
+
+test('audio host controls allow stop during readiness without holding the desktop slot', () => {
+  const hosts = readFileSync(path.join(desktop, 'src/real/audio_hosts.rs'), 'utf8');
+  const start = hosts.split('pub async fn audio_host_start(')[1].split('pub async fn audio_host_stop(')[0];
+  assert.match(start, /gw\.audio_host_control\(kind\)\s*\};[\s\S]*control\s*\.start\(/);
+  assert.match(start, /control\.published_on\(gw\)/);
+  const settings = readFileSync(path.join(desktop, 'ui/js/screens/settings.js'), 'utf8');
+  assert.match(settings, /if \(ready \|\| starting\)[\s\S]*?data-action="audio-host-stop"/);
+  assert.match(settings, /if \(active\?\.stopping\) return/);
+});

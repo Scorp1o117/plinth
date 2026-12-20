@@ -3405,6 +3405,7 @@
   "audio.entry_load_failed": "The audio workbench could not be opened.",
   "audio.host_kind_transcription": "Transcription host",
   "audio.host_kind_speech": "Speech host",
+  "audio.host_starting": "Starting audio host…",
   "audio.host_status_ready": "Trusted host ready",
   "audio.host_status_unconfigured": "Unconfigured",
   "audio.host_ready_detail": "Only the backend-confirmed library host is used for this fixed route. No path, URL, command or credential is accepted from the page.",

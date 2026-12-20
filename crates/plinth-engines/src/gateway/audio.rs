@@ -145,24 +145,45 @@ impl Drop for Starting<'_> {
     }
 }
 
+type AudioOwner = tokio::sync::Mutex<Option<Owner>>;
+
 pub(super) struct Slot {
-    owner: tokio::sync::Mutex<Option<Owner>>,
-    cancel: watch::Sender<()>,
+    owner: Arc<AudioOwner>,
+    cancel: Arc<watch::Sender<()>>,
+}
+
+/// A single kind and cancellation generation. Keeping a handle cannot keep a
+/// gateway's sender or its managed child alive after the gateway is dropped.
+pub struct AudioHostControl {
+    kind: AudioKind,
+    state: Arc<GwState>,
+    owner: std::sync::Weak<AudioOwner>,
+    signal: std::sync::Weak<watch::Sender<()>>,
+    cancel: watch::Receiver<()>,
+    started: std::sync::Weak<InstanceRunner>,
 }
 
 impl Default for Slot {
     fn default() -> Self {
         Self {
             owner: Default::default(),
-            cancel: watch::channel(()).0,
+            cancel: Arc::new(watch::channel(()).0),
         }
     }
 }
 
 impl Slot {
-    pub(super) async fn stop(&self) -> Result<()> {
+    pub(super) fn invalidate(&self) {
         self.cancel.send_replace(());
-        let mut slot = self.owner.lock().await;
+    }
+
+    pub(super) async fn stop(&self) -> Result<()> {
+        self.invalidate();
+        Self::stop_owner(&self.owner).await
+    }
+
+    async fn stop_owner(owner: &AudioOwner) -> Result<()> {
+        let mut slot = owner.lock().await;
         if let Some(owner) = slot.as_ref() {
             owner.revoke();
             wait_stopped(&owner.runner).await?;
@@ -183,6 +204,20 @@ async fn wait_stopped(runner: &InstanceRunner) -> Result<()> {
 }
 
 impl Gateway {
+    /// Capture the operation before asynchronous preparation, without borrowing
+    /// the desktop's gateway slot for the lifetime of a launch or shutdown.
+    pub fn audio_host_control(&self, kind: AudioKind) -> AudioHostControl {
+        let slot = &self.audio_slots[kind as usize];
+        AudioHostControl {
+            kind,
+            state: self.state.clone(),
+            owner: Arc::downgrade(&slot.owner),
+            signal: Arc::downgrade(&slot.cancel),
+            cancel: slot.cancel.subscribe(),
+            started: Default::default(),
+        }
+    }
+
     /// Launch the caller's prepared audio engine, including its explicit settings,
     /// model locks and readiness limits. No discovery, default model or automatic restart.
     /// The gateway owns the process until stop, exit or gateway shutdown.
@@ -193,18 +228,69 @@ impl Gateway {
         ports: Arc<PortRegistry>,
         request: LaunchRequest<'_>,
     ) -> Result<AudioStart> {
+        self.audio_host_control(kind)
+            .start(library, ports, request)
+            .await
+    }
+}
+
+fn cancelled() -> Error {
+    Error::Gateway("audio host start cancelled".into())
+}
+
+impl AudioHostControl {
+    /// Compare ownership, even if a replacement gateway reused the address.
+    pub fn belongs_to(&self, gw: &Gateway) -> bool {
+        Arc::ptr_eq(&self.state, &gw.state)
+    }
+
+    /// Check the exact published runner, including exit and restart on the same port.
+    pub fn published_on(&self, gw: &Gateway) -> bool {
+        if !self.belongs_to(gw) || !gw.is_listening() {
+            return false;
+        }
+        let routes = self.state.audio.read().unwrap();
+        matches!(self.cancel.has_changed(), Ok(false))
+            && matches!(
+                routes.0[self.kind as usize].as_deref().map(|route| &route.target),
+                Some(Target::Managed(runner)) if self.started.ptr_eq(&Arc::downgrade(runner))
+            )
+    }
+
+    /// Signal before waiting for the launch guard. Never target a new gateway.
+    pub async fn stop(&self) -> Result<()> {
+        if self.cancel.has_changed().unwrap_or(true) {
+            return Err(cancelled());
+        }
+        let owner = self.owner.upgrade().ok_or_else(cancelled)?;
+        self.signal
+            .upgrade()
+            .ok_or_else(cancelled)?
+            .send_replace(());
+        Slot::stop_owner(&owner).await
+    }
+
+    pub async fn start(
+        &mut self,
+        library: Library,
+        ports: Arc<PortRegistry>,
+        request: LaunchRequest<'_>,
+    ) -> Result<AudioStart> {
+        let kind = self.kind;
         if request.restart.mode != crate::instances::RestartMode::No {
             return Err(Error::Gateway(
                 "audio hosts require explicit restarts".into(),
             ));
         }
         let index = kind as usize;
-        let slot = &self.audio_slots[index];
-        let mut cancel = slot.cancel.subscribe();
+        let slot = self.owner.upgrade().ok_or_else(cancelled)?;
+        let mut cancel = self.cancel.clone();
         let mut current = slot
-            .owner
             .try_lock()
             .map_err(|_| Error::Gateway("audio host operation in progress".into()))?;
+        if cancel.has_changed().unwrap_or(true) {
+            return Err(cancelled());
+        }
         if current.as_ref().is_some_and(Owner::pending) {
             return Err(Error::Gateway("stop the current audio host first".into()));
         }
@@ -234,7 +320,7 @@ impl Gateway {
             _ = cancel.changed() => {
                 drop(starting);
                 wait_stopped(&runner).await?;
-                return Err(Error::Gateway("audio host start cancelled".into()));
+                return Err(cancelled());
             }
             result = runner.start(request) => result,
         };
@@ -244,15 +330,18 @@ impl Gateway {
         let view = runner.view();
         let port = view
             .port
-            .filter(|&p| outcome.published && view.is_published() && p != self.addr().port())
+            .filter(|&p| {
+                outcome.published && view.is_published() && p != self.state.listen.read().unwrap().port()
+            })
             .ok_or_else(|| Error::Gateway("audio host exited before publication".into()))?;
         {
             let mut hosts = self.state.audio.write().unwrap();
             // Serialize the final check and route commit with stop's send_replace.
             // Cancellation can arrive during the last poll of runner.start.
+            let _live = self.signal.upgrade().ok_or_else(cancelled)?;
             let signal = cancel.borrow();
             if signal.has_changed() {
-                return Err(Error::Gateway("audio host start cancelled".into()));
+                return Err(cancelled());
             }
             hosts.0[index] = Some(Arc::new(Route {
                 port,
@@ -260,6 +349,7 @@ impl Gateway {
             }));
             starting.0 = None;
         }
+        self.started = Arc::downgrade(&runner);
         let state = Arc::downgrade(&self.state);
         tokio::spawn(async move {
             // The cleanup watch retains completion even if exit beat this task.
@@ -274,7 +364,9 @@ impl Gateway {
         });
         Ok(AudioStart { view, warnings })
     }
+}
 
+impl Gateway {
     /// Revoke one managed route before terminating its own process tree.
     pub async fn stop_audio_host(&self, kind: AudioKind) -> Result<()> {
         self.audio_slots[kind as usize].stop().await
