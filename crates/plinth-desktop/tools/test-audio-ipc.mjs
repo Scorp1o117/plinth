@@ -276,3 +276,63 @@ test('WAV bounds reject malformed, long and unsupported files before decoding', 
   assert.equal(decodeCalls, 0);
   playback.destroy();
 });
+
+function controlledPlayer(pause) {
+  const started = [];
+  const calls = [];
+  const player = createMemoryAudioPlayback({ createContext: () => ({
+    state: 'suspended',
+    resume: () => pause('resume'),
+    decodeAudioData: () => pause('decode'),
+    createBufferSource: () => ({
+      connect() {}, disconnect() {},
+      start() { started.push(this.buffer); },
+      stop() { calls.push('stop'); },
+    }),
+  }) });
+  const play = () => player.play({ size: wavBytes().length, arrayBuffer: async () => {
+    await pause('bytes');
+    return wavBytes().buffer;
+  } });
+  return { player, play, started, calls };
+}
+
+for (const stage of ['bytes', 'resume', 'decode']) {
+  for (const action of ['stop', 'destroy', 'clear']) {
+    test('pending playback ' + action + ' during ' + stage + ' cannot start later', async () => {
+      const entered = deferred(), release = deferred();
+      const stages = [];
+      const { player, play, started } = controlledPlayer((step) => {
+        stages.push(step);
+        if (step === stage) { entered.resolve(); return release.promise; }
+        return {};
+      });
+      const pending = play();
+      await entered.promise;
+      player[action]();
+      release.resolve({});
+      await pending;
+      assert.deepEqual(started, []);
+      assert.equal(stages.at(-1), stage);
+      player.destroy();
+    });
+  }
+}
+
+test('pending playback completed in reverse order cannot replace a newer source', async () => {
+  const entered = deferred(), first = deferred();
+  let decodes = 0;
+  const { player, play, started, calls } = controlledPlayer((step) => {
+    if (step !== 'decode') return;
+    if (++decodes === 1) { entered.resolve(); return first.promise; }
+    return 'new';
+  });
+  const old = play();
+  await entered.promise;
+  await play();
+  first.resolve('old');
+  await old;
+  assert.deepEqual(started, ['new']);
+  assert.deepEqual(calls, []);
+  player.destroy();
+});

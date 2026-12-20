@@ -52,26 +52,37 @@ export function createMemoryAudioPlayback({
     },
     async play(blob) {
       if (destroyed) throw new Error('The audio player was destroyed');
-      if (!blob || Number(blob.size) <= 0) throw new Error('The generated WAV is empty');
-      if (Number(blob.size) > maxBytes) throw new Error(`The generated WAV is larger than the ${maxBytes} byte limit`);
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      parseWavBytes(bytes, { maxBytes, maxSeconds });
-      const ctx = ensureContext();
-      if (ctx.state === 'suspended') await ctx.resume?.();
-      const decoded = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      if (destroyed) throw new Error('The audio player was destroyed');
+      // Claim this play before yielding. A later play, stop, clear or destroy
+      // invalidates every continuation, even when the decoder cannot be aborted.
       releaseSource();
-      const mine = ++generation;
-      const next = ctx.createBufferSource();
-      next.buffer = decoded;
-      next.connect(ctx.destination);
-      next.onended = () => {
-        if (generation !== mine || destroyed) return;
-        source = null;
-        ended?.();
-      };
-      source = next;
-      next.start(0);
+      const mine = generation;
+      const stale = () => destroyed || generation !== mine;
+      try {
+        if (!blob || Number(blob.size) <= 0) throw new Error('The generated WAV is empty');
+        if (Number(blob.size) > maxBytes) throw new Error(`The generated WAV is larger than the ${maxBytes} byte limit`);
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+        if (stale()) return;
+        parseWavBytes(bytes, { maxBytes, maxSeconds });
+        const ctx = ensureContext();
+        if (ctx.state === 'suspended') await ctx.resume?.();
+        if (stale()) return;
+        const decoded = await ctx.decodeAudioData(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+        if (stale()) return;
+        const next = ctx.createBufferSource();
+        source = next;
+        next.buffer = decoded;
+        next.connect(ctx.destination);
+        next.onended = () => {
+          if (stale() || source !== next) return;
+          releaseSource();
+          ended?.();
+        };
+        next.start(0);
+      } catch (error) {
+        if (stale()) return;
+        releaseSource();
+        throw error;
+      }
     },
     stop() {
       releaseSource();
