@@ -556,12 +556,11 @@ impl LlamaCppAdapter {
         // links the runtime libraries the second archive put in the same folder); on Windows the DLLs
         // beside an exe are found without any search path, so nothing is added there.
         if !cfg!(windows) {
-            let mut dirs = vec![prepared.build.bin_dir.clone()];
-            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
-                dirs.extend(std::env::split_paths(&have));
-            }
-            if let Ok(v) = std::env::join_paths(dirs) {
-                env.insert("LD_LIBRARY_PATH".into(), v.to_string_lossy().into_owned());
+            if let Some(v) = crate::platform::child_loader_path(
+                std::slice::from_ref(&prepared.build.bin_dir),
+                std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+            ) {
+                env.insert("LD_LIBRARY_PATH".into(), v);
             }
         }
         LaunchSpec {
