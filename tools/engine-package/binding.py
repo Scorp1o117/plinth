@@ -258,15 +258,23 @@ def bind(profile, raw, expected, engine, confirmation):
     return {"bound": True, "sha256": expected, "trust": "external"}
 
 
-def check(profile, expected, engine):
+@contextmanager
+def checked_binding(profile, expected, engine):
+    """Keep the rollback-mode read transaction through a short host handoff."""
     db = location(profile)
     with database(db, "check") as conn:
+        conn.execute("BEGIN")
         row = conn.execute("SELECT raw, binding FROM packages WHERE digest=?", (expected,)).fetchone()
-    author.require(row is not None and row[1] is not None, "no active binding")
-    view = plan(profile, row[0], expected, engine)
-    author.require(row[1] == record(view), "binding changed or stale")
-    return {"bound": True, "id": view["id"], "version": view["version"],
-            "sha256": expected, "trust": "external", "support": "unknown"}
+        author.require(row is not None and row[1] is not None, "no active binding")
+        view = plan(profile, row[0], expected, engine)
+        author.require(row[1] == record(view), "binding changed or stale")
+        yield view
+
+
+def check(profile, expected, engine):
+    with checked_binding(profile, expected, engine) as view:
+        return {"bound": True, "id": view["id"], "version": view["version"],
+                "sha256": expected, "trust": "external", "support": "unknown"}
 
 
 def revoke(profile, expected):

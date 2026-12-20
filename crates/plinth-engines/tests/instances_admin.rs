@@ -8,6 +8,10 @@
 
 mod common;
 
+#[cfg(target_os = "linux")]
+#[path = "instances_admin/first_launch.rs"]
+mod first_launch;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
