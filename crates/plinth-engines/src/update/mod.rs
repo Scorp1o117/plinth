@@ -253,6 +253,11 @@ pub struct UpdateOptions {
     pub prune_old: bool,
     /// For the proof only: the start-up test of an update of Strata, PolyStrata or Basalt is made to fail.
     pub test_fail_smoke: bool,
+    /// The host is keeping the old running executable alive while a deferred update is staged and preflighted; the
+    /// update targets a different build folder, so the old executable being open must not refuse it. Only set by
+    /// [`crate::host::EngineHost::update_engine_with_preflight`].
+    #[doc(hidden)]
+    pub allow_running_exe: bool,
     /// For the proof only: the Strata companion repair stops after rewriting engine.json and before rewriting the
     /// install manifest, leaving its recovered journal in place exactly as a process exit between the two writes would.
     #[doc(hidden)]
@@ -274,6 +279,7 @@ impl Default for UpdateOptions {
             force_refresh: false,
             smoke_timeout: Duration::from_secs(180),
             prune_old: true,
+            allow_running_exe: false,
             test_fail_smoke: false,
             test_interrupt_repair_before_manifest: false,
             test_interrupt_repair_before_engine_json: false,

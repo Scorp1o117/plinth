@@ -74,6 +74,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut audio_text = "fake transcript".to_string();
     let mut refuse_warmup: Option<String> = None;
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Test doubles also stand in for PolyStrata's control Python and engine executable:
+    // the trusted tokenizer preparation step writes its tiny artifact here, and the update
+    // start-up test asks `--version` / `--help` without starting a server.
+    if let Some(out) = args.iter().position(|a| a == "--out").and_then(|i| args.get(i + 1)) {
+        let dir = std::path::PathBuf::from(out).join("tokenizer");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("tokenizer.json"), b"{}")?;
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--help") {
+        println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
+        std::process::exit(2);
+    }
+    if args.iter().any(|a| a == "--version") {
+        let version = std::env::current_exe().ok()
+            .and_then(|p| p.parent().map(|d| d.join("version.txt")))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| "0.0.0".into());
+        println!("plinth_fake_engine {}", version.trim());
+        return Ok(());
+    }
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--" {

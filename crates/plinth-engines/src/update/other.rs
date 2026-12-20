@@ -1091,7 +1091,7 @@ impl Updater {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
             });
         }
-        if opts.engine_running || crate::update::apply::exe_in_use(&current.server_exe) {
+        if opts.engine_running || (!opts.allow_running_exe && crate::update::apply::exe_in_use(&current.server_exe)) {
             return Err(Error::AlreadyRunning { id: format!("{} {}", engine.label(), current.build.version) });
         }
         // The checksums first: a build already in the library is reused only against checksums nobody but GitHub or Plinth could give.

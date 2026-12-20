@@ -311,6 +311,40 @@ pub(in crate::real) struct Restart {
 }
 
 impl Restart {
+    /// Re-plan the running PolyStrata route against the build the update just made active, without
+    /// converting, starting or stopping anything. The caller runs this under the host operation
+    /// lock before the adopted runner is stopped; a missing or stale tokenizer refuses the switch
+    /// and leaves the running publication untouched.
+    pub(in crate::real) fn preflight_update_build(&self, expected_to: &str) -> Result<(), UiErr> {
+        let Route::Polystrata(adapter, approved) = &self.req.route else { return Ok(()); };
+        let req = &self.req;
+        let map = |e| errors::from_engines(&e);
+        let (model, inputs) = ResolvedInputs::open(req.model.first(), &req.opts, adapter.side_inputs()).map_err(map)?;
+        if model.shards != req.model.shards || model.companions != req.model.companions {
+            return Err(changed("the selected model files changed during preparation"));
+        }
+        let paths = inputs.lock_paths();
+        let _locks = plinth_engines::mtp::lock_paths(&paths).map_err(map)?;
+        if let Some(reason) = plinth_engines::mtp::start_refusal_for(&paths) {
+            return Err(map(plinth_engines::Error::Unsupported(reason)));
+        }
+        inputs.check(&model).map_err(changed)?;
+        let mut opts = inputs.options(&req.opts);
+        opts.build = None;
+        let plan = adapter.plan_for_hardware(&model, &opts, &req.hw).map_err(map)?;
+        if plan.build.build.version != expected_to || !plan.build.root.starts_with(req.library.root()) {
+            return Err(changed(format!("the active PolyStrata build {} does not match the update target {expected_to}", plan.build.build.version)));
+        }
+        if let Some(approved) = approved {
+            plinth_engines::qwen4::check_against_approved(approved, &plan).map_err(map)?;
+        }
+        if !plan.input_identity.as_ref().is_some_and(plinth_engines::types::InputIdentity::approvable) {
+            return Err(map(plinth_engines::Error::Unsupported("the updated build's model inputs have not been verified; start it explicitly from Prepare".into())));
+        }
+        adapter.prepared_readonly(&plan).map_err(map)?;
+        Ok(())
+    }
+
     pub(in crate::real) async fn capture(
         app: &Arc<App>, host: &EngineHost,
     ) -> Result<Option<(Self, Instance)>, UiErr> {

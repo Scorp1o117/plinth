@@ -601,7 +601,20 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if model_up { " (the running model is stopped and started again afterwards)" } else { "" }));
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
-    let res = host.update_engine(&updater, engine, &UpdateOptions { smoke_model: sample, ..Default::default() }, if_running, &sink).await;
+    let update_options = UpdateOptions { smoke_model: sample, ..Default::default() };
+    let res = if engine == EngineId::Polystrata {
+        if let Some((plan, _)) = workbench.as_ref() {
+            let plan = plan.clone();
+            host.update_engine_with_preflight(&updater, engine, &update_options, if_running, &sink, move |report| {
+                let expected = report.to.as_deref().ok_or_else(|| "the update did not name the build it made active".to_string())?;
+                plan.preflight_update_build(expected).map_err(|u| u.english())
+            }).await
+        } else {
+            host.update_engine(&updater, engine, &update_options, if_running, &sink).await
+        }
+    } else {
+        host.update_engine(&updater, engine, &update_options, if_running, &sink).await
+    };
     let follow_active = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
         matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
     });

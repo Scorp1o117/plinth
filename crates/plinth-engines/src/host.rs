@@ -1753,6 +1753,27 @@ impl EngineHost {
     /// on the old build with its original launch settings, and the report says the update failed at step
     /// `restart`. [`UpdateAndRestart`] keeps both results: the failed restart and the restart on the old build.
     pub async fn update_engine(&self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions, if_running: IfRunning, sink: &dyn Progress) -> Result<UpdateAndRestart> {
+        self.update_engine_inner(updater, engine, opts, if_running, sink, None).await
+    }
+
+    /// Same as [`update_engine`], but keeps an adopted registry runner alive while `preflight` examines the
+    /// updated build. It runs under the host operation lock after the update selected a new active build and
+    /// before the adopted runner is stopped. A refusal restores the previous active pointer and leaves the
+    /// running publication untouched; the update report says the build was installed but not activated.
+    #[doc(hidden)]
+    pub async fn update_engine_with_preflight<F>(
+        &self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions,
+        if_running: IfRunning, sink: &dyn Progress, preflight: F,
+    ) -> Result<UpdateAndRestart>
+    where F: FnOnce(&crate::update::UpdateReport) -> std::result::Result<(), String> + Send + 'static {
+        self.update_engine_inner(updater, engine, opts, if_running, sink, Some(Box::new(preflight))).await
+    }
+
+    async fn update_engine_inner(
+        &self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions,
+        if_running: IfRunning, sink: &dyn Progress,
+        mut preflight: Option<Box<dyn FnOnce(&crate::update::UpdateReport) -> std::result::Result<(), String> + Send>>,
+    ) -> Result<UpdateAndRestart> {
         // The whole stop, update, restart is one operation: nothing else may start a model in between.
         let _op = self.op.lock().await;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
@@ -1760,6 +1781,7 @@ impl EngineHost {
         let had_adopted = adopted.is_some();
         let mut opts = opts.clone();
         let mut restart = None;
+        let mut deferred_adopted = None;
         // Old builds are deleted only once the model that was running has started again on the new build (and not at all when
         // that fails: the rollback needs the build it returns to). So with a running model the update itself does not prune.
         let mut prune_after_restart = false;
@@ -1788,10 +1810,15 @@ impl EngineHost {
             if refused {
                 return Err(crate::error::Error::AlreadyRunning { id: format!("{} {}", engine.label(), ad.alias) });
             }
-            // Registry runners do not have a supervisor Restart record. Stop the exact adopted
-            // generation before touching its build; the desktop preserves the page if this stop
-            // fails, and clears it only after the runner actually releases its process and locks.
-            self.stop_adopted_for_switch(&ad).await?;
+            // Registry runners do not have a supervisor Restart record. Normally stop the exact adopted
+            // generation before touching its build; a deferred preflight keeps it alive until the
+            // updated build has been shown ready to replace it.
+            if preflight.is_some() {
+                deferred_adopted = Some(ad);
+                opts.allow_running_exe = true;
+            } else {
+                self.stop_adopted_for_switch(&ad).await?;
+            }
         }
         if had_adopted {
             // An adopted restart is republished by the desktop, not by `last_switch`. Never let
@@ -1816,14 +1843,71 @@ impl EngineHost {
         } else {
             None
         };
+        let (mut restarted, mut restart_error) = (None, None);
+        let (mut rolled_back, mut rollback_error, mut old_build_restarted, mut old_build_restart_error) = (None, None, None, None);
         let update = blocking(|| updater.update(engine, &opts, sink));
         let (update, update_error) = match update {
             Ok(r) => (Some(r), None),
             Err(e) => (None, Some(e.to_string())),
         };
         let mut update = update;
-        let (mut restarted, mut restart_error) = (None, None);
-        let (mut rolled_back, mut rollback_error, mut old_build_restarted, mut old_build_restart_error) = (None, None, None, None);
+        if let Some(ad) = deferred_adopted.as_ref() {
+            if let Some(report) = update.as_mut() {
+                let switched = matches!(report.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting);
+                if switched {
+                    let check = preflight.take().expect("deferred adopted update needs its preflight");
+                    match check(report) {
+                        Ok(()) => {
+                            if let Err(e) = self.stop_adopted_for_switch(ad).await {
+                                if let Some(pointer) = old_pointer.as_ref() {
+                                    let _ = crate::active::restore(&self.library, engine, pointer, "restored after the adopted runner could not be stopped for the deferred update");
+                                }
+                                return Err(e);
+                            }
+                        }
+                        Err(why) => {
+                            let restore = match old_pointer.as_ref() {
+                                Some(pointer) => crate::active::restore(&self.library, engine, pointer, "restored because the updated build was not ready"),
+                                None => Err(crate::error::Error::Unsupported("there was no active build to put back".into())),
+                            };
+                            match restore {
+                                Ok(()) => {
+                                    report.outcome = crate::update::UpdateOutcome::Failed;
+                                    report.failed_step = Some("restart".into());
+                                    report.active_version = report.from.clone();
+                                    report.previous_build = old_pointer.as_ref().and_then(|p| p.previous.clone());
+                                    report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready: {why}"));
+                                    report.message = format!(
+                                        "{} The updated build {} was installed but not activated because it is not ready to run ({}). Your running model was left unchanged on {}; prepare its tokenizer explicitly for {} and run the update again.",
+                                        report.engine.label(), report.to.clone().unwrap_or_default(), why,
+                                        report.from.clone().unwrap_or_default(), report.to.clone().unwrap_or_default()
+                                    );
+                                    restarted = Some(false);
+                                    restart_error = Some(why);
+                                    rolled_back = Some(true);
+                                    old_build_restarted = Some(true);
+                                }
+                                Err(e) => {
+                                    report.outcome = crate::update::UpdateOutcome::Failed;
+                                    report.failed_step = Some("restart".into());
+                                    report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready ({why}) and the previous active pointer could not be restored: {e}"));
+                                    report.message = format!("{} The updated build {} was not ready to run ({}), and the previous active pointer could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
+                                    restarted = Some(false);
+                                    restart_error = Some(why);
+                                    rolled_back = Some(false);
+                                    rollback_error = Some(e.to_string());
+                                    old_build_restarted = Some(true);
+                                }
+                            }
+                        }
+                    }
+                } else if report.outcome == crate::update::UpdateOutcome::Failed {
+                    restarted = Some(false);
+                    rolled_back = Some(true);
+                    old_build_restarted = Some(true);
+                }
+            }
+        }
         if let Some(r) = restart {
             let launch = restart_options(&r.opts, update.as_ref());
             let start = StartOptions { ready_timeout: r.ready_timeout, ..StartOptions::default() };

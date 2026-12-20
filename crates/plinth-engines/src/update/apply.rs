@@ -143,7 +143,7 @@ impl Updater {
         }
 
         // The running build is checked before anything is downloaded.
-        if opts.engine_running || exe_in_use(&current.server_exe) {
+        if opts.engine_running || (!opts.allow_running_exe && exe_in_use(&current.server_exe)) {
             return Err(running_error(&current));
         }
         let total = target.download_bytes();

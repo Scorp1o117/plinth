@@ -243,3 +243,301 @@ async fn poly_workbench_routes_and_recovers() {
 async fn poly_workbench_off_preserves_supervisor() {
     exercise(false).await;
 }
+
+// ---- #0001: running PolyStrata update keeps the resident until the new build is ready ----
+
+fn update_poly_build(lib: &plinth_engines::Library, version: &str) -> (InstalledBuild, PathBuf, PathBuf, PathBuf) {
+    let dir = lib.build_dir(EngineId::Polystrata, &format!("{version}-cuda13"));
+    let control = lib.root().join("control").join(version);
+    let python = lib.root().join("control").join("python").join(if cfg!(windows) { "python.exe" } else { "python" });
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(control.join("serve")).unwrap();
+    fs::create_dir_all(control.join("tools")).unwrap();
+    fs::create_dir_all(python.parent().unwrap()).unwrap();
+    let fake = plinth_engines::contract::fake::helper_executable();
+    fs::copy(&fake, &python).unwrap();
+    let exe_name = if cfg!(windows) { "strata-poly.exe" } else { "strata-poly" };
+    let vision_name = if cfg!(windows) { "strata-vision.exe" } else { "strata-vision" };
+    fs::copy(&fake, dir.join(exe_name)).unwrap();
+    fs::copy(&fake, dir.join(vision_name)).unwrap();
+    fs::write(dir.join("version.txt"), version).unwrap();
+    for dll in ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13"] {
+        fs::write(dir.join(dll), b"fixture cuda runtime").unwrap();
+    }
+    fs::write(control.join("serve/server.py"), b"# fixture strata-poly control\n").unwrap();
+    fs::write(control.join("tools/strata_tokenizer.py"), b"# fixture tokenizer tool\n").unwrap();
+    fs::write(
+        dir.join("engine.json"),
+        json!({
+            "engine": "polystrata", "version": version, "backend": "cuda13", "mode": "downloaded",
+            "server_exe": exe_name, "bin_dir": "", "created_at": "2026-01-01T00:00:00.000Z",
+            "components": {"python": python, "control_dir": control}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let build = plinth_engines::engine_build::installed_from(&dir).unwrap();
+    (build, exe_name.into(), control, python)
+}
+
+fn prepare_tokenizer_with_adapter(lib: &plinth_engines::Library, build: &InstalledBuild, model_path: &Path) -> Result<PathBuf, String> {
+    let adapter = PolyStrataAdapter::new(lib.clone());
+    let model = ModelFiles::from_gguf(model_path).map_err(|e| e.to_string())?;
+    let opts = LaunchOptions { build: Some(build.build.clone()), ..Default::default() };
+    let plan = adapter.plan_for_hardware(&model, &opts, &HardwareFacts::default()).map_err(|e| e.to_string())?;
+    let mut plan = adapter.resolve_inputs(plan, &NoProgress).map_err(|e| e.to_string())?;
+    let derived = plan.derived.as_ref().ok_or_else(|| "no tokenizer plan".to_string())?;
+    plan.write_cap = Some(derived.needs_bytes.saturating_add(derived.written_bytes).saturating_add(plinth_engines::convert::CAP_SLACK));
+    let prepared = adapter.prepare(&plan, &NoProgress).map_err(|e| e.to_string())?;
+    prepared.artifacts.get("tokenizer").cloned().ok_or_else(|| "missing tokenizer artifact".to_string())
+}
+
+fn poly_release_archive(version: &str, src: &str, fake: &Path) -> (String, Vec<u8>) {
+    let build_json = json!({"version": version, "cuda": "13.0", "src": src}).to_string();
+    let version_txt = version.as_bytes().to_vec();
+    let exe = fs::read(fake).unwrap();
+    if cfg!(windows) {
+        use std::io::Write as _;
+        let name = format!("strata-poly-windows-x64-{src}.zip");
+        let mut out = std::io::Cursor::new(Vec::new());
+        {
+            let mut zip = zip::ZipWriter::new(&mut out);
+            let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+            for (n, b) in [("strata-poly.exe", exe.clone()), ("strata-vision.exe", exe), ("BUILD.json", build_json.into_bytes()), ("version.txt", version_txt)] {
+                zip.start_file(n, options).unwrap();
+                zip.write_all(&b).unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        (name, out.into_inner())
+    } else {
+        let name = format!("strata-poly-linux-x64-cuda13-{src}.tar.gz");
+        let mut ar = tar::Builder::new(flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast()));
+        for (n, b, mode) in [
+            ("strata-poly", exe.clone(), 0o755),
+            ("strata-vision", exe, 0o755),
+            ("BUILD.json", build_json.into_bytes(), 0o644),
+            ("version.txt", version_txt, 0o644),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(b.len() as u64);
+            header.set_mode(mode);
+            header.set_cksum();
+            ar.append_data(&mut header, n, &b[..]).unwrap();
+        }
+        let enc = ar.into_inner().unwrap();
+        (name, enc.finish().unwrap())
+    }
+}
+
+struct PolyUpdateFeed {
+    base: String,
+    state: Arc<std::sync::Mutex<(String, String, Vec<u8>)>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PolyUpdateFeed {
+    fn start(tag: &str, asset: String, bytes: Vec<u8>) -> Self {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let base2 = base.clone();
+        let state = Arc::new(std::sync::Mutex::new((tag.to_string(), asset, bytes)));
+        let state2 = state.clone();
+        let join = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut rest = String::new();
+                let _ = reader.read_to_string(&mut rest);
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let (tag, asset, bytes) = state2.lock().unwrap().clone();
+                if path.starts_with("/dl/") {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                    let _ = stream.write_all(&bytes);
+                    continue;
+                }
+                let digest = plinth_core::hash::sha256_bytes(&bytes);
+                let body = json!({
+                    "tag_name": tag, "name": tag, "html_url": format!("https://github.com/simplexai-labs/PolyStrata/releases/tag/{tag}"),
+                    "published_at": "2026-12-05T00:00:00Z", "prerelease": false, "body": "fixture",
+                    "assets": [{
+                        "name": asset, "size": bytes.len(), "digest": format!("sha256:{digest}"),
+                        "browser_download_url": format!("{base2}/dl/{asset}")
+                    }]
+                });
+                let body = serde_json::to_vec(&body).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        Self { base, state, stop, join: Some(join) }
+    }
+}
+
+impl Drop for PolyUpdateFeed {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+struct PolyGithubEnv(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+impl Drop for PolyGithubEnv {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(old) => std::env::set_var("PLINTH_TEST_GITHUB", old),
+            None => std::env::remove_var("PLINTH_TEST_GITHUB"),
+        }
+        match self.1.take() {
+            Some(old) => std::env::set_var("PLINTH_NO_MIRROR", old),
+            None => std::env::remove_var("PLINTH_NO_MIRROR"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_switches_after_explicit_prepare() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let t = tempfile::tempdir().unwrap();
+    let (app, lib, layer, host, _, _) = desktop_routing_rig(&t).await;
+    assert!(layer.routing);
+    *app.ui.lock().unwrap() = json!({"notifications": false});
+    *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+        cpu: None,
+        memory: None,
+        gpus: vec![],
+        cuda_driver_version: None,
+        volumes: vec![],
+        os: None,
+        summary: Default::default(),
+        notes: vec![],
+        probe_ms: 0,
+    }));
+    let handle = exact_llama_handle(&app);
+    let repo = "local/poly";
+    let file = "Model.gguf";
+    let id = "local/poly/main/Model.gguf";
+    let path = lib.root().join("models").join(id);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, arch_gguf_bytes("unlisted", "Poly")).unwrap();
+    let model = ModelFiles::from_gguf(&path).unwrap();
+    plinth_engines::qwen4::resolve_content(&lib, &model, &NoProgress).unwrap();
+    let (old, old_exe, old_control, _old_python) = update_poly_build(&lib, "0.1.66");
+    assert_eq!(old_exe, PathBuf::from(if cfg!(windows) { "strata-poly.exe" } else { "strata-poly" }));
+    prepare_tokenizer_with_adapter(&lib, &old, &path).expect("the old build's tokenizer is prepared by the trusted flow");
+    plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.66-cuda13", None, "fixture").unwrap();
+    let approved = plinth_engines::qwen4::input_identity(&lib, &model);
+    let saved = || {
+        let mut names = layer.store.aliases();
+        names.sort();
+        names.into_iter().map(|a| fs::read(layer.store.path(&a).unwrap()).unwrap()).collect::<Vec<_>>()
+    };
+    let before = saved();
+    let start = || {
+        engine::start_instance_approved_checked(
+            &app, &handle, repo, file, "polystrata",
+            json!({"preset": "low_vram", "extra_args": ["--threads", "3"]}),
+            None, Some(approved.clone()), None, Some(id), None,
+        )
+    };
+    start().await.unwrap_or_else(|u| panic!("{}", u.english()));
+    let old_ad = host.adopted_run().expect("routed old instance");
+    let old_page = app.instance.lock().unwrap().clone();
+    let old_runner = layer.registry.runner_handle(&old_ad.alias).await.unwrap();
+    let old_token = old_runner.token();
+    assert_eq!(old_runner.view().pid, Some(old_page.pid));
+    assert_eq!(old_page.state, "running");
+    assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
+
+    let src = "deadbeef12345678";
+    let expected_to = "0.1.67+deadbeef";
+    let fake = plinth_engines::contract::fake::helper_executable();
+    let (asset, archive) = poly_release_archive("0.1.67", src, &fake);
+    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
+    let old_github = std::env::var_os("PLINTH_TEST_GITHUB");
+    let old_mirror = std::env::var_os("PLINTH_NO_MIRROR");
+    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let _env = PolyGithubEnv(old_github, old_mirror);
+
+    // 1. Update to a freshly installed build with no tokenizer: the update stages the build but
+    // must not stop or replace the running instance; the active pointer returns to the old build.
+    let first = crate::real::engupd::rv_accept_run_update(
+        &app, &handle, "poly-update-missing-tokenizer", EngineId::Polystrata,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+        plinth_engines::host::IfRunning::StopUpdateRestart, None,
+    ).await.expect("the update reports without stopping the old instance");
+    let new_dir_name = "0.1.67+deadbeef-cuda13";
+    let new_build = plinth_engines::engine_build::installed_from(&lib.build_dir(EngineId::Polystrata, new_dir_name));
+    let new_build = new_build.expect("the new build is staged in the library");
+    assert_eq!(new_build.build.version, expected_to);
+    assert_eq!(first["outcome"], "failed", "{first}");
+    assert_eq!(first["failed_step"], "restart", "{first}");
+    assert_eq!(first["active_version"], "0.1.66");
+    assert_eq!(first["model"]["rolled_back"], true, "{first}");
+    assert_eq!(plinth_engines::active::read(&lib, EngineId::Polystrata).unwrap().active, "0.1.66-cuda13");
+    assert_eq!(host.adopted_run().as_ref(), Some(&old_ad), "the old publication is the same generation");
+    assert_eq!(old_runner.token(), old_token);
+    assert_eq!(old_runner.view().pid, Some(old_page.pid));
+    assert!(rv_accept_pid_alive(old_page.pid));
+    let page = app.instance.lock().unwrap().clone();
+    assert_eq!(page.state, "running");
+    assert_eq!(page.instance_id, old_page.instance_id);
+    assert_eq!(page.pid, old_page.pid);
+    assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
+    assert_eq!(saved(), before, "persisted definitions/pins are untouched");
+    let adapter = PolyStrataAdapter::new(lib.clone());
+    assert!(matches!(adapter.tokenizer_status_for(&new_build, &model).unwrap().1, plinth_core::fingerprint::Status::Missing));
+
+    // 2. Explicit preparation failure (the recorded tool is missing) keeps the old instance too.
+    let tool = old_control.join("tools").join("strata_tokenizer.py");
+    let tool_bytes = fs::read(&tool).unwrap();
+    fs::remove_file(&tool).unwrap();
+    assert!(prepare_tokenizer_with_adapter(&lib, &new_build, &path).is_err());
+    fs::write(&tool, &tool_bytes).unwrap();
+    assert_eq!(host.adopted_run().as_ref(), Some(&old_ad));
+    assert_eq!(old_runner.view().pid, Some(old_page.pid));
+    assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
+    assert!(matches!(adapter.tokenizer_status_for(&new_build, &model).unwrap().1, plinth_core::fingerprint::Status::Missing));
+
+    // 3. Trusted explicit preparation for the exact new build makes the second update switch.
+    let new_tokenizer = prepare_tokenizer_with_adapter(&lib, &new_build, &path).expect("explicit prepare makes the new build's tokenizer");
+    assert!(new_tokenizer.join("tokenizer.json").is_file());
+    assert!(adapter.tokenizer_status_for(&new_build, &model).unwrap().1.usable());
+    let second = crate::real::engupd::rv_accept_run_update(
+        &app, &handle, "poly-update-ready", EngineId::Polystrata,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+        plinth_engines::host::IfRunning::StopUpdateRestart, None,
+    ).await.expect("the prepared update switches");
+    assert_eq!(second["outcome"], "switched", "{second}");
+    assert_eq!(second["to"], expected_to, "{second}");
+    assert_eq!(second["active_version"], expected_to, "{second}");
+    assert_eq!(plinth_engines::active::read(&lib, EngineId::Polystrata).unwrap().active, new_dir_name);
+    let new_ad = host.adopted_run().expect("the new build is routed");
+    assert_ne!(new_ad.runner_token(), old_token);
+    let new_runner = layer.registry.runner_handle(&new_ad.alias).await.unwrap();
+    let new_page = app.instance.lock().unwrap().clone();
+    assert_eq!(new_runner.view().pid, Some(new_page.pid));
+    assert_eq!(new_page.state, "running");
+    assert_eq!(new_page.alias, new_ad.alias);
+    assert_eq!(host.running().unwrap().build.version, expected_to);
+    assert!(!rv_accept_pid_alive(old_page.pid), "the superseded old runner was stopped");
+    assert!(rv_accept_pid_alive(new_page.pid));
+    assert_eq!(v1_chat(host.gateway.addr().port(), &new_ad.alias).await.0, 200);
+    assert_eq!(saved(), before, "persisted definitions/pins are untouched");
+    assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").is_dir());
+    engine::stop_instance_locked_inner(&app, None).await.unwrap();
+    assert!(!rv_accept_pid_alive(new_page.pid));
+}
