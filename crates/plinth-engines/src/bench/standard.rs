@@ -514,6 +514,16 @@ fn metadata(
     )
 }
 
+fn cpu_label(me: &Inner) -> Option<String> {
+    #[cfg(test)]
+    if let Some(label) = me.cpu_label_override.lock().unwrap().clone() {
+        return label;
+    }
+    #[cfg(not(test))]
+    let _ = me;
+    plinth_runtime::hardware::cpu_label()
+}
+
 pub(super) async fn run(
     me: &Inner,
     host: &EngineHost,
@@ -559,7 +569,7 @@ pub(super) async fn run(
         me.library.root(),
         run,
         &props,
-        plinth_runtime::hardware::cpu_label(),
+        cpu_label(me),
         false,
     );
     let ctx = report["settings"]["context_tokens"].as_u64();

@@ -226,6 +226,50 @@ fn missing_runtime_settings_are_not_comparable() {
 }
 
 #[test]
+fn missing_or_unrecognized_cpu_metadata_is_rejected() {
+    let root = Path::new("fixture");
+    let run = RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef {
+            engine: EngineId::LlamaCpp,
+            version: "b1234".into(),
+            backend: Backend::Cpu,
+        },
+        commit: None,
+        model_name: "hidden-name".into(),
+        model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        options: Default::default(),
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts {
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+            gpus: vec![],
+        },
+        origin: crate::host::LoadOrigin::Manual,
+        port: 0,
+        alias: "hidden-alias".into(),
+        instance: "hidden-instance".into(),
+        ready_ms: 0,
+        generation: 1,
+    };
+    let props = json!({
+        "default_generation_settings": {"n_ctx": 16384},
+        "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+    });
+    let (_, good) = metadata(root, &run, &props, Some("AMD Example 123".into()), false);
+    assert!(good.is_empty(), "{good:?}");
+    for cpu in [None, Some("unknown CPU".into())] {
+        let (_, issues) = metadata(root, &run, &props, cpu, false);
+        assert_eq!(issues, vec!["missing_metadata"], "{issues:?}");
+        let result = case(512, rounds(512), issues, false);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["comparable"], false);
+        assert_eq!(result["issues"], json!(["missing_metadata"]));
+    }
+}
+
+#[test]
 fn synthetic_export() {
     let root = Path::new("fixture");
     let run = RunInfo {
@@ -442,7 +486,9 @@ async fn loopback_rig() -> (tempfile::TempDir, std::sync::Arc<crate::manage::Inn
         generation: 1,
     };
     host.publish_running_for_test(run);
-    (dir, manager.inner.clone(), host, facts, server)
+    let me = manager.inner.clone();
+    me.set_cpu_label_for_test(Some("AMD Example 123".into()));
+    (dir, me, host, facts, server)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -472,6 +518,7 @@ async fn loopback_standard_run_is_complete_and_marks_cases_comparable() {
     assert_eq!(report["model"]["public_id"], "Qwen/Qwen3-8B-GGUF");
     assert_eq!(report["model"]["revision"], "main");
     assert_eq!(report["model"]["quantization"], "Q4_K_M");
+    assert_eq!(report["hardware"]["cpu"], "AMD Example 123");
     assert_eq!(report["engine"]["name"], "llama_cpp");
     assert_eq!(report["engine"]["build"], "b1234");
     assert_eq!(report["settings"]["parallel_slots"], 1);
@@ -501,6 +548,40 @@ async fn loopback_standard_run_is_complete_and_marks_cases_comparable() {
     for private in ["loopback-name-never-exported", "loopback-alias-never-exported", "loopback-instance-never-exported", "demo-Q4_K_M.gguf", "hidden"] {
         assert!(!text.contains(private), "report leaked {private}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn loopback_without_cpu_metadata_stays_complete_and_not_comparable() {
+    let (_dir, me, host, facts, server) = loopback_rig().await;
+    me.set_cpu_label_for_test(None);
+    crate::bench::start(&me, true).await.unwrap();
+    let status = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let v = me.bench.status();
+            if v["running"] == false { break v; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert_eq!(host.running().unwrap().generation, 1);
+    let report = &status["standard"];
+    assert_eq!(report["warmup"], "ok");
+    assert_eq!(report["synthetic"], false);
+    assert!(report["hardware"]["cpu"].is_null());
+    let cases = report["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 3);
+    for case in cases {
+        assert_eq!(case["status"], "complete", "{case}");
+        assert_eq!(case["issues"], json!(["missing_metadata"]), "{case}");
+        assert_eq!(case["comparable"], false, "{case}");
+        for row in case["rounds"].as_array().unwrap() {
+            assert_eq!(row["speed_source"], "engine");
+            assert_eq!(row["issues"], json!([]));
+        }
+    }
+    assert_eq!(facts.completed.load(std::sync::atomic::Ordering::SeqCst), 10);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
