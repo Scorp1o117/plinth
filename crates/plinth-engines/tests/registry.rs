@@ -1115,3 +1115,102 @@ async fn stopping_a_crash_restart_releases_the_original_run_for_cache_scan() {
     assert_eq!(last.pid, None);
     assert_eq!(disk.port, None);
 }
+
+fn workbench(alias: &str, version: &str, context: u32) -> Instance {
+    let mut def = definition(alias, Some("My-Model"));
+    def.engine = EngineRef::new(def.engine.id, version, Backend::Cpu, None);
+    def.model.sha256 = Some("a".repeat(64));
+    def.launch.context = Some(context);
+    def
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_crash_retry_after_context_change() {
+    crash_retry("b1", 1024, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_crash_retry_after_build_change() {
+    crash_retry("b2", 512, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workbench_crash_retry_cannot_take_another_session() {
+    crash_retry("b1", 1024, true).await;
+}
+
+async fn crash_retry(build: &str, context: u32, change_session: bool) {
+    use plinth_engines::instances::gateway_lock::try_acquire;
+    use plinth_engines::runner::{LaunchRequest, RunnerEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path(), Arc::new(PortRegistry::new()));
+    let owner = try_acquire(reg.library(), 19876).unwrap();
+    let old = "workbench-old";
+    reg.register_workbench(&owner, workbench(old, "b1", 512)).await.unwrap();
+    let runner = reg.runner_handle(old).await.unwrap();
+    let mut retry = workbench("workbench-new", build, context);
+    retry.model_alias = Some("my-model".into());
+    // An unstarted reservation belongs to the launch about to use it.
+    assert_eq!(reg.register_workbench(&owner, retry.clone()).await.unwrap_err().code,
+        "instance_alias_conflict");
+    let fake = Arc::new(FakeEngine::new(helper()));
+    let prepared = prepared_for(&fake, dir.path(), "My-Model");
+    let mut events = runner.subscribe();
+    let out = runner.start(LaunchRequest::new(
+        fake, &prepared, &preset(), &hardware(), model_locks(dir.path(), "My-Model"), "fake",
+    )).await;
+    assert!(out.published, "{:?}", out.error);
+    let token = runner.token();
+    assert_eq!(reg.register_workbench(&owner, retry.clone()).await.unwrap_err().code,
+        "instance_alias_conflict");
+    assert!(runner.is_published());
+    kill_pid(runner.view().pid.unwrap());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let RunnerEvent::Crashed { view } = events.recv().await.unwrap() {
+                assert!(view.pid.is_none() && !view.cleanup_stuck);
+                break;
+            }
+        }
+    }).await.unwrap();
+
+    let mut other = retry.clone();
+    other.model.library_id = "owner/other/rev/model.gguf".into();
+    assert_eq!(reg.register_workbench(&owner, other).await.unwrap_err().code,
+        "instance_alias_conflict");
+    let mut collision = retry.clone();
+    collision.alias = "workbench-taken".into();
+    reg.create(definition("saved", Some("workbench-taken"))).await.unwrap();
+    assert_eq!(reg.register_workbench(&owner, collision).await.unwrap_err().code,
+        "instance_alias_conflict");
+    assert_eq!(reg.runner_handle(old).await.unwrap().token(), token);
+
+    if change_session {
+        drop(owner);
+        let successor = try_acquire(reg.library(), 19876).unwrap();
+        assert_eq!(reg.register_workbench(&successor, retry).await.unwrap_err().code,
+            "instance_alias_conflict");
+        assert_eq!(reg.runner_handle(old).await.unwrap().token(), token);
+        return;
+    }
+
+    // Two different selections contend for the same model id. Only one may win.
+    let mut rival = retry.clone();
+    rival.alias = "workbench-rival".into();
+    rival.launch.context = Some(2048);
+    let (a, b) = tokio::join!(
+        reg.register_workbench(&owner, retry.clone()),
+        reg.register_workbench(&owner, rival.clone()),
+    );
+    let (winner, next, rejected) = match (a, b) {
+        (Ok(next), Err(e)) => (retry, next, e),
+        (Err(e), Ok(next)) => (rival, next, e),
+        results => panic!("expected one successful retry, got {results:?}"),
+    };
+    assert_eq!(rejected.code, "instance_alias_conflict");
+    assert!(reg.get(old).await.is_none());
+    assert!(reg.store().exists("saved"));
+    reg.retire_workbench(old, token).await;
+    assert_eq!(reg.runner_handle(&winner.alias).await.unwrap().token(), next);
+}

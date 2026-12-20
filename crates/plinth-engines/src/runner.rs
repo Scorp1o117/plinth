@@ -841,6 +841,16 @@ impl InstanceRunner {
         RunnerToken { runner_id: self.id, generation: s.generation }
     }
 
+    /// Failure is recorded before teardown. Only the watcher's confirmation also
+    /// proves that this launch's process tree, port and locks have been released.
+    pub(crate) fn failed_and_cleaned(&self) -> bool {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        s.state == RunnerState::Failed
+            && s.pid.is_none()
+            && !s.cleanup_stuck
+            && s.cleanup_rx.as_ref().is_some_and(|rx| *rx.borrow() == CleanupPhase::Done)
+    }
+
     /// Receives every [`RunnerEvent`] from now on.
     pub fn subscribe(&self) -> broadcast::Receiver<RunnerEvent> {
         self.events.subscribe()
@@ -3174,6 +3184,26 @@ mod tests {
             !new_exited,
             "the failed generation's teardown terminated the replacement generation's job"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_workbench_requires_confirmed_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = InstanceRunner::new(
+            "workbench-cleanup", Library::new(dir.path().join("lib")), Arc::new(PortRegistry::new()),
+        ).unwrap();
+        let (tx, rx) = watch::channel(CleanupPhase::Running);
+        {
+            let mut s = runner.inner.lock().unwrap();
+            s.state = RunnerState::Failed;
+            s.cleanup_rx = Some(rx);
+        }
+        assert!(!runner.failed_and_cleaned());
+        runner.inner.lock().unwrap().cleanup_stuck = true;
+        tx.send(CleanupPhase::Done).unwrap();
+        assert!(!runner.failed_and_cleaned());
+        runner.inner.lock().unwrap().cleanup_stuck = false;
+        assert!(runner.failed_and_cleaned());
     }
 
     #[tokio::test]

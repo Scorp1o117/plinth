@@ -1013,16 +1013,45 @@ impl InstanceRegistry {
         }
         let mut entries = self.inner.entries.lock().await;
         let key = def.alias.clone();
-        let claimed = super::claimed_ids(&def);
+        let conflict = || mem_err(409, Code::InstanceAliasConflict, "workbench alias is taken");
+        let map = self.snapshot().await;
         if entries.contains_key(&key) || self.store().exists(&key)
-            || self.snapshot().await.entries().iter().flat_map(MapEntry::ids)
-                .any(|id| claimed.iter().any(|wanted| id_key(id) == id_key(wanted)))
+            || map.resolve(&key) != IdResolution::Unknown
         {
-            return Err(mem_err(409, Code::InstanceAliasConflict, "workbench alias is taken"));
+            return Err(conflict());
         }
+        // Changing settings changes the hashed route. Only a unique explicit model
+        // id can connect it to a failed launch in this gateway session.
+        let stale = match def.model_alias.as_deref().map(|id| map.resolve(id)) {
+            None | Some(IdResolution::Unknown) => None,
+            Some(IdResolution::Conflict { .. }) => return Err(conflict()),
+            Some(IdResolution::Found(alias)) => {
+                let old = entries.get(&alias).ok_or_else(conflict)?.clone();
+                let prior = old.definition();
+                if !old.session.as_ref().is_some_and(|s| s.ptr_eq(&Arc::downgrade(&owner.epoch)))
+                    || prior.model.library_id != def.model.library_id
+                    || prior.model.sha256 != def.model.sha256
+                    || prior.model_alias.as_deref().map(id_key) != def.model_alias.as_deref().map(id_key)
+                {
+                    return Err(conflict());
+                }
+                Some((alias, old))
+            }
+        };
         let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
         entry.session = Some(std::sync::Arc::downgrade(&owner.epoch));
         let token = entry.runner.token();
+        // Keep the map locked from lookup through replacement. A pending start
+        // holds lifecycle or will recheck membership before touching the runner.
+        if let Some((alias, old)) = stale {
+            let _guard = old.lifecycle.try_lock().map_err(|_| conflict())?;
+            if !old.runner.failed_and_cleaned() {
+                return Err(conflict());
+            }
+            old.queue.fail_all(QueueRefusal::Stopping);
+            self.store().publications.retire(&old.runner);
+            entries.remove(&alias);
+        }
         entries.insert(key, Arc::new(entry));
         self.rebuild_map_locked(&entries).await;
         Ok(token)
