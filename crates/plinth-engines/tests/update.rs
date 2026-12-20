@@ -1,18 +1,26 @@
 //! Update, rollback and update-check tests against a local fake GitHub and a fake `llama-server`
 //! (`examples/fake_llama_server.rs`, built by `cargo test`). Nothing leaves the machine.
 
-use std::collections::HashMap;
+mod common;
+
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::run_fake_engine;
 use plinth_engines::adapter::NoProgress;
+use plinth_engines::contract::fake::{FakeConfig, FakeEngine};
+use plinth_engines::contract::{Engine, EngineBuild as ContractEngineBuild, ModelFormat, ModelRef as ContractModelRef, Prepared as ContractPrepared};
 use plinth_engines::gateway::{Gateway, GatewayConfig};
-use plinth_engines::host::{EngineHost, IfRunning};
+use plinth_engines::host::{EngineHost, IfRunning, LoadOrigin, RunInfo};
+use plinth_engines::instances::registry::InstanceStart;
+use plinth_engines::instances::{EngineRef, Instance, InstanceRegistry, InstanceStore, LaunchParams, ModelRef as InstanceModelRef};
 use plinth_engines::llama_cpp::{builds, LlamaCppAdapter};
 use plinth_engines::supervisor::{InstanceState, StartOptions};
+use plinth_engines::types::{Backend, BuildRef, Preset, PresetId, Tuning};
 use plinth_engines::update::apply::exe_in_use;
 use plinth_engines::update::github::{FetchOrigin, GithubClient};
 use plinth_engines::update::{ChecksumTrust, IssueState, SmokeKind, UpdateOptions, UpdateOutcome, Updater};
@@ -277,6 +285,107 @@ fn setup(old: u32) -> (tempfile::TempDir, Library, Fake) {
 
 fn active_version(lib: &Library) -> String {
     builds::installed(lib)[0].build.version.clone()
+}
+
+#[test]
+#[ignore]
+fn fake_engine_process() {
+    run_fake_engine();
+}
+
+fn adopted_prepared(engine: &FakeEngine, dir: &std::path::Path) -> ContractPrepared {
+    let model_file = dir.join("model-alpha.gguf");
+    std::fs::write(&model_file, b"GGUF").unwrap();
+    let build: ContractEngineBuild = engine.manifest().resolve(dir).unwrap();
+    ContractPrepared {
+        build,
+        model: ContractModelRef { name: "contract-model".into(), format: ModelFormat::Gguf, files: vec![model_file], companions: Vec::new(), total_bytes: 4 },
+        options: LaunchOptions {
+            alias: Some("alpha".into()),
+            context: Some(512),
+            tuning: Tuning { devices: Some(hardware::Devices::Cpu), ..Default::default() },
+            ..Default::default()
+        },
+        artifacts: BTreeMap::new(),
+        fingerprint: "0".repeat(64),
+    }
+}
+
+fn adopted_definition(alias: &str) -> Instance {
+    Instance::new(
+        alias,
+        None,
+        EngineRef::no_build_selected(EngineId::LlamaCpp),
+        InstanceModelRef { sha256: None, library_id: "owner/repo/rev/model.gguf".into(), name: "model.gguf".into(), size_bytes: 4, shards: 1 },
+        LaunchParams::default(),
+    )
+}
+
+fn adopted_run_info(alias: &str, port: u16) -> RunInfo {
+    RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef { engine: EngineId::LlamaCpp, version: "b100".into(), backend: Backend::Cpu },
+        commit: None,
+        model_name: "model.gguf".into(),
+        model_path: PathBuf::from("model.gguf"),
+        options: LaunchOptions::default(),
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts::default(),
+        origin: LoadOrigin::Manual,
+        port,
+        alias: alias.into(),
+        instance: alias.into(),
+        ready_ms: 0,
+        generation: 0,
+    }
+}
+
+async fn adopt_fake(host: &Arc<EngineHost>, lib: &Library) -> (InstanceRegistry, u16, u32) {
+    let store = InstanceStore::new(lib);
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(model, b"GGUF").unwrap();
+    store.put(&adopted_definition("alpha")).unwrap();
+    let reg = InstanceRegistry::new(store, Arc::new(port::PortRegistry::new()));
+    let dir = lib.root().join("adopted-fixture");
+    std::fs::create_dir_all(&dir).unwrap();
+    let helper = plinth_engines::contract::fake::helper_executable();
+    let engine: Arc<dyn Engine> = Arc::new(FakeEngine::with_config(helper.clone(), FakeConfig { graceful_stop: false, ..Default::default() }));
+    let prepared = adopted_prepared(&FakeEngine::new(helper), &dir);
+    let runner = reg.runner_handle("alpha").await.unwrap();
+    let events = runner.subscribe();
+    let out = reg.start("alpha", InstanceStart {
+        engine,
+        prepared: &prepared,
+        preset: &Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: "test".into() },
+        hw: &HardwareFacts::default(),
+        locks: vec![],
+        ready_timeout: Some(Duration::from_secs(20)),
+        poll_interval: Some(Duration::from_millis(25)),
+    }).await.unwrap();
+    let port = out.port.unwrap();
+    let pid = out.pid.unwrap();
+    let generation = runner.token().generation;
+    host.set_adopted_registry(Some(reg.clone()));
+    assert!(host.adopt_runner_run(adopted_run_info("alpha", port), generation, runner, events).is_some());
+    (reg, port, pid)
+}
+
+/// An adopted update stops the exact runner before build work and never prunes the pinned old
+/// build that the desktop may need to restart or roll back to.
+#[tokio::test(flavor = "multi_thread")]
+async fn adopted_update_preserves_the_old_build_for_restart() {
+    let (_t, lib, fake) = setup(100);
+    fake.publish(200, "ok");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+    let host = Arc::new(EngineHost::new(lib.clone(), gw));
+    let (_reg, _port, pid) = adopt_fake(&host, &lib).await;
+    let result = host.update_engine(&fake.updater(&lib), EngineId::LlamaCpp, &UpdateOptions::default(), IfRunning::StopUpdateRestart, &NoProgress).await.unwrap();
+    assert_eq!(result.update.as_ref().unwrap().outcome, UpdateOutcome::Updated);
+    assert_eq!(active_version(&lib), "b200");
+    assert!(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").is_dir(), "the old pinned build survives for an adopted restart or rollback");
+    assert!(host.adopted_run().is_none(), "the exact adopted runner stopped before updating");
+    assert!(!plinth_engines::job::process_alive(pid));
 }
 
 fn dirs(lib: &Library) -> Vec<String> {

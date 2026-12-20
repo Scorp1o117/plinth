@@ -1105,15 +1105,27 @@ impl LaunchSpec {
             )
         })?;
         if !exe.starts_with(&build) {
-            return Err(StructuralBlock::new(
-                BlockCode::ExecutableOutsideBuild,
-                format!(
-                    "The launch of {} names the program {} outside its verified build folder {}. Nothing was started.",
-                    self.engine_id,
-                    exe.display(),
-                    build.display()
-                ),
-            ));
+            // Strata, PolyStrata and Basalt start through a bundled Python control server whose
+            // interpreter lives in the library's shared components or another recorded component,
+            // not inside the engine build folder. Accept only the interpreter `engine.json` itself
+            // records for that build (`components.python`), after canonicalizing both paths; every
+            // other program outside the verified build folder stays refused.
+            let bundled_python = matches!(self.engine_id.as_str(), "polystrata" | "strata" | "basalt")
+                && crate::engine_build::installed_from(build_dir)
+                    .and_then(|b| b.components.get("python").cloned())
+                    .and_then(|p| p.canonicalize().ok())
+                    .is_some_and(|py| py == exe);
+            if !bundled_python {
+                return Err(StructuralBlock::new(
+                    BlockCode::ExecutableOutsideBuild,
+                    format!(
+                        "The launch of {} names the program {} outside its verified build folder {}. Nothing was started.",
+                        self.engine_id,
+                        exe.display(),
+                        build.display()
+                    ),
+                ));
+            }
         }
         if !exe.is_file() {
             return Err(StructuralBlock::new(

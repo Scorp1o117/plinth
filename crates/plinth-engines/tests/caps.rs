@@ -1062,11 +1062,11 @@ const NATIVE_FAMILY_PY: &str = r#"
 import os
 from strata_control import shape_engine
 TAG = "qwen4-35b-a3b-"
-BUILDS = ("Compact",)
+BUILDS = ("Compact", "Balanced", "Ultra")
 SHAPE = "q4_lite"
-FILES = {"qwen4-35b-a3b-compact.strata": "Compact"}
+MODEL_FILES = {"qwen4-35b-a3b-compact.strata": "Compact", "qwen4-35b-a3b-balanced.strata": "Balanced", "qwen4-35b-a3b-ultra.strata": "Ultra"}
 def build_of_file(path):
-    return FILES.get(os.path.basename(str(path)).lower())
+    return MODEL_FILES.get(os.path.basename(str(path)).lower())
 def build_of_model_name(name):
     n = str(name or "").lower()
     for b in BUILDS:
@@ -1111,6 +1111,22 @@ from strata_control import qwen4_family
 def extra_args(cfg, base_args, exe=None, *, announce=True):
     args = list(base_args)
     if "--vision" in args and not qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name"))):
+        i = args.index("--vision")
+        del args[i:i + 2]
+    return args
+"#;
+
+/// A newer control (0.1.83's main route, or a usable vision section) that keeps `--vision` for any alias: no family name rewrite is needed.
+const NATIVE_KEEP_ALIAS_KIND_PY: &str = r#"
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    return list(base_args)
+"#;
+
+/// A control whose picture rule is backend-aware: it drops `--vision` on SYCL (an explicit unsupported backend).
+const NATIVE_BACKEND_KIND_PY: &str = r#"
+def extra_args(cfg, base_args, exe=None, *, announce=True):
+    args = list(base_args)
+    if cfg.get("backend") == "sycl" and "--vision" in args:
         i = args.index("--vision")
         del args[i:i + 2]
     return args
@@ -1179,6 +1195,188 @@ fn the_control_drops_vision_when_it_sees_an_older_engine_or_does_not_know_the_pa
     std::fs::remove_file(h.dir.join("engine-component.json")).unwrap();
     let got = caps::pack_caps_with(&h.lib, &h.build(), &pack, Mode::Preview, &quick());
     assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+}
+
+/// Issue #386: SC117's renamed Balanced-v3 and Ultra packs are not in the control's exact `MODEL_FILES`, but their names start with
+/// the control's own family tag and a build word. The family name lets control 0.1.77 keep `--vision`; an unrelated or similar
+/// name must not be guessed, and an older engine still gets a No.
+#[test]
+fn renamed_build_packs_get_their_family_name_without_broad_name_matching() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    for (name, family) in [
+        ("Qwen4-35B-A3B-Compact.strata", "qwen4-35b-a3b-compact"),
+        ("Qwen4-35B-A3B-Compact-abliterated.strata", "qwen4-35b-a3b-compact"),
+        ("Qwen4-35B-A3B-Balanced-v3-abliterated.strata", "qwen4-35b-a3b-balanced"),
+        ("Qwen4-35B-A3B-Ultra-v3-abliterated.strata", "qwen4-35b-a3b-ultra"),
+    ] {
+        let (f, _, pack) = native_fixture(&py, "0.1.77", name);
+        let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+        assert_eq!(got.kept.state, Tri::Yes, "{name}: {:?}", got.kept);
+        assert_eq!(got.family_model_name.as_deref(), Some(family), "{name}");
+        // the control read the build from the file name; the display/API alias only goes into `aliases`
+        assert!(
+            matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("--vision kept") && output.contains(family)),
+            "{name}: {:?}",
+            got.kept
+        );
+    }
+    for name in [
+        "Some-Other-Pack.strata",
+        "Qwen4-35B-A3B-Balancedness.strata",
+        "Qwen4-35B-A3B-Compact2.strata",
+        "Qwen4-35B-A3B-Balanced2.strata",
+        "Balanced-v3-abliterated.strata",
+        "Qwen4-35B-A3B-XL-Balanced.strata",
+    ] {
+        let (f, _, pack) = native_fixture(&py, "0.1.77", name);
+        let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+        assert_eq!((got.kept.state, got.family_model_name), (Tri::No, None), "{name}: {:?}", got.kept);
+    }
+    // the family name must not turn pictures on when the control's own engine check says the engine is too old
+    let (old, _, pack) = native_fixture(&py, "0.1.74", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    let got = caps::pack_caps_with(&old.lib, &old.build(), &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "{:?}", got.kept);
+}
+
+/// A control that already keeps `--vision` for any alias (the newer main route or a usable section) needs no family name rewrite:
+/// Plinth keeps the user's name as `model_name` and does not invent `aliases`.
+#[test]
+fn a_control_that_keeps_vision_for_an_alias_needs_no_family_name_rewrite() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.83", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_KEEP_ALIAS_KIND_PY).unwrap();
+    let got = caps::pack_caps_with(&f.lib, &f.build(), &pack, Mode::Preview, &quick());
+    assert_eq!((got.kept.state, got.family_model_name), (Tri::Yes, None), "{:?}", got.kept);
+}
+
+/// The control is asked with the build's own backend, so a backend-aware control's explicit No is not hidden behind a CUDA question.
+#[test]
+fn the_native_control_question_uses_the_builds_own_backend() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_BACKEND_KIND_PY).unwrap();
+    let mut build = f.build();
+    // first ask on CUDA: the control keeps --vision, and the in-process cache holds that answer
+    let cuda = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(cuda.kept.state, Tri::Yes, "the control keeps --vision on CUDA: {:?}", cuda.kept);
+    // then the same build, pack and control on SYCL: the answer changes, so the cache must not hand back the CUDA Yes
+    build.build.backend = plinth_engines::types::Backend::Sycl;
+    let got = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(got.kept.state, Tri::No, "the control said No for this backend: {:?}", got.kept);
+    assert!(
+        matches!(&got.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("engine 0.1.77") && output.contains("backend sycl")),
+        "{:?}",
+        got.kept
+    );
+}
+
+/// A same-size/same-mtime rename changes the name the control reads for a native pack: the in-memory cache and the persisted model
+/// record must both ask again, in both directions (a No becomes Yes, and back to No), while an unchanged file still hits the record.
+#[test]
+fn a_renamed_native_pack_is_probed_again_in_both_directions_and_an_unchanged_file_hits() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, _, old) = native_fixture(&py, "0.1.77", "MyModel.strata");
+    let new = old.with_file_name("Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    let build = f.build();
+
+    // Preview first: only the in-process native cache can answer after the rename (no record is written).
+    let before = caps::pack_caps_with(&f.lib, &build, &old, Mode::Preview, &quick());
+    assert_eq!((before.kept.state, before.family_model_name.as_deref()), (Tri::No, None), "{:?}", before.kept);
+    let old_meta = std::fs::metadata(&old).unwrap();
+    let old_mtime = record::mtime_ns(&old_meta);
+    std::fs::rename(&old, &new).unwrap();
+    let new_meta = std::fs::metadata(&new).unwrap();
+    assert_eq!((new_meta.len(), record::mtime_ns(&new_meta)), (old_meta.len(), old_mtime), "the rename keeps size and modification time");
+    let memory = caps::pack_caps_with(&f.lib, &build, &new, Mode::Preview, &quick());
+    assert_eq!((memory.kept.state, memory.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")), "{:?}", memory.kept);
+
+    // Record the renamed file: the persisted record holds the new name and backend.
+    let recorded = caps::pack_caps_with(&f.lib, &build, &new, Mode::Record, &quick());
+    assert_eq!((recorded.kept.state, recorded.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")), "{:?}", recorded.kept);
+    let r = f.record();
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["file"], "Qwen4-35B-A3B-Balanced-v3-abliterated.strata", "{r}");
+    assert_eq!(model["backend"], "cuda13", "{r}");
+    assert_eq!(r["rules"], record::RULES);
+    assert!(record::RULES > 5, "a record made before the name/backend guard is invalidated");
+
+    // The unchanged file hits the record: neither a record rewrite nor a new answer time.
+    let kept = std::fs::read(f.record_path()).unwrap();
+    let again = caps::pack_caps_with(&f.lib, &build, &new, Mode::Record, &quick());
+    assert_eq!((again.kept.state, again.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-balanced")));
+    assert_eq!(again.kept.at, recorded.kept.at, "the unchanged answer comes from the record");
+    assert_eq!(std::fs::read(f.record_path()).unwrap(), kept, "an unchanged hit does not rewrite the record");
+
+    // Back to the old name with the same bytes, size and time: the persisted Yes must not be reused for it.
+    std::fs::rename(&new, &old).unwrap();
+    let back_meta = std::fs::metadata(&old).unwrap();
+    assert_eq!((back_meta.len(), record::mtime_ns(&back_meta)), (old_meta.len(), old_mtime));
+    let back = caps::pack_caps_with(&f.lib, &build, &old, Mode::Preview, &quick());
+    assert_eq!((back.kept.state, back.family_model_name.as_deref()), (Tri::No, None), "{:?}", back.kept);
+    let back_record = caps::pack_caps_with(&f.lib, &build, &old, Mode::Record, &quick());
+    assert_eq!((back_record.kept.state, back_record.family_model_name.as_deref()), (Tri::No, None), "{:?}", back_record.kept);
+    let r = f.record();
+    let model = r["models"].as_object().unwrap().values().next().unwrap();
+    assert_eq!(model["file"], "MyModel.strata", "{r}");
+}
+
+/// A persisted answer made on one backend must not answer for another backend of the same build, folder, pack and control.
+#[test]
+fn a_persisted_native_answer_is_isolated_by_backend() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, ctl, pack) = native_fixture(&py, "0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+    std::fs::write(ctl.join("serve").join("qwen4_kind.py"), NATIVE_BACKEND_KIND_PY).unwrap();
+    let mut build = f.build();
+
+    let cuda = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(cuda.kept.state, Tri::Yes, "the control keeps --vision on CUDA: {:?}", cuda.kept);
+    let r = f.record();
+    assert_eq!(r["models"].as_object().unwrap().values().next().unwrap()["backend"], "cuda13", "{r}");
+
+    // CUDA record stays valid for CUDA, but Preview on SYCL must not reuse it: the control says No for SYCL.
+    build.build.backend = plinth_engines::types::Backend::Sycl;
+    let sycl = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(sycl.kept.state, Tri::No, "the control said No for this backend: {:?}", sycl.kept);
+    assert!(matches!(&sycl.kept.evidence, Evidence::ControlSaid { output, .. } if output.contains("backend sycl")), "{:?}", sycl.kept);
+
+    // Recording on SYCL replaces the persisted answer with the SYCL one; going back to CUDA asks again (and says Yes).
+    let sycl_recorded = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(sycl_recorded.kept.state, Tri::No);
+    let r = f.record();
+    assert_eq!(r["models"].as_object().unwrap().values().next().unwrap()["backend"], "sycl", "{r}");
+    build.build.backend = plinth_engines::types::Backend::Cuda13;
+    let cuda_again = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Preview, &quick());
+    assert_eq!(cuda_again.kept.state, Tri::Yes, "the SYCL record must not answer for CUDA: {:?}", cuda_again.kept);
+}
+
+/// A stale record made under rules before the name/backend guard is ignored and the pack is asked again.
+#[test]
+fn an_old_rules_native_record_is_not_reused() {
+    let Some(py) = python() else { return eprintln!("no python found (set PLINTH_TEST_PYTHON): skipped") };
+    let (f, _, pack) = native_fixture(&py, "0.1.77", KNOWN_PACK);
+    let build = f.build();
+    let first = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!(first.kept.state, Tri::Yes, "{:?}", first.kept);
+    let mut r = f.record();
+    // Rules 5 is what 8eda3b0 wrote: a stale No under those rules must not be read by the fixed reader.
+    r["rules"] = serde_json::json!(5);
+    let model = r["models"].as_object_mut().unwrap().values_mut().next().unwrap();
+    model["observations"] = serde_json::json!([{
+        "cap": "native_vision_kept_by_control", "state": "no",
+        "evidence": {"kind": "control_said", "function": "serve.qwen4_kind.extra_args", "input": "old", "output": "old stale No"},
+        "at": "2026-12-19T00:00:00Z"
+    }]);
+    model["raw"] = serde_json::json!({});
+    std::fs::write(f.record_path(), serde_json::to_vec(&r).unwrap()).unwrap();
+
+    let c = caps::of_with_model(&f.lib, &build, &pack, Mode::Preview);
+    assert!(!c.from_record, "the older rules must invalidate the whole record: {:?}", c.notes);
+    assert!(c.notes.iter().any(|n| n.contains("rules")), "{:?}", c.notes);
+    assert_eq!(c.get(Cap::NativeVisionKeptByControl).state, Tri::Yes, "the pack is asked again: {:?}", c.get(Cap::NativeVisionKeptByControl));
+    let recorded = caps::pack_caps_with(&f.lib, &build, &pack, Mode::Record, &quick());
+    assert_eq!((recorded.kept.state, recorded.family_model_name.as_deref()), (Tri::Yes, Some("qwen4-35b-a3b-compact")));
+    assert_eq!(f.record()["rules"], record::RULES);
+    assert!(record::RULES > 5);
 }
 
 #[test]

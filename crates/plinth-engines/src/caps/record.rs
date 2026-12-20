@@ -8,6 +8,8 @@
 //!   and the probes run again.
 //! * the key: the exe's SHA-256, size and modification time (ns), and `control_digest`, the SHA-256 over the control's `.py` files the
 //!   self-test imported (their names are in `control.files`). Any difference means the build is not the one that was probed.
+//! * each model entry: its file name, size and modification time, and the build's backend. The control reads a native pack by its
+//!   name and asks its rules with the backend, so a renamed file or another backend is asked again rather than reusing an old answer.
 //!
 //! The exe's SHA-256 is not computed again when it is already known: a build installed from a trusted download has it in its install
 //! manifest ([`crate::build_manifest`]); any other build is hashed once and the record keeps the answer (the size and the time guard it).
@@ -29,7 +31,7 @@ pub const RECORD_FILE: &str = "plinth-caps.json";
 const SCHEMA: u32 = 1;
 /// Bumped when a probe, a parser or the control self-test script changes what it asks or how it reads the answer. A record with an
 /// older number is ignored and the probes run again.
-pub const RULES: u32 = 4;
+pub const RULES: u32 = 6;
 
 /// Is `rel` (a path inside a build folder, with `/`) the record or the temporary file it is written through? The manifest does not list
 /// either.
@@ -78,13 +80,17 @@ pub struct FeaturesRecord {
     pub at: String,
 }
 
-/// What `exe --info <model> --kv` said about one model file.
+/// What `exe --info <model> --kv` and the control said about one model file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelRecord {
+    /// The file's name when it was asked about: the control reads a pack by its name, so a rename asks again.
     pub file: String,
     /// Size and modification time of the model file when it was asked about: a file that changed is asked again.
     pub size: u64,
     pub mtime_ns: u64,
+    /// The build's backend when the control was asked: a backend-aware control can answer differently on another one.
+    #[serde(default)]
+    pub backend: String,
     pub asked: bool,
     pub why: Option<String>,
     pub observations: Vec<Observation>,
@@ -107,7 +113,7 @@ pub struct Record {
     /// The answer to `--features`; `None` when the build was not asked (only a Strata build is).
     #[serde(default)]
     pub features: Option<FeaturesRecord>,
-    /// Per model, by content id.
+    /// Per model, by content id; a record is reused only while its file name, size, time and the build's backend still match.
     #[serde(default)]
     pub models: BTreeMap<String, ModelRecord>,
     /// The CUDA architectures the build's kernels were compiled for ([`crate::cuda_arch`]), read once from the build's own metadata or

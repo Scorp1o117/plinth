@@ -792,10 +792,18 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let revision = plinth_hub::probe::is_commit(&plan.revision).then_some(plan.revision.as_str());
     // Retain both the exact source selection and its redirected launch identity.
     let exact_row = revision.is_none() && plan.json["source_exact_row"].as_bool() == Some(true);
+    let exact_row_id = if exact_row {
+        plan.json["library_id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned)
+    } else {
+        None
+    };
+    let allow_missing_last = id == plinth_engines::EngineId::Strata;
     let resolved_row = if exact_row {
-        let (r2, repo2, rev2, file2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone());
-        tokio::task::spawn_blocking(move || {
-            super::library::resolve_model_file_with(&r2, &repo2, Some(&rev2), &file2, true, super::library::ShardCheck::Fresh)
+        let (r2, repo2, rev2, file2, id2) = (root.clone(), plan.repo.clone(), plan.revision.clone(), plan.file_label.clone(), exact_row_id.clone());
+        tokio::task::spawn_blocking(move || match id2 {
+            Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::Fresh),
+            Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::Fresh),
+            None => super::library::resolve_model_file_with(&r2, &repo2, Some(&rev2), &file2, true, super::library::ShardCheck::Fresh),
         })
         .await
         .ok()

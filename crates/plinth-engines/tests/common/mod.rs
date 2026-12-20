@@ -22,6 +22,29 @@ pub fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
 
+/// Real process liveness for lifecycle assertions. `job::process_alive` intentionally answers
+/// true on non-Windows hosts, so it must not be used as a test's cleanup completion condition.
+#[cfg(windows)]
+pub fn process_gone(pid: u32) -> bool {
+    !plinth_engines::job::process_alive(pid)
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_gone(pid: u32) -> bool {
+    !std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn process_gone(pid: u32) -> bool {
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // Only ESRCH proves that the child is gone. EPERM and every spawn/access error mean
+    // "not observed gone", never permission to declare the process exited.
+    let result = unsafe { kill(pid as i32, 0) };
+    result != 0 && std::io::Error::last_os_error().raw_os_error() == Some(3)
+}
+
 /// Tests that listen on all adapters are opt-in (`PLINTH_TEST_WIDE_BIND=1`): Windows Firewall asks once per test
 /// executable path, and the test binaries carry Plinth's icon and publisher. Everything else stays on loopback.
 pub fn wide_bind() -> Option<()> {
@@ -333,6 +356,15 @@ pub struct FakeAdapter {
     pub derived_needs_bytes: u64,
     /// Counts `prepare` calls, so a test can prove a request-driven start converted nothing.
     pub prepares: Option<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
+    /// When set, the launch spec carries `-ngl N` computed from the effective devices' free
+    /// video memory in the `hw` given to `launch_spec` (an explicit `gpu_layers` wins).
+    pub report_hw_budget: bool,
+    /// When set, `launch_notes` reports the free video memory of all probed cards.
+    pub note_hw_budget: bool,
+    /// Launch the real `plinth_fake_engine` helper with `--port`/`--alias` instead of this test
+    /// binary's hidden fake-engine test, so arbitrary engine arguments (such as `-ngl`) can be
+    /// passed to the child exactly as a real adapter would.
+    pub use_helper: bool,
 }
 
 impl FakeAdapter {
@@ -366,6 +398,9 @@ impl FakeAdapter {
             derived_state_fn: None,
             derived_needs_bytes: 0,
             prepares: None,
+            report_hw_budget: false,
+            note_hw_budget: false,
+            use_helper: false,
         }
     }
 }
@@ -444,7 +479,15 @@ impl EngineAdapter for FakeAdapter {
         vec![Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() }]
     }
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
-        let exe = std::env::current_exe().unwrap();
+        let exe = if self.use_helper {
+            let path = option_env!("CARGO_BIN_EXE_plinth_fake_engine")
+                .map(PathBuf::from)
+                .unwrap_or_else(plinth_engines::contract::fake::helper_executable);
+            assert!(path.is_file(), "the fake engine helper is not built at {}", path.display());
+            path
+        } else {
+            std::env::current_exe().unwrap()
+        };
         Ok(PrepPlan {
             engine: self.id(),
             model: model.clone(),
@@ -546,6 +589,13 @@ Content-Length: {}
         self.retry_input_change.as_ref()?;
         Some((self.launch_spec(prepared, preset, hw), "retrying with the same launch".into()))
     }
+    fn launch_notes(&self, _prepared: &Prepared, hw: &HardwareFacts) -> Vec<String> {
+        if !self.note_hw_budget {
+            return Vec::new();
+        }
+        let free = hw.gpus.iter().filter_map(|g| g.vram_free_mib).sum::<u64>();
+        vec![format!("hw-budget-free={free}")]
+    }
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         Ok(Prepared {
             engine: self.id(),
@@ -557,7 +607,7 @@ Content-Length: {}
             artifacts: Default::default(),
         })
     }
-    fn launch_spec(&self, p: &Prepared, _: &Preset, _: &HardwareFacts) -> LaunchSpec {
+    fn launch_spec(&self, p: &Prepared, _: &Preset, hw: &HardwareFacts) -> LaunchSpec {
         if let Some(n) = &self.starts {
             n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
@@ -596,10 +646,26 @@ Content-Length: {}
         if self.exit_on_first_chat {
             env.insert("PLINTH_FAKE_EXIT_ON_FIRST_CHAT".into(), "1".into());
         }
+        let mut args: Vec<String> = if self.use_helper {
+            vec!["--port".into(), p.port.to_string(), "--alias".into(), self.name.clone()]
+        } else {
+            vec!["--exact".into(), FAKE_TEST.into(), "--ignored".into(), "--nocapture".into(), "--test-threads=1".into()]
+        };
+        let mut env = env;
+        if self.use_helper {
+            env.clear();
+        }
+        if self.report_hw_budget {
+            let requested = p.options.tuning.devices.clone().unwrap_or(plinth_engines::Devices::Auto);
+            let cards = hw.launch_gpus(&requested, Some(GpuVendor::Nvidia), p.options.force_cpu, false).0;
+            let free = cards.free_mib(hw).unwrap_or(0);
+            let layers = p.options.gpu_layers.unwrap_or_else(|| (free / 2048).min(99) as u32);
+            args.extend(["-ngl".into(), layers.to_string()]);
+        }
         LaunchSpec {
             engine: self.id(),
             command: p.build.server_exe.clone(),
-            args: vec!["--exact".into(), FAKE_TEST.into(), "--ignored".into(), "--nocapture".into(), "--test-threads=1".into()],
+            args,
             env,
             cwd: self.library.root().to_path_buf(),
             endpoint: Endpoint { port: p.port, health_path: "/health".into(), alias: self.name.clone() },
