@@ -371,19 +371,11 @@ impl EngineAdapter for LlamaCppAdapter {
     }
 
     fn gpu_plan(&self, build: &InstalledBuild, _model: &ModelFiles, hw: &HardwareFacts, opts: &LaunchOptions) -> crate::gpuplan::GpuPlan {
-        self.plan_with(build, hw, opts, true)
+        self.plan_with(build, hw, opts, ProbeMode::Start)
     }
 
     fn launch_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchSpec {
-        // A start that stays on the processor needs no device; any other start is tied to the cards the plan says will run (listing
-        // the build's devices is remembered per build file).
-        let plan = self.plan_with(&prepared.build, hw, &prepared.options, true);
-        let plan = if resolve_on(prepared, preset.id, hw, Some(&plan)).offload == Offload::CpuOnly {
-            crate::gpuplan::GpuPlan::cpu(plan.requested.clone(), plan.supported.clone())
-        } else {
-            plan
-        };
-        self.launch_spec_bound(prepared, preset, hw, &plan)
+        self.start_spec(prepared, preset, hw, ProbeMode::Start)
     }
 
     fn launch_spec_preview(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts) -> LaunchPreview {
@@ -392,7 +384,7 @@ impl EngineAdapter for LlamaCppAdapter {
         // A preview runs nothing. It reads what a start already wrote down (the build's `--help` and its device list, both remembered
         // per build file), so from then on its command line is the start's command line. With nothing written down it shows the launch
         // it can prove without asking the build: one card, or every card of an `auto` request that the engine uses without `--device`.
-        let plan = self.plan_with(&prepared.build, hw, &prepared.options, false);
+        let plan = self.plan_with(&prepared.build, hw, &prepared.options, ProbeMode::Preview);
         if prepared.build.build.backend != Backend::Cpu && !set.is_empty() {
             let need_help = crate::multigpu::known_help_in(&prepared.build.root, &prepared.build.server_exe).is_none();
             let need_devices = crate::devices::known_devices_in(&prepared.build.root, &prepared.build.server_exe).is_none();
@@ -415,23 +407,44 @@ impl EngineAdapter for LlamaCppAdapter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    Preview,
+    Start,
+    // The workbench already asked through the contract runner. A missing
+    // answer means the engine's choice is unknown, not an unprobed preview.
+    Probed,
+}
+
 impl LlamaCppAdapter {
-    /// [`EngineAdapter::gpu_plan`] with the probe allowed or not: `ask` runs the build's own `--help` and `--list-devices` (both are
-    /// read once per build file); a preview passes `false` and reads only what a start already found.
+    fn start_spec(&self, prepared: &Prepared, preset: &Preset, hw: &HardwareFacts, mode: ProbeMode) -> LaunchSpec {
+        // A start that stays on the processor needs no device; any other start is tied to the cards the plan says will run (listing
+        // the build's devices is remembered per build file).
+        let plan = self.plan_with(&prepared.build, hw, &prepared.options, mode);
+        let plan = if resolve_on(prepared, preset.id, hw, Some(&plan)).offload == Offload::CpuOnly {
+            crate::gpuplan::GpuPlan::cpu(plan.requested.clone(), plan.supported.clone())
+        } else {
+            plan
+        };
+        self.launch_spec_bound(prepared, preset, hw, &plan)
+    }
+
+    /// Only the supervisor probes directly. Other callers read cached answers.
     ///
     /// llama.cpp's own default is **every device it sees**, and its `-dev, --device <dev1,dev2,..>` takes a comma list. So the
     /// effective set is what the build's device list matched, and only that; a build whose list cannot be matched to the probe gets
     /// no `--device` and then picks its own cards, which is an unknown figure, never the requested set's sum.
-    fn plan_with(&self, build: &InstalledBuild, hw: &HardwareFacts, opts: &LaunchOptions, ask: bool) -> crate::gpuplan::GpuPlan {
+    fn plan_with(&self, build: &InstalledBuild, hw: &HardwareFacts, opts: &LaunchOptions, mode: ProbeMode) -> crate::gpuplan::GpuPlan {
         use crate::gpuplan::{GpuPlan, Supported};
         use crate::hardware::{Devices, GpuSet};
         use crate::multigpu::{self, Help, Policy, Route};
         let backend = build.build.backend;
         let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
         let (cards, _) = hw.launch_gpus(&requested, backend.gpu_vendor(), backend == Backend::Cpu || opts.force_cpu, false);
-        let help = if ask { multigpu::read_help_in(&build.root, &build.server_exe) } else { multigpu::known_help_in(&build.root, &build.server_exe) };
+        let help = if mode == ProbeMode::Start { multigpu::read_help_in(&build.root, &build.server_exe) } else { multigpu::known_help_in(&build.root, &build.server_exe) };
         let answered = help.as_ref();
-        let help_arg = if ask { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
+        let asked = mode != ProbeMode::Preview;
+        let help_arg = if asked { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
         let policy = multigpu::policy(Route::LlamaCpp, help_arg);
         let supported = Supported::of(&policy, answered.and_then(|h| h.device));
         let user = multigpu::user_device_args(&opts.extra_args);
@@ -442,14 +455,16 @@ impl LlamaCppAdapter {
         let one = best.map_or(GpuSet::default(), |c| GpuSet { indices: vec![c] });
         // which cards Plinth would name: every one the help documents a list for, else the best single card
         let several = matches!(policy, Policy::DeviceList { .. } | Policy::RepeatedDevice { .. })
-            || (matches!(policy, Policy::Unknown) && ask);
+            || (matches!(policy, Policy::Unknown) && asked);
         let wanted = if several { cards.clone() } else { one.clone() };
         // only a real start may run `--help`/`--list-devices`; a preview reads what a start already wrote down, and otherwise shows
         // the launch it can prove without asking the build
-        let binding = if ask {
+        let binding = if mode == ProbeMode::Start {
             crate::devices::bind_llama_build(backend, &build.root, &build.server_exe, hw, &wanted)
         } else if let Some(known) = crate::devices::known_binding(backend, &build.root, &build.server_exe, hw, &wanted) {
             known
+        } else if mode == ProbeMode::Probed {
+            crate::devices::GpuBinding::Unmappable("the build did not answer --list-devices".into())
         } else {
             // Nothing was run and no start wrote this build's device list down yet. llama.cpp without `--device` uses **every**
             // device it sees: that is exactly the request when the request covers every card that suits the build, so the preview
@@ -483,7 +498,7 @@ impl LlamaCppAdapter {
                         cards.without(best.unwrap_or(0)).names(hw).join(", ")
                     ));
                 }
-                if ask && answered.is_none() {
+                if asked && answered.is_none() {
                     plan = plan.with_note("This build's `--help` did not answer, but its own `--list-devices` named these cards, so the device is passed by their numbers.");
                 }
                 plan
@@ -541,12 +556,11 @@ impl LlamaCppAdapter {
         // links the runtime libraries the second archive put in the same folder); on Windows the DLLs
         // beside an exe are found without any search path, so nothing is added there.
         if !cfg!(windows) {
-            let mut dirs = vec![prepared.build.bin_dir.clone()];
-            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
-                dirs.extend(std::env::split_paths(&have));
-            }
-            if let Ok(v) = std::env::join_paths(dirs) {
-                env.insert("LD_LIBRARY_PATH".into(), v.to_string_lossy().into_owned());
+            if let Some(v) = crate::platform::child_loader_path(
+                std::slice::from_ref(&prepared.build.bin_dir),
+                std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+            ) {
+                env.insert("LD_LIBRARY_PATH".into(), v);
             }
         }
         LaunchSpec {

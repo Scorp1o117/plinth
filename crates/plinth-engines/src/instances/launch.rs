@@ -64,7 +64,11 @@ impl InstanceLaunch {
     }
 
     async fn start_checked(mut self, registry: &InstanceRegistry, alias: &str, expected: Option<&Instance>) -> Result<RunnerOutcome, ManageError> {
-        let args = InstanceStart {
+        registry.start_checked(alias, self.arguments(), expected).await
+    }
+
+    pub(super) fn arguments(&mut self) -> InstanceStart<'_> {
+        InstanceStart {
             engine: self.engine.clone(),
             prepared: &self.prepared,
             preset: &self.preset,
@@ -72,8 +76,7 @@ impl InstanceLaunch {
             locks: std::mem::take(&mut self.locks),
             ready_timeout: self.ready_timeout,
             poll_interval: self.poll_interval,
-        };
-        registry.start_checked(alias, args, expected).await
+        }
     }
 }
 

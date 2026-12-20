@@ -109,3 +109,20 @@ export function libraryIdentity(row = {}, cardName = '') {
     })),
   };
 }
+
+/** Display only. A model's name and the presence of a vision projector do not establish its task. */
+export function fileRoleKey(file) {
+  const kind = file?.kind || 'model';
+  if (kind !== 'model') {
+    return kind === 'draft' ? 'assets.file_role_draft' : kind === 'ple' ? 'assets.file_role_ple' : 'assets.file_role_vision';
+  }
+  const arch = typeof file?.gguf_arch === 'string' ? file.gguf_arch.trim().toLowerCase() : '';
+  switch (arch) {
+    case 'deepseekocr': case 'deepseek-ocr': case 'dots_ocr': case 'dotsocr': case 'paddleocr_vl': case 'glmocr':
+      return 'assets.file_role_ocr';
+    case 'flux': case 'sd1': case 'sd2': case 'sd3': case 'sdxl': case 'stable-diffusion': case 'qwen_image': case 'qwen-image':
+      return 'assets.file_role_image';
+    default:
+      return 'assets.file_role_model';
+  }
+}

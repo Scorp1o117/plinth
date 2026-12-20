@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const source = readFileSync(path.join(ui, 'js/modelidentity.js'), 'utf8');
-const { quantOf, isQuantOnly, modelNameOf, libraryIdentity } =
+const { fileRoleKey, quantOf, isQuantOnly, modelNameOf, libraryIdentity } =
   await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));
 
 const row = (folder, file, size_gb, repo, name) => ({
@@ -111,4 +111,22 @@ test('a partial entry never throws and still says something', () => {
   assert.equal(libraryIdentity({}).name, '', 'nothing to name is said with an empty string, never a throw');
   assert.equal(libraryIdentity({ repo: 'local/UD-Q4_K_XL' }).name, 'UD-Q4_K_XL', 'the folder is the last resort');
   assert.equal(libraryIdentity({ files: [{ name: 'Qwen3-8B-Q4_K_M.gguf' }] }).name, 'Qwen3-8B');
+});
+
+test('only explicit model architectures identify OCR and image generation', () => {
+  for (const gguf_arch of ['deepseekocr', ' DeepSeek-OCR ', 'dots_ocr', 'dotsocr', 'paddleocr_vl', 'glmocr']) {
+    assert.equal(fileRoleKey({ kind: 'model', gguf_arch }), 'assets.file_role_ocr');
+  }
+  for (const gguf_arch of ['flux', 'sd1', 'sd2', 'sd3', 'SDXL', 'stable-diffusion', 'qwen_image', 'qwen-image']) {
+    assert.equal(fileRoleKey({ kind: 'model', gguf_arch }), 'assets.file_role_image');
+  }
+  for (const gguf_arch of [null, undefined, {}, '', 'future-ocr', 'flux-unknown', 'qwen3vl', 'llada', 'clip']) {
+    assert.equal(fileRoleKey({ name: 'OCR-Flux.gguf', gguf_arch }), 'assets.file_role_model');
+  }
+});
+
+test('companion roles take priority over architecture', () => {
+  for (const [kind, label] of [['mmproj', 'vision'], ['draft', 'draft'], ['ple', 'ple']]) {
+    assert.equal(fileRoleKey({ kind, gguf_arch: 'flux' }), 'assets.file_role_' + label);
+  }
 });

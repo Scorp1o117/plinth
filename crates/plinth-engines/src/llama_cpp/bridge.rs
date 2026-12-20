@@ -5,8 +5,10 @@
 //! building, device decision and support text, and only changes the shape of the answers:
 //!
 //! * a [`contract::Prepared`](crate::contract::Prepared) carries no port, so `launch(.., port)` fills a
-//!   private `types::Prepared` with the caller's port before asking the existing preview path;
-//! * `launch` starts nothing. It uses `launch_spec_preview`, which reads only what a previous
+//!   private `types::Prepared` with the caller's port;
+//! * workbench starts run `device_set` before launch and replay the supervisor's planning
+//!   rules from those answers, including missing answers. The general bridge uses
+//!   `launch_spec_preview`, which reads only what a previous
 //!   `device_set` wrote down; `device_set` is the one place a build program (its `--help` and
 //!   `--list-devices`) may run, through the [`ProbeRunner`](crate::contract::ProbeRunner) Plinth
 //!   supplies. A launch whose definition names its own cards (`launch.devices: "0"`) asks that
@@ -51,6 +53,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 enum Delegate {
     Owned(Box<LlamaCppAdapter>),
     Shared(Arc<dyn EngineAdapter>),
+    Workbench(Arc<LlamaCppAdapter>),
 }
 
 impl Delegate {
@@ -58,6 +61,7 @@ impl Delegate {
         match self {
             Delegate::Owned(a) => &**a,
             Delegate::Shared(a) => a.as_ref(),
+            Delegate::Workbench(a) => a.as_ref(),
         }
     }
 }
@@ -114,6 +118,16 @@ impl LlamaCppEngine {
         probe: Option<Arc<dyn ProbeRunner>>,
     ) -> Self {
         Self::from_shared(adapter, manifest_for(build), probe)
+    }
+
+    /// Session starts ask through device_set before launch. Observation must
+    /// reconstruct the same active plan without running another probe.
+    pub fn for_workbench(
+        adapter: Arc<LlamaCppAdapter>,
+        build: &InstalledBuild,
+        probe: Arc<dyn ProbeRunner>,
+    ) -> Self {
+        Self { adapter: Delegate::Workbench(adapter), manifest: manifest_for(build), probe: Some(probe) }
     }
 
     /// Turn the port-free prepared value into the existing adapter's prepared value, with `port` as
@@ -193,14 +207,18 @@ impl LlamaCppEngine {
         })
     }
 
-    /// The existing build value. `bin_dir` is the program's folder (a referenced/build folder layout).
-    fn types_build(&self, prepared: &Prepared) -> InstalledBuild {
-        let bin_dir = prepared
-            .build
+    /// The trusted folder beside the program: the same `bin_dir` a launch uses.
+    fn build_bin_dir(build: &EngineBuild) -> PathBuf {
+        build
             .executable
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| prepared.build.build_dir.clone());
+            .unwrap_or_else(|| build.build_dir.clone())
+    }
+
+    /// The existing build value. `bin_dir` is the program's folder (a referenced/build folder layout).
+    fn types_build(&self, prepared: &Prepared) -> InstalledBuild {
+        let bin_dir = Self::build_bin_dir(&prepared.build);
         InstalledBuild {
             build: BuildRef {
                 engine: EngineId::LlamaCpp,
@@ -225,7 +243,10 @@ impl LlamaCppEngine {
         match &self.adapter {
             Delegate::Owned(a) => {
                 let build = self.types_build(prepared);
-                Some(a.plan_with(&build, hw, &prepared.options, false))
+                Some(a.plan_with(&build, hw, &prepared.options, super::ProbeMode::Preview))
+            }
+            Delegate::Workbench(a) => {
+                Some(a.plan_with(&self.types_build(prepared), hw, &prepared.options, super::ProbeMode::Preview))
             }
             Delegate::Shared(_) => None,
         }
@@ -243,7 +264,10 @@ impl LlamaCppEngine {
     }
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
-    /// the existing helpers. A failed or empty answer is not written: an unknown stays an unknown.
+    /// the existing helpers. A failed or empty answer, and a non-zero exit that printed no real help
+    /// flags, is not written: an unknown stays an unknown, and a missing library restored later can
+    /// be probed again on the next start. A legitimate non-zero `--help` that printed documented
+    /// flags is kept, so single-device routes and previews stay consistent.
     ///
     /// A build this process already asked and that answered nothing is not asked again: the probe
     /// timeout is paid once per build file, not once per start, which is the same rule the answer
@@ -258,27 +282,41 @@ impl LlamaCppEngine {
             return;
         }
         let mut wrote = false;
+        let mut failed_exit = false;
         if crate::multigpu::known_help_in(dir, exe).is_none() {
-            if let Some((text, _)) = self.probe_text(prepared, runner, &["--help"]) {
-                let flags = crate::multigpu::parse_help(&text);
-                crate::multigpu::remember_help_answer(dir, exe, flags);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--help"]) {
+                Some((text, ok)) => {
+                    let flags = crate::multigpu::parse_help(&text);
+                    if ok || flags != crate::multigpu::HelpFlags::default() {
+                        crate::multigpu::remember_help_answer(dir, exe, flags);
+                        wrote = true;
+                    } else {
+                        failed_exit = true;
+                    }
+                }
+                None => {}
             }
         }
         if crate::devices::known_devices_in(dir, exe).is_none() {
-            if let Some((text, true)) = self.probe_text(prepared, runner, &["--list-devices"]) {
-                let devices = crate::devices::parse_list_devices(&text);
-                crate::devices::remember_devices_answer(dir, exe, devices);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--list-devices"]) {
+                Some((text, true)) => {
+                    let devices = crate::devices::parse_list_devices(&text);
+                    crate::devices::remember_devices_answer(dir, exe, devices);
+                    wrote = true;
+                }
+                Some((_, false)) => failed_exit = true,
+                None => {}
             }
         }
         if !wrote
+            && !failed_exit
             && crate::multigpu::known_help_in(dir, exe).is_none()
             && crate::devices::known_devices_in(dir, exe).is_none()
         {
             // Nothing at all: this build cannot answer device questions. That fact is kept for this
             // process only (the build file may change), so a later start does not wait out the probe
-            // timeout again.
+            // timeout again. A non-zero exit is not remembered, so restoring a missing library and
+            // retrying can recover the real device answer.
             remember_asked_without_answer(exe);
         }
     }
@@ -312,7 +350,9 @@ impl LlamaCppEngine {
     }
 
     /// One probe, joined streams and whether the build exited successfully. `None` when the runner
-    /// could not run it or the answer was empty.
+    /// could not run it, or when a successful answer was empty. A non-zero exit is returned even
+    /// when it printed nothing (the Windows loader exits non-zero without stderr), so it is not
+    /// remembered as a silent build.
     fn probe_text(
         &self,
         prepared: &Prepared,
@@ -326,6 +366,18 @@ impl LlamaCppEngine {
                 crate::devices::CUDA_ORDER.0.to_string(),
                 crate::devices::CUDA_ORDER.1.to_string(),
             );
+        }
+        if !cfg!(windows) {
+            // A Linux CUDA build keeps its bundled runtime beside the server. The probe child uses
+            // the same trusted bin_dir and loader rule as the launch, without touching this process.
+            let bin_dir = Self::build_bin_dir(&prepared.build);
+            let inherited = std::env::var_os("LD_LIBRARY_PATH");
+            if let Some(value) = crate::platform::child_loader_path(
+                std::slice::from_ref(&bin_dir),
+                inherited.as_deref(),
+            ) {
+                env.insert("LD_LIBRARY_PATH".into(), value);
+            }
         }
         let request = ProbeRequest {
             build_dir: prepared.build.build_dir.clone(),
@@ -348,10 +400,11 @@ impl LlamaCppEngine {
                 } else {
                     format!("{stdout}\n{stderr}")
                 };
-                if text.trim().is_empty() {
+                let ok = exit_code == Some(0);
+                if ok && text.trim().is_empty() {
                     None
                 } else {
-                    Some((text, exit_code == Some(0)))
+                    Some((text, ok))
                 }
             }
             ProbeResult::TimedOut { .. } | ProbeResult::Failed { .. } => None,
@@ -401,7 +454,18 @@ impl Engine for LlamaCppEngine {
 
     fn device_set(&self, prepared: &Prepared, hw: &HardwareFacts) -> DeviceSet {
         if let Some(runner) = &self.probe {
-            self.probe_build(prepared, runner.as_ref());
+            if !matches!(self.adapter, Delegate::Workbench(_))
+                || !super::launch_cards(prepared.build.backend, hw, &prepared.options).is_empty()
+            {
+                self.probe_build(prepared, runner.as_ref());
+            }
+        }
+        if let Delegate::Workbench(a) = &self.adapter {
+            let plan = a.plan_with(&self.types_build(prepared), hw, &prepared.options, super::ProbeMode::Probed);
+            for warning in plan.warnings(hw) {
+                eprintln!("plinth: {warning}");
+            }
+            return Self::device_set_of(&plan);
         }
         self.device_set_of_prepared(prepared, hw)
     }
@@ -425,19 +489,17 @@ impl Engine for LlamaCppEngine {
         // for here, before the spec is built, through the same per-build cache every other probe uses:
         // a second start of the same build reads what the first one wrote and runs nothing.
         let named = Self::names_cards(prepared);
-        if named {
+        if named && !matches!(self.adapter, Delegate::Workbench(_)) {
             if let Some(runner) = &self.probe {
                 self.probe_build(prepared, runner.as_ref());
             }
         }
-        // The preview path is the passive one: it reads the answers a `device_set` wrote down and
-        // runs nothing. A start built from it is the same child the 0.1.x adapter would start once
-        // its probes are known; with no answers yet it passes no `--device` and the engine chooses.
-        let preview = self
-            .adapter
-            .as_adapter()
-            .launch_spec_preview(&types_prepared, preset, hw);
-        let spec = preview.spec;
+        // Workbench replay must distinguish a probe that did not answer from a
+        // preview that never asked. Neither path here runs another process.
+        let spec = match &self.adapter {
+            Delegate::Workbench(a) => a.start_spec(&types_prepared, preset, hw, super::ProbeMode::Probed),
+            other => other.as_adapter().launch_spec_preview(&types_prepared, preset, hw).spec,
+        };
         // An explicit set that could not be named is never replaced by `auto`, and it is never a reason
         // to refuse: the start proceeds with no `--device`, and the log says so and prints the argv.
         if named && !spec.args.iter().any(|a| a == "--device") {
@@ -595,15 +657,16 @@ mod tests {
     struct StubProbe {
         answered: bool,
         asked: Mutex<Vec<String>>,
+        envs: Mutex<Vec<BTreeMap<String, String>>>,
     }
 
     impl StubProbe {
         fn answering() -> Arc<Self> {
-            Arc::new(Self { answered: true, asked: Mutex::new(Vec::new()) })
+            Arc::new(Self { answered: true, asked: Mutex::new(Vec::new()), envs: Mutex::new(Vec::new()) })
         }
 
         fn silent() -> Arc<Self> {
-            Arc::new(Self { answered: false, asked: Mutex::new(Vec::new()) })
+            Arc::new(Self { answered: false, asked: Mutex::new(Vec::new()), envs: Mutex::new(Vec::new()) })
         }
 
         fn asked(&self) -> Vec<String> {
@@ -615,6 +678,7 @@ mod tests {
         fn run(&self, request: &ProbeRequest) -> ProbeResult {
             let arg = request.args.first().cloned().unwrap_or_default();
             self.asked.lock().unwrap().push(arg.clone());
+            self.envs.lock().unwrap().push(request.env.clone());
             if !self.answered {
                 return ProbeResult::Failed { message: "the build did not answer".into() };
             }
@@ -707,6 +771,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workbench_auto_replays_the_probed_start_without_asking_again() {
+        for probe in [StubProbe::answering(), StubProbe::silent()] {
+            let f = fixture(Devices::Auto, None);
+            let build = f.engine.types_build(&f.prepared);
+            let Delegate::Owned(adapter) = f.engine.adapter else { unreachable!() };
+            let engine = LlamaCppEngine::for_workbench(Arc::from(adapter), &build, probe.clone());
+            engine.device_set_readonly(&f.prepared, &f.hw);
+            assert!(probe.asked().is_empty());
+            let cards = engine.device_set(&f.prepared, &f.hw);
+            let start = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+            let replay = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+            assert_eq!(start, replay);
+            assert_eq!(probe.asked(), ["--help", "--list-devices"]);
+            if probe.answered {
+                assert_eq!(device_arg(&start.args), Some("CUDA0,CUDA1"));
+                assert_eq!(cards.effective_cards(), Some(&[0, 1][..]));
+            } else {
+                assert!(cards.why.is_some());
+                assert!(device_arg(&start.args).is_none());
+                assert!(!start.args.iter().any(|a| a == "-ngl"));
+            }
+        }
+    }
+
     /// The build is asked once per build, not once per start: the second launch of the same folder
     /// reads the answers the first one wrote down (the same per-build cache every other probe uses).
     #[test]
@@ -747,6 +836,36 @@ mod tests {
         for want in ["device answer is unknown", "no `--device`", "card 1", "--port 18080", "m-Q4_K_M.gguf"] {
             assert!(line.contains(want), "{want:?} missing from the log line: {line}");
         }
+    }
+
+    /// On Linux a probe child gets the trusted build folder ahead of the inherited loader path,
+    /// exactly as a launch does, and the parent's environment is left untouched.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_linux_probe_reuses_the_launch_loader_path_without_mutating_this_process() {
+        let probe = StubProbe::answering();
+        let f = fixture(Devices::Auto, None);
+        let build = f.engine.types_build(&f.prepared);
+        let Delegate::Owned(adapter) = f.engine.adapter else { unreachable!() };
+        let engine = LlamaCppEngine::for_workbench(Arc::from(adapter), &build, probe.clone());
+        let before = std::env::var_os("LD_LIBRARY_PATH");
+        let set = engine.device_set(&f.prepared, &f.hw);
+        assert_eq!(set.effective_cards(), Some(&[0, 1][..]), "why={:?}", set.why);
+        let envs = probe.envs.lock().unwrap().clone();
+        assert_eq!(envs.len(), 2);
+        let bin_dir = f.prepared.build.executable.parent().unwrap().to_path_buf();
+        let expected = crate::platform::child_loader_path(
+            std::slice::from_ref(&bin_dir),
+            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        )
+        .unwrap();
+        for env in envs {
+            assert_eq!(env.get("LD_LIBRARY_PATH"), Some(&expected));
+            let value = env.get("LD_LIBRARY_PATH").unwrap();
+            assert!(value.split(':').all(|entry| !entry.is_empty()), "empty loader segment: {value:?}");
+            assert_eq!(env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        }
+        assert_eq!(std::env::var_os("LD_LIBRARY_PATH"), before);
     }
 
     /// A launch with no runner behind it (a read-only value) runs nothing and passes no `--device`,

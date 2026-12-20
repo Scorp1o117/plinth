@@ -18,6 +18,7 @@ mod guard;
 mod hfupd;
 mod hub;
 mod hubmap;
+mod instance_adopt;
 mod instances;
 mod launch_check;
 mod native_hub;
@@ -85,6 +86,7 @@ fn build_app() -> Arc<App> {
         ui_path,
         settings: Mutex::new(loaded),
         settings_gate: tokio::sync::Mutex::new(()),
+        library_switch: tokio::sync::Mutex::new(()),
         ui: Mutex::new(ui),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),
@@ -93,6 +95,7 @@ fn build_app() -> Arc<App> {
         gateway_error: Mutex::new(None),
         gateway_addr: Mutex::new(String::new()),
         instance: Mutex::new(state::Instance::stopped()),
+        page_publication: Mutex::new(()),
         switch_gate: tokio::sync::Mutex::new(()),
         launch_spec: Mutex::new(None),
         pending_restore: Mutex::new(HashMap::new()),
@@ -117,6 +120,10 @@ fn build_app() -> Arc<App> {
         library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
         instances: Mutex::new(None),
+        #[cfg(test)]
+        test_gates: Mutex::new(HashMap::new()),
+        #[cfg(test)]
+        sync_gates: Mutex::new(HashMap::new()),
     });
     if let Some(text) = remote_note {
         eprintln!("{text}");

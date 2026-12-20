@@ -91,6 +91,16 @@ function engineLine(row) {
   return `${ENGINE_NAME[id] || id}${e?.version ? ` ${e.version}` : ''}${e?.backend ? ` · ${e.backend}` : ''}`;
 }
 
+// The stored selection belongs to the definition. It is not a measurement of the live runner.
+function savedDevice(value) {
+  if (typeof value !== 'string') return '';
+  const choice = value.trim().toLowerCase();
+  if (['', 'auto', 'all'].includes(choice)) return t('instances.saved_device_auto');
+  if (['cpu', 'none'].includes(choice)) return 'CPU';
+  const cards = choice.split(',').map((part) => part.trim());
+  return cards.every((part) => /^\+?\d+$/.test(part)) ? `GPU ${cards.join(', ')}` : '';
+}
+
 function rowHtml(row) {
   const st = stateOf(row), [colour, icon, key] = STATE[st];
   const d = row.definition;
@@ -98,6 +108,7 @@ function rowHtml(row) {
   const off = (ok) => (ok && !busy ? '' : ' aria-disabled="true"');
   const badge = (c, i, text) => `<span class="badge ${c} plain">${ico(i, true)}${esc(text)}</span>`;
   const engine = engineLine(row);
+  const device = savedDevice(d?.launch?.devices);
   const model = d?.model?.name || row.model_alias || d?.model?.library_id || '';
   const url = serving(row) ? urlOf(row) : '';
   // A stopped instance shows the last line its engine said on the way out; a running one shows what it serves.
@@ -107,6 +118,7 @@ function rowHtml(row) {
     <span class="grow">
       <span class="t-item ins-title"><span class="ins-alias">${esc(row.alias)}</span>${badge(colour, icon, t(key))}${row.port && serving(row) ? badge('mist', 'api', t('instances.port', { port: row.port })) : ''}</span>
       ${engine || model ? `<span class="t-meta ins-what">${esc([engine, model].filter(Boolean).join(' · '))}</span>` : ''}
+      ${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}

@@ -1,0 +1,1 @@
+{"id":"firefly-demo","version":"1.0.0","name":"Firefly Demo","kind":"engine","schemaVersion":1,"engine":{"schema":1,"contract":"plinth.engine/v1","engine_id":"firefly-demo","executable":"bin/firefly","args":["--model-path","{model}","--server-port","{port}","--bind","{loopback}","-c","{context}","-ngl","{gpu_layers}"],"formats":["gguf","strata_pack"]}}

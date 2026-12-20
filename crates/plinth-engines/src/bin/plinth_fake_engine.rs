@@ -125,8 +125,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 2;
             }
             other => {
-                eprintln!("plinth_fake_engine: unknown argument {other:?}");
-                std::process::exit(2);
+                // Stand in for a real engine executable in a test: tolerate every engine flag
+                // and its value while recognizing the fake's own options above.
+                let _ = other;
+                i += 1;
             }
         }
     }
@@ -160,6 +162,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embeddings))
+        .route("/v1/responses", post(responses))
         .route("/v1/audio/transcriptions", post(audio))
         .route("/shutdown", post(shutdown))
         .with_state(state);
@@ -282,6 +286,229 @@ async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
     };
     st.in_flight.fetch_sub(1, Ordering::SeqCst);
     response
+}
+
+// Fixed protocol probes, not a tokenizer. Echo only synthetic input and credential presence.
+async fn embeddings(
+    State(st): State<Arc<FakeState>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let input = &request["input"];
+    if input.is_null() {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!({"error":{"message":"fake engine requires input","type":"invalid_request_error",
+                "param":"input","code":"missing_input"}}),
+        );
+    }
+    let credential = ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    let batch = input
+        .as_array()
+        .filter(|xs| !xs.first().is_some_and(Value::is_number));
+    let count = batch.map_or(1, Vec::len);
+    let data: Vec<_> = (0..count)
+        .map(|index| {
+            let embedding = if request["encoding_format"] == "base64" {
+                json!("AACAPwAAAL8=") // [1.0, -0.5] as little-endian f32
+            } else {
+                json!([index + 1, -0.5])
+            };
+            json!({"object":"embedding","index":index,"embedding":embedding})
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "object":"list","model":st.alias,"data":data,
+            "usage":{"prompt_tokens":7,"total_tokens":7},
+            "probe":{
+                "body":request,"query":uri.query(),
+                "credential":credential,
+            }
+        }),
+    )
+}
+
+fn responses_tool_output(request: &Value) -> Option<String> {
+    request
+        .get("input")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items.iter().find_map(|item| {
+                if item.get("type").and_then(Value::as_str) == Some("function_call_output") {
+                    item.get("output").and_then(Value::as_str).map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        })
+}
+
+fn responses_first_tool_name(request: &Value) -> Option<String> {
+    request
+        .get("tools")
+        .and_then(Value::as_array)
+        .and_then(|tools| {
+            tools.iter().find_map(|tool| {
+                tool.get("name")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+        })
+}
+
+fn responses_message(model: &str, text: &str) -> Value {
+    json!({
+        "id": "resp_fake",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "error": null,
+        "incomplete_details": null,
+        "instructions": null,
+        "max_output_tokens": null,
+        "model": model,
+        "output": [{
+            "type": "message",
+            "id": "msg_fake_1",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": text, "annotations": []}]
+        }],
+        "parallel_tool_calls": true,
+        "previous_response_id": null,
+        "usage": {
+            "input_tokens": 1,
+            "input_tokens_details": {"cached_tokens": 0},
+            "output_tokens": 1,
+            "output_tokens_details": {"reasoning_tokens": 0},
+            "total_tokens": 2
+        }
+    })
+}
+
+fn responses_json(st: &FakeState, request: &Value, model: &str) -> Value {
+    if let Some(output) = responses_tool_output(request) {
+        return responses_message(model, &format!("fake:tool-result:{output}"));
+    }
+    if request
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| !tools.is_empty())
+    {
+        let name = responses_first_tool_name(request).unwrap_or_else(|| "lookup".to_string());
+        return json!({
+            "id": "resp_fake_tool",
+            "object": "response",
+            "created_at": 0,
+            "status": "completed",
+            "model": model,
+            "output": [{
+                "type": "function_call",
+                "id": "fc_fake_1",
+                "call_id": "call_fake_1",
+                "name": name,
+                "arguments": "{\"q\":\"roundtrip\"}",
+                "status": "completed"
+            }],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+        });
+    }
+    responses_message(model, &st.chat_text)
+}
+
+fn sse_event(event: &str, data: Value) -> Bytes {
+    Bytes::from(format!("event: {event}\ndata: {data}\n\n"))
+}
+
+async fn responses(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
+    if let Some(reason) = &st.refuse_warmup {
+        return json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({"error": {"message": reason, "type": "server_error"}}),
+        );
+    }
+    let request: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    let stream = request
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(st.alias.as_str())
+        .to_string();
+    if stream {
+        let text = responses_tool_output(&request)
+            .map(|output| format!("fake:tool-result:{output}"))
+            .unwrap_or_else(|| st.chat_text.clone());
+        let mut parts: Vec<std::result::Result<Bytes, std::io::Error>> = Vec::new();
+        parts.push(Ok(sse_event(
+            "response.created",
+            json!({
+                "type": "response.created",
+                "response": {
+                    "id": "resp_fake_stream",
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": model
+                }
+            }),
+        )));
+        let chunks = st.chunks.max(1);
+        for i in 0..chunks {
+            let delta = if i == 0 { text.clone() } else { String::new() };
+            parts.push(Ok(sse_event(
+                "response.output_text.delta",
+                json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_fake_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": delta
+                }),
+            )));
+        }
+        parts.push(Ok(sse_event(
+            "response.output_text.done",
+            json!({
+                "type": "response.output_text.done",
+                "item_id": "msg_fake_1",
+                "output_index": 0,
+                "content_index": 0,
+                "text": text
+            }),
+        )));
+        parts.push(Ok(sse_event(
+            "response.completed",
+            json!({
+                "type": "response.completed",
+                "response": responses_message(&model, &text)
+            }),
+        )));
+        let body = if st.chunk_delay_ms == 0 {
+            Body::from_stream(futures_util::stream::iter(parts))
+        } else {
+            let delay = Duration::from_millis(st.chunk_delay_ms);
+            let slow = futures_util::StreamExt::then(futures_util::stream::iter(parts), move |part| async move {
+                tokio::time::sleep(delay).await;
+                part
+            });
+            Body::from_stream(slow)
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .body(body)
+            .expect("an SSE response with a fixed body")
+    } else {
+        json_response(StatusCode::OK, &responses_json(&st, &request, &model))
+    }
 }
 
 async fn audio(State(st): State<Arc<FakeState>>, _body: Bytes) -> Response {

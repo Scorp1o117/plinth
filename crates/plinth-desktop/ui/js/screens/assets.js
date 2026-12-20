@@ -7,7 +7,7 @@ import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
 import { ensureModels, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, defaultProfileFor, ask, idOf } from '../hub.js';
 import { libraryFamilyIcon } from '../modelfamily.js';
-import { libraryIdentity, quantOf } from '../modelidentity.js';
+import { fileRoleKey, libraryIdentity, quantOf } from '../modelidentity.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
 import { launchNotice } from '../launchcheck.js';
@@ -23,7 +23,7 @@ const FP = { lib: null, file: null, switching: false, busy: false, error: null }
 
 const isMain = (f) => (f?.kind || 'model') === 'model';
 const mainFiles = (l) => (l?.files || []).filter(isMain);
-const roleLabel = (f) => t(isMain(f) ? 'assets.file_role_model' : f.kind === 'draft' ? 'assets.file_role_draft' : f.kind === 'ple' ? 'assets.file_role_ple' : 'assets.file_role_vision');
+const roleLabel = (f) => t(fileRoleKey(f));
 const roleIcon = (f) => (isMain(f) ? 'assets' : f.kind === 'draft' ? 'bolt' : f.kind === 'ple' ? 'cache' : 'eye');
 /** `name-00002-of-00005.gguf`: one part of a split model. A split is one model with one entry, never one per part. */
 const SHARD = /-(\d{5})-of-(\d{5})(?=\.[a-z0-9]+$)/i;

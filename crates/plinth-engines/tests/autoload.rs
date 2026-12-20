@@ -1252,6 +1252,36 @@ async fn the_speed_test_measures_stores_and_can_be_cancelled() {
     r.h.stop().await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn standard_speed_test_skips_chat_only_without_disrupting_the_loaded_model() {
+    let t = tempfile::tempdir().unwrap();
+    let r = rig(t.path(), "127.0.0.1:0", SecurityConfig::default(), 0).await;
+    let c = client();
+    let url = format!("{}/plinth/v1/bench", r.base);
+    assert_eq!(post(&c, url.clone(), &json!({"protocol":"wrong"})).await.0, 400);
+    assert_eq!(post(&c, format!("{}/plinth/v1/models/load", r.base), &json!({"model": ALPHA, "wait": true})).await.0, 200);
+    let generation = r.h.running().unwrap().generation;
+    assert_eq!(post(&c, url.clone(), &json!({"protocol":"plinth-bench/v1"})).await.0, 202);
+    let status = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let v: Value = c.get(&url).send().await.unwrap().json().await.unwrap();
+            if v["running"] == false { break v; }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(status["standard"]["warmup"], "skipped");
+    assert_eq!(status["standard"]["cases"].as_array().unwrap().len(), 3);
+    for row in status["standard"]["cases"].as_array().unwrap() {
+        assert_eq!(row["status"], "skipped");
+        assert_eq!(row["comparable"], false);
+        assert!(row["issues"].as_array().unwrap().contains(&json!("unsupported")));
+    }
+    assert!(status["last"].is_null());
+    assert_eq!(r.h.running().unwrap().generation, generation);
+    assert!(!t.path().join("lib/metrics/benchmarks.jsonl").exists());
+    r.h.stop().await.unwrap();
+}
+
 async fn wait_bench(c: &reqwest::Client, base: &str) -> Value {
     let t0 = Instant::now();
     loop {

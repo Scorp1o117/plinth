@@ -139,6 +139,8 @@ pub enum Probe {
 /// nothing for the next start to reclaim).
 #[derive(Debug)]
 pub struct GatewayLock {
+    /// Process-local ownership epoch. Never serialized or recovered from the lock file.
+    pub(super) epoch: std::sync::Arc<()>,
     file: File,
     path: PathBuf,
     holder: GatewayHolder,
@@ -261,7 +263,7 @@ pub fn try_acquire(lib: &Library, gateway_port: u16) -> Result<GatewayLock, Mana
         started_at: Some(utc_iso(SystemTime::now())),
     };
     write_text(&file, &holder.to_json().to_string()).map_err(|e| io_err(&path, e))?;
-    Ok(GatewayLock { file, path, holder, reclaimed })
+    Ok(GatewayLock { file, path, holder, reclaimed, epoch: Default::default() })
 }
 
 /// The refusal of a process that wanted to be this library's gateway. It names the holder (pid, port,

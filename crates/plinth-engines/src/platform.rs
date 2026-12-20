@@ -86,6 +86,31 @@ pub fn join_lib_path(dirs: &[std::path::PathBuf]) -> String {
     std::env::join_paths(all).map_or_else(|_| String::new(), |v| v.to_string_lossy().into_owned())
 }
 
+/// The loader search value for one child: the trusted `dirs` first, then the inherited entries.
+/// Empty entries are omitted rather than becoming an implicit current-directory search, and the
+/// value is returned for the child's environment only (this process's environment is untouched).
+pub fn child_loader_path(
+    dirs: &[std::path::PathBuf],
+    inherited: Option<&std::ffi::OsStr>,
+) -> Option<String> {
+    let mut all: Vec<std::path::PathBuf> = dirs
+        .iter()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .cloned()
+        .collect();
+    if let Some(have) = inherited {
+        all.extend(
+            std::env::split_paths(have).filter(|dir| !dir.as_os_str().is_empty()),
+        );
+    }
+    if all.is_empty() {
+        return None;
+    }
+    std::env::join_paths(all)
+        .ok()
+        .map(|value| value.to_string_lossy().into_owned())
+}
+
 /// The separator between paths in [`lib_path_var`]'s value.
 pub fn path_sep() -> char {
     if cfg!(windows) { ';' } else { ':' }
@@ -125,5 +150,34 @@ mod tests {
     fn lib_path_var_is_the_platform_loader_variable() {
         assert_eq!(lib_path_var(), if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" });
         assert_eq!(path_sep(), if cfg!(windows) { ';' } else { ':' });
+    }
+
+    #[test]
+    fn child_loader_path_prepends_trusted_dirs_and_drops_empty_entries() {
+        let bin = std::path::PathBuf::from("/opt/build with space");
+        let sep = path_sep();
+        let inherited = std::ffi::OsString::from(format!("/opt/old{sep}{sep}/opt/second path{sep}"));
+        let got = child_loader_path(&[bin.clone()], Some(&inherited)).unwrap();
+        let expected = std::env::join_paths([
+            bin,
+            std::path::PathBuf::from("/opt/old"),
+            std::path::PathBuf::from("/opt/second path"),
+        ])
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+        assert_eq!(got, expected);
+        assert!(got.split(sep).all(|entry| !entry.is_empty()), "empty loader segment: {got:?}");
+    }
+
+    #[test]
+    fn child_loader_path_keeps_unset_and_empty_inheritance_to_the_trusted_dir_only() {
+        let bin = std::path::PathBuf::from("/opt/build with space");
+        let expected = std::env::join_paths([bin.clone()]).unwrap().to_string_lossy().into_owned();
+        assert_eq!(child_loader_path(&[bin], None).unwrap(), expected);
+        assert_eq!(child_loader_path(&[std::path::PathBuf::from("/opt/build with space")], Some(std::ffi::OsStr::new(""))).unwrap(), expected);
+        assert!(!expected.contains(path_sep()));
+        assert!(!expected.split(path_sep()).any(|entry| entry.is_empty() || entry == "."));
+        assert_eq!(child_loader_path(&[std::path::PathBuf::new()], None), None);
     }
 }
