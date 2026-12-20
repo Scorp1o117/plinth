@@ -936,7 +936,8 @@ impl Updater {
                 info.source = Some(t.origin);
                 info.note = t.note.clone();
                 info.other_gpus = t.other_gpus.clone();
-                info.update_available = current.is_some_and(|c| self.offered_is_newer(c, &t) || self.strata_needs_companion_repair(c, &t));
+                info.control_repair = current.is_some_and(|c| self.strata_needs_companion_repair(c, &t));
+                info.update_available = info.control_repair || current.is_some_and(|c| self.offered_is_newer(c, &t));
                 info.known_issues = issues::evaluate(&issues::all(), engine, current.map(|b| (b.build.version.as_str(), b.commit.as_deref())), Some(&t.version), t.notes.as_deref());
                 if info.update_available {
                     info.derived = current.and_then(|c| self.derived_preview(c, &t));

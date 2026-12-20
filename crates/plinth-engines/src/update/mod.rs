@@ -137,6 +137,10 @@ pub struct EngineUpdateInfo {
     /// Bytes to download for this PC's backend.
     pub download_bytes: Option<u64>,
     pub update_available: bool,
+    /// The offered engine package is already installed, but its verified Strata Control companion needs repair.
+    /// This is deliberately separate from `update_available`: the UI must not call it a version upgrade.
+    #[serde(default)]
+    pub control_repair: bool,
     /// GitHub publishes a SHA-256 for every file of the new build; without it an update is refused.
     pub sha256_published: bool,
     /// Where the checksum would come from (llama.cpp only). `mirror_only` means the update will
@@ -565,6 +569,7 @@ impl Updater {
             published_at: None,
             download_bytes: None,
             update_available: false,
+            control_repair: false,
             sha256_published: false,
             checksum_trust: None,
             compat_data: None,

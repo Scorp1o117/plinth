@@ -538,10 +538,24 @@ fn setup_existing_0184(
     old_control_label: &str,
     old_mp: &[u8],
 ) -> Existing0184 {
-    let version = "0.1.84";
-    let (_, folder) = unified_q4_package(version, Backend::HipRdna4, Some("0.1.84"), capture, fake_engine(), Some("strata_on_main"));
-    let dir_name = "0.1.84-hip_rdna4";
-    let dir = lib.build_dir(EngineId::Strata, dir_name);
+    setup_existing_strata(lib, root, capture, engine_archive, old_release_tag, trust, old_control_label, old_mp, "0.1.84")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_existing_strata(
+    lib: &Library,
+    root: &Path,
+    capture: &Path,
+    engine_archive: &[u8],
+    old_release_tag: &str,
+    trust: ChecksumTrust,
+    old_control_label: &str,
+    old_mp: &[u8],
+    version: &str,
+) -> Existing0184 {
+    let (_, folder) = unified_q4_package(version, Backend::HipRdna4, Some(version), capture, fake_engine(), Some("strata_on_main"));
+    let dir_name = format!("{version}-hip_rdna4");
+    let dir = lib.build_dir(EngineId::Strata, &dir_name);
     for (rel, bytes) in &folder {
         write_file(&dir.join(rel), bytes);
     }
@@ -551,7 +565,7 @@ fn setup_existing_0184(
     write_file(&old_ctl.join("tools/make_profile.py"), old_mp);
     let meta = BuildMeta {
         build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
-        commit: Some("synthetic-0.1.84".into()),
+        commit: Some(format!("synthetic-{version}")),
         server_exe_rel: PathBuf::from(exe_name("strata")),
         linked_components: vec![("gguf_exe".into(), PathBuf::from(exe_name("strata")))],
         external_components: vec![],
@@ -564,7 +578,7 @@ fn setup_existing_0184(
     };
     engine_build::write_engine_json(&dir, &meta, InstallMode::Downloaded, true).unwrap();
     let engine_name = engine_archive_name(version, Backend::HipRdna4);
-    let old_control = control_archive("0.1.84", old_control_label);
+    let old_control = control_archive(version, old_control_label);
     let assets = vec![
         plinth_engines::build_manifest::UpstreamAsset { name: engine_name.clone(), size: engine_archive.len() as u64, sha256: sha256(engine_archive) },
         plinth_engines::build_manifest::UpstreamAsset { name: control_archive_name(version), size: old_control.len() as u64, sha256: sha256(&old_control) },
@@ -579,7 +593,7 @@ fn setup_existing_0184(
     .unwrap();
     let user_file = root.join("models/user-secret.gguf");
     write_file(&user_file, b"user data must survive companion repair and rejections\n");
-    active::write(lib, EngineId::Strata, dir_name, None, "synthetic 0.1.84 with an older companion").unwrap();
+    active::write(lib, EngineId::Strata, &dir_name, None, "synthetic Strata with an older companion").unwrap();
     let old_ctl_before = snapshot_tree(&old_ctl);
     let engine_files_before: BTreeMap<String, String> = snapshot_tree(&dir)
         .into_iter()
@@ -1066,6 +1080,41 @@ fn same_engine_version_with_a_missing_control_is_repaired_once_and_then_idempote
     assert_eq!(again.outcome, UpdateOutcome::AlreadyLatest, "{}", again.message);
     assert_eq!(dl.requested.lock().unwrap().len(), requests_before, "a repaired build is idempotent: no second download");
     assert_eq!(snapshot_excluding(&root, &["updates", "cache"]), snapshot_before_second, "second update changes nothing");
+}
+
+#[test]
+fn strata_0185_check_distinguishes_control_repair_from_an_engine_version_update() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    let version = "0.1.85";
+    let engine = unified_q4_package(version, Backend::HipRdna4, Some(version), &capture, fake_engine(), Some("strata_on_main")).0;
+    let old_mp = b"# synthetic make_profile old-0185\n".to_vec();
+    let existing = setup_existing_strata(&lib, &root, &capture, &engine, "v0.2.34", ChecksumTrust::GithubOfficial, "old-0185", &old_mp, version);
+    let control = control_archive(version, "0185");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (_fx, files) = publish_release(listener, "v0.2.35", version, Backend::HipRdna4, &engine, &control, version, Some(version), "new-0185");
+    let (u, _dl) = updater_for(&lib, &_fx.base, files);
+
+    let before = u.check(EngineId::Strata, true);
+    assert_eq!(before.installed_version.as_deref(), Some(version));
+    assert_eq!(before.installed_backend, Some(Backend::HipRdna4));
+    assert_eq!(before.upstream_version.as_deref(), Some("v0.2.35"));
+    assert_eq!(before.latest_version.as_deref(), Some(version));
+    assert_eq!(before.latest_release.as_deref(), Some("v0.2.35"));
+    assert!(before.checksum_trust.is_some_and(|trust| trust.is_trusted()));
+    assert!(before.update_available, "the outdated Control companion is a real same-package repair");
+    assert!(before.control_repair, "the reason is exposed separately from a version upgrade");
+
+    let repaired = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(repaired.outcome, UpdateOutcome::Updated, "{}", repaired.message);
+    assert_eq!((repaired.from.as_deref(), repaired.to.as_deref()), (Some(version), Some(version)));
+    let after = u.check(EngineId::Strata, true);
+    assert!(!after.update_available, "the verified Control companion needs no further repair");
+    assert!(!after.control_repair);
+    assert_eq!(after.latest_version, after.installed_version);
+    assert_eq!(std::fs::read(&existing.user_file).unwrap(), existing.user_before);
 }
 
 #[test]

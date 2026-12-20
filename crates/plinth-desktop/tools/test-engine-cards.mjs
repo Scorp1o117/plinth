@@ -195,6 +195,53 @@ test('Engines and Settings share four model-independent update rows, retry, prog
   }
 });
 
+test('Strata 0.1.85 Control repair is not worded as an engine version update (#423)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  for (const [language, badge, action, update] of [
+    ['en', 'Control repair available', 'Repair Control for 0.1.85 (10 MB)', 'Update to 0.1.85'],
+    ['zh-CN', '可修复 Control', '修复 0.1.85 的 Control（10 MB）', '更新到 0.1.85'],
+  ]) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    S.engUpd = { checked_ms: Date.now(), engines: [{
+      id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4',
+      upstream_version: 'v0.2.35', verified_version: '0.1.85', latest_version: '0.1.85',
+      update_available: true, can_update: true, control_repair: true, trust: 'github_official', download_bytes: 10_000_000,
+    }] };
+    const repair = engUpdCard();
+    assert.ok(repair.includes(badge), repair);
+    assert.ok(repair.includes(action), repair);
+    assert.ok(!repair.includes(update), repair);
+    assert.ok(repair.includes('data-control-repair="true"'), repair);
+    assert.equal((repair.match(/data-action="engupd-update"/g) || []).length, 1, 'the explicit verified repair stays available');
+
+    S.engUpd.engines[0].installed_version = '0.1.84';
+    S.engUpd.engines[0].control_repair = false;
+    const upgrade = engUpdCard();
+    assert.ok(upgrade.includes(update), upgrade);
+    assert.ok(!upgrade.includes(action), upgrade);
+
+    Object.assign(S.engUpd.engines[0], { installed_version: '0.1.85', update_available: false, can_update: false });
+    const healthy = engUpdCard();
+    assert.ok(!healthy.includes('data-action="engupd-update"'), healthy);
+    assert.ok(healthy.includes(t('engupd.badge.latest')), healthy);
+
+    S.engUpdRun = { busy: false, last: { kind: 'update', state: 'updated', engine: 'strata', result: {
+      outcome: 'updated', engine: 'strata', from: '0.1.85', to: '0.1.85',
+    } } };
+    const result = engUpdCard();
+    assert.ok(result.includes(language === 'en' ? 'Repaired the Control companion for Strata 0.1.85' : '已修复 Strata 0.1.85 的 Control 组件'), result);
+    assert.ok(!result.includes(language === 'en' ? 'Updated Strata from 0.1.85 to 0.1.85' : 'Strata 已从 0.1.85 更新到 0.1.85'), result);
+
+    for (const key of ['repair_title', 'repair_body1', 'repair_running', 'repair_ok']) {
+      const text = t(`engupd.confirm.${key}`, { engine: 'Strata', version: '0.1.85', size: '10 MB', model: 'Qwen4' });
+      assert.ok(text.includes('Control'), `${language} ${key}: ${text}`);
+      assert.ok(!text.includes('{'), `${language} ${key}: ${text}`);
+    }
+  }
+});
+
 test('switching either direction updates only the visible card and its progress bar', async () => {
   const { paintEngUpd } = await import(file('engupd.js'));
   const query = document.querySelector;

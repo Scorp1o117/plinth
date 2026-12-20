@@ -30,12 +30,13 @@ function derivedLine(d, extra = {}) {
 }
 function row(e, prefix) {
   const upd = !!e.can_update;
+  const repair = !!e.control_repair;
   const blocked = e.blocked;
   const partial = e.id === 'llama_cpp' && e.upstream_version?.startsWith('b') && e.verified_version && e.verified_version !== e.upstream_version;
   const badge = busy() && e.id === busyEngine() ? ['sand', t('engupd.badge.updating')]
     : blocked ? ['mist', t('engupd.badge.' + (['offline', 'ahead'].includes(blocked) ? blocked : 'blocked'))]
     : e.problem ? ['mist', t('engupd.badge.unknown')]
-    : upd ? ['sand', t('engupd.badge.available')]
+    : upd ? ['sand', t(repair ? 'engupd.badge.repair' : 'engupd.badge.available')]
     : partial && e.installed ? ['mist', t('engupd.badge.compatible')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
@@ -50,7 +51,7 @@ function row(e, prefix) {
   const derived = upd ? derivedLine(e.derived) : '';
   const gpus = e.other_gpus && e.latest_version ? `<span class="t-meta" data-gpus="${esc(e.id)}">${esc(t(`engupd.gpus.${e.id}`))}</span>` : '';
   const btns = buttons(e);
-  return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}">
+  return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}" data-control-repair="${repair}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
     <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${busyEngine() === e.id ? progress(prefix) : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
@@ -60,7 +61,8 @@ function buttons(e) {
   const dis = busy() || L.checking ? ' aria-disabled="true"' : '';
   const out = [];
   if (e.can_update) {
-    const label = e.download_bytes ? t('engupd.action.update', { version: e.latest_version, size: size(e.download_bytes) }) : t('engupd.action.update_nosize', { version: e.latest_version });
+    const action = e.control_repair ? 'repair' : 'update';
+    const label = e.download_bytes ? t(`engupd.action.${action}`, { version: e.latest_version, size: size(e.download_bytes) }) : t(`engupd.action.${action}_nosize`, { version: e.latest_version });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
   if (e.can_update && e.id === 'llama_cpp') out.push(`<button class="btn btn-outline sm" data-action="engupd-update" data-pick="true" data-engine="llama_cpp"${dis}>${t('engupd.pick_update')}</button>`);
@@ -127,7 +129,9 @@ function resultHtml(prefix) {
     if (last.state === 'failed') { head = t('engupd.result.error'); ok = false; }
     else head = t('engupd.result.rolled_back', { engine: name, from: r.from || '', to: r.to || '' });
   } else if (last.state === 'cancelled') { head = t('engupd.result.cancelled'); ok = false; }
-  else if (r.outcome === 'updated') head = t('engupd.result.updated', { engine: name, from: r.from || '', to: r.to || '' });
+  else if (r.outcome === 'updated') head = r.engine === 'strata' && r.from === r.to
+    ? t('engupd.result.control_repaired', { engine: name, version: r.to || r.active_version || '' })
+    : t('engupd.result.updated', { engine: name, from: r.from || '', to: r.to || '' });
   else if (r.outcome === 'switched') head = t('engupd.result.switched', { engine: name, to: r.to || '' });
   else if (r.outcome === 'already_latest') head = t('engupd.result.already_latest', { engine: name, to: r.to || r.active_version || '' });
   else if (r.outcome === 'failed') { head = t('engupd.result.failed', { engine: name, from: r.active_version || r.from || '' }); ok = false; }
@@ -188,12 +192,13 @@ export const engUpdActions = {
     // The model that is named in the dialog is read from the backend when the dialog opens, and its generation goes back with the
     // confirmation: the consent belongs to that instance. If another one runs by the time the request is checked, the backend
     // answers `engine_update_needs_stop` and the dialog is shown again for the one that runs now.
+    const repair = !!e.control_repair;
     let live;
     try { live = await api.engineUpdatePrepare(id); } catch (err) { L.error = err.message || String(err); paintEngUpd(); bad(b, L.error); return; }
     for (let round = 0; round < 3; round++) {
       const model = live.running ? live.model || '' : null;
-      const body = `<p>${t('engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?' })}</p><p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th('engupd.confirm.running', { model })}</p>` : ''}`;
-      if (!(await confirmDialog({ title: t('engupd.confirm.title', { engine: engName(id), version: e.latest_version }), body, ok: t('engupd.confirm.ok'), cancel: t('engupd.confirm.cancel') }))) return;
+      const body = `<p>${t(repair ? 'engupd.confirm.repair_body1' : 'engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?', version: e.latest_version, engine: engName(id) })}</p><p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th(repair ? 'engupd.confirm.repair_running' : 'engupd.confirm.running', { model })}</p>` : ''}`;
+      if (!(await confirmDialog({ title: t(repair ? 'engupd.confirm.repair_title' : 'engupd.confirm.title', { engine: engName(id), version: e.latest_version }), body, ok: t(repair ? 'engupd.confirm.repair_ok' : 'engupd.confirm.ok'), cancel: t('engupd.confirm.cancel') }))) return;
       L.error = null;
       S.engUpdRun = { busy: true, engine: id, progress: { stage: 'lookup', engine: id }, last: null };
       paintEngUpd();

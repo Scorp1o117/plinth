@@ -143,6 +143,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
         "notes_url": i.release_notes_url,
         "download_bytes": i.download_bytes,
         "update_available": i.update_available,
+        "control_repair": i.control_repair,
         "sha256_published": i.sha256_published,
         "trust": i.checksum_trust.map(trust_str),
         "can_update": can_update,
