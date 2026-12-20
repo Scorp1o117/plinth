@@ -417,17 +417,17 @@ impl Restart {
         status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original)
     }
 
-    /// False means Workspace Stop withdrew permission to start this exact run.
+    /// Only a verified replacement can reach the final user-requested stop.
     pub(in crate::real) async fn resume(
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
         build: Option<BuildRef>,
-    ) -> Result<bool, UiErr> {
+    ) -> Result<Resume, UiErr> {
         let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
         let _library = app.library_switch.lock().await;
         let original = adopted_page_token(&self.ad);
         if self.stopped_by_user(app) {
-            return Ok(false);
+            return Ok(Resume::Stopped);
         }
         let layer = instances::layer(app)?;
         if host.running().is_some() || host.supervisor.status().await.is_some()
@@ -449,7 +449,7 @@ impl Restart {
         }
         let started = started?;
         if started.is_none() && self.stopped_by_user(app) {
-            return Ok(false);
+            return Ok(Resume::Stopped);
         }
         let Some(Outcome::Started(report, watch, restart)) = started else {
             return Err(changed("could not restore the approved workbench launch"));
@@ -467,26 +467,40 @@ impl Restart {
         page.started_ms = now_ms();
         page.vram_mb = 0;
         page.ram_mb = proc_mem_mb(page.pid);
-        // Stop can arrive during adoption. Serialize its last check with replacing
-        // the page, so the command either vetoes this launch or sees the new page.
+        // Serialize Stop with the page handoff. A queued Stop sees a stopping
+        // page for the verified runner, never a new serving page.
         let cancelled = {
             let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
             let status = app.eng_update.lock().unwrap();
-            if status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original) {
-                true
-            } else {
-                *app.instance.lock().unwrap() = page;
-                *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
-                *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
-                false
+            let cancelled = status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original);
+            if cancelled {
+                page.state = "stopping";
+                page.message = Some(Coded::new(Code::InstStopping));
             }
+            *app.instance.lock().unwrap() = page;
+            *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
+            *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
+            cancelled
         };
+        // Once ready, keep the exact owner and exit watch through cleanup. If Stop
+        // fails the page can retry this generation without re-publishing its route.
+        let ad = restart.ad.clone();
+        watch_page(app, handle, host, watch, restart).await?;
         if cancelled {
-            host.stop_adopted_for_switch(&restart.ad).await.map_err(|e| errors::from_engines(&e))?;
-            return Ok(false);
+            return Ok(match stop_adopted_under_operation(app, Some(handle), host, ad).await {
+                Ok(()) => Resume::Stopped,
+                Err(err) => Resume::StopFailed(err),
+            });
         }
-        watch_page(app, handle, host, watch, restart).await.map(|()| true)
+        Ok(Resume::Started)
     }
+}
+
+#[derive(Debug)]
+pub(in crate::real) enum Resume {
+    Started,
+    Stopped,
+    StopFailed(UiErr),
 }
 
 pub(super) async fn watch_page(
@@ -657,10 +671,6 @@ pub(super) async fn start(
     };
     #[cfg(test)]
     app.cross_test_gate("workbench.after_start_checked").await;
-    if previous.is_some_and(|plan| plan.stopped_by_user(app)) {
-        instances::stop_generation_reported(&layer, &alias, token).await?;
-        return Ok(None);
-    }
     let result = async {
         let fresh = match launch {
             Start::Observe(plan) => plan,

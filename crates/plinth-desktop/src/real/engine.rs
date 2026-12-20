@@ -1162,7 +1162,11 @@ pub fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> impl std::future::Fu
         if id.is_some() {
             status.stop_requested = id.clone();
         }
-        id
+        // A retried cleanup can also wait behind another start. Bind it at
+        // admission, just like the Stop that interrupted the update.
+        id.or_else(|| (page.instance_id.starts_with("adopted:") && (page.state == "stopping"
+            || (page.state == "error" && page.message.as_ref().is_some_and(|m| m.code == Code::StopFailed))))
+            .then(|| page.instance_id.clone()))
     };
     let target = target.map(|id| (id, app.instances.lock().unwrap().as_ref().map(Arc::downgrade)));
     async move {

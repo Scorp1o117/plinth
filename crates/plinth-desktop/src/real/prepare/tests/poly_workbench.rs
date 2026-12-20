@@ -920,26 +920,10 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     engine::stop_instance_locked_inner(app, None).await.unwrap();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn poly_restart_failure_and_stop() {
-    use plinth_engines::active;
-    use tokio::io::AsyncWriteExt;
-    use tokio::time::{timeout, Duration};
-    const WAIT: Duration = Duration::from_secs(30);
-    const OLD: &str = "0.1.66-cuda13";
-    const NEW: &str = "0.1.67+deadbeef-cuda13";
-    let rig = SplitRig::new().await;
-    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
-    app.gateway_is_live(host.gateway.addr());
-    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
-    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
-    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
-    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
-    std::env::set_var("PLINTH_NO_MIRROR", "1");
-    let engine = EngineId::Polystrata;
-    let update = || {
-        let (app, handle) = (app.clone(), handle.clone());
-        let generation = host.adopted_run().unwrap().generation;
+impl SplitRig {
+    fn update(&self) -> tokio::task::JoinHandle<Value> {
+        let (app, handle) = (self.app.clone(), self.handle.clone());
+        let generation = self.host.adopted_run().unwrap().generation;
         tokio::spawn(async move {
             let cancel = crate::real::engupd::begin(&app).unwrap();
             let result = crate::real::engupd::rv_accept_run_update(
@@ -949,16 +933,160 @@ async fn poly_restart_failure_and_stop() {
             *app.eng_update.lock().unwrap() = Default::default();
             result
         })
-    };
+    }
+}
+
+async fn ready_update(rig: &SplitRig) -> (PolyUpdateFeed, PolyGithubEnv, InstalledBuild, PathBuf) {
+    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    let (app, lib, host) = (&rig.app, &rig.lib, &rig.host);
+    app.gateway_is_live(host.gateway.addr());
+    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
+    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
+    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
+    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let engine = EngineId::Polystrata;
     let starts = lib.root().join("control/python/plinth-test-starts");
     fs::write(&starts, b"").unwrap();
     let count = || fs::read_to_string(&starts).unwrap().lines().count();
-    let pointer = || active::read(lib, engine).unwrap();
     rig.start(None).await.unwrap();
     assert_eq!(count(), 1);
-    assert_eq!(update().await.unwrap()["model"]["kept_running"], true);
+    assert_eq!(rig.update().await.unwrap()["model"]["kept_running"], true);
     let build = plinth_engines::engine_build::installed_from(&lib.build_dir(engine, NEW)).unwrap();
     prepare_tokenizer_with_adapter(lib, &build, &rig.shard1).unwrap();
+    (feed, _env, build, starts)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_ready_stop_failure_keeps_build_and_retries() {
+    ready_stop_failure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_stop_failure_during_recovery_preserves_both_errors() {
+    ready_stop_failure(true).await;
+}
+
+async fn ready_stop_failure(during_recovery: bool) {
+    use plinth_engines::active;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration};
+    const WAIT: Duration = Duration::from_secs(30);
+    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    let rig = SplitRig::new().await;
+    let (_feed, _env, build, starts) = ready_update(&rig).await;
+    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
+    let engine = EngineId::Polystrata;
+    let count = || fs::read_to_string(&starts).unwrap().lines().count();
+    let pointer = || active::read(lib, engine).unwrap();
+
+    // Inject the fault into the replacement at registration and queue Stop only after readiness.
+    let recovery = if during_recovery {
+        let gate = app.test_gate("engupd.recovery.before_start");
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        fs::write(starts.with_extension("gate"), listener.local_addr().unwrap().port().to_string()).unwrap();
+        let task = rig.update();
+        let (mut child, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        fs::remove_file(starts.with_extension("gate")).unwrap();
+        child.write_all(b"F").await.unwrap();
+        timeout(WAIT, gate.reached()).await.unwrap();
+        Some((task, gate))
+    } else { None };
+    let registered = app.test_gate("workbench.registered");
+    let ready = app.test_gate(if during_recovery { "workbench.after_adopt" } else { "workbench.after_start_checked" });
+    let task = if let Some((task, gate)) = recovery { gate.open(); task } else { rig.update() };
+    timeout(WAIT, registered.reached()).await.unwrap();
+    let registry = &rig.layer.registry;
+    let alias = registry.list().await.into_iter().map(|r| r.definition.alias)
+        .find(|a| a.starts_with("workbench-")).unwrap();
+    let runner = registry.runner_handle(&alias).await.unwrap();
+    runner.fail_next_job_query_for_tests(Duration::from_secs(7));
+    runner.set_stop_confirm_margin_for_tests(Duration::from_millis(200));
+    registered.open();
+    timeout(WAIT, ready.reached()).await.unwrap();
+    let (live, token) = runner.view_with_token();
+    assert!(live.is_published());
+    let selected = pointer();
+    assert_eq!(selected.active, if during_recovery { "0.1.66-cuda13" } else { NEW });
+    let stop = engine::stop_instance(app, handle);
+    let delayed = engine::stop_instance(app, handle);
+    ready.open();
+    stop.await.unwrap();
+    let result = task.await.unwrap();
+    let page = app.instance.lock().unwrap().clone();
+    let (pending, current) = runner.view_with_token();
+    let route = v1_chat(host.gateway.addr().port(), &alias).await.0;
+    eprintln!("STOP_FAILED active={} starts={} state={:?} page={} route={route} model={} result={}",
+        pointer().active, count(), pending.state, page.state, result["model"], result["result"]);
+    assert_eq!(current, token);
+    assert_eq!(pending.pid, live.pid);
+    assert_eq!(pending.port, live.port);
+    assert!(!pending.is_published());
+    assert_eq!(route, 503);
+    let expected = if during_recovery { 3 } else { 2 };
+    assert_eq!(count(), expected);
+    assert_eq!(pointer(), selected);
+    assert_eq!(result["outcome"], "failed");
+    assert_eq!(result["failed_step"], "stop");
+    assert_eq!(result["result"]["code"], "stop_failed");
+    assert_eq!(result["active_version"], if during_recovery { "0.1.66" } else { &build.build.version });
+    let model = &result["model"];
+    assert_eq!(model["stop_failed"], true);
+    assert_eq!(model["stopped_by_user"], false);
+    assert_eq!(model["restart_error"], during_recovery);
+    assert_eq!(model["rolled_back"], during_recovery);
+    if during_recovery {
+        assert!(model["restart_detail"].as_str().unwrap().contains("fixture replacement launch failed"));
+    }
+    assert_eq!(page.state, "error");
+    assert_eq!(page.message.unwrap().code, Code::StopFailed);
+    let owner = host.adopted_run().unwrap();
+    assert_eq!(owner.runner_token(), token);
+    assert_eq!(page.instance_id, engine::adopted_page_token(&owner));
+    assert_eq!(page.pid, live.pid.unwrap());
+    assert_eq!(page.alias, alias);
+    let delayed_retry = engine::stop_instance(app, handle);
+    assert_eq!(engine::stop_instance(app, handle).await.unwrap_err().coded.code, Code::StopFailed);
+    assert_eq!(count(), expected);
+
+    // Retry only this failed generation. A delayed Stop must not retarget its successor.
+    timeout(WAIT, async {
+        while let Err(e) = engine::stop_instance(app, handle).await {
+            assert_eq!(e.coded.code, Code::StopFailed);
+            assert_eq!(host.adopted_run().as_ref(), Some(&owner));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }).await.unwrap();
+    assert!(runner.view().pid.is_none());
+    assert!(host.adopted_run().is_none());
+    assert_eq!(app.instance.lock().unwrap().state, "stopped");
+    rig.start(None).await.unwrap();
+    let successor = host.adopted_run().unwrap();
+    assert_ne!(successor.runner_token(), token);
+    delayed.await.unwrap();
+    delayed_retry.await.unwrap();
+    assert_eq!(host.adopted_run(), Some(successor));
+    assert_eq!(count(), expected + 1);
+    assert_eq!(pointer(), selected);
+    assert_eq!(desktop_turn(app, handle, "successor").await, "ok");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_restart_failure_and_stop() {
+    use plinth_engines::active;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration};
+    const WAIT: Duration = Duration::from_secs(30);
+    const OLD: &str = "0.1.66-cuda13";
+    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    let rig = SplitRig::new().await;
+    let (_feed, _env, build, starts) = ready_update(&rig).await;
+    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
+    let engine = EngineId::Polystrata;
+    let count = || fs::read_to_string(&starts).unwrap().lines().count();
+    let pointer = || active::read(lib, engine).unwrap();
+    let update = || rig.update();
 
     // Hold the real replacement child before it listens. Record Stop either
     // while it is alive or after its launch error has reached resume.

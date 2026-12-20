@@ -658,6 +658,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             plinth_engines::active::ActivePointer { active, previous: None, switched_at: String::new(), note: String::new() }
         });
     }
+    use engine::workbench::Resume;
     let restart = |follow: bool| {
         let (workbench, adopted_restart, host, previous_build) = (&workbench, &adopted_restart, &host, &previous_build);
         async move {
@@ -666,17 +667,25 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 plan.resume(app, handle, host, page.clone(), build).await
             } else {
                 let matched = adopted_restart.as_ref().expect("checked restart");
-                super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await.map(|()| true)
+                super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await.map(|()| Resume::Started)
             }
         }
     };
     let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
     let mut stopped_by_user = false;
+    let mut stop_error = None;
     let restart_error = if should_restart {
         #[cfg(test)]
         app.cross_test_gate("engupd.stopped").await;
         match restart(follow_active).await {
-            Ok(started) => { stopped_by_user = !started; None }
+            Ok(Resume::Started) => None,
+            Ok(Resume::Stopped) => { stopped_by_user = true; None }
+            // The build started. Failed cleanup must not undo the selection
+            // or launch another process beside the registry's pending owner.
+            Ok(Resume::StopFailed(err)) => {
+                stop_error = Some(err);
+                None
+            }
             Err(err) => Some(err),
         }
     } else {
@@ -724,20 +733,25 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                     recovery_error = Some("the selected build changed before recovery; it was left untouched".into());
                 } else {
                     match restart(false).await {
-                        Ok(true) => recovered = true,
-                        Ok(false) => stopped_by_user = true,
+                        Ok(Resume::Started) => recovered = true,
+                        Ok(Resume::Stopped) => stopped_by_user = true,
+                        Ok(Resume::StopFailed(e)) => stop_error = Some(e),
                         Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
                     }
                 }
             }
         }
     }
-    sync_instance(app, handle, &host, model_up).await;
+    // The exact stop already published its error and retained its exit watch.
+    // A host snapshot alone cannot tell a draining runner from a serving one.
+    if stop_error.is_none() {
+        sync_instance(app, handle, &host, model_up).await;
+    }
     {
         let mut status = app.eng_update.lock().unwrap();
         // A refused preflight may retain the original process, then release
         // the operation lock to its queued Stop before we synchronize the page.
-        if status.stop_requested.is_some() && status.stop_requested == status.staging_instance
+        if stop_error.is_none() && status.stop_requested.is_some() && status.stop_requested == status.staging_instance
             && (res.as_ref().is_ok_and(|r| r.kept_running) || restart_error.is_some()) && host.running().is_none() {
             stopped_by_user = true;
         }
@@ -766,6 +780,22 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         let record = lib.build_dir(engine, &pointer.active).join("engine.json");
         serde_json::from_slice::<Value>(&std::fs::read(record).ok()?).ok()?.get("version")?.as_str().map(str::to_string)
     };
+    if let Some(err) = stop_error {
+        app.log(handle, "warn", "engines", err.english());
+        let mut value = update_result(&r);
+        value["outcome"] = json!("failed");
+        value["failed_step"] = json!("stop");
+        value["result"] = err.coded.to_json();
+        value["active_version"] = json!(selected_version());
+        // No completed stop or restart to display. Preserve a prior launch
+        // failure if cleanup failed during recovery of the previous build.
+        value["model"] = json!({
+            "stop_failed": true, "stopped_by_user": false, "restarted": false,
+            "rolled_back": pointer_restored, "restart_error": restart_error.is_some(),
+            "restart_detail": restart_error.as_ref().map(UiErr::english),
+        });
+        return Ok(value);
+    }
     if stopped_by_user && pointer_restored && recovery_error.is_none() {
         r.rolled_back = Some(true);
         if let Some(u) = &mut r.update {
