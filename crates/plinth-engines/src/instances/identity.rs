@@ -7,9 +7,12 @@
 //! including before publication and on restart. A mismatch means re-plan.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 use plinth_core::hash::{is_valid_sha256, sha256_file};
+use plinth_runtime::digests::ChangeStamp;
 use serde::{Deserialize, Serialize};
 
 use super::{EngineRef, Instance};
@@ -33,12 +36,296 @@ impl FileStamp {
     /// Hash an already resolved source, independently of the recorded path.
     pub fn capture(path: &str, source: &Path) -> Result<Self, String> {
         super::validate_relative(path, "input")?;
-        let (sha256, size_bytes) = sha256_file(source).map_err(|e| e.to_string())?;
+        let (sha256, size_bytes) = full_hash(source)?;
         Ok(Self {
             path: path.into(),
             size_bytes,
             sha256,
         })
+    }
+}
+
+// Launch-scoped content evidence. A full SHA-256 is read once under the launch locks;
+// the later checks in the same launch compare the exact file version (OS change stamp,
+// file identity and byte witness) and fall back to a full read where the platform cannot
+// provide a reliable change stamp. Nothing here is serialized, persisted or reused by a
+// later launch; every new launch reads the content again.
+static FULL_READS: AtomicU64 = AtomicU64::new(0);
+static FULL_BYTES: AtomicU64 = AtomicU64::new(0);
+static READ_LOG_ON: AtomicBool = AtomicBool::new(false);
+static READ_LOG: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+/// Test/diagnostic only: start recording each full content hash read.
+#[doc(hidden)]
+pub fn begin_content_read_log() {
+    READ_LOG.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    FULL_READS.store(0, Ordering::SeqCst);
+    FULL_BYTES.store(0, Ordering::SeqCst);
+    READ_LOG_ON.store(true, Ordering::SeqCst);
+}
+
+/// Test/diagnostic only: take and clear the recorded full content hash reads.
+#[doc(hidden)]
+pub fn take_content_read_log() -> Vec<(PathBuf, u64)> {
+    let mut log = READ_LOG.lock().unwrap_or_else(|p| p.into_inner());
+    log.drain(..).collect()
+}
+
+/// Test/diagnostic only: totals since the last [`begin_content_read_log`].
+#[doc(hidden)]
+pub fn content_read_totals() -> (u64, u64) {
+    (FULL_READS.load(Ordering::SeqCst), FULL_BYTES.load(Ordering::SeqCst))
+}
+
+/// Test/diagnostic only: stop recording (the log is retained until taken).
+#[doc(hidden)]
+pub fn end_content_read_log() {
+    READ_LOG_ON.store(false, Ordering::SeqCst);
+}
+
+fn full_hash(source: &Path) -> Result<(String, u64), String> {
+    let (sha256, bytes) = sha256_file(source).map_err(|e| e.to_string())?;
+    FULL_READS.fetch_add(1, Ordering::SeqCst);
+    FULL_BYTES.fetch_add(bytes, Ordering::SeqCst);
+    if READ_LOG_ON.load(Ordering::SeqCst) {
+        READ_LOG
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push((source.to_path_buf(), bytes));
+    }
+    Ok((sha256, bytes))
+}
+
+fn same_source(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.canonicalize()
+            .ok()
+            .zip(b.canonicalize().ok())
+            .is_some_and(|(left, right)| left == right)
+}
+
+#[derive(Debug, Clone)]
+struct ProofFile {
+    source: PathBuf,
+    size: u64,
+    sha256: String,
+    stat: (u64, i64),
+    identity: Option<String>,
+    witness: Option<String>,
+    change: Option<ChangeStamp>,
+}
+
+impl ProofFile {
+    fn recheck(&self, source: &Path) -> Result<(), String> {
+        let current = plinth_runtime::digests::stat(source)
+            .ok_or_else(|| format!("the prepared file {} changed or is missing", source.display()))?;
+        let changed = || format!("the prepared file {} differs from the approved content", source.display());
+        if current != self.stat || current.0 != self.size {
+            return Err(changed());
+        }
+        let identity = plinth_runtime::filelock::identity_of(source)
+            .ok()
+            .map(|id| id.token());
+        if let Some(expected) = &self.identity {
+            if identity.as_deref() != Some(expected.as_str()) {
+                return Err(changed());
+            }
+        }
+        let witness = plinth_runtime::digests::witness(source)
+            .ok_or_else(|| format!("the prepared file {} cannot be read", source.display()))?;
+        if let Some(expected) = &self.witness {
+            if witness != *expected {
+                return Err(changed());
+            }
+        }
+        // The cheap checks only count as content evidence when the platform supplies all
+        // three: stable file identity, a byte witness and an OS change indicator. Otherwise
+        // stream and hash the whole file again, exactly as the initial capture did.
+        if let (Some(expected_identity), Some(expected_witness), Some(expected_change)) =
+            (&self.identity, &self.witness, &self.change)
+        {
+            if identity.as_deref() != Some(expected_identity.as_str()) || witness != *expected_witness {
+                return Err(changed());
+            }
+            if plinth_runtime::digests::change_stamp(source).as_ref() != Some(expected_change) {
+                return Err(changed());
+            }
+            return Ok(());
+        }
+        let before = plinth_runtime::digests::stat(source);
+        let before_id = plinth_runtime::filelock::identity_of(source).ok().map(|id| id.token());
+        let before_change = plinth_runtime::digests::change_stamp(source);
+        let (sha256, bytes) = full_hash(source)?;
+        let after = plinth_runtime::digests::stat(source);
+        let after_id = plinth_runtime::filelock::identity_of(source).ok().map(|id| id.token());
+        let after_change = plinth_runtime::digests::change_stamp(source);
+        if before != Some(self.stat) || after != Some(self.stat) || before != after
+            || before_id != after_id || before_change != after_change
+            || bytes != self.size || !sha256.eq_ignore_ascii_case(&self.sha256)
+        {
+            return Err(changed());
+        }
+        Ok(())
+    }
+}
+
+/// One launch's full-content verification evidence. Cloneable only in memory for the
+/// launch checks themselves; it is never serialized or written to disk.
+#[derive(Debug, Clone, Default)]
+pub struct ContentProof {
+    files: Vec<ProofFile>,
+}
+
+impl ContentProof {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn find(&self, source: &Path) -> Option<&ProofFile> {
+        self.files.iter().find(|f| same_source(&f.source, source))
+    }
+
+    fn capture_raw(&mut self, logical: &str, source: &Path) -> Result<FileStamp, String> {
+        super::validate_relative(logical, "input")?;
+        let before = plinth_runtime::digests::stat(source);
+        let before_id = plinth_runtime::filelock::identity_of(source).ok().map(|id| id.token());
+        let before_change = plinth_runtime::digests::change_stamp(source);
+        let (sha256, bytes) = full_hash(source)?;
+        let after = plinth_runtime::digests::stat(source);
+        let after_id = plinth_runtime::filelock::identity_of(source).ok().map(|id| id.token());
+        let witness = plinth_runtime::digests::witness(source);
+        let after_change = plinth_runtime::digests::change_stamp(source);
+        let Some((size, _)) = after else {
+            return Err(format!("{} cannot be read", source.display()));
+        };
+        if before.is_none() || before != after || before_id != after_id || before_change != after_change
+            || bytes != size || witness.is_none()
+        {
+            return Err(format!(
+                "{} changed or could not be read while it was being hashed",
+                source.display()
+            ));
+        }
+        let stamp = FileStamp {
+            path: logical.into(),
+            size_bytes: size,
+            sha256: sha256.clone(),
+        };
+        self.files.push(ProofFile {
+            source: source.to_path_buf(),
+            size,
+            sha256,
+            stat: after.expect("checked above"),
+            identity: after_id,
+            witness,
+            change: after_change,
+        });
+        Ok(stamp)
+    }
+
+    /// Capture a stamp with one full content read, remembering its exact version for the
+    /// remaining checks of this launch.
+    pub fn capture(&mut self, logical: &str, source: &Path) -> Result<FileStamp, String> {
+        self.capture_raw(logical, source)
+    }
+
+    /// Reuse an earlier proof entry from the same launch after rechecking that exact file
+    /// version; any mismatch refuses instead of hashing new bytes. Only a file with no
+    /// prior entry (for example a newly discovered tokenizer file) is captured normally.
+    pub fn reuse_capture(
+        &mut self,
+        prior: Option<&ContentProof>,
+        logical: &str,
+        source: &Path,
+    ) -> Result<FileStamp, String> {
+        super::validate_relative(logical, "input")?;
+        if let Some(prior) = prior {
+            if let Some(file) = prior.find(source) {
+                file.recheck(source)?;
+                self.files.push(file.clone());
+                return Ok(FileStamp {
+                    path: logical.into(),
+                    size_bytes: file.size,
+                    sha256: file.sha256.clone(),
+                });
+            }
+        }
+        self.capture_raw(logical, source)
+    }
+
+    /// Verify every approved shard against its full SHA-256 once, retaining the checked
+    /// file versions for the later start and adoption checks of this same launch.
+    pub fn verify_approved(
+        &mut self,
+        prior: Option<&ContentProof>,
+        paths: &[PathBuf],
+        approved: &[crate::types::ApprovedShard],
+        logicals: &[String],
+    ) -> Result<(), String> {
+        if paths.is_empty() || paths.len() != approved.len() || paths.len() != logicals.len() {
+            return Err("the approved shard set does not name the shards the engine opens".into());
+        }
+        for (index, (path, want)) in paths.iter().zip(approved).enumerate() {
+            if want.sha256.len() != 64 || !want.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("the approved shard record has no valid SHA-256 digest".into());
+            }
+            let same_path = path == &want.path
+                || path
+                    .canonicalize()
+                    .ok()
+                    .zip(want.path.canonicalize().ok())
+                    .is_some_and(|(left, right)| left == right);
+            if !same_path {
+                return Err(format!(
+                    "the engine now opens a different shard path than the approved one ({} instead of {})",
+                    path.display(),
+                    want.path.display()
+                ));
+            }
+            let stat = plinth_runtime::digests::stat(path)
+                .ok_or_else(|| format!("the approved shard {} is missing", path.display()))?;
+            if stat.0 != want.size {
+                return Err(format!("the approved shard {} has a different size", path.display()));
+            }
+            if let Some(prior) = prior {
+                let file = prior.find(path).ok_or_else(|| {
+                    format!("the approved shard {} has no content proof in this launch", path.display())
+                })?;
+                if file.size != want.size || !file.sha256.eq_ignore_ascii_case(&want.sha256) {
+                    return Err(format!(
+                        "the approved shard {} changed or no longer matches its approved SHA-256",
+                        path.display()
+                    ));
+                }
+                file.recheck(path)?;
+                self.files.push(file.clone());
+            } else {
+                let stamp = self.capture_raw(&logicals[index], path)?;
+                if stamp.size_bytes != want.size || !stamp.sha256.eq_ignore_ascii_case(&want.sha256) {
+                    return Err(format!(
+                        "the approved shard {} changed or no longer matches its approved SHA-256",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Recheck a prepared stamp against this launch's captured content proof; a file without
+    /// an entry falls back to a full content read, never to size or time alone.
+    pub fn recheck_stamp(&self, source: &Path, stamp: &FileStamp) -> Result<(), String> {
+        if let Some(file) = self.find(source) {
+            if file.size != stamp.size_bytes || !file.sha256.eq_ignore_ascii_case(&stamp.sha256) {
+                return Err("the prepared file differs from the approved content".into());
+            }
+            return file.recheck(source);
+        }
+        let current = FileStamp::capture(&stamp.path, source)?;
+        if current != *stamp {
+            return Err("the prepared file differs from the approved content".into());
+        }
+        Ok(())
     }
 }
 

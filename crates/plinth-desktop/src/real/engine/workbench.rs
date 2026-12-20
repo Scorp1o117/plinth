@@ -9,7 +9,8 @@ use plinth_engines::{
     instances::{
         identity::{
             store::{HostWatch, PublishedLaunch},
-            Artifacts, Definition, EffectiveLaunch, FileStamp, LaunchIdentity, Ple, Vision,
+            Artifacts, ContentProof, Definition, EffectiveLaunch, FileStamp, LaunchIdentity, Ple,
+            Vision,
         },
         EngineRef, Instance as DefinitionV1, InstanceLaunch, LaunchParams, ModelRef,
     },
@@ -29,6 +30,16 @@ pub(super) enum Route {
 
 fn changed(detail: impl ToString) -> UiErr {
     UiErr::of(Coded::new(Code::InstanceInvalid).with("detail", detail.to_string()))
+}
+
+fn proof_stamp(
+    proof: &mut ContentProof,
+    prior: Option<&ContentProof>,
+    logical: Option<String>,
+    path: &Path,
+) -> Result<FileStamp, UiErr> {
+    let logical = logical.ok_or_else(|| changed("missing library row"))?;
+    proof.reuse_capture(prior, &logical, path).map_err(changed)
 }
 
 #[derive(Clone)]
@@ -56,8 +67,10 @@ struct Plan {
 
 impl Request {
     // Run on the blocking pool with both desktop operation guards held. Re-open the actual
-    // resolved row and check the same locked shard approval used by the supervisor.
-    fn prepare(&self) -> Result<Option<Plan>, UiErr> {
+    // resolved row and check the same locked shard approval used by the supervisor. `prior`
+    // is this launch's content evidence from an earlier stage: each file is rechecked
+    // against it instead of hashing the whole model again.
+    fn prepare(&self, prior: Option<&ContentProof>) -> Result<Option<Plan>, UiErr> {
         let adapter: &dyn EngineAdapter = match &self.route {
             Route::Llama(a) => a.as_ref(),
             Route::Polystrata(a, _) => a.as_ref(),
@@ -75,15 +88,6 @@ impl Request {
             return Err(map(plinth_engines::Error::Unsupported(reason)));
         }
         inputs.check(&model).map_err(changed)?;
-        if let Some(shards) = &self.shards {
-            plinth_engines::host::check_approved_shards(&model, shards).map_err(|_| {
-                ui(
-                    Code::PlanInputChanged,
-                    &[("model", json!(model.name))],
-                    &[errors::REPREPARE_RETRY],
-                )
-            })?;
-        }
         let mut opts = inputs.options(&self.opts);
         // The bridge needs a library-relative identity for every participating file.
         // Unsupported external layouts keep the checked supervisor path.
@@ -97,11 +101,25 @@ impl Request {
         if paths.iter().any(|p| logical(p).is_none()) {
             return Ok(None);
         }
-        let stamp = |p: &Path| {
-            FileStamp::capture(&logical(p).ok_or_else(|| changed("missing library row"))?, p).map_err(changed)
-        };
-        // Retain the digests just verified under the start locks. The publication
-        // must match those approved bytes, even if a file changes during prepare.
+        let mut proof = ContentProof::new();
+        // Verify the approved shards once with their full SHA-256 and keep that exact file
+        // version for the start/adoption rechecks; a fresh start captures its stamps here.
+        if let Some(approved) = &self.shards {
+            let logicals = model
+                .shards
+                .iter()
+                .map(|p| logical(p).ok_or_else(|| changed("missing shard row")))
+                .collect::<Result<Vec<_>, _>>()?;
+            proof
+                .verify_approved(prior, &model.shards, approved, &logicals)
+                .map_err(|_| {
+                    ui(
+                        Code::PlanInputChanged,
+                        &[("model", json!(model.name))],
+                        &[errors::REPREPARE_RETRY],
+                    )
+                })?;
+        }
         let mut shards = match &self.shards {
             Some(approved) => model
                 .shards
@@ -115,7 +133,11 @@ impl Request {
                     })
                 })
                 .collect::<Result<Vec<_>, UiErr>>()?,
-            None => model.shards.iter().map(|p| stamp(p)).collect::<Result<Vec<_>, _>>()?,
+            None => model
+                .shards
+                .iter()
+                .map(|p| proof_stamp(&mut proof, prior, logical(p), p))
+                .collect::<Result<Vec<_>, _>>()?,
         };
         let Some(first) = shards.first_mut() else {
             return Ok(None);
@@ -135,20 +157,30 @@ impl Request {
             return Ok(None);
         }
         let vision = match (&self.opts.mmproj, inputs.projector()) {
-            (None, path) => Vision::Auto(path.map(stamp).transpose()?),
+            (None, path) => Vision::Auto(
+                path.map(|p| proof_stamp(&mut proof, prior, logical(p), p))
+                    .transpose()?,
+            ),
             (Some(MmprojChoice::Off), None) => Vision::Off,
-            (Some(MmprojChoice::File(want)), Some(path)) if want == path => Vision::File(stamp(path)?),
+            (Some(MmprojChoice::File(want)), Some(path)) if want == path => {
+                Vision::File(proof_stamp(&mut proof, prior, logical(path), path)?)
+            }
             _ => return Ok(None),
         };
         let draft = inputs
             .draft()
-            .map(|m| m.parts().iter().map(|p| stamp(&p.path)).collect::<Result<Vec<_>, _>>())
+            .map(|m| {
+                m.parts()
+                    .iter()
+                    .map(|p| proof_stamp(&mut proof, prior, logical(&p.path), &p.path))
+                    .collect::<Result<Vec<_>, _>>()
+            })
             .transpose()?
             .unwrap_or_default();
         let companions = model
             .companions
             .iter()
-            .map(|p| stamp(p))
+            .map(|p| proof_stamp(&mut proof, prior, logical(p), p))
             .collect::<Result<Vec<_>, _>>()?;
         let plan = adapter.plan_for_hardware(&model, &opts, &self.hw).map_err(map)?;
         let plan = adapter.resolve_inputs(plan, &NoProgress).map_err(map)?;
@@ -206,7 +238,14 @@ impl Request {
             Route::Polystrata(a, _) => {
                 let inputs = plan.input_identity.clone().filter(InputIdentity::approvable)
                     .ok_or_else(|| changed("missing verified PolyStrata input identity"))?;
-                polystrata::bind(lib.root(), &mut prepared, &mut identity, &mut locks)?;
+                polystrata::bind(
+                    lib.root(),
+                    &mut prepared,
+                    &mut identity,
+                    &mut locks,
+                    prior,
+                    &mut proof,
+                )?;
                 (inputs, Arc::new(PolystrataEngine::for_workbench(a.clone(), &prepared.build)))
             }
         };
@@ -262,6 +301,7 @@ impl Request {
             locks,
             ready_timeout: Some(StartOptions::configured().ready_timeout),
             poll_interval: None,
+            content: Some(proof),
         };
         if adapter.id() == EngineId::Polystrata {
             // Validate the recorded interpreter and control command before relinquishing a
@@ -285,7 +325,16 @@ impl Request {
     }
 
     async fn resolve(&self) -> Result<Option<Plan>, UiErr> {
+        self.resolve_with(None).await
+    }
+
+    async fn resolve_rechecking(&self, proof: &ContentProof) -> Result<Option<Plan>, UiErr> {
+        self.resolve_with(Some(proof)).await
+    }
+
+    async fn resolve_with(&self, prior: Option<&ContentProof>) -> Result<Option<Plan>, UiErr> {
         let req = self.clone();
+        let prior = prior.cloned();
         #[cfg(test)]
         let lock_dir = plinth_runtime::filelock::lock_directory();
         tokio::task::spawn_blocking(move || {
@@ -293,7 +342,7 @@ impl Request {
             if let Some(dir) = lock_dir {
                 plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(dir);
             }
-            req.prepare()
+            req.prepare(prior.as_ref())
         })
         .await
         .map_err(changed)?
@@ -453,6 +502,8 @@ pub(super) async fn start(
     let Some(mut plan) = req.resolve().await? else {
         return Ok(None);
     };
+    #[cfg(test)]
+    app.cross_test_gate("workbench.after_initial_resolve").await;
     if let Some(prior) = previous {
         let old = &prior.identity;
         let new = &plan.identity;
@@ -538,6 +589,7 @@ pub(super) async fn start(
         .await
         .ok_or_else(|| changed("workbench route disappeared"))?;
     let approved = plan.inputs.clone();
+    let launch_content = plan.launch.content.clone();
     enum Start {
         Observe(Plan),
         Published(PublishedLaunch),
@@ -567,14 +619,19 @@ pub(super) async fn start(
     } else {
         (Start::Observe(plan), watch.runner.token())
     };
+    #[cfg(test)]
+    app.cross_test_gate("workbench.after_start_checked").await;
     let result = async {
         let fresh = match launch {
             Start::Observe(plan) => plan,
             Start::Published(receipt) => {
-                let fresh = req
-                    .resolve()
-                    .await?
-                    .ok_or_else(|| changed("the launched inputs changed"))?;
+                let fresh = match launch_content.as_ref() {
+                    Some(proof) => req.resolve_rechecking(proof).await?,
+                    None => req.resolve().await?,
+                }
+                .ok_or_else(|| changed("the launched inputs changed"))?;
+                #[cfg(test)]
+                app.cross_test_gate("workbench.after_post_resolve").await;
                 if !current_options()? {
                     return Err(changed("launch settings changed during start"));
                 }
@@ -624,6 +681,8 @@ pub(super) async fn start(
         .await
         .map_err(changed)?
         .ok_or_else(|| changed("could not verify this live workbench launch"))?;
+        #[cfg(test)]
+        app.cross_test_gate("workbench.after_adopt").await;
         if Some(ad.generation) == expected {
             return Ok(Outcome::Current);
         }

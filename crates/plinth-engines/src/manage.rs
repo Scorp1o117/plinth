@@ -749,6 +749,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
         locks,
         ready_timeout: Some(Duration::from_secs(crate::instances::launch::DEFAULT_READY_TIMEOUT_SECS)),
         poll_interval: None,
+        content: None,
     })
 }
 

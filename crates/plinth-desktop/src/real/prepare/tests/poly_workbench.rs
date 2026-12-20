@@ -339,7 +339,7 @@ struct PolyUpdateFeed {
 
 impl PolyUpdateFeed {
     fn start(tag: &str, asset: String, bytes: Vec<u8>) -> Self {
-        use std::io::{BufRead, BufReader, Read, Write};
+        use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
@@ -354,16 +354,24 @@ impl PolyUpdateFeed {
                     std::thread::sleep(std::time::Duration::from_millis(10));
                     continue;
                 };
+                let _ = stream.set_nonblocking(false);
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut first = String::new();
                 let _ = reader.read_line(&mut first);
-                let mut rest = String::new();
-                let _ = reader.read_to_string(&mut rest);
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap_or(0) == 0 || header == "\r\n" || header == "\n" {
+                        break;
+                    }
+                }
                 let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let is_head = first.starts_with("HEAD ");
                 let (tag, asset, bytes) = state2.lock().unwrap().clone();
                 if path.starts_with("/dl/") {
-                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
-                    let _ = stream.write_all(&bytes);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len());
+                    if !is_head {
+                        let _ = stream.write_all(&bytes);
+                    }
                     continue;
                 }
                 let digest = plinth_core::hash::sha256_bytes(&bytes);
@@ -540,4 +548,300 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").is_dir());
     engine::stop_instance_locked_inner(&app, None).await.unwrap();
     assert!(!rv_accept_pid_alive(new_page.pid));
+}
+
+// ---- #0002: one full shard read per routed launch, with launch-scoped content rechecks ----
+
+fn micro_split_part(index: u32, fill: u8) -> Vec<u8> {
+    use plinth_hub::gguf::builder::{GgufBuilder, V};
+    let mut b = GgufBuilder::new()
+        .kv("general.architecture", V::Str("qwen4exp".into()))
+        .kv("qwen4exp.block_count", V::U32(41))
+        .kv("qwen4exp.context_length", V::U32(4096))
+        .tensor(&format!("blk.{index}.attn_q.weight"), &[16, 16], 0)
+        .build(64);
+    if let Some(last) = b.last_mut() {
+        *last ^= fill;
+    }
+    b
+}
+
+struct SplitRig {
+    _tmp: tempfile::TempDir,
+    app: Arc<App>,
+    lib: plinth_engines::Library,
+    layer: Arc<crate::real::instances::Instances>,
+    host: Arc<plinth_engines::host::EngineHost>,
+    handle: tauri::AppHandle,
+    id: String,
+    repo: &'static str,
+    file: &'static str,
+    shard1: PathBuf,
+    shard2: PathBuf,
+    model: ModelFiles,
+    approved: plinth_engines::types::InputIdentity,
+    approved_shards: Vec<Value>,
+}
+
+impl SplitRig {
+    async fn new() -> Self {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, layer, host, _, _) = desktop_routing_rig(&t).await;
+        *app.ui.lock().unwrap() = json!({"notifications": false});
+        *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![],
+            cuda_driver_version: None,
+            volumes: vec![],
+            os: None,
+            summary: Default::default(),
+            notes: vec![],
+            probe_ms: 0,
+        }));
+        let handle = exact_llama_handle(&app);
+        let repo = "local/split";
+        let file = "model-00001-of-00002.gguf";
+        let id = "local/split/main/model-00001-of-00002.gguf";
+        let dir = lib.root().join("models/local/split/main");
+        fs::create_dir_all(&dir).unwrap();
+        let shard1 = dir.join(file);
+        let shard2 = dir.join("model-00002-of-00002.gguf");
+        let b1 = micro_split_part(0, 1);
+        let b2 = micro_split_part(1, 2);
+        fs::write(&shard1, &b1).unwrap();
+        fs::write(&shard2, &b2).unwrap();
+        let model = ModelFiles::from_gguf(&shard1).unwrap();
+        assert_eq!(model.shards, vec![shard1.clone(), shard2.clone()]);
+        plinth_engines::qwen4::resolve_content(&lib, &model, &NoProgress).unwrap();
+        let (build, _, _, _) = update_poly_build(&lib, "0.1.66");
+        prepare_tokenizer_with_adapter(&lib, &build, &shard1).expect("fixture tokenizer prepared");
+        plinth_engines::active::write(&lib, EngineId::Polystrata, "0.1.66-cuda13", None, "fixture").unwrap();
+        let approved = plinth_engines::qwen4::input_identity(&lib, &model);
+        let sha1 = plinth_core::hash::sha256_file(&shard1).unwrap().0;
+        let sha2 = plinth_core::hash::sha256_file(&shard2).unwrap().0;
+        let approved_shards = vec![
+            json!({"path": shard1, "size": b1.len(), "sha256": sha1}),
+            json!({"path": shard2, "size": b2.len(), "sha256": sha2}),
+        ];
+        Self { _tmp: t, app, lib, layer, host, handle, id: id.into(), repo, file, shard1, shard2, model, approved, approved_shards }
+    }
+
+    async fn start(&self, approved_shards: Option<&[Value]>) -> Result<(), UiErr> {
+        engine::start_instance_approved_checked(
+            &self.app,
+            &self.handle,
+            self.repo,
+            self.file,
+            "polystrata",
+            json!({"preset": "low_vram", "extra_args": ["--threads", "3"]}),
+            None,
+            Some(self.approved.clone()),
+            None,
+            Some(&self.id),
+            approved_shards,
+        )
+        .await
+    }
+}
+
+fn shard_reads(log: &[(PathBuf, u64)], shard: &Path) -> (u64, u64) {
+    log.iter()
+        .filter(|(p, _)| p == shard || p.canonicalize().ok() == shard.canonicalize().ok())
+        .fold((0, 0), |(n, bytes), (_, b)| (n + 1, bytes + b))
+}
+
+async fn drive_routed_start_with_counts(rig: &SplitRig, approved_shards: Option<&[Value]>) -> (Vec<Vec<(PathBuf, u64)>>, Result<(), UiErr>) {
+    let gates = [
+        "workbench.after_initial_resolve",
+        "workbench.after_start_checked",
+        "workbench.after_post_resolve",
+        "workbench.after_adopt",
+    ]
+    .map(|point| rig.app.test_gate(point));
+    plinth_engines::instances::identity::begin_content_read_log();
+    let app = rig.app.clone();
+    let handle = rig.handle.clone();
+    let id = rig.id.clone();
+    let approved = rig.approved.clone();
+    let shards = approved_shards.map(|s| s.to_vec());
+    let task = tokio::spawn(async move {
+        engine::start_instance_approved_checked(
+            &app, &handle, "local/split", "model-00001-of-00002.gguf", "polystrata",
+            json!({"preset": "low_vram", "extra_args": ["--threads", "3"]}),
+            None, Some(approved), None, Some(&id), shards.as_deref(),
+        )
+        .await
+    });
+    let mut stages = Vec::new();
+    for gate in gates {
+        tokio::time::timeout(std::time::Duration::from_secs(30), gate.reached())
+            .await
+            .expect("routed start reached a counting stage");
+        stages.push(plinth_engines::instances::identity::take_content_read_log());
+        gate.open();
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("routed start joins")
+        .expect("task joins");
+    plinth_engines::instances::identity::end_content_read_log();
+    (stages, result)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_split_start_counts_one_full_read_per_shard_without_approved_shards() {
+    let rig = SplitRig::new().await;
+    let size1 = fs::metadata(&rig.shard1).unwrap().len();
+    let size2 = fs::metadata(&rig.shard2).unwrap().len();
+    let (stages, result) = drive_routed_start_with_counts(&rig, None).await;
+    result.unwrap_or_else(|u| panic!("{}", u.english()));
+    assert_eq!(stages.len(), 4);
+    for (index, stage) in stages.iter().enumerate() {
+        let (c1, b1) = shard_reads(stage, &rig.shard1);
+        let (c2, b2) = shard_reads(stage, &rig.shard2);
+        eprintln!(
+            "509_FIX_READ_COUNTS approved=none stage={index} shard1=({c1},{b1}) shard2=({c2},{b2}) total_files={} total_bytes={}",
+            stage.len(), stage.iter().map(|(_, b)| *b).sum::<u64>()
+        );
+    }
+    for (index, stage) in stages.iter().enumerate() {
+        let (c1, b1) = shard_reads(stage, &rig.shard1);
+        let (c2, b2) = shard_reads(stage, &rig.shard2);
+        if index == 0 {
+            assert_eq!((c1, b1), (1, size1), "first stage hashes shard 1 once");
+            assert_eq!((c2, b2), (1, size2), "first stage hashes shard 2 once");
+        } else {
+            assert_eq!((c1, b1), (0, 0), "stage {index} must only recheck shard 1");
+            assert_eq!((c2, b2), (0, 0), "stage {index} must only recheck shard 2");
+        }
+    }
+    assert!(rig.host.adopted_run().is_some());
+    engine::stop_instance_locked_inner(&rig.app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_split_start_counts_one_full_read_per_shard_with_approved_shards() {
+    let rig = SplitRig::new().await;
+    let size1 = fs::metadata(&rig.shard1).unwrap().len();
+    let size2 = fs::metadata(&rig.shard2).unwrap().len();
+    let (stages, result) = drive_routed_start_with_counts(&rig, Some(&rig.approved_shards)).await;
+    result.unwrap_or_else(|u| panic!("{}", u.english()));
+    for (index, stage) in stages.iter().enumerate() {
+        let (c1, b1) = shard_reads(stage, &rig.shard1);
+        let (c2, b2) = shard_reads(stage, &rig.shard2);
+        eprintln!(
+            "509_FIX_READ_COUNTS approved=explicit stage={index} shard1=({c1},{b1}) shard2=({c2},{b2}) total_files={} total_bytes={}",
+            stage.len(), stage.iter().map(|(_, b)| *b).sum::<u64>()
+        );
+    }
+    for (index, stage) in stages.iter().enumerate() {
+        let (c1, b1) = shard_reads(stage, &rig.shard1);
+        let (c2, b2) = shard_reads(stage, &rig.shard2);
+        if index == 0 {
+            assert_eq!((c1, b1), (1, size1), "approved verification hashes shard 1 once");
+            assert_eq!((c2, b2), (1, size2), "approved verification hashes shard 2 once");
+        } else {
+            assert_eq!((c1, b1), (0, 0), "stage {index} must only recheck shard 1");
+            assert_eq!((c2, b2), (0, 0), "stage {index} must only recheck shard 2");
+        }
+    }
+    assert!(rig.host.adopted_run().is_some());
+    engine::stop_instance_locked_inner(&rig.app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_split_start_refuses_same_size_same_mtime_replacement_after_prepare() {
+    let rig = SplitRig::new().await;
+    let before_count = rig.layer.registry.list().await.len();
+    let gate = rig.app.test_gate("workbench.registered");
+    let app = rig.app.clone();
+    let handle = rig.handle.clone();
+    let id = rig.id.clone();
+    let approved = rig.approved.clone();
+    let task = tokio::spawn(async move {
+        engine::start_instance_approved_checked(
+            &app, &handle, "local/split", "model-00001-of-00002.gguf", "polystrata",
+            json!({"preset": "low_vram"}),
+            None, Some(approved), None, Some(&id), None,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(20), gate.reached())
+        .await
+        .expect("start paused after registration");
+    // Replace shard 2 in place with equal-length bytes and restore its exact mtime.
+    let meta = fs::metadata(&rig.shard2).unwrap();
+    let old_time = meta.modified().unwrap();
+    let mut changed = fs::read(&rig.shard2).unwrap();
+    *changed.last_mut().unwrap() ^= 0x55;
+    fs::write(&rig.shard2, &changed).unwrap();
+    fs::File::options().write(true).open(&rig.shard2).unwrap().set_modified(old_time).unwrap();
+    assert_eq!(fs::metadata(&rig.shard2).unwrap().len(), meta.len());
+    assert_eq!(fs::metadata(&rig.shard2).unwrap().modified().unwrap(), old_time);
+    gate.open();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), task)
+        .await
+        .expect("start joins")
+        .expect("task joins")
+        .expect_err("changed content must refuse");
+    assert_eq!(err.coded.code, Code::InstanceInvalid, "{}", err.english());
+    assert!(rig.host.adopted_run().is_none());
+    assert!(rig.host.running().is_none());
+    assert_eq!(rig.layer.registry.list().await.len(), before_count);
+    assert!(rig.app.instance.lock().unwrap().state != "running");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_split_start_refuses_post_approval_change_and_accepts_restored_content() {
+    let rig = SplitRig::new().await;
+    let meta = fs::metadata(&rig.shard2).unwrap();
+    let old_time = meta.modified().unwrap();
+    let original = fs::read(&rig.shard2).unwrap();
+    let mut changed = original.clone();
+    *changed.last_mut().unwrap() ^= 0x55;
+    fs::write(&rig.shard2, &changed).unwrap();
+    fs::File::options().write(true).open(&rig.shard2).unwrap().set_modified(old_time).unwrap();
+    let err = rig.start(Some(&rig.approved_shards)).await.expect_err("post-approval replacement must refuse before start");
+    assert!(matches!(err.coded.code, Code::PlanInputChanged | Code::QengNeedsConvert), "{}", err.english());
+    assert!(rig.host.adopted_run().is_none() && rig.host.running().is_none());
+    fs::write(&rig.shard2, &original).unwrap();
+    fs::File::options().write(true).open(&rig.shard2).unwrap().set_modified(old_time).unwrap();
+    rig.start(Some(&rig.approved_shards)).await.unwrap_or_else(|u| panic!("{}", u.english()));
+    assert!(rig.host.adopted_run().is_some());
+    engine::stop_instance_locked_inner(&rig.app, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn routed_split_start_reports_unreadable_shard_without_starting() {
+    let rig = SplitRig::new().await;
+    let before_count = rig.layer.registry.list().await.len();
+    let gate = rig.app.test_gate("workbench.registered");
+    let app = rig.app.clone();
+    let handle = rig.handle.clone();
+    let id = rig.id.clone();
+    let approved = rig.approved.clone();
+    let task = tokio::spawn(async move {
+        engine::start_instance_approved_checked(
+            &app, &handle, "local/split", "model-00001-of-00002.gguf", "polystrata",
+            json!({"preset": "low_vram"}),
+            None, Some(approved), None, Some(&id), None,
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(20), gate.reached())
+        .await
+        .expect("start paused after registration");
+    fs::remove_file(&rig.shard2).unwrap();
+    fs::create_dir(&rig.shard2).unwrap();
+    gate.open();
+    let err = tokio::time::timeout(std::time::Duration::from_secs(20), task)
+        .await
+        .expect("start joins")
+        .expect("task joins")
+        .expect_err("unreadable shard must refuse");
+    assert_eq!(err.coded.code, Code::InstanceInvalid, "{}", err.english());
+    assert!(rig.host.adopted_run().is_none() && rig.host.running().is_none());
+    assert_eq!(rig.layer.registry.list().await.len(), before_count);
 }

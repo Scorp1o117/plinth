@@ -932,6 +932,7 @@ mod tests {
                     locks,
                     ready_timeout: Some(Duration::from_secs(20)),
                     poll_interval: Some(Duration::from_millis(25)),
+                    content: None,
                 })
             })
         }
@@ -1261,6 +1262,7 @@ mod tests {
             locks: Vec::new(),
             ready_timeout: None,
             poll_interval: None,
+            content: None,
         };
         let launch = launch_for(vec![canonical.clone(), second.clone()]);
         verify_prepared_launch_before_stop(&inst, &def, &launch).await

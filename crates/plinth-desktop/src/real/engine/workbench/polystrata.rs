@@ -9,6 +9,8 @@ pub(super) fn bind(
     prepared: &mut Prepared,
     identity: &mut LaunchIdentity,
     locks: &mut Vec<FileLock>,
+    prior: Option<&ContentProof>,
+    proof: &mut ContentProof,
 ) -> Result<(), UiErr> {
     let env = PyEnv::from_build(&prepared.build).map_err(|e| errors::from_engines(&e))?;
     let dir = prepared
@@ -70,7 +72,7 @@ pub(super) fn bind(
     locks.extend(plinth_engines::mtp::lock_paths(&files).map_err(|e| errors::from_engines(&e))?);
     let mut stamps = BTreeMap::new();
     for (role, path) in paths {
-        let stamp = FileStamp::capture(&role, &path).map_err(changed)?;
+        let stamp = proof.reuse_capture(prior, &role, &path).map_err(changed)?;
         if role.starts_with("tokenizer/") {
             identity.tokenizer.push(stamp.clone());
         }

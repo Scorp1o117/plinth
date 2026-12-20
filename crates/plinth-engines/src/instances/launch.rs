@@ -48,6 +48,9 @@ pub struct InstanceLaunch {
     pub locks: Vec<FileLock>,
     pub ready_timeout: Option<Duration>,
     pub poll_interval: Option<Duration>,
+    /// Full-content evidence captured for this launch only; never serialized or persisted.
+    #[doc(hidden)]
+    pub content: Option<crate::instances::identity::ContentProof>,
 }
 
 impl InstanceLaunch {

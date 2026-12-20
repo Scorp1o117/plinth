@@ -95,6 +95,7 @@ impl InstanceLauncher for FakeLauncher {
                 locks,
                 ready_timeout: Some(Duration::from_secs(20)),
                 poll_interval: Some(Duration::from_millis(25)),
+                content: None,
             })
         })
     }

@@ -180,6 +180,7 @@ fn prepare(
         locks: plinth_engines::mtp::lock_paths(&[model]).unwrap(),
         ready_timeout: Some(Duration::from_secs(15)),
         poll_interval: Some(Duration::from_millis(25)),
+        content: None,
     };
     (launch, identity)
 }

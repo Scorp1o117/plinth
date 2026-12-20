@@ -21,7 +21,8 @@ use plinth_core::{hash::sha256_bytes, msg::Code};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Artifacts, Definition, EffectiveLaunch, FileStamp, LaunchIdentity, Ple, Record, Vision, Wire,
+    Artifacts, ContentProof, Definition, EffectiveLaunch, FileStamp, LaunchIdentity, Ple, Record,
+    Vision, Wire,
 };
 use crate::{
     instances::{
@@ -176,18 +177,25 @@ pub fn recheck(
 
 // Resolve names and roles in the adapter, never by joining an untrusted stamp
 // to a library path. Only open files from the actual, locked preparation.
-fn check_file(path: &Path, stamp: &FileStamp) -> Result<(), String> {
+fn check_file(path: &Path, stamp: &FileStamp, proof: Option<&ContentProof>) -> Result<(), String> {
+    if let Some(proof) = proof {
+        return proof.recheck_stamp(path, stamp);
+    }
     if FileStamp::capture(&stamp.path, path)? != *stamp {
         return Err("prepared file differs from the approved content".into());
     }
     Ok(())
 }
-fn check_files(paths: &[PathBuf], stamps: &[FileStamp]) -> Result<(), String> {
+fn check_files(
+    paths: &[PathBuf],
+    stamps: &[FileStamp],
+    proof: Option<&ContentProof>,
+) -> Result<(), String> {
     if paths.len() != stamps.len() {
         return Err("prepared input set changed".into());
     }
     for (path, stamp) in paths.iter().zip(stamps) {
-        check_file(path, stamp)?;
+        check_file(path, stamp, proof)?;
     }
     Ok(())
 }
@@ -197,6 +205,7 @@ fn check_prepared(
     inst: &Instance,
     launch: &InstanceLaunch,
     id: &LaunchIdentity,
+    proof: Option<&ContentProof>,
 ) -> Result<(), String> {
     let p = &launch.prepared;
     let b = &p.build;
@@ -256,14 +265,14 @@ fn check_prepared(
             if p.artifacts.get("mmproj").is_some_and(|used| used != path) {
                 return Err("the prepared projector replaced the explicit file".into());
             }
-            check_file(path, f)?;
+            check_file(path, f, proof)?;
         }
         _ => return Err("prepared vision choice changed".into()),
     }
     if build.id == crate::types::EngineId::LlamaCpp {
         match (&id.vision, p.artifacts.get("mmproj")) {
             (Vision::Auto(None) | Vision::Off, None) => {}
-            (Vision::Auto(Some(f)), Some(path)) => check_file(path, f)?,
+            (Vision::Auto(Some(f)), Some(path)) => check_file(path, f, proof)?,
             (Vision::File(_), Some(_)) => {}
             _ => return Err("prepared projector changed".into()),
         }
@@ -273,23 +282,23 @@ fn check_prepared(
     }
     match (&id.ple, &o.ple_gguf) {
         (Ple::Auto(_), None) => {}
-        (Ple::File(f), Some(path)) => check_file(path, f)?,
+        (Ple::File(f), Some(path)) => check_file(path, f, proof)?,
         _ => return Err("prepared PLE choice changed".into()),
     }
     if let Some(path) = p.artifacts.get("ple") {
         match &id.ple {
-            Ple::Auto(Some(f)) => check_file(path, f)?,
+            Ple::Auto(Some(f)) => check_file(path, f, proof)?,
             Ple::File(_) if o.ple_gguf.as_ref() == Some(path) => {}
             _ => return Err("prepared PLE table changed".into()),
         }
     }
-    check_files(&p.model.files, &id.shards)?;
-    check_files(&p.model.companions, &id.companions)?;
+    check_files(&p.model.files, &id.shards, proof)?;
+    check_files(&p.model.companions, &id.companions, proof)?;
     if id.draft.len() > 1 && build.id == crate::EngineId::LlamaCpp {
         let draft = crate::types::ModelFiles::from_gguf(
             o.draft_model.as_deref().ok_or("missing draft")?,
         ).map_err(detail)?;
-        check_files(&draft.shards, &id.draft)?;
+        check_files(&draft.shards, &id.draft, proof)?;
         for path in &draft.shards {
             let file_id = plinth_runtime::filelock::identity_of(path).map_err(detail)?;
             if !launch.locks.iter().any(|l| l.identity() == file_id
@@ -298,7 +307,7 @@ fn check_prepared(
             }
         }
     } else {
-        check_files(o.draft_model.as_slice(), &id.draft)?;
+        check_files(o.draft_model.as_slice(), &id.draft, proof)?;
     }
     if let Artifacts::Derived { fingerprint, files } = &id.artifacts {
         if fingerprint != &p.fingerprint {
@@ -308,6 +317,7 @@ fn check_prepared(
             check_file(
                 p.artifacts.get(role).ok_or("missing prepared artifact")?,
                 stamp,
+                proof,
             )?;
         }
     }
@@ -495,7 +505,7 @@ impl LiveGeneration<'_> {
             return None;
         }
         proof.planned.recheck(expected, fresh, now).ok()?;
-        check_prepared(store, expected, launch, fresh).ok()?;
+        check_prepared(store, expected, launch, fresh, launch.content.as_ref()).ok()?;
         // Rebuild only the adapter's spec, using the published port. Match
         // the runner's canonicalization before comparing argv, env and files.
         let mut spec = launch
@@ -644,7 +654,7 @@ impl PublishedLaunch {
         store: &InstanceStore, instance: &Instance, launch: &InstanceLaunch, identity: &LaunchIdentity,
     ) -> Result<(), String> {
         check_legacy_paths(store, &instance.alias)?;
-        check_prepared(store, instance, launch, identity)
+        check_prepared(store, instance, launch, identity, launch.content.as_ref())
     }
 
     async fn start_checked(
@@ -660,11 +670,12 @@ impl PublishedLaunch {
         let planned =
             Definition::record(expected.clone(), identity, approved, now).map_err(invalid)?;
         let store = registry.store().clone();
+        let content = launch.content.clone();
         let (mut launch, planned) = tokio::task::spawn_blocking(move || {
             let inst = planned.instance();
             let id = planned.identity().expect("fresh record");
             check_legacy_paths(&store, &inst.alias)?;
-            check_prepared(&store, inst, &launch, id)?;
+            check_prepared(&store, inst, &launch, id, content.as_ref())?;
             if session.is_some() {
                 // Only a real workbench start asks the build. Rechecking a
                 // publication reads these answers with its original hardware.
