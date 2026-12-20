@@ -597,3 +597,91 @@ async fn library_switch_requires_explicit_managed_stop_and_protects_successor() 
     gw.shutdown().await;
     assert!(ports.is_empty());
 }
+
+#[tokio::test]
+async fn confirmation_after_rebind_tracks_the_published_runner() {
+    for (kind, path, sibling, other) in [
+        (Speech, TTS, Transcriptions, ASR),
+        (Transcriptions, ASR, Speech, TTS),
+    ] {
+        let (gw, ports, tmp) = setup().await;
+        let old = tmp.path().join("old");
+        let new = tmp.path().join("new");
+        start(&gw, &ports, &tmp.path().join("sibling"), sibling).await.unwrap();
+        let mut launch = gw.audio_host_control(kind);
+        start_control(&mut launch, &ports, &old, kind).await.unwrap();
+        // Exact desktop gap: publication finished, but app.slot is still held
+        // by the rebind. Confirm only after the new listener is installed.
+        let before = gw.addr();
+        gw.rebind("127.0.0.1:0".parse().unwrap(), Default::default()).await.unwrap();
+        assert_ne!(before, gw.addr());
+        let confirmed = launch.published_on(&gw);
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        let bytes = std::fs::metadata(old.join("received")).unwrap().len();
+        assert!(confirmed, "desktop rejected a live publication that served {bytes} bytes");
+        assert_eq!(send(&gw, other).send().await.unwrap().status(), 200);
+
+        gw.stop_audio_host(kind).await.unwrap();
+        assert!(!launch.published_on(&gw));
+        start(&gw, &ports, &new, kind).await.unwrap();
+        assert!(!launch.published_on(&gw));
+        assert!(launch.stop().await.is_err());
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        assert!(new.join("received").exists());
+        assert_eq!(std::fs::metadata(old.join("received")).unwrap().len(), bytes);
+        assert_eq!(send(&gw, other).send().await.unwrap().status(), 200);
+        gw.shutdown().await;
+        assert!(ports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_rebind_before_publication_cancels_the_old_launch() {
+    for (kind, path) in [(Speech, TTS), (Transcriptions, ASR)] {
+        let (gw, ports, tmp) = setup().await;
+        let old = tmp.path().join("loading");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("loading"), b"").unwrap();
+        let mut launch = gw.audio_host_control(kind);
+        let mut pending = Box::pin(start_control(&mut launch, &ports, &old, kind));
+        tokio::select! {
+            result = &mut pending => panic!("unexpected publication: {result:?}"),
+            _ = until(|| old.join("started").exists()) => {}
+        }
+        gw.rebind("127.0.0.1:0".parse().unwrap(), Default::default()).await.unwrap();
+        assert!(pending.await.unwrap_err().to_string().contains("cancelled"));
+        assert!(ports.is_empty());
+        assert!(!launch.published_on(&gw));
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 404);
+        let new = tmp.path().join("new");
+        start(&gw, &ports, &new, kind).await.unwrap();
+        assert!(launch.stop().await.is_err());
+        assert_eq!(send(&gw, path).send().await.unwrap().status(), 200);
+        assert!(new.join("received").exists());
+        assert!(!old.join("received").exists());
+        gw.shutdown().await;
+        assert!(ports.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn confirmation_late_stop_cannot_revoke_a_successor_after_natural_exit() {
+    let (gw, ports, tmp) = setup().await;
+    let old = tmp.path().join("old");
+    let mut launch = gw.audio_host_control(Speech);
+    start_control(&mut launch, &ports, &old, Speech).await.unwrap();
+    let delayed = gw.audio_host_control(Speech);
+    for flag in ["release", "crash"] {
+        std::fs::write(old.join(flag), b"").unwrap();
+    }
+    until(|| ports.is_empty() && !gw.audio_route_configured(Speech)).await;
+    let new = tmp.path().join("new");
+    start(&gw, &ports, &new, Speech).await.unwrap();
+    assert!(!launch.published_on(&gw));
+    assert!(delayed.stop().await.is_err(), "stale stop took ownership of a successor");
+    assert!(launch.stop().await.is_err());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    assert!(!old.join("received").exists());
+    gw.shutdown().await;
+    assert!(ports.is_empty());
+}
