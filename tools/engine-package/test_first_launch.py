@@ -5,6 +5,7 @@ from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -93,6 +94,27 @@ class FirstLaunchTests(unittest.TestCase):
             conn.execute("UPDATE packages SET raw=?", (RAW + b" ",))
         self.assertRaisesRegex(author.Invalid, "digest mismatch", self.start, token)
         self.assertEqual(self.starts, [])
+
+    def test_direct_revocation_before_confirmation(self):
+        token = self.request()
+        # A separate CLI process commits the revocation on its own connection.
+        # Do not request again before confirming: that would clear the pending token.
+        subprocess.run([sys.executable, "-IBS", str(HERE / "binding.py"), "revoke",
+                        str(self.profile), DIGEST, "--confirm"], check=True,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        self.assertRaisesRegex(author.Invalid, "no active binding", self.start, token)
+        self.assertEqual(self.starts, [])
+
+        self.assertEqual(bind(self.profile, self.file), self.import_token)
+        self.assertRaises(author.Invalid, self.start, token)
+        self.assertEqual(self.starts, [])
+
+        # Count authorized handoffs only. No engine process runs in this test.
+        fresh = self.request()
+        self.assertNotEqual(fresh, token)
+        self.start(fresh)
+        self.assertRaises(author.Invalid, self.start, fresh)
+        self.assertEqual(self.starts, ["start"])
 
     def test_revocation_and_identical_rebind(self):
         token = self.request()
