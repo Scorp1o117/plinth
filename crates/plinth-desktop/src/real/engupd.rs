@@ -45,6 +45,8 @@ type R<T> = Result<T, String>;
 #[derive(Default)]
 pub struct Status {
     pub busy: bool,
+    /// Only this workbench publication can serve desktop turns during deferred replacement.
+    pub(super) staging_instance: Option<String>,
     pub progress: Option<Value>,
     pub last: Option<Value>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -576,6 +578,20 @@ async fn start_update_with_sample(app: Arc<App>, handle: AppHandle, engine: Engi
     Ok(task)
 }
 
+fn mark_switching(app: &App, handle: &AppHandle, expected: Option<&str>) -> Result<(), UiErr> {
+    {
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let mut g = app.instance.lock().unwrap();
+        if expected.is_some_and(|id| g.instance_id != id || g.state != "running") {
+            return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+        }
+        g.state = "starting";
+        g.message = Some(Coded::new(Code::InstPreparing));
+    }
+    app.emit_instance(handle);
+    Ok(())
+}
+
 async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: EngineId, cancel: Arc<AtomicBool>, model_up: bool, if_running: IfRunning, sample: Option<std::path::PathBuf>) -> Result<Value, UiErr> {
     let root = app.library_root().await;
     let (a2, r2) = (app.clone(), root.clone());
@@ -596,24 +612,28 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let has_restart = adopted_restart.is_some() || workbench.is_some();
     let previous_build = if has_restart { host.running().map(|run| run.build) } else { None };
     let mut old_pointer = if has_restart { plinth_engines::active::read(&EngLibrary::new(&root), engine) } else { None };
-    if model_up {
-        let mut g = app.instance.lock().unwrap();
-        g.state = "starting";
-        g.message = Some(Coded::new(Code::InstPreparing));
-        drop(g);
-        app.emit_instance(handle);
-    }
     let stop_first = model_up && !(engine == EngineId::Polystrata && workbench.is_some());
+    if stop_first {
+        mark_switching(app, handle, None)?;
+    } else if let Some((_, page)) = &workbench {
+        // The old process still serves requests. The update mutex remains held independently.
+        app.eng_update.lock().unwrap().staging_instance = Some(page.instance_id.clone());
+    }
     app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if stop_first { " (the running model is stopped and started again afterwards)" } else { "" }));
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
     let update_options = UpdateOptions { smoke_model: sample, ..Default::default() };
+    #[cfg(test)]
+    app.cross_test_gate("engupd.staging").await;
     let res = if engine == EngineId::Polystrata {
-        if let Some((plan, _)) = workbench.as_ref() {
+        if let Some((plan, page)) = workbench.as_ref() {
             let plan = plan.clone();
+            let (app, handle, id) = (app.clone(), handle.clone(), page.instance_id.clone());
             host.update_engine_with_preflight(&updater, engine, &update_options, if_running, &sink, move |report| {
                 let expected = report.to.as_deref().ok_or_else(|| "the update did not name the build it made active".to_string())?;
-                plan.preflight_update_build(expected).map_err(|u| u.english())
+                plan.preflight_update_build(expected).map_err(|u| u.english())?;
+                // Only a successful preflight leads to an actual stop under the host lock.
+                mark_switching(&app, &handle, Some(&id)).map_err(|u| u.english())
             }).await
         } else {
             host.update_engine(&updater, engine, &update_options, if_running, &sink).await
@@ -646,6 +666,8 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     };
     let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
     let restart_error = if should_restart {
+        #[cfg(test)]
+        app.cross_test_gate("engupd.stopped").await;
         restart(follow_active).await.err()
     } else {
         None
@@ -686,6 +708,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         }
     }
     sync_instance(app, handle, &host, model_up).await;
+    app.eng_update.lock().unwrap().staging_instance = None;
     let mut r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped
         plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),

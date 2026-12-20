@@ -415,6 +415,27 @@ impl Drop for PolyGithubEnv {
     }
 }
 
+async fn desktop_turn(app: &Arc<App>, handle: &tauri::AppHandle, id: &'static str) -> String {
+    use tauri::Listener;
+    let result = Arc::new(std::sync::Mutex::new(None));
+    let observed = result.clone();
+    let listener = handle.listen("chat://delta", move |event| {
+        let v: Value = serde_json::from_str(event.payload()).unwrap();
+        if v["id"] == id && v["done"] == true {
+            let outcome = match v.get("error") {
+                Some(err) => err["code"].as_str().expect("coded refusal"),
+                None => "ok",
+            };
+            *observed.lock().unwrap() = Some(outcome.to_owned());
+        }
+    });
+    crate::real::chat::run_chat(app.clone(), handle.clone(), id.into(), vec![json!({"role":"user","content":"hello"})], None).await;
+    handle.unlisten(listener);
+    let outcome = result.lock().unwrap().take().expect("desktop chat completes");
+    eprintln!("CHAT {id} state={} result={outcome}", app.instance.lock().unwrap().state);
+    outcome
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_switches_after_explicit_prepare() {
     plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
@@ -468,6 +489,9 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert_eq!(old_runner.view().pid, Some(old_page.pid));
     assert_eq!(old_page.state, "running");
     assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
+    app.gateway_is_live(host.gateway.addr());
+    let chat = |id| desktop_turn(&app, &handle, id);
+    assert_eq!(chat("before").await, "ok");
 
     let src = "deadbeef12345678";
     let expected_to = "0.1.67+deadbeef";
@@ -482,11 +506,46 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
 
     // 1. Update to a freshly installed build with no tokenizer: the update stages the build but
     // must not stop or replace the running instance; the active pointer returns to the old build.
-    let first = crate::real::engupd::rv_accept_run_update(
-        &app, &handle, "poly-update-missing-tokenizer", EngineId::Polystrata,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
-        plinth_engines::host::IfRunning::StopUpdateRestart, None,
-    ).await.expect("the update reports without stopping the old instance");
+    let update = async |task: &'static str| {
+        let cancel = crate::real::engupd::begin(&app).unwrap();
+        let result = crate::real::engupd::rv_accept_run_update(
+            &app, &handle, task, EngineId::Polystrata, cancel, true,
+            plinth_engines::host::IfRunning::StopIfGeneration(old_ad.generation), None,
+        ).await;
+        let mut status = app.eng_update.lock().unwrap();
+        status.busy = false;
+        status.cancel = None;
+        result.unwrap()
+    };
+    let wait = async |gate: &crate::real::state::TestGate| {
+        tokio::time::timeout(std::time::Duration::from_secs(60), gate.reached()).await.expect("update reached the test gate");
+    };
+    let stage = app.test_gate("engupd.staging");
+    let (first, turns) = tokio::join!(update("poly-update-missing-tokenizer"), async {
+        wait(&stage).await;
+        assert_eq!(crate::real::engupd::begin(&app).unwrap_err().code, plinth_core::msg::Code::EngineUpdateBusy);
+        let status = v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0;
+        eprintln!("CHAT staging gateway={status}");
+        assert_eq!(status, 200);
+        let live = chat("staging").await;
+        app.instance.lock().unwrap().instance_id.push_str(":stale");
+        let stale = chat("stale-page").await;
+        app.instance.lock().unwrap().instance_id = old_page.instance_id.clone();
+        let backend = host.gateway.backend().unwrap();
+        host.gateway.set_backend_tagged(Some(backend.clone()), Some(old_ad.generation + 1));
+        let replaced = chat("wrong-generation").await;
+        let mut wrong = backend.clone();
+        wrong.alias = "beta".into();
+        host.gateway.set_backend_tagged(Some(wrong), Some(old_ad.generation));
+        let misrouted = chat("wrong-backend").await;
+        host.gateway.set_backend_tagged(Some(backend), Some(old_ad.generation));
+        app.instance.lock().unwrap().alias = "beta".into();
+        let other = chat("wrong-model").await;
+        app.instance.lock().unwrap().alias = old_page.alias.clone();
+        stage.open();
+        [live, stale, replaced, misrouted, other]
+    });
+    assert!(app.eng_update.lock().unwrap().staging_instance.is_none());
     let new_dir_name = "0.1.67+deadbeef-cuda13";
     let new_build = plinth_engines::engine_build::installed_from(&lib.build_dir(EngineId::Polystrata, new_dir_name));
     let new_build = new_build.expect("the new build is staged in the library");
@@ -504,6 +563,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert_eq!(page.state, "running");
     assert_eq!(page.instance_id, old_page.instance_id);
     assert_eq!(page.pid, old_page.pid);
+    assert_eq!(chat("kept").await, "ok");
     assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
     assert_eq!(saved(), before, "persisted definitions/pins are untouched");
     let adapter = PolyStrataAdapter::new(lib.clone());
@@ -524,11 +584,28 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     let new_tokenizer = prepare_tokenizer_with_adapter(&lib, &new_build, &path).expect("explicit prepare makes the new build's tokenizer");
     assert!(new_tokenizer.join("tokenizer.json").is_file());
     assert!(adapter.tokenizer_status_for(&new_build, &model).unwrap().1.usable());
-    let second = crate::real::engupd::rv_accept_run_update(
-        &app, &handle, "poly-update-ready", EngineId::Polystrata,
-        Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
-        plinth_engines::host::IfRunning::StopUpdateRestart, None,
-    ).await.expect("the prepared update switches");
+    let stage = app.test_gate("engupd.staging");
+    let stopped = app.test_gate("engupd.stopped");
+    let (second, (live, down, pending, probe)) = tokio::join!(update("poly-update-ready"), async {
+        wait(&stage).await;
+        let live = chat("before-switch").await;
+        // A turn that was still inspecting the old run must not be sent to its successor.
+        let probe = app.test_gate("chat.after_facts");
+        let mut pending = Box::pin(chat("cross-switch"));
+        tokio::select! {
+            result = &mut pending => panic!("turn finished before the probe gate: {result}"),
+            _ = wait(&probe) => {}
+        }
+        stage.open();
+        wait(&stopped).await;
+        assert!(host.running().is_none());
+        let down = chat("stopped").await;
+        stopped.open();
+        (live, down, pending, probe)
+    });
+    probe.open();
+    let stale = pending.await;
+    assert!(app.eng_update.lock().unwrap().staging_instance.is_none());
     assert_eq!(second["outcome"], "switched", "{second}");
     assert_eq!(second["to"], expected_to, "{second}");
     assert_eq!(second["active_version"], expected_to, "{second}");
@@ -544,6 +621,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert!(!rv_accept_pid_alive(old_page.pid), "the superseded old runner was stopped");
     assert!(rv_accept_pid_alive(new_page.pid));
     assert_eq!(v1_chat(host.gateway.addr().port(), &new_ad.alias).await.0, 200);
+    let resumed = chat("restarted").await;
     assert_eq!(saved(), before, "persisted definitions/pins are untouched");
     assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").is_dir());
     engine::stop_instance_locked_inner(&app, None).await.unwrap();
@@ -556,6 +634,11 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert_eq!(first["model"]["restart_error"], false);
     assert_eq!(second["model"]["restarted"], true);
     assert_ne!(second["model"]["kept_running"], true);
+    assert_eq!(turns, ["ok", "chat_no_model", "chat_no_model", "chat_no_model", "chat_no_model"]);
+    assert_eq!(live, "ok");
+    assert_eq!(down, "chat_no_model");
+    assert_eq!(stale, "chat_no_model");
+    assert_eq!(resumed, "ok");
 }
 
 // ---- #0002: one full shard read per routed launch, with launch-scoped content rechecks ----

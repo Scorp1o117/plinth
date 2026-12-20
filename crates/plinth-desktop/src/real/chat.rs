@@ -223,6 +223,40 @@ fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
     (think, delta, usage)
 }
 
+/// During a deferred update the page stays running. Verify the actual gateway route and
+/// published runner without taking the host operation lock held by the updater.
+async fn chat_route_current(app: &Arc<App>, inst: &Instance, addr: &str) -> bool {
+    use plinth_engines::{instances::RouteOutcome, EngineId};
+    let staging = app.eng_update.lock().unwrap().staging_instance.clone();
+    if let Some(id) = staging {
+        let Some(host) = super::engine::current_host(app).await else { return false };
+        let Some(ad) = host.adopted_run() else { return false };
+        if id != inst.instance_id || id != super::engine::adopted_page_token(&ad)
+            || addr != format!("127.0.0.1:{}", host.gateway.addr().port()) {
+            return false;
+        }
+        // A user-supplied model alias can differ from the registry alias.
+        let Some(registry) = host.gateway.registry() else { return false };
+        let map = registry.snapshot().await;
+        if !matches!(map.route_model(Some(&inst.alias)), RouteOutcome::Instance { alias, .. } if alias == ad.alias) {
+            return false;
+        }
+        let Some(runner) = registry.runner_handle(&ad.alias).await else { return false };
+        let (view, token) = runner.view_with_token();
+        let Some(run) = host.running() else { return false };
+        if !view.is_published() || token != ad.runner_token() || view.pid != Some(inst.pid)
+            || view.port != Some(run.port) || run.generation != ad.generation || run.instance != id
+            || run.engine != EngineId::Polystrata || host.adopted_run().as_ref() != Some(&ad)
+            || host.gateway.backend_generation() != Some(ad.generation)
+            || !host.gateway.backend().is_some_and(|b| b.alias == ad.alias && b.port == run.port && b.engine == Some(run.engine)) {
+            return false;
+        }
+    }
+    // The asynchronous vision probe may have crossed a stop or a new publication.
+    let page = app.instance.lock().unwrap();
+    page.state == "running" && page.instance_id == inst.instance_id && page.alias == inst.alias && page.pid == inst.pid
+}
+
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>, summary_tokens: Option<u32>) {
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
@@ -237,6 +271,8 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     // for them; an engine that says nothing is not a refusal, and is never called "on". The saved vision setting is
     // neither: saving "off" while this model runs changes the next start, not this one.
     let facts = run_facts(&app, &inst).await;
+    #[cfg(test)]
+    app.cross_test_gate("chat.after_facts").await;
     if facts.run.contradicted() {
         app.log(&h, "warn", "gateway", format!("The chat asked {} for pictures, but the engine that is running now says it takes text only; pictures are refused for this run.", inst.name));
     }
@@ -250,6 +286,9 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
         }
     };
     let addr = app.gateway_addr.lock().unwrap().clone();
+    if !chat_route_current(&app, &inst, &addr).await {
+        return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
+    }
     let mut body = chat_body(&inst.alias, &messages, &app.settings().chat);
     if let Some(n) = summary_tokens {
         body["max_tokens"] = json!(n.clamp(1, 512));
