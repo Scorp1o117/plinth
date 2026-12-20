@@ -62,6 +62,19 @@ pub const ENGINE_VERSION: &str = "0.1.77";
 const GGUF_KIND: &str = "gguf";
 const TOKENIZER_KIND: &str = "native-tokenizer";
 
+/// A declared architecture other than the one the Qwen4-only splitter was built for. Missing or
+/// empty metadata is not a known mismatch and is still handed to the engine's own decision.
+fn incompatible_gguf_architecture(model: &ModelFiles) -> Option<&str> {
+    model.facts.architecture.as_deref().filter(|arch| !arch.is_empty() && *arch != qwen4::ARCH)
+}
+
+fn incompatible_gguf_architecture_error(arch: &str) -> Error {
+    Error::Unsupported(format!(
+        "Strata's GGUF conversion requires the {} architecture, but this model declares {arch}. No conversion was started.",
+        qwen4::ARCH
+    ))
+}
+
 /// Calls Strata's own tokenizer converter. Arguments: control folder, source folder, output folder.
 const TOKENIZER_SCRIPT: &str = "import pathlib,sys\nsys.dont_write_bytecode=True\nt,s,o=map(pathlib.Path,sys.argv[1:])\nsys.path.insert(0,str(t/'tools'))\nfrom strata_tokenizer import extract_hf\nextract_hf(s,o,pre='qwen35')\nprint(o/'tokenizer')\n";
 
@@ -181,6 +194,13 @@ impl StrataAdapter {
         {
             return Ok(v);
         }
+        Self::release_control_version(build)
+    }
+
+    /// `strata-control <product version>` as the installed release names itself, before any
+    /// `derived-identity.json` inheritance is applied. The external `ready.json` records this
+    /// actual release version even when the build's derived cache uses the inherited identity.
+    fn release_control_version(build: &InstalledBuild) -> Result<String> {
         let rel = build.components.get("release_json").ok_or_else(|| {
             Error::Unsupported("The Strata build records no release.json of the control folder; its version, and so the identity of derived files, cannot be known.".into())
         })?;
@@ -200,11 +220,15 @@ impl StrataAdapter {
     /// The same identity for one model: the verified file set keeps its published hashes, any other file
     /// is named by its own size and modification time so two models never share converted files.
     pub fn gguf_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
-        let env = PyEnv::from_build(build)?;
-        let mut sources = match model {
+        let sources = match model {
             Some(m) => qwen4::conversion_sources(&self.library, m),
             None => qwen4::gguf_sources(),
         };
+        self.gguf_inputs_with(build, sources)
+    }
+
+    fn gguf_inputs_with(&self, build: &InstalledBuild, mut sources: Vec<SourceInput>) -> Result<Inputs> {
+        let env = PyEnv::from_build(build)?;
         let tools = control::tool_shas(&env.control_dir, &GGUF_TOOLS).map_err(|error| {
             if let Error::Io { path, source } = &error {
                 // Only a genuinely absent helper gets the installation hint. Confirm absence as
@@ -237,6 +261,12 @@ impl StrataAdapter {
     /// tools in the order the prototype ran them. The sizes are measured for the verified file set and upper bounds for any
     /// other file (see [`crate::write_estimate`]).
     pub fn gguf_job(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<Job> {
+        // This job uses the Qwen4-only splitter. Reject a known mismatch before
+        // estimating writes or constructing a job; cached conversions and the
+        // independent PolyStrata route do not pass through this check.
+        if let Some(arch) = incompatible_gguf_architecture(model) {
+            return Err(incompatible_gguf_architecture_error(arch));
+        }
         let env = PyEnv::from_build(build)?;
         let tool = |n: &str| env.tools_dir().join(n).to_string_lossy().into_owned();
         let step = |name: &'static str, label: &str, tool_name: &str, args: &[&str], est: u64, outputs: &[&'static str]| Step {
@@ -279,12 +309,51 @@ impl StrataAdapter {
 
     /// The stamped folder of GGUF-derived files for this build, and what its stamp says.
     pub fn gguf_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs(build)?)
+        self.gguf_status_variants(build)
     }
 
-    /// The same for one model (see [`Self::gguf_inputs_for`]).
+    /// A converted folder made from either accepted shard-1 digest (before and after the 2026-12-07
+    /// MTP re-upload) is this build's folder: look for both, usable first.
+    fn gguf_status_variants(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
+        let mut best: Option<(PathBuf, Status)> = None;
+        for shards in qwen4::gguf_source_variants() {
+            let inputs = self.gguf_inputs_with(build, shards)?;
+            let (dir, st) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &inputs)?;
+            if st.usable() {
+                return Ok((dir, st));
+            }
+            let better = best.as_ref().is_none_or(|(_, b)| matches!(b, Status::Missing) && !matches!(st, Status::Missing));
+            if better {
+                best = Some((dir, st));
+            }
+        }
+        Ok(best.expect("the verified file set has at least one accepted shard 1 digest"))
+    }
+
+    /// The same for one model (see [`Self::gguf_inputs_for`]). The verified file set keeps the
+    /// model's own digest in its identity, and both accepted shard-1 variants are this same
+    /// model: a conversion adopted under the pre-upgrade digest (an old record), or made before
+    /// an in-place MTP upgrade, is reused for the upgraded file instead of asking to convert it.
+    /// The model's current identity wins when fresh; otherwise another accepted variant may be
+    /// reused while fresh. When neither is fresh, the current identity's own lookup (its result
+    /// and folder) is kept so a missing or stale current conversion is never masked by the other.
     pub fn gguf_status_for(&self, build: &InstalledBuild, model: &ModelFiles) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &self.gguf_inputs_for(build, Some(model))?)
+        let current_inputs = self.gguf_inputs_for(build, Some(model))?;
+        let (current_dir, current_status) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &current_inputs)?;
+        if current_status.usable() || qwen4::set_state(&self.library, model) != qwen4::SetState::Verified {
+            return Ok((current_dir, current_status));
+        }
+        for shards in qwen4::gguf_source_variants() {
+            let inputs = self.gguf_inputs_with(build, shards)?;
+            if inputs == current_inputs {
+                continue;
+            }
+            let (dir, st) = derived::lookup(&self.library, EngineId::Strata, GGUF_KIND, &inputs)?;
+            if st.usable() {
+                return Ok((dir, st));
+            }
+        }
+        Ok((current_dir, current_status))
     }
 
     /// The tokenizer inputs of one native pack for the derived folder's fingerprint: the four tokenizer files by their own hashes
@@ -318,17 +387,30 @@ impl StrataAdapter {
     }
 
     /// Adopts the GGUF-derived files an earlier build left (a prototype `ready.json`): checks that
-    /// they were made from the pinned shards with the tools and control version in use now, links
-    /// them into the library and stamps them. Nothing is rebuilt; an identity that cannot be
-    /// confirmed is returned as an error and nothing is stamped.
+    /// they were made from matching source shards (the pinned verified set, or any other model's
+    /// shards re-hashed and compared with the record) and the tools and control version in use
+    /// now, links them into the library and stamps them. Nothing is rebuilt; an identity that
+    /// cannot be confirmed is returned as an error and nothing is stamped or cached.
     pub fn adopt_gguf(&self, ready_json: &Path, verify_output_hash: bool, sink: &dyn Progress) -> Result<AdoptReport> {
         let build = self.pick_build(&LaunchOptions::default())?;
         let ready = Ready::load(ready_json)?;
-        let expected = self.gguf_inputs(&build)?;
+        let base = self.gguf_inputs(&build)?;
 
         // identity as recorded by the earlier build
         let str_of = |p: &str| ready.str_at(p).map(str::to_string);
         let product = str_of("/identity/release/product_version").unwrap_or_else(|| "(not recorded)".to_string());
+        let recorded_version = format!("strata-control {product}");
+        // An update whose Control conversion tools are byte-identical inherits the previous
+        // build's cache identity (derived-identity.json), while the external record names the
+        // actual installed release. Both name the same conversion; compare it under the inherited
+        // cache identity, but only when the record names this build's real release version.
+        let identity_version = if recorded_version != base.engine_version
+            && Self::release_control_version(&build).ok().as_deref() == Some(recorded_version.as_str())
+        {
+            base.engine_version.clone()
+        } else {
+            recorded_version
+        };
         let opt = |k: &str| ready.get(&format!("/identity/options/{k}"));
         let profile = opt("profile").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(|n| n.to_string()).collect::<Vec<_>>().join("x")).unwrap_or_default();
         let mut flags = vec!["route=gguf".to_string(), format!("trunk={}", opt("trunk").and_then(Value::as_u64).unwrap_or(0))];
@@ -337,41 +419,191 @@ impl StrataAdapter {
         }
         flags.push(format!("experts-bin={}", opt("expertsBin").and_then(Value::as_bool) == Some(true)));
         flags.push(format!("profile={profile}"));
-        let mut sources = Vec::new();
         let recorded_sources = ready.get("/identity/source").and_then(Value::as_array).cloned().unwrap_or_default();
-        let mut notes = Vec::new();
-        for (i, rec) in recorded_sources.iter().enumerate() {
-            let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
-            sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), sha));
-        }
+        let mut recorded_tools = Vec::new();
         if let Some(t) = ready.get("/identity/tools").and_then(Value::as_object) {
             for (k, v) in t {
-                sources.push(SourceInput::new(format!("tool:{k}"), v.as_str().unwrap_or("")));
+                recorded_tools.push(SourceInput::new(format!("tool:{k}"), v.as_str().unwrap_or("")));
             }
         }
-        let recorded = Inputs { engine_id: "strata".into(), engine_version: format!("strata-control {product}"), format_version: 1, prep_flags: flags, sources };
+        let mut notes = Vec::new();
+        // The prototype's record was written for the pinned verified two-shard set. A ready.json
+        // made for another GGUF (same layout, its own content hashes) is adopted under the same
+        // rule: the source files must hash to the recorded digests, and the conversion tools and
+        // Control version must match this build. The stamped identity uses the content roles the
+        // current plan computes for any non-pinned file set.
+        let pinned_set = recorded_sources.len() == GGUF_SHARDS.len()
+            && recorded_sources.iter().enumerate().all(|(i, rec)| {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                // An omitted size is an older/minimal record, not proof that this is another file:
+                // the published digests identify the fixed set. Only an explicit different size
+                // moves the record to the content branch; the pinned branch still checks the file.
+                let size_ok = match rec.get("size") {
+                    None => true,
+                    Some(size) => size.as_u64() == Some(GGUF_SHARDS[i].size),
+                };
+                qwen4::accepted_hash(i, sha).is_some() && size_ok
+            });
+        let mut pending_digests: Vec<(PathBuf, (u64, i64), String)> = Vec::new();
+        let (mut recorded, mut expected) = if pinned_set {
+            let mut sources = Vec::new();
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let accepted = qwen4::accepted_hash(i, sha).expect("pinned_set accepted each digest");
+                sources.push(SourceInput::new(format!("weights:shard-{}", i + 1), accepted));
+            }
+            sources.extend(recorded_tools.iter().cloned());
+            let recorded = Inputs { engine_id: "strata".into(), engine_version: identity_version.clone(), format_version: 1, prep_flags: flags, sources };
+            // An old record may name the previous accepted shard-1 digest; the initial identity
+            // uses the digest it names so the tools/flags/version check runs before hashing. The
+            // per-shard confirmation below replaces it with the digest of the file in place.
+            let mut expected = base;
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let Some(accepted) = qwen4::accepted_hash(i, sha) else { continue };
+                if let Some(s) = expected.sources.iter_mut().find(|s| s.role == format!("weights:shard-{}", i + 1)) {
+                    s.sha256 = accepted.to_string();
+                }
+            }
+            (recorded, expected)
+        } else {
+            if recorded_sources.is_empty() {
+                return Err(Error::Unsupported("The record names no source shards; identity not confirmed, nothing stamped.".into()));
+            }
+            let mut actual = Vec::new();
+            let mut recorded_content = Vec::new();
+            for (i, rec) in recorded_sources.iter().enumerate() {
+                let role = format!("content:shard-{}", i + 1);
+                let sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("").to_string();
+                if !plinth_core::hash::is_valid_sha256(&sha) {
+                    return Err(Error::Unsupported(format!("{role}: the record has no valid SHA-256; identity not confirmed, nothing stamped.")));
+                }
+                let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+                let have = std::fs::metadata(&path).map(|m| m.len()).map_err(|e| Error::Unsupported(format!("{role}: {} cannot be read ({e}); identity not confirmed, nothing stamped.", path.display())))?;
+                let want_size = rec.get("size").and_then(Value::as_u64).unwrap_or(have);
+                if have != want_size {
+                    return Err(Error::Unsupported(format!("{role}: {} is {have} bytes, the record says {want_size}; identity not confirmed, nothing stamped.", path.display())));
+                }
+                sink.event(crate::adapter::ProgressEvent {
+                    task: format!("hash {role}"),
+                    done_bytes: 0,
+                    total_bytes: Some(have),
+                    message: Some(format!("Hashing {} to confirm it is the source the external conversion was made from", path.display())),
+                });
+                let before = crate::model_digest::stat(&path);
+                let (got, _) = sha256_file(&path).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", path.display())))?;
+                if crate::model_digest::stat(&path) != before || !got.eq_ignore_ascii_case(&sha) {
+                    return Err(Error::Unsupported(format!("{role}: {} hashes to {got}, the record says {sha}; identity not confirmed, nothing stamped.", path.display())));
+                }
+                if let Some(at) = before {
+                    pending_digests.push((path.clone(), at, got.clone()));
+                }
+                notes.push(format!("{role}: re-hashed; equals the digest recorded for the converted files"));
+                recorded_content.push(SourceInput::new(role, sha));
+                actual.push(SourceInput::new(format!("content:shard-{}", i + 1), got));
+            }
+            let current_tools: Vec<SourceInput> = base.sources.iter().filter(|s| s.role.starts_with("tool:")).cloned().collect();
+            let recorded = Inputs {
+                engine_id: "strata".into(),
+                engine_version: identity_version.clone(),
+                format_version: 1,
+                prep_flags: flags,
+                sources: recorded_content.into_iter().chain(recorded_tools.iter().cloned()).collect(),
+            };
+            let expected = Inputs {
+                engine_id: base.engine_id.clone(),
+                engine_version: base.engine_version.clone(),
+                format_version: base.format_version,
+                prep_flags: base.prep_flags.clone(),
+                sources: actual.into_iter().chain(current_tools).collect(),
+            };
+            (recorded, expected)
+        };
 
         derived::require_same_identity(EngineId::Strata, GGUF_KIND, &ready, &recorded, &expected)?;
-        // the shards the record names must be the pinned files
-        for (i, pin) in GGUF_SHARDS.iter().enumerate() {
-            let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
-            let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
-            let c = derived::confirm_source(&format!("weights:shard-{}", i + 1), &path, pin.size, qwen4::accepted_hashes(i), rec.get("sha256").and_then(Value::as_str), &ready, sink)?;
-            // a digest Plinth computed here is remembered for this version of the file; one only read from a record is not
-            if let Some(at) = c.hashed_at {
-                model_digest::record_at(&self.library, &path, &c.sha256, model_digest::Origin::Import, at)?;
+        if pinned_set {
+            // the shards the record names must be the pinned files
+            for (i, pin) in GGUF_SHARDS.iter().enumerate() {
+                let role = format!("weights:shard-{}", i + 1);
+                let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
+                let path = PathBuf::from(rec.get("path").and_then(Value::as_str).unwrap_or(""));
+                let rec_sha = rec.get("sha256").and_then(Value::as_str).unwrap_or("");
+                // A digest Plinth already computed for this exact version of the file is what the
+                // file is now; a record newer than the file cannot turn unpublished bytes into the
+                // published file. Accept the other published variant (an MTP upgrade), refuse the rest.
+                let confirmed = if let Some(cached) = model_digest::known(&self.library, &path) {
+                    let Some(accepted) = qwen4::accepted_hash(i, &cached) else {
+                        return Err(Error::Unsupported(format!(
+                            "{role}: {} hashes to {cached}, the published file has {}; identity not confirmed, nothing stamped.",
+                            path.display(),
+                            qwen4::accepted_hashes(i).join(" or ")
+                        )));
+                    };
+                    let have = std::fs::metadata(&path)
+                        .map(|m| m.len())
+                        .map_err(|e| Error::Unsupported(format!("{role}: {} cannot be read ({e}); identity not confirmed, nothing stamped.", path.display())))?;
+                    if have != pin.size {
+                        return Err(Error::Unsupported(format!(
+                            "{role}: {} is {have} bytes, the published file is {} bytes; identity not confirmed, nothing stamped.",
+                            path.display(),
+                            pin.size
+                        )));
+                    }
+                    notes.push(format!("{role}: size matches the published file; the digest recorded for this version of the file equals the published hash"));
+                    accepted.to_string()
+                } else {
+                    let c = derived::confirm_source(&role, &path, pin.size, qwen4::accepted_hashes(i), Some(rec_sha), &ready, sink)?;
+                    let accepted = qwen4::accepted_hash(i, &c.sha256).expect("confirm_source accepted a published digest");
+                    // a digest Plinth computed here is remembered for this version of the file only
+                    // after the adoption succeeded; one only read from a record is not remembered.
+                    if let Some(at) = c.hashed_at {
+                        pending_digests.push((path.clone(), at, accepted.to_string()));
+                    }
+                    notes.push(format!("{}: {}", c.role, c.how));
+                    accepted.to_string()
+                };
+                // The conversion is stamped for the file that is in place now, not for a stale
+                // record digest: an in-place MTP upgrade keeps the verified model but its current
+                // file digest is the one plan/status lookup and the next restart use. Both are
+                // accepted published variants of the same shard (unchanged 40-layer trunk).
+                if !rec_sha.eq_ignore_ascii_case(&confirmed) {
+                    notes.push(format!("{role}: the record names {rec_sha}; the file in place has the published MTP-upgraded digest {confirmed}; the stamp uses the file's current digest"));
+                }
+                if let Some(s) = recorded.sources.iter_mut().find(|s| s.role == role) {
+                    s.sha256 = confirmed.clone();
+                }
+                if let Some(s) = expected.sources.iter_mut().find(|s| s.role == role) {
+                    s.sha256 = confirmed.clone();
+                }
             }
-            notes.push(format!("{}: {}", c.role, c.how));
         }
 
-        // outputs: `<uuid>\<relative path>` below the record's folder
-        let mut outs = Vec::new();
+        // outputs: `<folder>/<relative path>` below the record's folder; every component must be
+        // a plain name, so a record cannot link or stamp outside its folder or the derived folder.
+        let mut outs: Vec<OutFile> = Vec::new();
         for o in ready.get("/outputs").and_then(Value::as_array).cloned().unwrap_or_default() {
-            let name = o.get("name").and_then(Value::as_str).unwrap_or("").replace('\\', "/");
-            let rel = name.split_once('/').map(|(_, r)| r.to_string()).ok_or_else(|| Error::Unsupported(format!("Unexpected output name {name:?} in the record.")))?;
+            let raw_name = o.get("name").and_then(Value::as_str).unwrap_or("");
+            let name = raw_name.replace('\\', "/");
+            let mut parts = name.split('/');
+            let top = parts.next().unwrap_or("");
+            let rest: Vec<&str> = parts.collect();
+            if !safe_output_segment(top) || rest.is_empty() || rest.iter().any(|p| !safe_output_segment(p)) {
+                return Err(Error::Unsupported(format!(
+                    "Unexpected output name {raw_name:?} in the record: an output must be <folder>/<relative path> with plain path names inside the record's folder; nothing stamped."
+                )));
+            }
+            let mut rel = PathBuf::new();
+            let mut from = ready.dir().join(top);
+            for part in &rest {
+                rel.push(part);
+                from.push(part);
+            }
+            if outs.iter().any(|o| o.rel == rel) {
+                return Err(Error::Unsupported(format!("The record lists the output {raw_name:?} more than once; nothing stamped.")));
+            }
             outs.push(OutFile {
-                from: ready.dir().join(name.replace('/', "\\")),
-                rel: PathBuf::from(rel),
+                from,
+                rel,
                 size: o.get("size").and_then(Value::as_u64).unwrap_or(0),
                 sha256: o.get("sha256").and_then(Value::as_str).map(str::to_string),
             });
@@ -381,7 +613,15 @@ impl StrataAdapter {
                 return Err(Error::Unsupported(format!("The record lists no {need}; the files are incomplete and are not stamped.")));
             }
         }
-        derived::adopt(&self.library, EngineId::Strata, GGUF_KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
+        let mut report = derived::adopt(&self.library, EngineId::Strata, GGUF_KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)?;
+        // The source digests are cached only after the adoption succeeded: a refused record leaves
+        // no cache entry, folder, link or stamp behind.
+        for (path, at, sha) in pending_digests {
+            if let Err(e) = model_digest::record_at(&self.library, &path, &sha, model_digest::Origin::Import, at) {
+                report.notes.push(format!("{}: content was verified, but its digest could not be cached ({e})", path.display()));
+            }
+        }
+        Ok(report)
     }
 
     /// The conversion that makes the tokenizer folder of a native pack: Strata's own converter reads the four tokenizer files next
@@ -540,6 +780,16 @@ impl StrataAdapter {
         (out, rejected)
     }
 }
+/// One plain path component from a prototype record's output name: no parent/current directory,
+/// no separator, no drive or stream prefix.
+fn safe_output_segment(part: &str) -> bool {
+    if part.is_empty() || part == "." || part == ".." || part.contains('/') || part.contains('\\') || part.contains(':') {
+        return false;
+    }
+    let mut comps = Path::new(part).components();
+    matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None))
+}
+
 /// `device_args` is the card (or cards) the engine is told to use, decided by [`device_plan`] from the person's
 /// [`HardwareFacts::select_gpus`] choice and the engine's own `--help`: `--device <n>`, or the whole set when this build's help says
 /// its `--device` takes several numbers. `t` holds the person's tuning, each value from `settings.json`/the model profile or from
@@ -1864,7 +2114,15 @@ impl EngineAdapter for StrataAdapter {
                         qwen4::PLE_TENSOR
                     )),
                 }
+                // A lookup error is a real read/build error, not a cache state: keep it instead of
+                // replacing it with the architecture sentence. A valid stamped conversion may still
+                // be reused; only a new conversion is refused for a known wrong architecture.
                 let (dir, st) = self.gguf_status_for(&build, model)?;
+                if !st.usable() {
+                    if let Some(arch) = incompatible_gguf_architecture(model) {
+                        return Err(incompatible_gguf_architecture_error(arch));
+                    }
+                }
                 if st.usable() {
                     steps.push(format!("Use the converted trunk, pack and expert profile in {} (stamp checked).", dir.display()));
                 } else {
@@ -1931,7 +2189,19 @@ impl EngineAdapter for StrataAdapter {
                 let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
                 matches!(derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?.1, Status::Missing)
             }
-            Route::Gguf => matches!(self.gguf_status_for(&plan.build, &plan.model)?.1, Status::Missing),
+            Route::Gguf => {
+                let (_, st) = self.gguf_status_for(&plan.build, &plan.model)?;
+                if let Some(arch) = incompatible_gguf_architecture(&plan.model) {
+                    // A fresh stamped conversion (including one adopted for this model) is reused. A stale
+                    // or missing cache is not a conversion to reuse, so the known incompatibility is
+                    // reported instead of letting the old cache hide what a new conversion would refuse.
+                    // Lookup/read errors propagate above and are never swallowed.
+                    if !st.usable() {
+                        return Err(incompatible_gguf_architecture_error(arch));
+                    }
+                }
+                matches!(st, Status::Missing)
+            }
         };
         if missing {
             let job = match route {
@@ -3337,6 +3607,32 @@ mod tests {
             ..Default::default()
         };
         assert!(a.plan(&m, &o).is_ok());
+    }
+
+    #[test]
+    fn gguf_conversion_plan_refuses_a_known_wrong_architecture_before_estimating_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let build = engine_with_reader(&lib, t.path());
+        let a = StrataAdapter::new(lib);
+        let model_dir = t.path().join("model");
+        std::fs::create_dir(&model_dir).unwrap();
+        let incompatible = model_dir.join("qwen35moe.gguf");
+        std::fs::write(
+            &incompatible,
+            crate::gguf::testutil::Builder::new().str("general.architecture", "qwen35moe").tensor("t").build(),
+        ).unwrap();
+        let mut m = ModelFiles::from_gguf(&incompatible).unwrap();
+        assert_eq!(m.facts.architecture.as_deref(), Some("qwen35moe"));
+        assert!(matches!(a.plan(&m, &LaunchOptions::default()), Err(Error::Unsupported(reason))
+            if reason.contains("qwen35moe") && reason.contains("qwen4exp")));
+        assert!(matches!(a.gguf_job(&build, &m), Err(Error::Unsupported(_))));
+
+        // Missing architecture information keeps the existing advisory path.
+        m.facts.architecture = None;
+        assert!(a.gguf_job(&build, &m).is_ok());
+        let compatible = qwen4_set(&t.path().join("qwen4"), "UD-Q4_K_XL");
+        assert!(a.plan(&compatible, &LaunchOptions::default()).is_ok());
     }
 
     #[test]

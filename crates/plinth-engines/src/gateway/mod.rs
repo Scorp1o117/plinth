@@ -1,7 +1,8 @@
 //! The unified local API: one fixed address in front of whichever engine is running.
 //!
-//! * `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings` are proxied with
-//!   streaming bodies (SSE passes through chunk by chunk, nothing is buffered).
+//! * `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, and `/v1/responses`
+//!   are proxied with streaming bodies (SSE passes through chunk by chunk, nothing is buffered).
+//!   `/v1/responses` is native pass-through only: no protocol translation and no silent fallback.
 //! * `/v1/messages` (Anthropic) is passed through when the engine has it and translated to chat
 //!   completions otherwise ([`anthropic`]).
 //! * Switching the engine changes [`Gateway::set_backend`]; the client address never changes.
@@ -425,7 +426,7 @@ impl GwState {
 /// How busy the gateway is, see [Gateway::activity].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Activity {
-    /// Inference requests (the four POST routes) that have not finished.
+    /// Inference requests (the POST routes) that have not finished.
     pub in_flight: u64,
     /// Time since the last such request started or finished.
     pub idle_for: Duration,
@@ -960,7 +961,7 @@ struct Entry {
     client: Option<IpAddr>,
     remote: bool,
     auth: Option<&'static str>,
-    /// This request goes into the performance history (the four inference POST routes).
+    /// This request goes into the performance history (the inference POST routes).
     record: bool,
     prompt_chars: u64,
     alias: Option<String>,
@@ -1792,7 +1793,7 @@ async fn route(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages");
+        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
     let is_get_models = method == Method::GET && matches!(path, "/v1/models" | "/v1/models/");
     if !is_post_api && !is_get_models {
         return openai_error(
@@ -2050,7 +2051,7 @@ async fn route_instances(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages");
+        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
     if !is_post_api {
         return openai_error(
             404,

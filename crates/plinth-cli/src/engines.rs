@@ -219,7 +219,8 @@ pub enum EngineCommand {
         kind: String,
         /// The ready.json the earlier build wrote next to its output.
         ready_json: PathBuf,
-        /// Do not hash the output files (sizes are still compared). Default: hash them.
+        /// Skip only the output files' hash check (their sizes are still compared, and source
+        /// shards are still verified). Default: hash the output files.
         #[arg(long)]
         skip_output_hash: bool,
     },
@@ -846,7 +847,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             Ok(if had_failure { exit::ERROR } else { exit::OK })
         }
         EngineCommand::Adopt { lib, kind, ready_json, skip_output_hash } => {
-            let verify = !skip_output_hash;
+            let verify_output_hash = !skip_output_hash;
             let (id, label) = match kind.as_str() {
                 "strata-gguf" => (EngineId::Strata, "Strata GGUF-derived files"),
                 "polystrata" => (EngineId::Polystrata, "PolyStrata tokenizer"),
@@ -856,9 +857,9 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             let t = Instant::now();
             let ad = lib.adapter_for(id)?;
             let r = match ad.clone() {
-                Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify, &progress()),
-                Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify, &progress()),
-                Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify, &progress()),
+                Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress()),
+                Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify_output_hash, &progress()),
+                Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify_output_hash, &progress()),
                 Adapter::Llama(_) => unreachable!(),
             };
             match r {

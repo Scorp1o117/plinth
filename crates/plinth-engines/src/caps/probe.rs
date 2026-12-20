@@ -251,12 +251,24 @@ pub fn can_be_asked_about(engine: EngineId, model: &Path) -> bool {
 }
 
 /// The id a model's facts are kept under: `sha256:<hex>` when Plinth already knows the file's digest (it never reads a model of many
-/// gigabytes for this), else `file:<size>:<mtime_ns>` which names the file as it is now.
+/// gigabytes for this), else `file:<size>:<mtime_ns>`. The id names the content; [`model_record_matches`] also requires the file name
+/// and backend, because the control's answer depends on them.
 pub fn model_id(lib: &Library, model: &Path, size: u64, mtime_ns: u64) -> String {
     match crate::model_digest::known(lib, model) {
         Some(d) => format!("sha256:{d}"),
         None => format!("file:{size}:{mtime_ns}"),
     }
+}
+
+/// The name under which a model file is read by the engine and the control (the basename, as it is on disk now).
+pub(crate) fn model_file_name(model: &Path) -> String {
+    model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Is `m` an answer for this file as it is now, on this build's backend? Content, size and time alone are not enough: the control
+/// reads a native pack by its file name, and a backend-aware control asks with the build's backend.
+pub(crate) fn model_record_matches(m: &ModelRecord, file: &str, size: u64, mtime_ns: u64, backend: &str) -> bool {
+    m.file == file && m.size == size && m.mtime_ns == mtime_ns && m.backend == backend
 }
 
 /// Asks the build about `model` unless the record already holds an answer for this file as it is. Returns the model's id and whether the
@@ -273,17 +285,18 @@ pub fn ask_model(lib: &Library, build: &InstalledBuild, rec: &mut Record, model:
         }
     };
     let (size, mtime) = (meta.len(), super::record::mtime_ns(&meta));
+    let file = model_file_name(model);
+    let backend = build.build.backend.as_str();
     let id = model_id(lib, model, size, mtime);
-    if rec.models.get(&id).is_some_and(|m| m.size == size && m.mtime_ns == mtime) {
+    if rec.models.get(&id).is_some_and(|m| model_record_matches(m, &file, size, mtime, backend)) {
         return Some((id, false));
     }
     let at = utc_iso(SystemTime::now());
-    let file = model.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let exe = build.server_exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let probe = format!("{exe} --info <model file> --kv");
     let mut entry = match ask_engine(build, model, runner) {
-        Info::Answered { line, pairs } => ModelRecord { file, size, mtime_ns: mtime, asked: true, why: None, observations: info_observations(&pairs, &probe, &line, &at), raw: pairs, at },
-        Info::CannotBeAsked(why) => ModelRecord { file, size, mtime_ns: mtime, asked: false, why: Some(why), observations: Vec::new(), raw: BTreeMap::new(), at },
+        Info::Answered { line, pairs } => ModelRecord { file, size, mtime_ns: mtime, backend: backend.to_string(), asked: true, why: None, observations: info_observations(&pairs, &probe, &line, &at), raw: pairs, at },
+        Info::CannotBeAsked(why) => ModelRecord { file, size, mtime_ns: mtime, backend: backend.to_string(), asked: false, why: Some(why), observations: Vec::new(), raw: BTreeMap::new(), at },
     };
     // the control's answer about this pack (does it keep `--vision`?) is a fact of the pack and the build together, kept beside the engine's
     if let Some(answer) = native_kept_cached(lib, build, model, size, mtime, runner) {
@@ -505,6 +518,7 @@ pub fn control_native_selftest(build: &InstalledBuild, lib: &Library, pack: &Pat
         "exe": build.server_exe,
         "lib_dirs": lib_dirs(build),
         "alias": "plinth-caps-alias",
+        "backend": crate::control::control_backend(build.build.backend),
         "candidate": crate::qwen4::native_family_model_name(pack),
         "components": crate::strata::components::view_dir(lib, build),
         "manifest": crate::strata::components::manifest_of(build),
@@ -556,7 +570,7 @@ pub fn native_kept_cached(lib: &Library, build: &InstalledBuild, pack: &Path, si
     let (python, control_dir) = control_of(build)?;
     let exe = std::fs::metadata(&build.server_exe).ok();
     let key = format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         python.display(),
         control_dir.display(),
         pack.display(),
@@ -564,6 +578,7 @@ pub fn native_kept_cached(lib: &Library, build: &InstalledBuild, pack: &Path, si
         mtime_ns,
         exe.as_ref().map_or(0, |m| m.len()),
         exe.as_ref().map_or(0, super::record::mtime_ns),
+        build.build.backend.as_str(),
         crate::strata::components::view_dir(lib, build).display()
     );
     if let Some(r) = native_seen().lock().ok().and_then(|m| m.get(&key).cloned()) {

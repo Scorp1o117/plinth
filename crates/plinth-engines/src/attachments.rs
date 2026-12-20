@@ -252,7 +252,9 @@ pub fn parse_attachments(message: &Value, images: bool, model: &str) -> Result<V
                     return Err(Refusal::Unsupported { name });
                 }
                 // The page reports the size; the payload is measured too, so a page that lies cannot send more.
-                let bytes = payload.len() as u64 / 4 * 3;
+                // base64 padding is not decoded bytes: 70-byte PNG -> 96 chars with "==" -> 70, not 72.
+                let pad = payload.bytes().rev().take_while(|b| *b == b'=').count().min(2) as u64;
+                let bytes = (payload.len() as u64 / 4 * 3).saturating_sub(pad);
                 if bytes > MAX_IMAGE_BYTES {
                     return Err(Refusal::TooLarge { name, size: bytes, limit: MAX_IMAGE_BYTES });
                 }
@@ -521,6 +523,33 @@ mod tests {
         assert_eq!(parts[2], json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }));
         // nothing attached: the plain string the engine has always received
         assert_eq!(openai_content("hello", &[]), json!("hello"));
+    }
+
+    #[test]
+    fn a_real_png_crosses_the_attachment_boundary_and_the_size_boundary_still_refuses() {
+        // A real 1x1 RGBA PNG: 70 bytes, valid IHDR/IDAT/IEND CRCs and decompressible IDAT (not just a name).
+        const PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let pad = PNG_B64.chars().rev().take_while(|c| *c == '=').count();
+        let bytes = (PNG_B64.len() / 4 * 3 - pad) as u64;
+        let url = format!("data:image/png;base64,{PNG_B64}");
+        let image = |declared: u64| json!({ "kind": "image", "name": "shot.png", "size": declared, "mime": "image/png", "url": url });
+        // the declared size at the limit is accepted; one byte over is refused before anything is sent
+        let msg = json!({ "role": "user", "content": "look", "attachments": [image(MAX_IMAGE_BYTES)] });
+        let atts = parse_attachments(&msg, true, "m").unwrap();
+        assert_eq!((atts[0].kind, atts[0].mime.as_str(), atts[0].body.as_str()), (Kind::Image, "image/png", url.as_str()));
+        assert_eq!(atts[0].size, MAX_IMAGE_BYTES);
+        let parts = openai_content("look", &atts);
+        assert_eq!(parts[1], json!({ "type": "image_url", "image_url": { "url": url } }));
+        let over = json!({ "role": "user", "content": "look", "attachments": [image(MAX_IMAGE_BYTES + 1)] });
+        assert!(matches!(parse_attachments(&over, true, "m"), Err(Refusal::TooLarge { name, size, limit }) if name == "shot.png" && size == MAX_IMAGE_BYTES + 1 && limit == MAX_IMAGE_BYTES));
+        // the bytes are the real PNG, whose decoded length is what the page reports for this file
+        assert_eq!((PNG_B64.len(), pad, bytes), (96, 2, 70));
+        let msg = json!({ "role": "user", "content": "look", "attachments": [image(bytes)] });
+        let atts = parse_attachments(&msg, true, "m").unwrap();
+        assert_eq!(atts[0].size, bytes, "base64 padding is not counted as picture bytes: {atts:?}");
+        assert_eq!(atts[0].body, url, "the real PNG bytes travel unchanged: {atts:?}");
+        // a picture is refused when the run may not carry pictures, whatever its bytes are
+        assert_eq!(parse_attachments(&msg, false, "Qwen").unwrap_err(), Refusal::ImagesRefused { model: "Qwen".into() });
     }
 
     #[test]

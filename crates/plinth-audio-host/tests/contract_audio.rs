@@ -182,14 +182,19 @@ async fn wait_ready(
     }
 }
 
-async fn transcribe(port: u16, wav: &[u8]) -> String {
+async fn transcribe(
+    port: u16,
+    wav: &[u8],
+    models: &[&str],
+) -> (reqwest::StatusCode, serde_json::Value) {
     let file = reqwest::multipart::Part::bytes(wav.to_vec())
         .file_name("sample.wav")
         .mime_str("audio/wav")
         .expect("the WAV MIME type is valid");
-    let form = reqwest::multipart::Form::new()
-        .text("model", "whisper-tiny")
-        .part("file", file);
+    let mut form = reqwest::multipart::Form::new();
+    for model in models {
+        form = form.text("model", (*model).to_owned());
+    }
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
         .no_proxy()
@@ -197,24 +202,15 @@ async fn transcribe(port: u16, wav: &[u8]) -> String {
         .expect("the transcription client can be built");
     let response = client
         .post(format!("http://127.0.0.1:{port}/v1/audio/transcriptions"))
-        .multipart(form)
+        .multipart(form.part("file", file))
         .send()
         .await
         .unwrap_or_else(|e| panic!("transcription on port {port} failed: {e}"));
     let status = response.status();
     let body = response.text().await.unwrap_or_default();
-    assert!(
-        status.is_success(),
-        "transcription on port {port} answered {status}: {body}"
-    );
     let value: serde_json::Value = serde_json::from_str(&body)
-        .unwrap_or_else(|e| panic!("transcription on port {port} was not JSON: {e}: {body}"));
-    let text = value["text"].as_str().unwrap_or("");
-    assert!(
-        !text.trim().is_empty(),
-        "transcription on port {port} returned empty text: {body}"
-    );
-    text.to_string()
+        .unwrap_or_else(|e| panic!("transcription on port {port} was not JSON: {e}"));
+    (status, value)
 }
 
 async fn wait_closed(port: u16) {
@@ -232,10 +228,7 @@ async fn wait_closed(port: u16) {
 #[ignore = "needs PLINTH_AUDIO_MODEL, PLINTH_AUDIO_TEST_DIR and a 16 kHz WAV"]
 async fn pec_v1_audio_sidecar_follows_the_same_lifecycle() {
     assert_eq!(plinth_audio_host::CAPABILITY_TRANSCRIBE, "audio.transcribe");
-    let Some(model_dir) = env("PLINTH_AUDIO_MODEL").map(PathBuf::from) else {
-        eprintln!("not run: PLINTH_AUDIO_MODEL is not set");
-        return;
-    };
+    let model_dir = PathBuf::from(env("PLINTH_AUDIO_MODEL").expect("set PLINTH_AUDIO_MODEL"));
     assert!(
         model_dir.is_dir(),
         "the model folder {} is missing",
@@ -263,14 +256,16 @@ async fn pec_v1_audio_sidecar_follows_the_same_lifecycle() {
         arch: std::env::consts::ARCH.into(),
     };
     let model = ModelRef {
-        name: "whisper-tiny".into(),
+        name: "test-asr".into(),
         format: ModelFormat::SherpaOnnx,
         files: vec![model_dir.clone()],
         companions: Vec::new(),
         total_bytes: 0,
     };
-    let mut options = LaunchOptions::default();
-    options.alias = Some("whisper-tiny".into());
+    let options = LaunchOptions {
+        alias: Some("local-dictation".into()),
+        ..Default::default()
+    };
     let prepared = Prepared {
         build: build.clone(),
         model,
@@ -294,27 +289,39 @@ async fn pec_v1_audio_sidecar_follows_the_same_lifecycle() {
         .launch(&prepared, &preset, &hw, port)
         .expect("the audio host's launch spec");
     assert_eq!(spec.endpoint.port, port);
+    assert_eq!(spec.endpoint.alias, "local-dictation");
     let canonical = spec
         .validate(&build_dir, port)
         .expect("the audio host's spec validates");
 
     let work = test_dir();
-    eprintln!("test folder: {}", work.display());
-    eprintln!(
-        "host: {}; model: {}; WAV: {} ({} bytes)",
-        canonical.display(),
-        model_dir.display(),
-        wav_path.display(),
-        wav.len()
-    );
     let mut running = Running::start(&spec, &canonical, &work);
     let ready = wait_ready(&engine, &spec, &running, Duration::from_secs(120)).await;
-    let text = transcribe(port, &wav).await;
     eprintln!(
-        "audio host: port {port}, pid {}, ready in {ready:?}, transcription {:?}",
-        running.pid(),
-        text
+        "audio host: port {port}, pid {}, ready in {ready:?}",
+        running.pid()
     );
+    for models in [
+        &["another-instance"][..],
+        &["../test-asr"],
+        &[""],
+        &["another-instance", "test-asr"],
+        &["local-dictation", "another-instance"],
+    ] {
+        let (status, body) = transcribe(port, &wav, models).await;
+        assert_eq!(status, reqwest::StatusCode::BAD_REQUEST, "{models:?}");
+        assert!(body["error"].as_str().is_some_and(|s| s.contains("model")));
+        assert!(body.get("text").is_none());
+    }
+    for models in [
+        &[prepared.model.name.as_str()][..],
+        &[spec.endpoint.alias.as_str()],
+        &[],
+    ] {
+        let (status, body) = transcribe(port, &wav, models).await;
+        assert_eq!(status, reqwest::StatusCode::OK, "{models:?}");
+        assert!(body["text"].as_str().is_some_and(|s| !s.trim().is_empty()));
+    }
     assert_eq!(
         engine.stop(&spec),
         None,
