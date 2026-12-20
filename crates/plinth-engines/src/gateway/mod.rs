@@ -312,8 +312,16 @@ fn changed_chat(g: &mut LogGuard) -> Response {
     openai_error(503, Coded::new(Code::ChatNoModel), "The active model changed before dispatch.", "model_changed", g)
 }
 
+#[derive(Default)]
+struct DiscoveredModels {
+    request: u64,
+    ids: Vec<String>,
+}
+
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
+    // Snapshot under backend, in that order. Each publication gets its own discovery results.
+    discovered: RwLock<Arc<Mutex<DiscoveredModels>>>,
     /// Publication identity for a backend adopted from the desktop's instance registry. `None`
     /// for the supervisor's single-model flow and every untagged set_backend caller.
     backend_generation: RwLock<Option<u64>>,
@@ -583,6 +591,7 @@ impl Gateway {
         let addr = listener.local_addr().map_err(|e| Error::Gateway(e.to_string()))?;
         let state = Arc::new(GwState {
             backend: RwLock::new(None),
+            discovered: RwLock::new(Default::default()),
             backend_generation: RwLock::new(None),
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
@@ -860,6 +869,7 @@ impl Gateway {
         let mut backend = self.state.backend.write().unwrap();
         let mut tag = self.state.backend_generation.write().unwrap();
         self.state.chat_generation.fetch_add(1, Ordering::SeqCst);
+        *self.state.discovered.write().unwrap() = Default::default();
         *backend = b;
         *tag = if backend.is_some() { generation } else { None };
     }
@@ -1892,7 +1902,10 @@ async fn route(
     if g.desktop_chat.is_some() {
         return changed_chat(&mut g);
     }
-    let mut backend = st.backend.read().unwrap().clone();
+    let (mut backend, discovered) = {
+        let backend = st.backend.read().unwrap();
+        (backend.clone(), st.discovered.read().unwrap().clone())
+    };
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
     let mg = st.management.read().unwrap().clone();
 
@@ -1973,8 +1986,12 @@ async fn route(
     }
     // Reranking has no generic launch mode. Never silently switch or substitute the active model.
     if path == "/v1/rerank" {
+        // Reading the request body may have spanned a detach or same-port replacement.
+        if st.backend.read().unwrap().is_none() || !Arc::ptr_eq(&discovered, &st.discovered.read().unwrap()) {
+            return no_model_running(&mut g);
+        }
         if let (Some(b), Some(id)) = (&backend, g.entry.model.as_deref().map(str::trim)) {
-            if !id.is_empty() && !id.eq_ignore_ascii_case(&b.alias) {
+            if !id.is_empty() && !id.eq_ignore_ascii_case(&b.alias) && !discovered.lock().unwrap().ids.iter().any(|known| known == id) {
                 return unknown_rerank_model(id.to_owned(), vec![b.alias.clone()], &mut g);
             }
         }
@@ -2041,7 +2058,7 @@ async fn route(
     } else {
         bytes
     };
-    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, body, messages).await
+    proxy(st, g, &backend, &method, &format!("{path}{query}"), headers, body, messages, discovered).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2853,6 +2870,39 @@ async fn translated_messages_permit(st: &Arc<GwState>, mut g: LogGuard, target: 
     stream_response_permit(StatusCode::OK, HeaderValue::from_static("text/event-stream; charset=utf-8"), body, g, Some(permit))
 }
 
+/// Observe the existing upstream stream without probing, changing bytes, or delaying chunks.
+/// Only complete plain model lists can authorize additional IDs. Bound the extra copy to 1 MiB.
+fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels>>, request: u64) -> ByteStream {
+    let mut buf = Some(Vec::new());
+    Box::pin(futures_util::stream::poll_fn(move |cx| {
+        let next = stream.as_mut().poll_next(cx);
+        match &next {
+            Poll::Ready(Some(Ok(chunk))) => {
+                if let Some(bytes) = &mut buf {
+                    if bytes.len() + chunk.len() <= 1 << 20 {
+                        bytes.extend_from_slice(chunk);
+                    } else {
+                        buf = None;
+                    }
+                }
+            }
+            Poll::Ready(None) => {
+                let list = buf.take().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+                let ids = list.as_ref().and_then(|v| v["data"].as_array()).into_iter().flatten()
+                    .filter(|row| row["loaded"] != false)
+                    .filter_map(|row| row["id"].as_str().map(str::to_owned)).collect();
+                let mut latest = discovered.lock().unwrap();
+                if request > latest.request {
+                    *latest = DiscoveredModels { request, ids };
+                }
+            }
+            Poll::Ready(Some(Err(_))) => buf = None,
+            Poll::Pending => {}
+        }
+        next
+    }))
+}
+
 async fn proxy(
     st: &Arc<GwState>,
     mut g: LogGuard,
@@ -2862,6 +2912,7 @@ async fn proxy(
     headers: &HeaderMap,
     body: Bytes,
     anthropic_errors: bool,
+    discovered: Arc<Mutex<DiscoveredModels>>,
 ) -> Response {
     let url = format!("http://127.0.0.1:{}{path_and_query}", backend.port);
     let mut rq = st.http.request(method.clone(), &url);
@@ -2881,12 +2932,15 @@ async fn proxy(
                 .unwrap_or_else(|| HeaderValue::from_static("application/json"));
             let is_sse = ct.to_str().is_ok_and(|c| c.starts_with("text/event-stream"));
             let tap = g.attach_tap(is_sse);
+            let listing = method == Method::GET && matches!(path_and_query, "/v1/models" | "/v1/models/")
+                && status == StatusCode::OK && up.url().as_str() == url;
             let stream: ByteStream = Box::pin(up.bytes_stream().map(move |r| {
                 if let (Ok(b), Some(t)) = (&r, &tap) {
                     t.lock().unwrap().push(b);
                 }
                 r.map_err(std::io::Error::other)
             }));
+            let stream = if listing { observe_models(stream, discovered, g.entry.id) } else { stream };
             stream_response(status, ct, stream, g)
         }
         Err(e) => {

@@ -112,3 +112,160 @@ async fn published_backends() {
     gw.shutdown().await;
     reg.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn standalone_discovery_tracks_only_the_current_publication() {
+    use axum::{
+        body::Bytes,
+        routing::{get, post},
+        Router,
+    };
+    use std::sync::Mutex;
+
+    let json_reply = |v: Value| ([("content-type", "application/json")], v.to_string());
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let advertised = Arc::new(Mutex::new("bge-reranker"));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get({
+                let calls = calls.clone();
+                let advertised = advertised.clone();
+                let started = started.clone();
+                let release = release.clone();
+                move || async move {
+                    let id = *advertised.lock().unwrap();
+                    calls.lock().unwrap().push(format!("GET {id}"));
+                    if id == "late" {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    json_reply(json!({"object":"list","data":[{"id":id,"object":"model"},{"id":"offline","loaded":false}]}))
+                }
+            }),
+        )
+        .route(
+            "/v1/rerank",
+            post({
+                let calls = calls.clone();
+                move |headers: axum::http::HeaderMap, raw: Bytes| async move {
+                    let body: Value = serde_json::from_slice(&raw).unwrap();
+                    assert!(!headers.contains_key("authorization"));
+                    calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("POST {}", body["model"].as_str().unwrap()));
+                    json_reply(body)
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let gw = gateway().await;
+    let attach = || {
+        gw.set_backend(Some(ActiveBackend {
+            port,
+            alias: "model".into(),
+            native_messages: false,
+            engine: None,
+        }))
+    };
+    attach();
+    let c = client();
+    let list = || {
+        c.get(format!("http://{}/v1/models", gw.addr()))
+            .bearer_auth(ACCESS)
+    };
+    let post = |id: &str| {
+        c.post(format!("http://{}/v1/rerank", gw.addr()))
+            .bearer_auth(ACCESS)
+            .json(&json!({"model":id,"query":"q","documents":["two","one"]}))
+    };
+    let models = response(list(), 200).await;
+    let id = models["data"][0]["id"].as_str().unwrap();
+    assert_eq!(id, "bge-reranker");
+    let first = post(id).send().await.unwrap();
+    eprintln!(
+        "standalone alias=model discovered={id} status={} backend={:?}",
+        first.status(),
+        calls.lock().unwrap()
+    );
+    assert_eq!(first.status().as_u16(), 200);
+    assert_eq!(
+        first.json::<Value>().await.unwrap(),
+        json!({"model":id,"query":"q","documents":["two","one"]})
+    );
+    assert_eq!(
+        response(post("other"), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    assert_eq!(response(post("model"), 200).await["model"], "model");
+
+    assert_eq!(
+        response(post("offline"), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    // Hold a discovery request across replacement. Its late response belongs to the old publication.
+    *advertised.lock().unwrap() = "late";
+    let pending = tokio::spawn(list().send());
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    // Even an untagged replacement on exactly the same port and alias starts undiscovered.
+    attach();
+    assert_eq!(
+        response(post(id), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    release.notify_one();
+    let late = pending
+        .await
+        .unwrap()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(late["data"][0]["id"], "late");
+    assert_eq!(
+        response(post("late"), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    *advertised.lock().unwrap() = "second";
+    assert_eq!(response(list(), 200).await["data"][0]["id"], "second");
+    assert_eq!(response(post("second"), 200).await["model"], "second");
+    *advertised.lock().unwrap() = "third";
+    assert_eq!(response(list(), 200).await["data"][0]["id"], "third");
+    assert_eq!(
+        response(post("second"), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    assert_eq!(response(post("third"), 200).await["model"], "third");
+
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path(), &["alpha"]).await;
+    gw.set_registry(Some(reg.clone()));
+    assert_eq!(
+        response(post("third"), 404).await["error"]["code"],
+        "model_not_found"
+    );
+    eprintln!("standalone calls={:?}", calls.lock().unwrap());
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "GET bge-reranker",
+            "POST bge-reranker",
+            "POST model",
+            "GET late",
+            "GET second",
+            "POST second",
+            "GET third",
+            "POST third"
+        ]
+    );
+    gw.shutdown().await;
+    reg.shutdown().await;
+    server.abort();
+}
