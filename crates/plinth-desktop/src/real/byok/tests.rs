@@ -160,3 +160,36 @@ fn successful_write_without_matching_readback_does_not_publish_a_reference() {
 
 #[cfg(windows)]
 mod process;
+
+#[cfg(windows)]
+#[test]
+fn credential_limit_counts_serialized_utf8_bytes_and_preserves_the_old_binding() {
+    let store = MemorySecrets::default();
+    let mut req = input();
+    req.model = r#"模型"\"#.into();
+    let seed = save(&store, req, first()).unwrap();
+    let initial = store.get(SLOT).unwrap().unwrap();
+    let key_len = 2560 - (initial.len() - FAKE.len());
+    let replacement = |len: usize, previous_ref: String| Save {
+        model: seed.model.clone(),
+        api_key: "X".repeat(len),
+        previous_ref: Some(previous_ref),
+        ..input()
+    };
+    save(&store, replacement(key_len - 1, first()), second()).unwrap();
+    assert_eq!(store.get(SLOT).unwrap().unwrap().len(), 2559);
+    save(&store, replacement(key_len, second()), first()).unwrap();
+    let prior = store.get(SLOT).unwrap().unwrap();
+    assert_eq!(prior.len(), 2560);
+    assert!(serde_json::from_str::<Binding>(&prior).unwrap().api_key == "X".repeat(key_len));
+
+    // Distinguish a rejected request from an attempted vault write.
+    store.fail_writes.store(true, Ordering::SeqCst);
+    assert_eq!(save(&store, replacement(key_len + 1, first()), second()).err(), Some("byok_too_large"));
+    let mut wide = replacement(key_len, first());
+    wide.model.push('字');
+    assert_eq!(save(&store, wide, second()).err(), Some("byok_too_large"));
+    assert_eq!(save(&store, replacement(key_len, first()), second()).err(), Some(STORE));
+    assert!(store.get(SLOT).unwrap().as_deref() == Some(prior.as_str()));
+    assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
+}

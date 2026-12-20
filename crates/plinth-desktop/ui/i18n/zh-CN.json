@@ -256,6 +256,7 @@
   "byok.failed": "无法确认凭据状态。请关闭后重新打开，检查 Windows 凭据管理器是否可用。",
   "byok.unavailable": "此环境没有可用的系统凭据库，无法保存密钥。",
   "byok.stale": "配置已更改。请关闭后重新打开，核对最新内容。",
+  "byok.too_large": "配置超过 Windows 凭据大小上限，未保存更改。请检查服务地址和模型 ID 是否有多余内容，再重新输入完整密钥",
   "byok.invalid": "请检查服务地址和模型 ID，确保其中不含密钥，再重新输入密钥。",
   "byok.required": "请输入密钥。",
   "chat.conversation": "对话内容",

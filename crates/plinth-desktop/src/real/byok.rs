@@ -102,6 +102,11 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
         return Err(STALE);
     }
     let raw = serde_json::to_string(&binding).map_err(|_| STORE)?;
+    // CredWriteW receives this entire JSON as UTF-8 bytes, including escaping and the reference.
+    #[cfg(windows)]
+    if raw.len() > windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
+        return Err("byok_too_large");
+    }
     store.set(SLOT, &raw).map_err(|_| STORE)?;
     if store.get(SLOT).map_err(|_| STORE)?.as_deref() != Some(raw.as_str()) {
         return Err(STORE);

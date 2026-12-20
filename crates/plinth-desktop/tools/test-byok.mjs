@@ -121,6 +121,23 @@ test('the real bridge sends only the three desktop commands with the agreed payl
   ]);
 });
 
+test('oversize rejection clears the key but permits retry with the original reference', async () => {
+  const f = setup(saved);
+  await f.actions['byok-open']();
+  f.api.saveByok = async () => { throw { raw: 'byok_too_large' }; };
+  f.$('#byok-key').value = fake;
+  await f.actions['byok-save']();
+  assert.equal(f.$('#byok-status').textContent, 'byok.too_large');
+  assert.equal(f.$('#byok-key').value, '');
+  assert.equal(f.$('#byok-model').value, saved.model);
+  assert.equal(f.$('#byok-save').disabled, false);
+  assert.deepEqual(f.notices, []);
+  f.api.saveByok = async req => { assert.equal(req.previousRef, saved.keyRef); };
+  f.$('#byok-key').value = fake;
+  await f.actions['byok-save']();
+  assert.deepEqual(f.notices, ['common.saved']);
+});
+
 test('failed deletion requires a fresh read and does not claim success', async () => {
   const f = setup(saved, true);
   f.api.deleteByok = async () => { throw { raw: fake }; };

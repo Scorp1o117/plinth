@@ -21,6 +21,10 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
   }
   function fail(error) {
     const status = $('#byok-status');
+    if (error?.raw === 'byok_too_large') {
+      status.textContent = t('byok.too_large');
+      return;
+    }
     if (error?.raw === 'byok_invalid') {
       status.textContent = t('byok.invalid');
       return;

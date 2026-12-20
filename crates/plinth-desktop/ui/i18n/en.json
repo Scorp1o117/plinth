@@ -256,6 +256,7 @@
   "byok.failed": "Could not verify the credential. Close and reopen this dialog and check Windows Credential Manager.",
   "byok.unavailable": "This environment has no supported system credential store. The key cannot be saved.",
   "byok.stale": "The profile changed. Close and reopen to check the latest values.",
+  "byok.too_large": "This profile exceeds the Windows credential size limit. Nothing was saved. Check the URL and model ID for extra text, then re-enter the full key.",
   "byok.invalid": "Check the URL and model ID for errors or embedded credentials, then re-enter the key.",
   "byok.required": "Enter an API key.",
   "chat.conversation": "Conversation",
