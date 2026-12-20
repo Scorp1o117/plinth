@@ -61,8 +61,8 @@ function buttons(e) {
   const dis = busy() || L.checking ? ' aria-disabled="true"' : '';
   const out = [];
   if (e.can_update) {
-    const action = e.control_repair ? 'repair' : 'update';
-    const label = e.download_bytes ? t(`engupd.action.${action}`, { version: e.latest_version, size: size(e.download_bytes) }) : t(`engupd.action.${action}_nosize`, { version: e.latest_version });
+    const key = e.control_repair ? 'engupd.action.repair_nosize' : e.download_bytes ? 'engupd.action.update' : 'engupd.action.update_nosize';
+    const label = t(key, { version: e.latest_version, size: size(e.download_bytes) });
     out.push(`<button class="btn btn-primary sm" data-action="engupd-update" data-engine="${esc(e.id)}"${dis}>${ico('download', true)}${esc(label)}</button>`);
   }
   if (e.can_update && e.id === 'llama_cpp') out.push(`<button class="btn btn-outline sm" data-action="engupd-update" data-pick="true" data-engine="llama_cpp"${dis}>${t('engupd.pick_update')}</button>`);
@@ -178,6 +178,12 @@ export function paintEngUpd() {
   return true;
 }
 
+/** Keep the static confirmation layout while rendering every dynamic value as text. */
+export function engUpdConfirmBody(e, id, model) {
+  const repair = !!e.control_repair;
+  return `<p>${th(repair ? 'engupd.confirm.repair_body1' : 'engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?', version: e.latest_version, engine: engName(id) })}</p><p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th(repair ? 'engupd.confirm.repair_running' : 'engupd.confirm.running', { model })}</p>` : ''}`;
+}
+
 export const engUpdActions = {
   async 'engupd-check'() {
     if (L.checking || busy()) return;
@@ -197,7 +203,7 @@ export const engUpdActions = {
     try { live = await api.engineUpdatePrepare(id); } catch (err) { L.error = err.message || String(err); paintEngUpd(); bad(b, L.error); return; }
     for (let round = 0; round < 3; round++) {
       const model = live.running ? live.model || '' : null;
-      const body = `<p>${t(repair ? 'engupd.confirm.repair_body1' : 'engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?', version: e.latest_version, engine: engName(id) })}</p><p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th(repair ? 'engupd.confirm.repair_running' : 'engupd.confirm.running', { model })}</p>` : ''}`;
+      const body = engUpdConfirmBody(e, id, model);
       if (!(await confirmDialog({ title: t(repair ? 'engupd.confirm.repair_title' : 'engupd.confirm.title', { engine: engName(id), version: e.latest_version }), body, ok: t(repair ? 'engupd.confirm.repair_ok' : 'engupd.confirm.ok'), cancel: t('engupd.confirm.cancel') }))) return;
       L.error = null;
       S.engUpdRun = { busy: true, engine: id, progress: { stage: 'lookup', engine: id }, last: null };

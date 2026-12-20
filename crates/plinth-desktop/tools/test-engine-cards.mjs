@@ -199,8 +199,8 @@ test('Strata 0.1.85 Control repair is not worded as an engine version update (#4
   setup();
   const { engUpdCard } = await import(file('engupd.js'));
   for (const [language, badge, action, update] of [
-    ['en', 'Control repair available', 'Repair Control for 0.1.85 (10 MB)', 'Update to 0.1.85'],
-    ['zh-CN', '可修复 Control', '修复 0.1.85 的 Control（10 MB）', '更新到 0.1.85'],
+    ['en', 'Control repair available', 'Repair Control for 0.1.85', 'Update to 0.1.85'],
+    ['zh-CN', '可修复 Control', '修复 0.1.85 的 Control', '更新到 0.1.85'],
   ]) {
     i18n.setLanguage(language);
     S.engUpdRun = { busy: false };
@@ -240,6 +240,30 @@ test('Strata 0.1.85 Control repair is not worded as an engine version update (#4
       assert.ok(!text.includes('{'), `${language} ${key}: ${text}`);
     }
   }
+});
+
+test('Strata repair confirmation shows dynamic values as text without new elements (#431)', async () => {
+  setup();
+  const { engUpdConfirmBody } = await import(file('engupd.js'));
+  const decode = (s) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+  const version = '0.1.85 <b>ordinary</b> & "quoted" \'single\'';
+  for (const language of ['en', 'zh-CN']) {
+    i18n.setLanguage(language);
+    const body = engUpdConfirmBody({ control_repair: true, latest_version: version, download_bytes: 10_000_000 }, 'strata', null);
+    const tags = [...body.matchAll(/<([a-z][\w:-]*)(?:\s[^>]*)?>/g)].map((m) => m[1]);
+    assert.deepEqual(tags, ['p', 'p'], body);
+    assert.ok(!body.includes('<b>ordinary</b>'), body);
+    assert.ok(decode(body).includes(version), body);
+    assert.ok(!body.includes('10 MB'), body);
+
+    const withModel = engUpdConfirmBody({ control_repair: true, latest_version: version, download_bytes: 10_000_000 }, 'strata', 'Qwen4 <i>label</i>');
+    assert.deepEqual([...withModel.matchAll(/<([a-z][\w:-]*)(?:\s[^>]*)?>/g)].map((m) => m[1]), ['p', 'p', 'p'], withModel);
+    assert.ok(decode(withModel).includes('Qwen4 <i>label</i>'), withModel);
+  }
+  i18n.setLanguage('en');
+  const update = engUpdConfirmBody({ control_repair: false, latest_version: '0.1.86', download_bytes: 10_000_000 }, 'strata', null);
+  assert.ok(update.includes('10 MB'), update);
+  assert.ok(!update.includes('engupd.confirm.repair_body1'), update);
 });
 
 test('switching either direction updates only the visible card and its progress bar', async () => {

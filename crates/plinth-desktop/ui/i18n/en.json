@@ -587,7 +587,7 @@
   "engupd.confirm.ok": "Update",
   "engupd.confirm.running": "The running model {model} is stopped first and started again on the new build. If it does not start there, Plinth puts the old build back and starts it again.",
   "engupd.confirm.title": "Update {engine} to {version}",
-  "engupd.confirm.repair_body1": "Plinth downloads {size}, verifies the SHA-256 and repairs only the Control companion of the installed {engine} {version} build. The engine package and its backend stay unchanged.",
+  "engupd.confirm.repair_body1": "Plinth downloads the verified Control companion and profile helper, verifies their SHA-256 and repairs only the Control companion of the installed {engine} {version} build. The engine package and its backend stay unchanged.",
   "engupd.confirm.repair_ok": "Repair Control",
   "engupd.confirm.repair_running": "The running model {model} is stopped first and started again with the repaired Control companion. If it does not start, Plinth restores the previous build records and starts it again.",
   "engupd.confirm.repair_title": "Repair the Control companion for {engine} {version}",

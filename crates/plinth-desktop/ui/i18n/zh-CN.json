@@ -587,7 +587,7 @@
   "engupd.confirm.ok": "更新",
   "engupd.confirm.running": "正在运行的模型 {model} 会先停止，更新后在新版本上重新启动。如果在新版本上启动失败，Plinth 会换回旧版本并重新启动它",
   "engupd.confirm.title": "把 {engine} 更新到 {version}",
-  "engupd.confirm.repair_body1": "Plinth 会下载 {size} 并核对 SHA-256，只修复已安装 {engine} {version} 构建的 Control 组件，不更换引擎包或后端",
+  "engupd.confirm.repair_body1": "Plinth 会下载可验证的 Control 组件和配置辅助脚本并核对 SHA-256，只修复已安装 {engine} {version} 构建的 Control 组件，不更换引擎包或后端",
   "engupd.confirm.repair_ok": "修复 Control",
   "engupd.confirm.repair_running": "正在运行的模型 {model} 会先停止，再用修复后的 Control 组件重新启动。如果启动失败，Plinth 会恢复先前的构建记录并重新启动它",
   "engupd.confirm.repair_title": "修复 {engine} {version} 的 Control 组件",
