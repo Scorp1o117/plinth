@@ -41,6 +41,13 @@ static KNOWN_SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// Shortest value that counts as a secret (a shorter one would blank ordinary words).
 const MIN_SECRET_LEN: usize = 8;
 
+/// Match registered values without applying diagnostic-only path, user and email rules.
+#[cfg(windows)]
+pub(super) fn contains_known_secret(text: &str) -> bool {
+    let known = KNOWN_SECRETS.read().unwrap_or_else(|p| p.into_inner());
+    known.iter().any(|secret| text.contains(secret.as_str()))
+}
+
 #[cfg(test)]
 pub(super) fn is_tracked(value: &str) -> bool {
     KNOWN_SECRETS.read().unwrap_or_else(|p| p.into_inner()).iter().any(|v| v == value)

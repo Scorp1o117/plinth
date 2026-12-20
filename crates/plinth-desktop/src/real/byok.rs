@@ -78,14 +78,18 @@ impl Binding {
     }
 }
 
-fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
+fn read_binding(store: &dyn SecretStore) -> Result<Option<Binding>> {
     let Some(raw) = store.get(SLOT).map_err(|_| STORE)? else {
         return Ok(None);
     };
     let binding: Binding = serde_json::from_str(&raw).map_err(|_| STORE)?;
     diag::track_secret(&binding.api_key);
     binding.validate().map_err(|_| STORE)?;
-    Ok(Some(binding.profile))
+    Ok(Some(binding))
+}
+
+fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
+    Ok(read_binding(store)?.map(|binding| binding.profile))
 }
 
 fn has_space_or_control(base: &str) -> bool {
@@ -208,3 +212,8 @@ pub fn delete(req: KeyRef) -> Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+// Private until the confirmation UI owns a per-window session. No IPC registration.
+#[cfg(windows)]
+#[allow(dead_code)]
+mod turn;

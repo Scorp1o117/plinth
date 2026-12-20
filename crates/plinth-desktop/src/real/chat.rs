@@ -14,6 +14,8 @@ use serde_json::{json, Value};
 use std::{sync::Arc, time::Instant};
 use tauri::{AppHandle, Emitter};
 
+pub(super) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
+
 fn done_err(h: &AppHandle, id: &str, e: UiErr) {
     let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "error": e.json() }));
 }
@@ -30,7 +32,7 @@ enum SendError {
 /// content and goes only to a program that proved it is Plinth.
 async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value) -> Result<reqwest::Response, SendError> {
     let Some(token) = token else { return Err(SendError::NoToken) };
-    plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, "/v1/chat/completions", Some(body), |rq| rq).await.map_err(SendError::Peer)
+    plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body), |rq| rq).await.map_err(SendError::Peer)
 }
 
 /// The multimodal facts of the model **this instance** is running: what its own files say, with the choice **this
@@ -263,7 +265,7 @@ async fn send_bound(
 ) -> Result<reqwest::Response, SendError> {
     let token = super::hub::local_token().ok_or(SendError::NoToken)?;
     let (proof, request) = plinth_runtime::local_peer::prepare_signed(
-        &app.http, origin, &token, reqwest::Method::POST, "/v1/chat/completions", Some(body),
+        &app.http, origin, &token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body),
     ).await.map_err(SendError::Peer)?;
     if !target.host.gateway.bind_desktop_chat(&proof, target.run, inst.alias.clone(), target.port, inst.pid) {
         return Err(SendError::Changed);
