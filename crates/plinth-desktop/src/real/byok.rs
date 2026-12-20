@@ -100,6 +100,14 @@ fn check_raw_url(base: &str) -> Result<()> {
     if base.contains('\u{feff}') || has_space_or_control(base) {
         return Err("byok_url_chars");
     }
+    // Require the entire scheme before the first delimiter. A forgiving parser
+    // can supply missing slashes, and a proxy path can contain another ://.
+    if !base.split_once("://").is_some_and(|(scheme, rest)| {
+        (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+            && !rest.is_empty() && !rest.starts_with(['/', '?', '#', ':'])
+    }) {
+        return Err("byok_url_prefix");
+    }
     for segment in base.split('/') {
         if matches!(segment.to_ascii_lowercase().as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
             return Err("byok_dot_segment");

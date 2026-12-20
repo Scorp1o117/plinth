@@ -34,7 +34,7 @@ export function chatTarget(api) {
         state = { kind: 'verified', keyRef, model, baseUrl, displayUrl: service.baseUrl };
       } catch (error) {
         if (state !== pending) return;
-        const repair = error?.raw === 'byok_dot_segment' || error?.raw === 'byok_url_chars';
+        const repair = ['byok_dot_segment', 'byok_url_chars', 'byok_url_prefix'].includes(error?.raw);
         state = { kind: repair ? 'repair' : 'failed' };
       }
     },

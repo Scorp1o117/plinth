@@ -175,11 +175,12 @@ test('an old save cannot clear or close a reopened editor', async () => {
   assert.deepEqual(f.notices, []);
 });
 
-for (const [path, raw, message] of [
-  ['team/%2E./v1', 'byok_dot_segment', 'byok.dot_segment'],
-  ['v1\ufeff', 'byok_url_chars', 'byok.url_chars'],
+for (const [baseUrl, raw, message] of [
+  ['https:example.invalid/path://v1', 'byok_url_prefix', 'byok.url_prefix'],
+  ['https://service.invalid/team/%2E./v1', 'byok_dot_segment', 'byok.dot_segment'],
+  ['https://service.invalid/v1\ufeff', 'byok_url_chars', 'byok.url_chars'],
 ]) test('legacy profile repair and confirmed removal for ' + raw, async () => {
-  const legacy = { ...saved, baseUrl: 'https://service.invalid/' + path };
+  const legacy = { ...saved, baseUrl };
   for (const approved of [false, true]) {
     const f = setup(legacy, approved);
     await f.actions['byok-open']();
