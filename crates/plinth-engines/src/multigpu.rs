@@ -624,14 +624,19 @@ pub(crate) fn remember_help_answer(build_dir: &Path, exe: &Path, flags: HelpFlag
 /// Runs `<exe> --help` (a fraction of a second; no model is loaded) and reads the flags it documents, writing the answer into the
 /// build's folder for a later preview.
 ///
-/// `None` when the engine could not be asked (it did not start, printed nothing, or did not answer in 30 seconds) — an unknown, never
-/// a "no". A good answer is remembered per file (path, size, modification time), so a start asks once per build.
+/// `None` when the engine did not start, printed nothing, timed out, or failed without documenting any flags. Leave that unknown
+/// uncached so a start can retry after a missing library is restored. A good answer is remembered per file (path, size, modification
+/// time), so a start asks once per build.
 pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
     if let Some(v) = known_help_in(build_dir, exe) {
         return Some(v);
     }
-    let text = ask(exe, &["--help"], Duration::from_secs(30))?;
+    let (text, ok) = ask(exe, &["--help"], Duration::from_secs(30))?;
     let flags = parse_help(&text);
+    // Like the workbench bridge, accept builds that print real help and exit non-zero, but skip loader diagnostics.
+    if !ok && flags == HelpFlags::default() {
+        return None;
+    }
     remember_help_answer(build_dir, exe, flags);
     Some(flags)
 }
@@ -641,9 +646,9 @@ pub fn read_help(exe: &Path) -> Option<HelpFlags> {
     read_help_in(exe.parent().unwrap_or(Path::new(".")), exe)
 }
 
-/// Runs `exe` with `args` from its own folder (the engine's libraries sit beside it, not on the loader's path) and returns what it
-/// printed, both streams joined. `None` when it could not be asked: it did not start, printed nothing, or did not answer in `timeout`.
-fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+/// Runs `exe` with `args` from its own folder and returns both streams joined and whether it exited successfully.
+/// `None` when it did not start, printed nothing, or did not answer in `timeout`.
+fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<(String, bool)> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -681,9 +686,9 @@ fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
         s
     });
     let t0 = std::time::Instant::now();
-    loop {
+    let ok = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status.success(),
             Ok(None) if t0.elapsed() < timeout => std::thread::sleep(Duration::from_millis(50)),
             Ok(None) => {
                 let _ = child.kill();
@@ -692,9 +697,9 @@ fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<String> {
             }
             Err(_) => return None,
         }
-    }
+    };
     let text = reader.join().unwrap_or_default();
-    (!text.trim().is_empty()).then_some(text)
+    (!text.trim().is_empty()).then_some((text, ok))
 }
 
 /// The arguments of the split probe: the smallest set that reaches Strata's `--layer-split` parser. `--serve` is the flag the
@@ -775,7 +780,9 @@ pub fn read_split_in(build_dir: &Path, exe: &Path) -> Option<bool> {
         return Some(v);
     }
     let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
-    let supported = split_answer(&ask(exe, &SPLIT_PROBE, Duration::from_secs(30))?)?;
+    // This probe deliberately passes a bogus value and reads the error's grammar.
+    let (text, _) = ask(exe, &SPLIT_PROBE, Duration::from_secs(30))?;
+    let supported = split_answer(&text)?;
     split_cache().lock().unwrap().insert(key, supported);
     let answer = SplitAnswer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), supported };
     if let Ok(text) = serde_json::to_string(&answer) {
