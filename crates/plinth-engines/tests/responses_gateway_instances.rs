@@ -81,6 +81,7 @@ fn prepared_for(engine: &FakeEngine, dir: &Path, alias: &str) -> Prepared {
 }
 
 fn model_locks(dir: &Path, alias: &str) -> Vec<plinth_engines::runner::FileLock> {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
     plinth_engines::mtp::lock_paths(&[dir.join(format!("model-{alias}.gguf"))])
         .expect("the model's start lock")
 }
