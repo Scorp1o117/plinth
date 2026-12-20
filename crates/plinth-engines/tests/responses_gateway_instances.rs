@@ -21,6 +21,7 @@ use plinth_engines::instances::{
     ModelRef as InstanceModelRef, QueueParams, QueueSnapshot,
 };
 use plinth_engines::library::Library;
+use plinth_engines::metrics::{self, GpuMode, MetricsConfig, MetricsService};
 use plinth_engines::port::PortRegistry;
 use plinth_engines::types::{EngineId, LaunchOptions, Preset, PresetId};
 use serde_json::{json, Value};
@@ -490,4 +491,131 @@ async fn published_instance_responses_busy_queue_reclaims_after_stream_disconnec
     let _ = rig.reg.stop("beta").await;
     let Rig { gw, .. } = rig;
     gw.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn published_instance_responses_record_tokens_ttft_speed_and_isolate_concurrency() {
+    let rig = rig(&[
+        definition("alpha", Some("alpha-model"), QueueParams::default()),
+        definition("beta", Some("beta-model"), QueueParams::default()),
+    ])
+    .await;
+    let metrics = MetricsService::start(MetricsConfig {
+        history_dir: Some(rig.dir.path().join("metrics")),
+        gpu: GpuMode::Off,
+        probe_engine: false,
+        ..Default::default()
+    })
+    .unwrap();
+    rig.gw.set_metrics(Some(metrics.clone()));
+
+    let ea = engine_for("alpha answer", 4, 25);
+    let eb = engine_for("beta answer", 3, 10);
+    let concrete = FakeEngine::new(helper());
+    let pa = prepared_for(&concrete, rig.dir.path(), "alpha");
+    let pb = prepared_for(&concrete, rig.dir.path(), "beta");
+    start(&rig, &ea, &pa, "alpha").await;
+    start(&rig, &eb, &pb, "beta").await;
+    let c = client();
+    let (base_a, base_b) = (rig.base.clone(), rig.base.clone());
+    let (ca, cb) = (c.clone(), c.clone());
+    let alpha = tokio::spawn(async move {
+        let resp = ca
+            .post(format!("{base_a}/v1/responses"))
+            .json(&json!({"model": "alpha-model", "input": "hello", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let text = resp.text().await.unwrap();
+        (status, ct, text)
+    });
+    let beta = tokio::spawn(async move {
+        let resp = cb
+            .post(format!("{base_b}/v1/responses"))
+            .json(&json!({"model": "beta-model", "input": "hello", "stream": true}))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        let text = resp.text().await.unwrap();
+        (status, ct, text)
+    });
+    let (alpha_result, beta_result) = tokio::join!(alpha, beta);
+    let (sa, cta, ta) = alpha_result.expect("alpha request completed");
+    let (sb, ctb, tb) = beta_result.expect("beta request completed");
+    assert_eq!(sa, 200, "{ta}");
+    assert_eq!(sb, 200, "{tb}");
+    assert!(cta.starts_with("text/event-stream"), "{cta}");
+    assert!(ctb.starts_with("text/event-stream"), "{ctb}");
+    assert!(ta.contains("alpha answer") && ta.contains("response.output_text.delta"), "{ta}");
+    assert!(tb.contains("beta answer") && tb.contains("response.output_text.delta"), "{tb}");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let recs = loop {
+        let recs = metrics.recent_requests(100);
+        if recs.len() >= 2 {
+            break recs;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for two responses records: {recs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(recs.len(), 2);
+    for (alias, requested, prompt, completion) in [
+        ("alpha", "alpha-model", 1, 1),
+        ("beta", "beta-model", 1, 1),
+    ] {
+        let rec = recs.iter().find(|r| r.model.as_deref() == Some(alias)).unwrap_or_else(|| panic!("no record for {alias}: {recs:?}"));
+        assert_eq!(rec.requested_model.as_deref(), Some(requested));
+        assert_eq!((rec.status, rec.result), (200, metrics::RequestResult::Ok));
+        assert!(rec.stream && rec.path == "/v1/responses");
+        assert_eq!((rec.prompt_tokens, rec.completion_tokens), (Some(prompt), Some(completion)));
+        assert!(!rec.tokens_estimated, "{rec:?}");
+        let ttft = rec.ttft_ms.expect("responses first text time is measured on instance streams");
+        assert_eq!(rec.ttft_source.as_deref(), Some("measured"));
+        assert!(rec.total_ms > ttft, "generation interval measured: {rec:?}");
+        let decode = rec.decode_tps.expect("generation speed is derived");
+        let expected = completion as f64 * 1000.0 / (rec.total_ms - ttft) as f64;
+        assert!((decode - expected).abs() <= expected * 1e-6, "{alias}: decode {decode}, expected {expected}, {rec:?}");
+        assert_eq!(rec.speed_source.as_deref(), Some("estimated"));
+        assert!(!serde_json::to_string(rec).unwrap().contains("answer"), "no answer text is stored: {rec:?}");
+    }
+    let stored = metrics::Store::reader(rig.dir.path().join("metrics"))
+        .read_requests(metrics::now_ms() - 3_600_000, metrics::now_ms() + 1_000);
+    assert_eq!(stored.len(), 2, "both instance records reach the metrics store");
+    let mut stored = stored
+        .iter()
+        .map(|r| (r.requested_model.as_deref(), r.prompt_tokens, r.completion_tokens))
+        .collect::<Vec<_>>();
+    stored.sort();
+    assert_eq!(stored, vec![(Some("alpha-model"), Some(1), Some(1)), (Some("beta-model"), Some(1), Some(1))]);
+    assert!(metrics.recent_requests(100).iter().all(|r| r.ttft_ms.is_some() && r.decode_tps.is_some()));
+
+    let _ = rig.reg.stop("alpha").await;
+    let _ = rig.reg.stop("beta").await;
+    metrics.shutdown();
+    let Rig { gw, .. } = rig;
+    gw.shutdown().await;
+}
+
+#[test]
+fn model_locks_stay_in_the_throwaway_lock_directory() {
+    let lock_dir = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    assert_eq!(plinth_runtime::filelock::lock_directory(), Some(lock_dir.clone()));
+    assert!(lock_dir.starts_with(std::env::temp_dir()), "throwaway lock folder is under the test temp directory: {lock_dir:?}");
+    let tmp = tempfile::tempdir().unwrap();
+    let model = tmp.path().join("lock-probe.gguf");
+    std::fs::write(&model, b"GGUF").unwrap();
+    let locks = plinth_engines::mtp::lock_paths(&[model]).expect("the test model lock");
+    assert_eq!(locks.len(), 1);
+    let lock_files: Vec<String> = std::fs::read_dir(&lock_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".lock"))
+        .collect();
+    assert_eq!(lock_files.len(), 1, "the lock file landed in the throwaway folder: {lock_files:?}");
+    drop(locks);
 }
