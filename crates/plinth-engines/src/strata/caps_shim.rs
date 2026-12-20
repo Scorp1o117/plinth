@@ -38,8 +38,9 @@ pub fn native_vision(lib: &Library, build: &InstalledBuild) -> Fact {
 /// arguments it will write, and keeps the answer per pack in the record ([`Cap::NativeVisionKeptByControl`]).
 ///
 /// The model name comes from the control (`build_of_file` of the pack), else from Plinth's own knowledge of the one pack it has pinned
-/// ([`crate::qwen4::native_family_model_name`]) once the control has read it as one of its builds. A pack the control does not know and
-/// Plinth has no name for keeps the alias as `model_name`, the control drops `--vision`, and the answer is No.
+/// ([`crate::qwen4::native_family_model_name`]) once the control has read it as one of its builds, else from the family tag and build word
+/// at the start of a renamed pack's own file name (issue #386) once the control reads that name as one of its builds. A pack none of those
+/// names keeps the alias as `model_name`; if the control drops `--vision` for it, the answer is No.
 ///
 /// Read in [`Mode::Preview`]: a plan writes nothing; the record is written by the start ([`caps::ensure_recorded`]).
 pub fn native_pack(lib: &Library, build: &InstalledBuild, pack: &std::path::Path) -> caps::PackCaps {

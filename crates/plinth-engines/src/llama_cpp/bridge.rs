@@ -207,14 +207,18 @@ impl LlamaCppEngine {
         })
     }
 
-    /// The existing build value. `bin_dir` is the program's folder (a referenced/build folder layout).
-    fn types_build(&self, prepared: &Prepared) -> InstalledBuild {
-        let bin_dir = prepared
-            .build
+    /// The trusted folder beside the program: the same `bin_dir` a launch uses.
+    fn build_bin_dir(build: &EngineBuild) -> PathBuf {
+        build
             .executable
             .parent()
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| prepared.build.build_dir.clone());
+            .unwrap_or_else(|| build.build_dir.clone())
+    }
+
+    /// The existing build value. `bin_dir` is the program's folder (a referenced/build folder layout).
+    fn types_build(&self, prepared: &Prepared) -> InstalledBuild {
+        let bin_dir = Self::build_bin_dir(&prepared.build);
         InstalledBuild {
             build: BuildRef {
                 engine: EngineId::LlamaCpp,
@@ -260,7 +264,10 @@ impl LlamaCppEngine {
     }
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
-    /// the existing helpers. A failed or empty answer is not written: an unknown stays an unknown.
+    /// the existing helpers. A failed or empty answer, and a non-zero exit that printed no real help
+    /// flags, is not written: an unknown stays an unknown, and a missing library restored later can
+    /// be probed again on the next start. A legitimate non-zero `--help` that printed documented
+    /// flags is kept, so single-device routes and previews stay consistent.
     ///
     /// A build this process already asked and that answered nothing is not asked again: the probe
     /// timeout is paid once per build file, not once per start, which is the same rule the answer
@@ -275,27 +282,41 @@ impl LlamaCppEngine {
             return;
         }
         let mut wrote = false;
+        let mut failed_exit = false;
         if crate::multigpu::known_help_in(dir, exe).is_none() {
-            if let Some((text, _)) = self.probe_text(prepared, runner, &["--help"]) {
-                let flags = crate::multigpu::parse_help(&text);
-                crate::multigpu::remember_help_answer(dir, exe, flags);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--help"]) {
+                Some((text, ok)) => {
+                    let flags = crate::multigpu::parse_help(&text);
+                    if ok || flags != crate::multigpu::HelpFlags::default() {
+                        crate::multigpu::remember_help_answer(dir, exe, flags);
+                        wrote = true;
+                    } else {
+                        failed_exit = true;
+                    }
+                }
+                None => {}
             }
         }
         if crate::devices::known_devices_in(dir, exe).is_none() {
-            if let Some((text, true)) = self.probe_text(prepared, runner, &["--list-devices"]) {
-                let devices = crate::devices::parse_list_devices(&text);
-                crate::devices::remember_devices_answer(dir, exe, devices);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--list-devices"]) {
+                Some((text, true)) => {
+                    let devices = crate::devices::parse_list_devices(&text);
+                    crate::devices::remember_devices_answer(dir, exe, devices);
+                    wrote = true;
+                }
+                Some((_, false)) => failed_exit = true,
+                None => {}
             }
         }
         if !wrote
+            && !failed_exit
             && crate::multigpu::known_help_in(dir, exe).is_none()
             && crate::devices::known_devices_in(dir, exe).is_none()
         {
             // Nothing at all: this build cannot answer device questions. That fact is kept for this
             // process only (the build file may change), so a later start does not wait out the probe
-            // timeout again.
+            // timeout again. A non-zero exit is not remembered, so restoring a missing library and
+            // retrying can recover the real device answer.
             remember_asked_without_answer(exe);
         }
     }
@@ -329,7 +350,9 @@ impl LlamaCppEngine {
     }
 
     /// One probe, joined streams and whether the build exited successfully. `None` when the runner
-    /// could not run it or the answer was empty.
+    /// could not run it, or when a successful answer was empty. A non-zero exit is returned even
+    /// when it printed nothing (the Windows loader exits non-zero without stderr), so it is not
+    /// remembered as a silent build.
     fn probe_text(
         &self,
         prepared: &Prepared,
@@ -343,6 +366,18 @@ impl LlamaCppEngine {
                 crate::devices::CUDA_ORDER.0.to_string(),
                 crate::devices::CUDA_ORDER.1.to_string(),
             );
+        }
+        if !cfg!(windows) {
+            // A Linux CUDA build keeps its bundled runtime beside the server. The probe child uses
+            // the same trusted bin_dir and loader rule as the launch, without touching this process.
+            let bin_dir = Self::build_bin_dir(&prepared.build);
+            let inherited = std::env::var_os("LD_LIBRARY_PATH");
+            if let Some(value) = crate::platform::child_loader_path(
+                std::slice::from_ref(&bin_dir),
+                inherited.as_deref(),
+            ) {
+                env.insert("LD_LIBRARY_PATH".into(), value);
+            }
         }
         let request = ProbeRequest {
             build_dir: prepared.build.build_dir.clone(),
@@ -365,10 +400,11 @@ impl LlamaCppEngine {
                 } else {
                     format!("{stdout}\n{stderr}")
                 };
-                if text.trim().is_empty() {
+                let ok = exit_code == Some(0);
+                if ok && text.trim().is_empty() {
                     None
                 } else {
-                    Some((text, exit_code == Some(0)))
+                    Some((text, ok))
                 }
             }
             ProbeResult::TimedOut { .. } | ProbeResult::Failed { .. } => None,
@@ -621,15 +657,16 @@ mod tests {
     struct StubProbe {
         answered: bool,
         asked: Mutex<Vec<String>>,
+        envs: Mutex<Vec<BTreeMap<String, String>>>,
     }
 
     impl StubProbe {
         fn answering() -> Arc<Self> {
-            Arc::new(Self { answered: true, asked: Mutex::new(Vec::new()) })
+            Arc::new(Self { answered: true, asked: Mutex::new(Vec::new()), envs: Mutex::new(Vec::new()) })
         }
 
         fn silent() -> Arc<Self> {
-            Arc::new(Self { answered: false, asked: Mutex::new(Vec::new()) })
+            Arc::new(Self { answered: false, asked: Mutex::new(Vec::new()), envs: Mutex::new(Vec::new()) })
         }
 
         fn asked(&self) -> Vec<String> {
@@ -641,6 +678,7 @@ mod tests {
         fn run(&self, request: &ProbeRequest) -> ProbeResult {
             let arg = request.args.first().cloned().unwrap_or_default();
             self.asked.lock().unwrap().push(arg.clone());
+            self.envs.lock().unwrap().push(request.env.clone());
             if !self.answered {
                 return ProbeResult::Failed { message: "the build did not answer".into() };
             }
@@ -798,6 +836,36 @@ mod tests {
         for want in ["device answer is unknown", "no `--device`", "card 1", "--port 18080", "m-Q4_K_M.gguf"] {
             assert!(line.contains(want), "{want:?} missing from the log line: {line}");
         }
+    }
+
+    /// On Linux a probe child gets the trusted build folder ahead of the inherited loader path,
+    /// exactly as a launch does, and the parent's environment is left untouched.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_linux_probe_reuses_the_launch_loader_path_without_mutating_this_process() {
+        let probe = StubProbe::answering();
+        let f = fixture(Devices::Auto, None);
+        let build = f.engine.types_build(&f.prepared);
+        let Delegate::Owned(adapter) = f.engine.adapter else { unreachable!() };
+        let engine = LlamaCppEngine::for_workbench(Arc::from(adapter), &build, probe.clone());
+        let before = std::env::var_os("LD_LIBRARY_PATH");
+        let set = engine.device_set(&f.prepared, &f.hw);
+        assert_eq!(set.effective_cards(), Some(&[0, 1][..]), "why={:?}", set.why);
+        let envs = probe.envs.lock().unwrap().clone();
+        assert_eq!(envs.len(), 2);
+        let bin_dir = f.prepared.build.executable.parent().unwrap().to_path_buf();
+        let expected = crate::platform::child_loader_path(
+            std::slice::from_ref(&bin_dir),
+            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        )
+        .unwrap();
+        for env in envs {
+            assert_eq!(env.get("LD_LIBRARY_PATH"), Some(&expected));
+            let value = env.get("LD_LIBRARY_PATH").unwrap();
+            assert!(value.split(':').all(|entry| !entry.is_empty()), "empty loader segment: {value:?}");
+            assert_eq!(env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+        }
+        assert_eq!(std::env::var_os("LD_LIBRARY_PATH"), before);
     }
 
     /// A launch with no runner behind it (a read-only value) runs nothing and passes no `--device`,

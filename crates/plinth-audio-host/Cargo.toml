@@ -22,6 +22,7 @@ axum = { workspace = true, features = ["multipart", "json"] }
 reqwest = { workspace = true, features = ["multipart"] }
 sherpa-onnx = "2.0.4"
 hound = "3"
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 clap.workspace = true
