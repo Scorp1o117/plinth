@@ -264,8 +264,10 @@ impl LlamaCppEngine {
     }
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
-    /// the existing helpers. A failed, non-zero-exit or empty answer is not written: an unknown stays
-    /// an unknown, and a missing library restored later can be probed again on the next start.
+    /// the existing helpers. A failed or empty answer, and a non-zero exit that printed no real help
+    /// flags, is not written: an unknown stays an unknown, and a missing library restored later can
+    /// be probed again on the next start. A legitimate non-zero `--help` that printed documented
+    /// flags is kept, so single-device routes and previews stay consistent.
     ///
     /// A build this process already asked and that answered nothing is not asked again: the probe
     /// timeout is paid once per build file, not once per start, which is the same rule the answer
@@ -283,12 +285,15 @@ impl LlamaCppEngine {
         let mut failed_exit = false;
         if crate::multigpu::known_help_in(dir, exe).is_none() {
             match self.probe_text(prepared, runner, &["--help"]) {
-                Some((text, true)) => {
+                Some((text, ok)) => {
                     let flags = crate::multigpu::parse_help(&text);
-                    crate::multigpu::remember_help_answer(dir, exe, flags);
-                    wrote = true;
+                    if ok || flags != crate::multigpu::HelpFlags::default() {
+                        crate::multigpu::remember_help_answer(dir, exe, flags);
+                        wrote = true;
+                    } else {
+                        failed_exit = true;
+                    }
                 }
-                Some((_, false)) => failed_exit = true,
                 None => {}
             }
         }
@@ -345,7 +350,9 @@ impl LlamaCppEngine {
     }
 
     /// One probe, joined streams and whether the build exited successfully. `None` when the runner
-    /// could not run it or the answer was empty.
+    /// could not run it, or when a successful answer was empty. A non-zero exit is returned even
+    /// when it printed nothing (the Windows loader exits non-zero without stderr), so it is not
+    /// remembered as a silent build.
     fn probe_text(
         &self,
         prepared: &Prepared,
@@ -393,10 +400,11 @@ impl LlamaCppEngine {
                 } else {
                     format!("{stdout}\n{stderr}")
                 };
-                if text.trim().is_empty() {
+                let ok = exit_code == Some(0);
+                if ok && text.trim().is_empty() {
                     None
                 } else {
-                    Some((text, exit_code == Some(0)))
+                    Some((text, ok))
                 }
             }
             ProbeResult::TimedOut { .. } | ProbeResult::Failed { .. } => None,
