@@ -25,8 +25,8 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
       status.textContent = t('byok.too_large');
       return;
     }
-    if (error?.raw === 'byok_dot_segment') {
-      status.textContent = t('byok.dot_segment');
+    if (error?.raw === 'byok_dot_segment' || error?.raw === 'byok_url_chars') {
+      status.textContent = t(error.raw === 'byok_url_chars' ? 'byok.url_chars' : 'byok.dot_segment');
       $('#byok-base').focus();
       return;
     }

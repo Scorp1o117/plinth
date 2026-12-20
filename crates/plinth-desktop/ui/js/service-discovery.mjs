@@ -13,7 +13,7 @@ function listKey(protocol) {
 export function describeService(protocol, baseUrl) {
   listKey(protocol);
   if (typeof baseUrl !== 'string' || !/^https?:\/\/[^/]/i.test(baseUrl)
-      || /[\\?#\s\u0000-\u001f\u007f]/u.test(baseUrl)
+      || /[\\?#\s\u0000-\u001f\u007f-\u009f]/u.test(baseUrl)
       || baseUrl.split('/')[2].includes('@')
       || /\/(?:\.|%2e){1,2}(?:\/|$)/i.test(baseUrl)) {
     throw new TypeError('Invalid service base URL');

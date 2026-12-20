@@ -256,29 +256,33 @@ fn target_check_only_accepts_the_current_reference_and_returns_public_metadata()
 }
 
 #[test]
-fn raw_dot_segments_are_rejected_without_losing_legacy_profiles() {
-    let cases: Vec<(String, bool)> = serde_json::from_str(include_str!(concat!(
+fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
+    let cases: Vec<(String, Option<String>)> = serde_json::from_str(include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"), "/tools/byok-url-cases.json"
     ))).unwrap();
-    for (base_url, allowed) in cases {
+    for (base_url, error) in cases {
         let store = MemorySecrets::default();
         let req = || Save { base_url: base_url.clone(), ..input() };
-        if allowed {
+        let Some(error) = error.as_deref() else {
             save(&store, req(), first()).unwrap();
             assert_eq!(preview_profile(&store, &first()).unwrap().base_url, base_url);
             continue;
-        }
+        };
         store.fail_writes.store(true, Ordering::SeqCst);
-        assert_eq!(save(&store, req(), first()).err(), Some("byok_dot_segment"));
+        assert_eq!(save(&store, req(), first()).err(), Some(error));
         assert!(store.get(SLOT).unwrap().is_none());
         store.fail_writes.store(false, Ordering::SeqCst);
         save(&store, input(), first()).unwrap();
         let prior = store.get(SLOT).unwrap();
         let replacement = Save { previous_ref: Some(first()), ..req() };
-        assert_eq!(save(&store, replacement, second()).err(), Some("byok_dot_segment"));
+        assert_eq!(save(&store, replacement, second()).err(), Some(error));
         assert!(store.get(SLOT).unwrap() == prior);
 
-        // Simulate a credential saved before the raw-path check was introduced.
+        // Only dot segments and BOM in a path could pass the previous validator.
+        let legacy_path = base_url.starts_with("https://") && base_url.contains('\u{feff}');
+        if error == "byok_url_chars" && !legacy_path {
+            continue;
+        }
         let mut legacy: Binding = serde_json::from_str(&prior.unwrap()).unwrap();
         legacy.profile.base_url = base_url.clone();
         let raw = serde_json::to_string(&legacy).unwrap();
@@ -287,7 +291,7 @@ fn raw_dot_segments_are_rejected_without_losing_legacy_profiles() {
         assert_eq!(public.base_url, base_url);
         assert!(!serde_json::to_string(&public).unwrap().contains(FAKE));
         assert_eq!(preview_profile(&store, &second()).err(), Some(STALE));
-        assert_eq!(preview_profile(&store, &first()).err(), Some("byok_dot_segment"));
+        assert_eq!(preview_profile(&store, &first()).err(), Some(error));
         assert_eq!(remove(&store, KeyRef { key_ref: second() }), Err(STALE));
         assert!(store.get(SLOT).unwrap().as_deref() == Some(raw.as_str()));
         let fixed = Save { previous_ref: Some(first()), ..input() };

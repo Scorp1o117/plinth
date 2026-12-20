@@ -109,21 +109,21 @@ test('mock dispatch rechecks only the chosen reference and refuses rotation or d
 
 test('the original descriptor and saved-profile checks share raw URL cases', async () => {
   const cases = JSON.parse(readFileSync(new URL('./byok-url-cases.json', import.meta.url), 'utf8'));
-  for (const [baseUrl, allowed] of cases) {
+  for (const [baseUrl, error] of cases) {
     const saved = { ...profile, baseUrl };
-    if (!allowed) assert.throws(() => describeService('openai', baseUrl), TypeError);
+    if (error) assert.throws(() => describeService('openai', baseUrl), TypeError);
     const refs = [];
     const target = chatTarget({
       byok: async () => saved,
       checkByokTarget: async ref => {
         refs.push(ref);
-        if (!allowed) throw { raw: 'byok_dot_segment' };
+        if (error) throw { raw: error };
         return saved;
       },
     });
     await target.preview();
     assert.deepEqual(refs, [saved.keyRef]);
-    if (allowed) {
+    if (!error) {
       assert.equal(target.state.kind, 'verified');
       assert.equal(target.state.baseUrl, baseUrl);
     } else {

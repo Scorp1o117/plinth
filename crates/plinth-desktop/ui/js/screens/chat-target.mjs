@@ -33,7 +33,9 @@ export function chatTarget(api) {
         // Keep the exact stored URL for comparison. The descriptor only formats the preview.
         state = { kind: 'verified', keyRef, model, baseUrl, displayUrl: service.baseUrl };
       } catch (error) {
-        if (state === pending) state = { kind: error?.raw === 'byok_dot_segment' ? 'repair' : 'failed' };
+        if (state !== pending) return;
+        const repair = error?.raw === 'byok_dot_segment' || error?.raw === 'byok_url_chars';
+        state = { kind: repair ? 'repair' : 'failed' };
       }
     },
   };

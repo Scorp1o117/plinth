@@ -175,8 +175,11 @@ test('an old save cannot clear or close a reopened editor', async () => {
   assert.deepEqual(f.notices, []);
 });
 
-test('a legacy dot path remains editable and removable with confirmation', async () => {
-  const legacy = { ...saved, baseUrl: 'https://service.invalid/team/%2E./v1' };
+for (const [path, raw, message] of [
+  ['team/%2E./v1', 'byok_dot_segment', 'byok.dot_segment'],
+  ['v1\ufeff', 'byok_url_chars', 'byok.url_chars'],
+]) test('legacy profile repair and confirmed removal for ' + raw, async () => {
+  const legacy = { ...saved, baseUrl: 'https://service.invalid/' + path };
   for (const approved of [false, true]) {
     const f = setup(legacy, approved);
     await f.actions['byok-open']();
@@ -185,10 +188,10 @@ test('a legacy dot path remains editable and removable with confirmation', async
     f.api.saveByok = async req => {
       assert.equal(req.baseUrl, legacy.baseUrl);
       assert.equal(req.previousRef, saved.keyRef);
-      throw { raw: 'byok_dot_segment' };
+      throw { raw };
     };
     await f.actions['byok-save']();
-    assert.equal(f.$('#byok-status').textContent, 'byok.dot_segment');
+    assert.equal(f.$('#byok-status').textContent, message);
     assert.equal(f.$('#byok-key').value, '');
     assert.equal(f.$('#byok-base').disabled, false);
     assert.equal(f.$('#byok-remove').hidden, false);

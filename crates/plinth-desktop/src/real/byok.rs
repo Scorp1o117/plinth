@@ -60,8 +60,7 @@ impl Binding {
             || url.query().is_some()
             || url.fragment().is_some()
             || base.contains(['\\', '@'])
-            || base.contains(char::is_whitespace)
-            || base.contains(char::is_control)
+            || has_space_or_control(base)
             || !base.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/'))
             || p.model.trim().is_empty()
             || p.model.contains(char::is_control)
@@ -89,9 +88,18 @@ fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
     Ok(Some(binding.profile))
 }
 
+fn has_space_or_control(base: &str) -> bool {
+    base.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
 // Match describeService before URL parsing can collapse literal or encoded dot segments.
 // Keep this out of read(): older profiles must remain editable and removable.
-fn check_path(base: &str) -> Result<()> {
+fn check_raw_url(base: &str) -> Result<()> {
+    // ECMAScript whitespace includes BOM. Rust White_Space plus C0/C1 and DEL
+    // covers the rest. Keep legacy BOM records readable for repair or removal.
+    if base.contains('\u{feff}') || has_space_or_control(base) {
+        return Err("byok_url_chars");
+    }
     for segment in base.split('/') {
         if matches!(segment.to_ascii_lowercase().as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
             return Err("byok_dot_segment");
@@ -101,7 +109,7 @@ fn check_path(base: &str) -> Result<()> {
 }
 
 fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> {
-    check_path(&req.base_url)?;
+    check_raw_url(&req.base_url)?;
     let profile = Profile {
         base_url: req.base_url,
         model: req.model.trim().to_owned(),
@@ -133,7 +141,7 @@ fn checked_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
 
 fn preview_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
     let profile = checked_profile(store, key_ref)?;
-    check_path(&profile.base_url)?;
+    check_raw_url(&profile.base_url)?;
     Ok(profile)
 }
 
