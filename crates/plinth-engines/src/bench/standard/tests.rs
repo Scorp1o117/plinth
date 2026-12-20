@@ -184,6 +184,56 @@ fn launch_projection_rejects_untyped_values() {
 }
 
 #[test]
+fn automatic_devices_are_not_custom_but_explicit_devices_are() {
+    let root = Path::new("fixture");
+    let make = |devices| RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef {
+            engine: EngineId::LlamaCpp,
+            version: "b1234".into(),
+            backend: Backend::Cpu,
+        },
+        commit: None,
+        model_name: "hidden-name".into(),
+        model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        options: crate::types::LaunchOptions {
+            tuning: crate::types::Tuning { devices, ..Default::default() },
+            ..Default::default()
+        },
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts {
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+            gpus: vec![],
+        },
+        origin: crate::host::LoadOrigin::Manual,
+        port: 0,
+        alias: "hidden-alias".into(),
+        instance: "hidden-instance".into(),
+        ready_ms: 0,
+        generation: 1,
+    };
+    let props = json!({
+        "default_generation_settings": {"n_ctx": 16384},
+        "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+    });
+    for devices in [None, Some(crate::hardware::Devices::Auto)] {
+        let (report, issues) = metadata(root, &make(devices.clone()), &props, Some("AMD Example 123".into()), false);
+        assert!(issues.is_empty(), "{devices:?}: {issues:?}");
+        assert_eq!(report["settings"]["custom"], false, "{devices:?}");
+    }
+    for devices in [
+        Some(crate::hardware::Devices::Cpu),
+        Some(crate::hardware::Devices::Cards(vec![0])),
+    ] {
+        let (report, issues) = metadata(root, &make(devices.clone()), &props, Some("AMD Example 123".into()), false);
+        assert_eq!(issues, vec!["custom"], "{devices:?}");
+        assert_eq!(report["settings"]["custom"], true, "{devices:?}");
+    }
+}
+
+#[test]
 fn missing_runtime_settings_are_not_comparable() {
     let root = Path::new("fixture");
     let run = RunInfo {

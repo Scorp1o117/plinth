@@ -472,7 +472,9 @@ fn metadata(
         || o.n_cpu_moe.is_some()
         || o.ple_gguf.is_some()
         || t.drafting.is_some()
-        || t.devices.is_some()
+        || t.devices
+            .as_ref()
+            .is_some_and(|devices| *devices != crate::hardware::Devices::Auto)
         || !run.hardware.gpus.is_empty() && o.force_cpu;
     if custom {
         issues.push("custom");
