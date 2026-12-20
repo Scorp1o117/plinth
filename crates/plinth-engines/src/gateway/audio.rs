@@ -204,6 +204,15 @@ async fn wait_stopped(runner: &InstanceRunner) -> Result<()> {
 }
 
 impl Gateway {
+    /// A library switch must not transfer a managed child (or its pending
+    /// cleanup) with the gateway. External listeners do not own library files.
+    pub fn managed_audio_busy(&self) -> bool {
+        self.audio_slots.iter().any(|slot| match slot.owner.try_lock() {
+            Ok(owner) => owner.as_ref().is_some_and(Owner::pending),
+            Err(_) => true,
+        })
+    }
+
     /// Capture the operation before asynchronous preparation, without borrowing
     /// the desktop's gateway slot for the lifetime of a launch or shutdown.
     pub fn audio_host_control(&self, kind: AudioKind) -> AudioHostControl {

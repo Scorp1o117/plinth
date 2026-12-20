@@ -254,6 +254,9 @@ pub async fn library_root_keep(handle: AppHandle, app: A<'_>) -> R<Value> {
     if app.instance.lock().unwrap().state != "stopped" {
         return Err(blocked(Code::LibMoveBlockedRunning));
     }
+    // Pinning the current root does not change the library, but must not
+    // race another switch and accidentally restore its old path.
+    let _pin = app.audio_library.try_write().map_err(|_| blocked(Code::LibMoveBlockedBusy))?;
     let target = app.library_root().await;
     if app.settings().active_library.as_deref().is_some_and(|a| same_folder(a, &target)) {
         return Ok(settings::get(app.inner()).await);
@@ -271,6 +274,11 @@ pub async fn library_root_automatic(handle: AppHandle, app: A<'_>) -> R<Value> {
     if app.instance.lock().unwrap().state != "stopped" {
         return Err(blocked(Code::LibMoveBlockedRunning));
     }
+    if app.settings().active_library.is_none() {
+        return Ok(settings::get(app.inner()).await);
+    }
+    let _audio = super::audio_hosts::begin_audio_library_change(app.inner()).await
+        .ok_or_else(|| blocked(Code::LibMoveBlockedRunning))?;
     let previous = clear_library_choice(app.inner()).await?;
     if previous.is_none() {
         return Ok(settings::get(app.inner()).await);
@@ -380,6 +388,12 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
         // must not pin it without "Keep this folder", which records it explicitly through `library_root_keep`.
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": Value::Null }));
     }
+    let audio = super::audio_hosts::begin_audio_library_change(app.inner()).await
+        .ok_or_else(|| blocked(Code::LibMoveBlockedRunning))?;
+    // A concurrent switch may have committed while this request read its source.
+    if !same_folder(&source, &app.library_root().await) {
+        return Err(blocked(Code::LibMoveBlockedBusy));
+    }
     if move_it {
         if running() {
             return Err(blocked(Code::LibMoveBlockedBusy));
@@ -393,7 +407,7 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
             .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?
             .map_err(|e| errors::from_runtime(&e).plain())?;
         plan.check_space().map_err(|e| errors::from_runtime(&e).plain())?;
-        start_move(app.inner().clone(), handle, plan, gate)?;
+        start_move(app.inner().clone(), handle, plan, gate, audio)?;
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": move_status() }));
     }
     // The new root gets the library layout now (a nested folder is created whole), then the settings say it is active.
@@ -450,7 +464,8 @@ pub fn library_move_status() -> Value {
 
 /// Starts the move on a background task: the copy runs on a blocking thread, the settings change after it, and everything
 /// the person needs to see is an event on [`MOVE_EVENT`].
-fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart) -> R<()> {
+fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart,
+    audio: tokio::sync::OwnedRwLockWriteGuard<()>) -> R<()> {
     let cancel = CancelToken::default();
     {
         let mut g = job().lock().unwrap();
@@ -465,6 +480,7 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart)
         // The gate lives until the settings say the new root is the library: no task can start writing into either folder
         // in between, and it is released however this task ends.
         let _gate = gate;
+        let _audio = audio;
         let (source, refresh_target) = (plan.source.clone(), target.clone());
         let res = tokio::task::spawn_blocking(move || {
             // The library's own locks, for the length of the copy: no download can register while they are held, and the

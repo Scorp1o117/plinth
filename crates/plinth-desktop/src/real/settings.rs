@@ -189,6 +189,14 @@ fn mib(v: &Value) -> Result<u32, String> {
 /// Apply a patch. Runtime keys go to `settings.json`, the rest to the desktop file.
 pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     let Value::Object(map) = patch else { return Err(err(Code::SettingsBadFormat, &[])) };
+    // The legacy patch path also changes the active root, without going
+    // through Storage. Acquire in the same order as the storage commands.
+    let _audio = if map.contains_key("library_root") {
+        Some(super::audio_hosts::begin_audio_library_change(app).await
+            .ok_or_else(|| err(Code::LibMoveBlockedRunning, &[]))?)
+    } else {
+        None
+    };
     // From reading to publishing, so a change here cannot overwrite a remote-access change made at the same time.
     let _gate = app.settings_gate.lock().await;
     let mut s = app.settings();

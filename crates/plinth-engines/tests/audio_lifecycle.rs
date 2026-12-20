@@ -566,3 +566,34 @@ async fn detached_audio_cannot_cross_stop_or_gateway_generation() {
     next.shutdown().await;
     assert!(other_ports.is_empty());
 }
+
+#[tokio::test]
+async fn library_switch_requires_explicit_managed_stop_and_protects_successor() {
+    let (gw, ports, tmp) = setup().await;
+    let old = tmp.path().join("old");
+    let new = tmp.path().join("new");
+    std::fs::create_dir(&old).unwrap();
+    std::fs::write(old.join("user"), b"unchanged").unwrap();
+    std::fs::write(old.join("loading"), b"").unwrap();
+    let mut pending = Box::pin(start(&gw, &ports, &old, Speech));
+    tokio::select! {
+        r = &mut pending => panic!("early launch: {r:?}"),
+        _ = until(|| old.join("started").exists()) => {}
+    }
+    assert!(gw.managed_audio_busy());
+    std::fs::remove_file(old.join("loading")).unwrap();
+    pending.await.unwrap();
+    let old_stop = gw.audio_host_control(Speech);
+    assert!(gw.managed_audio_busy());
+    old_stop.stop().await.unwrap();
+    assert!(!gw.managed_audio_busy());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 404);
+    start(&gw, &ports, &new, Speech).await.unwrap();
+    assert!(old_stop.stop().await.is_err());
+    assert_eq!(send(&gw, TTS).send().await.unwrap().status(), 200);
+    assert!(new.join("received").exists());
+    assert!(!old.join("received").exists());
+    assert_eq!(std::fs::read(old.join("user")).unwrap(), b"unchanged");
+    gw.shutdown().await;
+    assert!(ports.is_empty());
+}

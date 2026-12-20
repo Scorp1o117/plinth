@@ -88,6 +88,7 @@ fn build_app() -> Arc<App> {
         ui: Mutex::new(ui),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),
+        audio_library: Default::default(),
         audio_ports: Arc::new(plinth_engines::port::PortRegistry::new()),
         gateway_error: Mutex::new(None),
         gateway_addr: Mutex::new(String::new()),

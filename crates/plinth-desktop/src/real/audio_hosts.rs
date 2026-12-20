@@ -380,12 +380,27 @@ fn audio_gateway(slot: &Slot) -> Result<&plinth_engines::gateway::Gateway, Strin
     }
 }
 
+/// Reserve the root before settings or files change. Never wait for a loading
+/// child and never stop one implicitly. Port reservations alone can expire.
+pub(super) async fn begin_audio_library_change(app: &App) -> Option<tokio::sync::OwnedRwLockWriteGuard<()>> {
+    let guard = app.audio_library.clone().try_write_owned().ok()?;
+    let slot = app.slot.lock().await;
+    let busy = match &*slot {
+        Slot::Pending(gw) => gw.managed_audio_busy(),
+        Slot::Host(h) => h.gateway.managed_audio_busy(),
+        Slot::Failed | Slot::Empty => false,
+    };
+    (!busy && app.audio_ports.is_empty()).then_some(guard)
+}
+
 #[tauri::command]
 pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
     let kind = parse_kind(&req.kind)?;
     validate_id(&req.engine_id)?;
     validate_id(&req.model_id)?;
     let app = app.inner().clone();
+    let _library = app.audio_library.try_read()
+        .map_err(|_| "The model library is changing. Try again after the switch.")?;
     // Subscribe before scanning so even a stop during preparation wins.
     let mut control = {
         let slot = app.slot.lock().await;
@@ -495,6 +510,21 @@ pub async fn audio_host_stop(app: A<'_>, req: AudioHostKindReq) -> R<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn library_change_excludes_preparation_and_releases_after_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::for_test(dir.path());
+        let launch = app.audio_library.try_read().unwrap();
+        assert!(begin_audio_library_change(&app).await.is_none());
+        drop(launch);
+        let change = begin_audio_library_change(&app).await.unwrap();
+        assert!(app.audio_library.try_read().is_err());
+        assert!(begin_audio_library_change(&app).await.is_none());
+        drop(change);
+        assert!(app.audio_library.try_read().is_ok());
+        assert!(begin_audio_library_change(&app).await.is_some());
+    }
 
     fn fixture(root: &Path, engine_record: &str, exe_name: &str, repo: &str, files: &[&str]) -> PathBuf {
         let build = root.join("engines/plinth_audio/fixture");
