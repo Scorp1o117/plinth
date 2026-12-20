@@ -203,6 +203,22 @@ fn check_id(what: &str, id: &str) -> Result<(), String> {
     }
 }
 
+/// A draft/drafter file id below `<library>/models`: the same path safety as [`check_id`] without a `.gguf`
+/// extension gate, because Strata's structured DFlash2 drafter is a `.pack` (or another explicit existing file).
+pub(crate) fn check_draft_id(what: &str, id: &str) -> Result<(), String> {
+    let bad = id.is_empty()
+        || id.contains("..")
+        || id.contains(':')
+        || id.contains('\\')
+        || id.starts_with('/')
+        || has_control(id);
+    if bad {
+        Err(format!("{what} {id:?} must be a file inside the library's models folder, given as owner/repo/revision/file"))
+    } else {
+        Ok(())
+    }
+}
+
 impl ModelMeta {
     /// The rules every saved entry must meet. The message says which one failed.
     pub fn validate(&self) -> Result<(), String> {
@@ -234,7 +250,7 @@ impl ModelMeta {
                 }
             }
             if let Some(d) = &p.draft_model {
-                check_id("the draft model", d)?;
+                check_draft_id("the draft model", d)?;
             }
             if let Some(d) = &p.ple_gguf {
                 check_id("the PLE table", d)?;
@@ -492,9 +508,23 @@ impl ModelStore {
 
     /// The settings of a model; the defaults (`deny`, automatic projector, no profiles) when nothing was saved.
     pub fn get(&self, id: &str) -> Result<ModelMeta, ManageError> {
+        self.get_with_entry_check(id, |_| Ok(()))
+    }
+
+    /// Inspect only the effective entry, from the same snapshot that will be validated. Migration
+    /// needs to distinguish an unsafe saved reference from settings it can safely default.
+    pub(crate) fn get_with_entry_check(
+        &self,
+        id: &str,
+        check: impl FnOnce(&Value) -> Result<(), ManageError>,
+    ) -> Result<ModelMeta, ManageError> {
         let (dir, rel) = self.locate(id)?;
         let folder = read_folder(&dir).map_err(invalid)?;
-        entry_for_rel(&folder, &dir, &rel).map_err(invalid)
+        let Some((key, value)) = lookup_entry(&folder, &dir, &rel).map_err(invalid)? else {
+            return Ok(ModelMeta::default());
+        };
+        check(&value)?;
+        meta_from_value(&value, &key, &dir).map_err(invalid)
     }
 
     /// Changes one model's settings: `f` edits a copy, the result is validated, then saved. Nothing is written
@@ -608,10 +638,17 @@ impl ModelStore {
     }
 }
 
-/// A `.gguf` file below `<library>/models` by id (any file, not only models: projectors and draft models too).
+/// A `.gguf` file below `<library>/models` by id (projectors and llama.cpp draft models).
 pub fn resolve_model_file(lib: &Library, id: &str) -> Result<PathBuf, String> {
     check_id("the file", id)?;
     resolve_model(lib, id).map_err(|e| e.message)
+}
+
+/// An explicit drafter file below `<library>/models` by id: the same safe resolution without a `.gguf` extension gate,
+/// so a Strata DFlash2 `.pack` (or another explicit existing drafter) resolves for a regular profile or launch file.
+pub fn resolve_draft_file(lib: &Library, id: &str) -> Result<PathBuf, String> {
+    check_draft_id("the draft model", id)?;
+    crate::manage::resolve_library_file(lib, id).map_err(|e| e.message)
 }
 
 /// The vision choice a model's own settings save, as the launch options carry it (`None` = automatic). The
@@ -692,10 +729,23 @@ pub fn resolve_launch_with_params(lib: &Library, id: &str, profile: Option<&str>
         (None, Some(p)) => Some(p),
         (None, None) => meta.selected_default().cloned(),
     };
+    Ok(launch_from_selection(lib, model_path, &meta, chosen.as_ref(), used_file, embedding))
+}
+
+/// Build options from one validated snapshot. Migration must not reopen a launch file in
+/// the process-wide data directory or fill its omitted fields from a different profile.
+pub(crate) fn launch_from_selection(
+    lib: &Library,
+    model_path: PathBuf,
+    meta: &ModelMeta,
+    chosen: Option<&LaunchProfile>,
+    used_file: bool,
+    embedding: bool,
+) -> ResolvedLaunch {
     let mut o = LaunchOptions::default();
     let mut draft = None;
     let mut ple = None;
-    let (engine, preset) = match &chosen {
+    let (engine, preset) = match chosen {
         Some(p) => {
             o.alias = p.alias.clone();
             o.context = p.context;
@@ -719,8 +769,8 @@ pub fn resolve_launch_with_params(lib: &Library, id: &str, profile: Option<&str>
     o.mmproj = vision_choice_from(lib, &meta.mmproj);
     // The profile a launch used, for the screens: the saved profile's name, or the per-model file's own marker,
     // so a launch from the file is never shown as "no profile" and never has its engine re-chosen.
-    let used = if used_file { Some(PARAMS_FILE_PROFILE.to_string()) } else { chosen.as_ref().map(|p| p.name.clone()) };
-    Ok(ResolvedLaunch { model_path, engine, preset, options: o, profile: used, draft, ple })
+    let used = if used_file { Some(PARAMS_FILE_PROFILE.to_string()) } else { chosen.map(|p| p.name.clone()) };
+    ResolvedLaunch { model_path, engine, preset, options: o, profile: used, draft, ple }
 }
 
 /// The name a launch that read the model's own launch file reports (`ResolvedLaunch::profile`). It is not a

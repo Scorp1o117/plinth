@@ -394,6 +394,26 @@ fn is_model_name(path: &str) -> bool {
     Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata"))
 }
 
+/// The file behind an auxiliary library id (a structured DFlash2 drafter pack/sidecar): the same safe resolution as
+/// [`resolve_model`] but without the `.gguf`/`.strata`/`.basalt` model-extension gate, because the engine interprets the
+/// explicit file. A path outside `<library>/models` or a missing file is refused; nothing is copied, moved or renamed.
+pub(crate) fn resolve_library_file(lib: &Library, id: &str) -> Result<PathBuf, ManageError> {
+    check_id(id)?;
+    let root = lib.root().join("models");
+    let (folder, rel) = model_folder(lib, id);
+    let path = folder.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    if let (Ok(p), Ok(r)) = (path.canonicalize(), root.canonicalize()) {
+        if p.starts_with(&r) && p.is_file() {
+            return Ok(path);
+        }
+    }
+    folder_files(&folder)
+        .into_iter()
+        .find(|f| f.path == rel && f.absolute.is_file())
+        .map(|f| f.absolute)
+        .ok_or_else(|| ManageError::new(404, Code::ModelNotFound, format!("no model {id:?} in the library")).with("id", id))
+}
+
 /// The id a file has in the library: its path below `<library>/models` when it is there, else the id of the model
 /// folder that lists it — an import from another volume keeps its bytes where the user keeps them.
 pub fn model_id_of_file(lib: &Library, file: &Path) -> Option<String> {
@@ -681,6 +701,107 @@ impl crate::instances::InstanceLauncher for HostManager {
     }
 }
 
+/// A stored definition can name a Strata pack even on builds without a Strata instance
+/// adapter. Resolve its contents for migration and review without enabling the adapter.
+pub(crate) fn instance_draft_files(
+    lib: &Library,
+    engine: EngineId,
+    id: &str,
+) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    match engine {
+        EngineId::Strata => {
+            let path = crate::modelmeta::resolve_draft_file(lib, id)?;
+            Ok((path.clone(), vec![path]))
+        }
+        EngineId::LlamaCpp => {
+            let path = crate::modelmeta::resolve_model_file(lib, id)?;
+            let files = crate::types::ModelFiles::from_gguf(&path).map_err(|e| e.to_string())?;
+            Ok((path, files.shards))
+        }
+        _ => Err(format!("{} does not read a structured drafter", engine.as_str())),
+    }
+}
+
+/// Holds a reused instance's structured drafter to the exact file(s) and content SHA-256 its approved definition
+/// recorded. A same-size replacement, an in-place edit, a missing part or a different pack is refused with
+/// `plan_input_changed` before anything is planned or started; nothing is downloaded, converted or moved.
+fn verify_instance_draft_files(
+    paths: &[PathBuf],
+    approved: &[crate::instances::DraftFileRef],
+    alias: &str,
+) -> Result<(), ManageError> {
+    let lost = || ManageError::new(
+        409,
+        Code::PlanInputChanged,
+        format!("the structured drafter of instance {alias:?} is not the file its approved definition recorded; nothing was started. Plan or update the instance again."),
+    ).with("model", alias.to_string());
+    if paths.len() != approved.len() {
+        return Err(lost());
+    }
+    for (p, want) in paths.iter().zip(approved.iter()) {
+        let same_path = p.to_string_lossy() == want.path
+            || p.canonicalize().ok().zip(Path::new(&want.path).canonicalize().ok()).is_some_and(|(a, b)| a == b);
+        if !same_path {
+            return Err(lost());
+        }
+        let meta = std::fs::metadata(p).map_err(|_| lost())?;
+        if !meta.is_file() || meta.len() != want.size_bytes {
+            return Err(lost());
+        }
+        let (sha, n) = plinth_core::hash::sha256_file(p).map_err(|_| lost())?;
+        if n != want.size_bytes || !sha.eq_ignore_ascii_case(&want.sha256) {
+            return Err(lost());
+        }
+    }
+    Ok(())
+}
+
+/// The start review of one explicit drafter reference. Explicit Off never reads a drafter (the
+/// file may be gone without blocking that start). Otherwise a missing or unavailable explicit
+/// drafter is refused with `draft_not_found` and a sentence naming the instance, the drafter and
+/// the missing file; a reference retained unbound by migration is refused with
+/// `plan_input_changed` even if the file has appeared, because no exact content was approved
+/// yet. A bound reference is held to its recorded file(s) and full SHA-256. Nothing is downloaded,
+/// created, converted, renamed or moved here.
+fn review_instance_draft(
+    lib: &Library,
+    engine: EngineId,
+    id: &str,
+    unbound: bool,
+    drafting: Option<crate::types::Drafting>,
+    approved: &[crate::instances::DraftFileRef],
+    alias: &str,
+) -> Result<Option<PathBuf>, ManageError> {
+    if drafting == Some(crate::types::Drafting::Off)
+        || !matches!(engine, EngineId::LlamaCpp | EngineId::Strata)
+    {
+        return Ok(None);
+    }
+    let (path, paths) = match instance_draft_files(lib, engine, id) {
+        Ok(files) => files,
+        Err(e) => {
+            return Err(ManageError::new(
+                404,
+                Code::DraftNotFound,
+                format!("the explicit drafter {id:?} of instance {alias:?} is missing or unavailable: {}. The reference is kept on the instance; restore the file and bind the instance to its exact content again before starting; nothing was started.", e),
+            )
+            .with("model", alias.to_string())
+            .with("file", id.to_string()));
+        }
+    };
+    if unbound {
+        return Err(ManageError::new(
+            409,
+            Code::PlanInputChanged,
+            format!("the explicit drafter {id:?} of instance {alias:?} was kept without an exact content binding when the instance was migrated; the file is present now, but Plinth will not use an unbound drafter. Bind the instance again with the current file hash before starting; nothing was started."),
+        )
+        .with("model", alias.to_string())
+        .with("file", id.to_string()));
+    }
+    verify_instance_draft_files(&paths, approved, alias)?;
+    Ok(Some(path))
+}
+
 /// Turns one definition into a launch, from the files as they are now: the model the record's
 /// `model.library_id` names, the adapter for its engine, this PC's hardware, and the model's own
 /// locks. A record that cannot be prepared is refused before any child process exists.
@@ -710,6 +831,23 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     // (a projector beside the model, else the revision's shared one).
     options.mmproj = crate::modelmeta::vision_choice(&inner.library, &def.model.library_id)?;
     let adapter = (inner.factory)(engine_id).map_err(|e| ManageError::new(400, Code::EngineUnavailable, plain(&e)))?;
+    if let Some(id) = def.launch.draft_model.as_deref() {
+        if let Some(path) = review_instance_draft(
+            &inner.library,
+            engine_id,
+            id,
+            def.launch.draft_unbound,
+            options.tuning.drafting,
+            &def.launch.draft_files,
+            &def.alias,
+        )? {
+            if !adapter.side_inputs().draft {
+                return Err(ManageError::new(400, Code::EngineUnavailable,
+                    "this instance adapter cannot use the selected drafter; nothing was started"));
+            }
+            options.draft_model = Some(path);
+        }
+    }
     let hw = match inner.hw_override.lock().unwrap_or_else(|p| p.into_inner()).clone() {
         Some(hw) => hw,
         None => HardwareFacts::probe_basic(),
@@ -777,6 +915,7 @@ pub(crate) fn instance_options(def: &crate::instances::Instance) -> Result<Launc
     o.gpu_layers = def.launch.gpu_layers;
     o.n_cpu_moe = def.launch.n_cpu_moe;
     o.embedding = def.launch.embedding;
+    o.mtp = def.launch.mtp;
     o.extra_args = def.launch.extra_args.clone();
     let mut tuning: crate::types::Tuning = match &def.launch.tuning {
         Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| invalid(format!("launch.tuning is not valid for this version: {e}")))?,
@@ -1254,4 +1393,79 @@ mod tests {
         assert_eq!((o.tuning.threads, o.tuning.cache_type, o.tuning.drafting), (None, None, None));
         assert_eq!((o.tuning.vram_reserve_mib, o.tuning.conversation_cache_mib), (None, None));
     }
+    #[test]
+    fn an_instance_draft_reference_holds_exact_content_and_refuses_same_size_same_time_swaps() {
+        let d = tempfile::tempdir().unwrap();
+        let pack = d.path().join("drafter.pack");
+        std::fs::write(&pack, b"DF2P drafter A bytes").unwrap();
+        let sha = plinth_core::hash::sha256_bytes(b"DF2P drafter A bytes");
+        let approved = vec![crate::instances::DraftFileRef {
+            path: pack.to_string_lossy().into_owned(),
+            size_bytes: b"DF2P drafter A bytes".len() as u64,
+            sha256: sha,
+        }];
+        verify_instance_draft_files(std::slice::from_ref(&pack), &approved, "draft-inst").unwrap();
+        // Another file of the same size with the original time replaces the pack: the old record refuses.
+        let old_time = std::fs::metadata(&pack).unwrap().modified().unwrap();
+        let replacement = d.path().join("replacement.pack");
+        std::fs::write(&replacement, b"DF2P drafter B bytes").unwrap();
+        std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(old_time).unwrap();
+        std::fs::rename(&replacement, &pack).unwrap();
+        let e = verify_instance_draft_files(std::slice::from_ref(&pack), &approved, "draft-inst").unwrap_err();
+        assert_eq!(e.code, "plan_input_changed", "{e:?}");
+        assert!(e.message.contains("structured drafter"), "{}", e.message);
+    }
+
+    #[test]
+    fn the_draft_start_review_reports_missing_unbound_off_and_bound_swap() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path());
+        let id = "o/shared/main/drafter.pack";
+        let pack = lib.root().join("models").join(id);
+        std::fs::create_dir_all(pack.parent().unwrap()).unwrap();
+        let auto = Some(crate::types::Drafting::Auto);
+        let off = Some(crate::types::Drafting::Off);
+
+        // Missing + Auto: the retained unbound reference is reported with the instance, drafter id and missing file.
+        let e = review_instance_draft(&lib, EngineId::Strata, id, true, auto, &[], "default").unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (404, "draft_not_found"), "{e:?}");
+        assert!(
+            e.message.contains("explicit drafter")
+                && e.message.contains(id)
+                && e.message.contains("default")
+                && e.message.contains("missing"),
+            "{}",
+            e.message
+        );
+
+        // Missing + Off: explicit Off reads no drafter, so the same unbound reference does not block it.
+        assert_eq!(review_instance_draft(&lib, EngineId::Strata, id, true, off, &[], "default").unwrap(), None);
+
+        // Restore the file: unbound is not auto-trusted; it needs an explicit content binding first.
+        std::fs::write(&pack, b"DF2P fixture bytes").unwrap();
+        let e = review_instance_draft(&lib, EngineId::Strata, id, true, auto, &[], "default").unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "plan_input_changed"), "{e:?}");
+        assert!(e.message.contains("exact content binding") && e.message.contains(id), "{}", e.message);
+
+        // Bound reference: passes when the content matches, and refuses a same-size replacement.
+        let approved = vec![crate::instances::DraftFileRef {
+            path: pack.to_string_lossy().into_owned(),
+            size_bytes: b"DF2P fixture bytes".len() as u64,
+            sha256: plinth_core::hash::sha256_bytes(b"DF2P fixture bytes"),
+        }];
+        assert_eq!(
+            review_instance_draft(&lib, EngineId::Strata, id, false, auto, &approved, "default").unwrap(),
+            Some(pack.clone())
+        );
+        assert_eq!(review_instance_draft(&lib, EngineId::Strata, id, false, off, &approved, "default").unwrap(), None);
+        let old_time = std::fs::metadata(&pack).unwrap().modified().unwrap();
+        let replacement = d.path().join("replacement.pack");
+        std::fs::write(&replacement, b"DF2P fixture XXXX!").unwrap();
+        std::fs::File::options().write(true).open(&replacement).unwrap().set_modified(old_time).unwrap();
+        std::fs::rename(&replacement, &pack).unwrap();
+        let e = review_instance_draft(&lib, EngineId::Strata, id, false, auto, &approved, "default").unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (409, "plan_input_changed"), "{e:?}");
+        assert!(e.message.contains("structured drafter"), "{}", e.message);
+    }
+
 }

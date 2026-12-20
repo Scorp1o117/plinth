@@ -14,6 +14,7 @@
 //! | `<data dir>/settings.json` | `active_library`, `gateway_port` (section 6.1) |
 //! | `<data dir>/desktop-ui.json` | `current_model: {repo, revision, file?}` — the model the app had selected |
 //! | `<library>/models/<owner>/<repo>/<rev>/plinth.model.json` | the model's `auto_load`, `profiles`, `default_profile` |
+//! | `<data dir>/params/<model id>.launch.json` | complete launch selection when present |
 //! | `<library>/autoload.json` | `idle_unload_minutes` (only this maps onto the instance) |
 //! | `<library>/derived/.model-digests.json` | a content hash for the model file, if one was already read |
 //!
@@ -26,7 +27,7 @@
 //!   in that folder);
 //! * `model.sha256` from the digest record, else hashed once here — unless `no_hash` is set, in
 //!   which case the record is written without a hash and the first start fills it in;
-//! * `launch` from the model's `default_profile`, else the model's plain defaults;
+//! * `launch` from the model's launch file, else its default profile, else plain defaults;
 //! * `model_alias` = the profile's `alias` if it has one, else the model name — exactly what
 //!   0.1.7 put in `Endpoint.alias`, so no existing client has to change its `model` field;
 //! * `auto_load` from the model's `plinth.model.json` (default `deny`);
@@ -52,8 +53,9 @@
 //! followed here — see the PR body.)
 //!
 //! A corrupt `plinth.model.json` does not stop the migration: the model's entry may carry a
-//! settings error, and the migration then uses the plain defaults and says so (the note is on
-//! [`MigrationOutcome::Created::notes`]).
+//! settings error, and migration still uses a valid launch file or plain defaults (the note is on
+//! [`MigrationOutcome::Created::notes`]). An unsafe explicit drafter in the selected default
+//! profile is refused before hashing or writing, even if another setting is also invalid.
 //!
 //! Nothing-to-migrate (no `current_model`, no library, no model files) is a normal outcome:
 //! [`MigrationOutcome::Skipped`] with the reason, answered by the caller as
@@ -69,11 +71,11 @@ use serde_json::Value;
 use crate::autoload::AutoLoadConfig;
 use crate::library::{utc_compact, Library};
 use crate::manage::{list_library_models, ManageError};
-use crate::modelmeta::{resolve_launch, LaunchProfile, ModelStore};
+use crate::modelmeta::{launch_from_selection, LaunchProfile, ModelStore};
 use crate::types::{EngineId, Tuning};
 
 use super::{
-    AutoLoad, EngineRef, Instance, InstanceStore, LaunchParams, ModelRef, QueueParams, RestartMode,
+    AutoLoad, DraftFileRef, EngineRef, Instance, InstanceStore, LaunchParams, ModelRef, QueueParams, RestartMode,
     RestartPolicy, MIGRATION_BACKUP_PREFIX,
 };
 
@@ -289,36 +291,41 @@ pub fn migrate_default(
     };
     let library_id = row.id.clone();
 
-    // The model's saved settings: a corrupt file falls back to the plain defaults and is said
-    // out loud (section 6.3), it does not stop the migration.
+    // A present launch file replaces the entire profile. Reading it once also keeps an
+    // invalid or newer file from silently selecting a different engine or drafter.
+    let params = crate::launchfile::LaunchFiles::new(data_dir.join(crate::launchfile::DIR));
+    let from_file = params.read_for_migration(&library_id, check_profile_drafter)?;
     let meta_store = ModelStore::new(lib);
-    let (meta, settings_error) = match meta_store.get(&library_id) {
+    let saved = if from_file.is_some() {
+        meta_store.get(&library_id)
+    } else {
+        // Check the selected reference before general validation can discard it.
+        meta_store.get_with_entry_check(&library_id, check_saved_drafter)
+    };
+    let (meta, settings_error) = match saved {
         Ok(m) => (m, None),
+        Err(e) if e.code == Code::InstanceInvalid.as_str() => return Err(e),
         Err(e) => (Default::default(), Some(e.message.clone())),
     };
-    if let Some(e) = &settings_error {
-        notes.push(format!("the saved settings of {library_id} could not be read ({e}); the plain defaults were used"));
-    } else if let Some(e) = &row.settings_error {
-        notes.push(format!("the saved settings of {library_id} could not be read ({e}); the plain defaults were used"));
+    let used_file = from_file.is_some();
+    if let Some(e) = settings_error.as_ref().or(row.settings_error.as_ref()) {
+        let source = if used_file { "the launch file was kept with default model settings" }
+            else { "the plain defaults were used" };
+        notes.push(format!("the saved settings of {library_id} could not be read ({e}); {source}"));
     }
-
-    // The launch: the model's default profile, else the plain defaults (what 0.1.7 used when
-    // nobody chose a profile: `resolve_launch`).
-    let resolved = resolve_launch(lib, &library_id, None, false).unwrap_or_else(|_| {
-        // `resolve_launch` needs the file; the listing already proved it is there, so this is
-        // only a belt for a file that vanished between the two reads.
-        crate::modelmeta::ResolvedLaunch {
-            model_path: lib.root().join("models").join(&library_id),
-            engine: EngineId::LlamaCpp,
-            preset: crate::types::PresetId::Balanced,
-            options: Default::default(),
-            profile: None,
-            draft: None,
-            ple: None,
-        }
-    });
-    let chosen_profile: Option<LaunchProfile> = meta.selected_default().cloned();
-    let launch = launch_from_profile(&resolved, &chosen_profile);
+    let chosen_profile = from_file.map(|loaded| loaded.file.to_profile())
+        .or_else(|| meta.selected_default().cloned());
+    let resolved = launch_from_selection(
+        lib, crate::manage::resolve_model(lib, &library_id)?, &meta, chosen_profile.as_ref(), used_file, false,
+    );
+    // The instance format has no content binding for a selected PLE table. Never
+    // replace it with a different table or run without that explicit input.
+    if resolved.ple.is_some() || (resolved.engine == EngineId::Strata && meta.ple_gguf.is_some()) {
+        return Err(ManageError::new(400, Code::InstanceInvalid,
+            "the selected PLE table cannot be bound to an instance; nothing was written"));
+    }
+    let (launch, draft_notes) = launch_from_profile(lib, &resolved, &chosen_profile)?;
+    notes.extend(draft_notes);
     let model_alias = chosen_profile
         .as_ref()
         .and_then(|p| p.alias.clone())
@@ -403,15 +410,23 @@ pub fn migrate_default(
 
     // Backup first (section 6.3): if a copy fails, the migration writes nothing and says why.
     let backup_dir = backup(lib, &sources)?;
-    store.put(&inst).map_err(|e| {
-        // `put` already refused a name collision; a migration that lost a race to a hand-made
-        // `default.json` reports the same outcome `AlreadyExists` would have.
+    // put() also updates an existing alias. Recheck under the cross-process writer
+    // lock so another instance writer that won the race keeps its definition.
+    let _lock = store.lock_write()?;
+    let target = store.path("default")?;
+    match std::fs::symlink_metadata(&target) {
+        Ok(_) => return Ok(MigrationOutcome::AlreadyExists { alias: "default".into() }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&target, e)),
+    }
+    store.check_conflicts(&inst).map_err(|e| {
         if e.code == "instance_alias_conflict" {
             ManageError::new(e.status, Code::InstanceInvalid, e.message.clone())
         } else {
             e
         }
     })?;
+    store.write_locked(&inst)?;
     Ok(MigrationOutcome::Created {
         instance: inst,
         backup_dir,
@@ -466,17 +481,105 @@ fn model_display_name(row_name: &str, path: &Path) -> String {
     }
 }
 
+// Only the named default belongs to this migration. A bad sibling profile or a missing
+// default is an ordinary settings error. ModelMeta::validate requires an exact name.
+fn check_saved_drafter(entry: &Value) -> Result<(), ManageError> {
+    let Some(name) = entry.get("default_profile").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(profiles) = entry.get("profiles").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    for profile in profiles {
+        if profile.get("name").and_then(Value::as_str) != Some(name) {
+            continue;
+        }
+        check_profile_drafter(profile)?;
+    }
+    Ok(())
+}
+
+fn check_profile_drafter(profile: &Value) -> Result<(), ManageError> {
+    match profile.get("draft_model") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(id)) => check_migrated_draft_id(id),
+        Some(_) => Err(ManageError::new(
+            400,
+            Code::InstanceInvalid,
+            "the explicit drafter must be a file id string; nothing was written and the saved profile is unchanged",
+        )),
+    }
+}
+
+fn check_migrated_draft_id(id: &str) -> Result<(), ManageError> {
+    crate::modelmeta::check_draft_id("the draft model", id).map_err(|why| {
+        ManageError::new(
+            400,
+            Code::InstanceInvalid,
+            format!("the explicit drafter {id:?} cannot be kept on the migrated instance ({why}); nothing was written and the saved profile is unchanged"),
+        )
+        .with("file", id.to_string())
+    })
+}
+
 /// The launch parameters of the migrated record, from the resolved profile (or the plain
-/// defaults): section 6.2's `launch`.
+/// defaults): section 6.2's `launch`. Returns notes about a retained explicit drafter that could
+/// not be bound to exact content at migration time. An unsafe explicit drafter id is refused
+/// before any backup or instance write, leaving the saved profile and the 0.1.x selection untouched.
 fn launch_from_profile(
+    lib: &Library,
     resolved: &crate::modelmeta::ResolvedLaunch,
     profile: &Option<LaunchProfile>,
-) -> LaunchParams {
+) -> Result<(LaunchParams, Vec<String>), ManageError> {
     let o = &resolved.options;
     let tuning = profile
         .as_ref()
         .map(|p| p.tuning.clone())
         .unwrap_or_default();
+    // A structured drafter reference is resolved once here so the migrated instance carries the exact file(s) and
+    // content SHA-256 the approval binds. A missing, unreadable, empty or otherwise unavailable explicit drafter is
+    // never silently dropped and never invented: the reference is kept as `draft_unbound` so the start review can
+    // report it clearly and refuse to start until the caller explicitly binds the file again. Unsafe ids are refused
+    // before any write. Nothing is downloaded, converted, renamed, moved or deleted.
+    let mut draft_model = None;
+    let mut draft_files: Vec<DraftFileRef> = Vec::new();
+    let mut draft_unbound = false;
+    let mut draft_notes = Vec::new();
+    if let Some(id) = resolved.draft.as_deref() {
+        check_migrated_draft_id(id)?;
+        draft_model = Some(id.to_string());
+        let mut why = None;
+        match crate::manage::instance_draft_files(lib, resolved.engine, id) {
+            Ok((_, paths)) => {
+                for path in paths {
+                    match plinth_core::hash::sha256_file(&path) {
+                        Ok((sha256, size_bytes)) if size_bytes > 0 => draft_files.push(DraftFileRef {
+                            path: path.to_string_lossy().into_owned(),
+                            size_bytes,
+                            sha256,
+                        }),
+                        Ok(_) => {
+                            why = Some(format!("{} is empty", path.display()));
+                            break;
+                        }
+                        Err(e) => {
+                            why = Some(format!("{} could not be read ({e})", path.display()));
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(e) => why = Some(e),
+        }
+        if why.is_some() || draft_files.is_empty() {
+            draft_files.clear();
+            draft_unbound = true;
+            let why = why.unwrap_or_else(|| "no drafter file was resolved".into());
+            draft_notes.push(format!(
+                "the explicit drafter {id:?} was kept on the migrated instance without a content binding ({why}); the start review will report the missing or unbound file until it is restored and bound again"
+            ));
+        }
+    }
     let mut lp = LaunchParams {
         preset: resolved.preset,
         profile: resolved.profile.clone(),
@@ -500,13 +603,17 @@ fn launch_from_profile(
         batch_size: tuning.batch,
         threads: tuning.threads,
         embedding: o.embedding,
+        mtp: o.mtp,
         extra_args: o.extra_args.clone(),
+        draft_model,
+        draft_files,
+        draft_unbound,
         tuning: tuning_json(&tuning),
     };
     if let Some(p) = profile {
         lp.embedding = p.embedding || o.embedding;
     }
-    lp
+    Ok((lp, draft_notes))
 }
 
 /// The rest of a profile's tuning, as the instance file carries it (the `tuning` object):
@@ -636,6 +743,169 @@ mod tests {
             serde_json::to_string(&file).unwrap(),
         )
         .unwrap();
+    }
+
+    fn params_path(data: &Path) -> PathBuf {
+        let path = crate::launchfile::LaunchFiles::new(data.join(crate::launchfile::DIR))
+            .path_for(MODEL).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    }
+
+    #[test]
+    fn params_override_the_whole_profile_and_survive_reopening_and_user_edits() {
+        use crate::types::Drafting;
+        let (_l, data, lib) = fixture();
+        let mut old = LaunchProfile::new("old");
+        old.context = Some(32768);
+        old.alias = Some("old-alias".into());
+        old.gpu_layers = Some(20);
+        old.embedding = true;
+        old.mtp = true;
+        old.tuning.cache_type = Some(CacheType::Q8_0);
+        old.tuning.drafting = Some(Drafting::Mtp);
+        old.draft_model = Some("other/repo/main/old.gguf".into());
+        set_saved(&lib, &crate::modelmeta::ModelMeta {
+            auto_load: AutoLoadPolicy::Allow,
+            profiles: vec![old],
+            default_profile: Some("old".into()),
+            ..Default::default()
+        });
+        let saved = lib.root().join("models").join(MODEL).parent().unwrap().join(crate::modelmeta::FILE_NAME);
+        let old_bytes = std::fs::read(&saved).unwrap();
+        let path = params_path(data.path());
+        let mut file = crate::launchfile::LaunchFile::new(MODEL, EngineId::Strata);
+        file.alias = Some("params-alias".into());
+        file.tuning.drafting = Some(Drafting::Off);
+        file.tuning.flash_attn = Some(false);
+        file.tuning.threads = Some(3);
+        file.gpu_layers = Some(0);
+        file.extra_args = vec!["--drafting".into(), "future-mode".into()];
+        file.draft_model = Some("owner/repo/main/missing.pack".into());
+        let bytes = serde_json::to_vec_pretty(&file).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(migrate_default(&lib, Some(data.path()), true).unwrap().created());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(std::fs::read(&saved).unwrap(), old_bytes);
+        let reopened = Library::new(lib.root().to_owned());
+        let store = InstanceStore::new(&reopened);
+        let mut inst = store.get("default").unwrap();
+        assert_eq!(inst.engine.id, EngineId::Strata);
+        assert_eq!(inst.launch.profile.as_deref(), Some(crate::modelmeta::PARAMS_FILE_PROFILE));
+        assert_eq!(inst.model_alias, file.alias);
+        assert_eq!(inst.auto_load, AutoLoad::Allow);
+        assert_eq!(inst.launch.draft_model, file.draft_model);
+        assert!(inst.launch.draft_unbound && inst.launch.draft_files.is_empty());
+        let opts = crate::manage::instance_options(&inst).unwrap();
+        assert_eq!(opts.tuning.drafting, Some(Drafting::Off));
+        assert_eq!(opts.tuning.flash_attn, Some(false));
+        assert_eq!(opts.tuning.threads, Some(3));
+        assert_eq!(opts.gpu_layers, Some(0));
+        assert_eq!(opts.extra_args, file.extra_args);
+        assert!(!opts.embedding && !opts.mtp);
+        assert!(opts.context.is_none() && opts.tuning.cache_type.is_none());
+        inst.launch.context = Some(8192);
+        store.put(&inst).unwrap();
+        let target = store.path("default").unwrap();
+        let edited = std::fs::read(&target).unwrap();
+        std::fs::write(&path, b"external edit").unwrap();
+        assert!(matches!(migrate_default(&reopened, Some(data.path()), false).unwrap(),
+            MigrationOutcome::AlreadyExists { .. }));
+        assert_eq!(std::fs::read(target).unwrap(), edited);
+        assert_eq!(std::fs::read(path).unwrap(), b"external edit");
+        assert_eq!(InstanceStore::new(&lib).get("default").unwrap().launch.context, Some(8192));
+    }
+
+    #[test]
+    fn params_keep_omission_auto_legacy_mtp_and_missing_references_distinct() {
+        use crate::types::Drafting;
+        for (mode, legacy) in [(None, false), (Some(Drafting::Auto), false),
+            (None, true), (Some(Drafting::Mtp), false)] {
+            let (_l, data, lib) = fixture();
+            let mut file = crate::launchfile::LaunchFile::new(MODEL, EngineId::Strata);
+            file.tuning.drafting = mode;
+            file.mtp = legacy;
+            if !legacy && mode != Some(Drafting::Mtp) {
+                file.draft_model = Some("o/r/main/missing.pack".into());
+            }
+            let path = params_path(data.path());
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            migrate_default(&lib, Some(data.path()), true).unwrap();
+            let inst = InstanceStore::new(&lib).get("default").unwrap();
+            assert_eq!(inst.auto_load, AutoLoad::Deny);
+            assert_eq!(inst.launch.preset, PresetId::Balanced);
+            assert_eq!(inst.launch.draft_model, file.draft_model);
+            assert_eq!(inst.launch.draft_unbound, file.draft_model.is_some());
+            let opts = crate::manage::instance_options(&inst).unwrap();
+            assert_eq!(opts.tuning.drafting, mode);
+            assert_eq!(opts.mtp, legacy);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn params_bind_a_pack_even_when_model_settings_are_damaged() {
+        let (_l, data, lib) = fixture();
+        let dir = lib.root().join("models/Qwen/Qwen3-0.6B-GGUF/main");
+        let saved = dir.join(crate::modelmeta::FILE_NAME);
+        std::fs::write(&saved, b"broken").unwrap();
+        std::fs::write(dir.join("draft.pack"), b"pack bytes").unwrap();
+        let mut file = crate::launchfile::LaunchFile::new(MODEL, EngineId::Strata);
+        file.draft_model = Some("Qwen/Qwen3-0.6B-GGUF/main/draft.pack".into());
+        file.context = Some(4096);
+        std::fs::write(params_path(data.path()), serde_json::to_vec(&file).unwrap()).unwrap();
+        let out = migrate_default(&lib, Some(data.path()), true).unwrap();
+        let MigrationOutcome::Created { instance, notes, .. } = out else { panic!() };
+        assert!(notes.iter().any(|s| s.contains("launch file was kept")));
+        assert_eq!(instance.launch.context, Some(4096));
+        assert_eq!(instance.auto_load, AutoLoad::Deny);
+        assert!(!instance.launch.draft_unbound);
+        assert_eq!(instance.launch.draft_files.len(), 1);
+        assert_eq!(instance.launch.draft_files[0].sha256, plinth_core::hash::sha256_bytes(b"pack bytes"));
+        assert_eq!(std::fs::read(saved).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn params_unsafe_drafter_is_a_migration_error_only_for_the_selected_current_file() {
+        for (schema, model, draft, status) in [
+            (1, MODEL, serde_json::json!("../unsafe.pack"), 400),
+            (1, MODEL, serde_json::json!(false), 400),
+            (2, MODEL, serde_json::json!("../unsafe.pack"), 422),
+            (1, "o/r/main/other.gguf", serde_json::json!(false), 422),
+        ] {
+            let (_l, data, lib) = fixture();
+            let path = params_path(data.path());
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": schema, "model": model, "context": 1, "draft_model": draft
+            })).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+            assert_eq!(err.status, status, "{err:?}");
+            assert_eq!(err.code, if status == 400 { "instance_invalid" } else { "params_file_invalid" });
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(!lib.instances_dir().exists());
+            assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
+        }
+    }
+
+    #[test]
+    fn params_errors_refuse_before_digest_backup_or_instance_and_preserve_bytes() {
+        for (value, code) in [
+            (b"{".to_vec(), "params_file_invalid"),
+            (serde_json::json!({"schemaVersion": 99, "model": MODEL}).to_string().into_bytes(), "params_file_invalid"),
+            (serde_json::json!({"schemaVersion": 1, "model": "o/r/main/other.gguf"}).to_string().into_bytes(), "params_file_invalid"),
+            (serde_json::json!({"schemaVersion": 1, "model": MODEL, "ple_gguf": "o/r/main/table.gguf"}).to_string().into_bytes(), "instance_invalid"),
+        ] {
+            let (_l, data, lib) = fixture();
+            let path = params_path(data.path());
+            std::fs::write(&path, &value).unwrap();
+            let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+            assert_eq!(err.code, code, "{err:?}");
+            assert_eq!(std::fs::read(path).unwrap(), value);
+            assert!(!lib.instances_dir().exists());
+            assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
+        }
     }
 
     fn autoload_json(lib: &Library, text: &str) {
@@ -971,4 +1241,107 @@ mod tests {
         // no build folder was claimed or created for the null triple
         assert!(!lib.engines_dir(EngineId::LlamaCpp).exists());
     }
+    #[test]
+    fn a_profile_with_a_strata_structured_drafter_migrates_the_reference_and_exact_file_hash() {
+        let (_l, data, lib) = fixture();
+        let mut meta = crate::modelmeta::ModelMeta::default();
+        let mut p = LaunchProfile::new("Strata draft");
+        p.engine = EngineId::Strata;
+        p.draft_model = Some("Qwen/Qwen3-0.6B-GGUF/main/drafter.pack".into());
+        meta.profiles = vec![p];
+        meta.default_profile = Some("Strata draft".into());
+        let pack = lib.root().join("models/Qwen/Qwen3-0.6B-GGUF/main/drafter.pack");
+        std::fs::write(&pack, b"DF2P fixture bytes").unwrap();
+        set_saved(&lib, &meta);
+        autoload_json(&lib, r#"{"schema":1,"idle_unload_minutes":0}"#);
+        let out = migrate_default(&lib, Some(data.path()), true).unwrap();
+        let inst = out.instance().expect("migrated");
+        assert_eq!(inst.launch.draft_model.as_deref(), Some("Qwen/Qwen3-0.6B-GGUF/main/drafter.pack"));
+        assert_eq!(inst.launch.draft_files.len(), 1);
+        assert_eq!(std::path::Path::new(&inst.launch.draft_files[0].path).canonicalize().unwrap(), pack.canonicalize().unwrap());
+        assert_eq!(inst.launch.draft_files[0].sha256, plinth_core::hash::sha256_bytes(b"DF2P fixture bytes"));
+        assert_eq!(inst.launch.draft_files[0].size_bytes, b"DF2P fixture bytes".len() as u64);
+        inst.validate().expect("migration wrote a valid bound draft reference");
+    }
+
+    #[test]
+    fn migrate_default_rejects_bad_drafters_before_hashing_or_backup() {
+        for id in [
+            serde_json::json!("../outside.pack"),
+            serde_json::json!(""),
+            serde_json::json!("/outside.pack"),
+            serde_json::json!("C:\\outside.pack"),
+            serde_json::json!("o/r/main/bad\n.pack"),
+            serde_json::json!(42),
+        ] {
+            let (_l, data, lib) = fixture();
+            let model = lib.root().join("models").join(MODEL);
+            let path = model.parent().unwrap().join(crate::modelmeta::FILE_NAME);
+            // Also exercise an earlier validation error alongside the unsafe id.
+            let context = if id == "../outside.pack" { 2048 } else { 1 };
+            let saved = serde_json::json!({
+                "schema": 1,
+                "models": { "Qwen3-0.6B-Q8_0.gguf": {
+                    "default_profile": "Draft",
+                    "profiles": [
+                        { "name": "Other" },
+                        { "name": "Draft", "context": context, "draft_model": id }
+                    ]
+                }}
+            }).to_string();
+            std::fs::write(&path, &saved).unwrap();
+            let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+            assert_eq!((err.status, err.code.as_str()), (400, "instance_invalid"), "{id}");
+            assert!(err.message.contains("explicit drafter"), "{err:?}");
+            assert!(!lib.root().join("instances").exists());
+            assert!(crate::model_digest::known(&lib, &model).is_none());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), saved);
+        }
+    }
+
+    #[test]
+    fn unrelated_invalid_settings_still_use_defaults_with_a_note() {
+        let (_l, data, lib) = fixture();
+        let mut other = LaunchProfile::new("Other");
+        other.draft_model = Some("../outside.pack".into());
+        let meta = crate::modelmeta::ModelMeta {
+            profiles: vec![other, LaunchProfile::new("Selected")],
+            default_profile: Some("Selected".into()),
+            ..Default::default()
+        };
+        set_saved(&lib, &meta);
+        let err = ModelStore::new(&lib).get(MODEL).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (422, "invalid_model_settings"));
+        let out = migrate_default(&lib, Some(data.path()), true).unwrap();
+        let MigrationOutcome::Created { instance, notes, .. } = out else {
+            panic!("{out:?}")
+        };
+        assert!(instance.launch.profile.is_none());
+        assert!(notes.iter().any(|note| note.contains("could not be read")));
+    }
+
+    #[test]
+    fn an_unsafe_explicit_drafter_id_is_refused_before_any_write() {
+        let (_l, _data, lib) = fixture();
+        let resolved = crate::modelmeta::ResolvedLaunch {
+            model_path: lib.root().join("models").join(MODEL),
+            engine: EngineId::Strata,
+            preset: crate::types::PresetId::Balanced,
+            options: Default::default(),
+            profile: None,
+            draft: Some("../outside.pack".into()),
+            ple: None,
+        };
+        let profile = Some(LaunchProfile::new("Unsafe draft"));
+        let err = launch_from_profile(&lib, &resolved, &profile).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (400, "instance_invalid"), "{err:?}");
+        assert!(
+            err.message.contains("explicit drafter")
+                && err.message.contains("nothing was written")
+                && err.message.contains("saved profile is unchanged"),
+            "{}",
+            err.message
+        );
+    }
+
 }

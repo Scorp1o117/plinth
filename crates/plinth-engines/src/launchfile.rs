@@ -166,10 +166,11 @@ impl LaunchFile {
                 return Err("alias must be 1 to 128 characters without control characters".into());
             }
         }
-        for (what, id) in [("the draft model", &self.draft_model), ("the PLE table", &self.ple_gguf)] {
-            if let Some(id) = id {
-                check_library_id(what, id)?;
-            }
+        if let Some(id) = &self.draft_model {
+            crate::modelmeta::check_draft_id("the draft model", id)?;
+        }
+        if let Some(id) = &self.ple_gguf {
+            check_library_id("the PLE table", id)?;
         }
         self.tuning.validate()?;
         crate::types::validate_extra_args(&self.extra_args)?;
@@ -352,6 +353,32 @@ impl LaunchFiles {
 
     pub fn read(&self, id: &str) -> Result<Option<Loaded>, ParamError> {
         self.snapshot(id)?.map(|s| s.loaded(id)).transpose()
+    }
+
+    /// Inspect a damaged, current-schema entry for migration-specific errors on
+    /// the very same bytes. Other models, syntax errors and future schemas keep
+    /// the normal structured launch-file error and recovery information.
+    pub(crate) fn read_for_migration(
+        &self,
+        id: &str,
+        check: impl FnOnce(&serde_json::Value) -> Result<(), ManageError>,
+    ) -> Result<Option<Loaded>, ManageError> {
+        let Some(snapshot) = self.snapshot(id).map_err(ParamError::into_manage)? else {
+            return Ok(None);
+        };
+        match snapshot.loaded(id) {
+            Ok(loaded) => Ok(Some(loaded)),
+            Err(error) => {
+                if let Ok(entry) = serde_json::from_slice::<serde_json::Value>(&snapshot.bytes) {
+                    if entry["schemaVersion"].as_u64() == Some(u64::from(SCHEMA_VERSION))
+                        && entry["model"].as_str() == Some(id)
+                    {
+                        check(&entry)?;
+                    }
+                }
+                Err(error.into_manage())
+            }
+        }
     }
 
     // A conflict choice acknowledges only the exact version shown in the dialog.

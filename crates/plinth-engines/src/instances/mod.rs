@@ -300,6 +300,17 @@ pub struct ModelRef {
     pub shards: u32,
 }
 
+/// One exact file of a structured drafter an instance was approved with: its path (the resolved file, so all parts
+/// of a split llama.cpp drafter are listed), its size and its content SHA-256. A changed or substituted file does not
+/// match the instance's approved definition and is refused before launch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DraftFileRef {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
 /// The launch parameters of an instance, one-for-one with the saved profile fields
 /// (`modelmeta::LaunchProfile`, `types::LaunchOptions`/`types::Tuning`). Every field is
 /// optional except `preset`, `embedding` and `extra_args`, which are always written out so the
@@ -328,8 +339,25 @@ pub struct LaunchParams {
     pub threads: Option<u32>,
     #[serde(default)]
     pub embedding: bool,
+    /// Legacy request kept separately from an explicitly selected tuning.drafting mode.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mtp: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_args: Vec<String>,
+    /// The structured drafter reference (a library id below `<library>/models`, for example a Strata DFlash2
+    /// `.pack`), kept apart from the tuning/extra-argument text so an approval or reused instance binds the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_model: Option<String>,
+    /// The exact files and content SHA-256 values of the structured drafter (all parts when it is split). Change any
+    /// file or part and the old approval/definition no longer matches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub draft_files: Vec<DraftFileRef>,
+    /// True only when migration kept an explicit `draft_model` reference but could not read and hash the file(s)
+    /// at migration time (missing, unreadable, empty or otherwise unavailable). Such a record carries
+    /// `draft_model` with no `draft_files`: the start review reports the missing file or refuses the unbound
+    /// reference, and nothing is started until the caller explicitly binds the file(s) again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub draft_unbound: bool,
     /// The tuning fields a saved profile carries that the fixed list above does not name
     /// (`parallel`, `ram_keep_gib`, `vram_reserve_mib`, `pool_workers`, `prefill`,
     /// `conversation_cache_mib`, `projector_on_cpu`, `drafting`). Kept verbatim (object or
@@ -341,6 +369,10 @@ pub struct LaunchParams {
 
 fn default_devices_word() -> String {
     "auto".to_string()
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// `launch.devices` on disk is the plain word form (`"auto"`, `"cpu"`, `"0,1"`, section 1.2),
@@ -387,7 +419,11 @@ impl Default for LaunchParams {
             batch_size: None,
             threads: None,
             embedding: false,
+            mtp: false,
             extra_args: Vec::new(),
+            draft_model: None,
+            draft_files: Vec::new(),
+            draft_unbound: false,
             tuning: None,
         }
     }
@@ -1006,6 +1042,25 @@ fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
     }
     crate::types::validate_extra_args(&l.extra_args)
         .map_err(|e| format!("launch.extra_args: {e}"))?;
+    if let Some(id) = &l.draft_model {
+        crate::modelmeta::check_draft_id("launch.draft_model", id)?;
+    }
+    if l.draft_unbound && (l.draft_model.is_none() || !l.draft_files.is_empty()) {
+        return Err("launch.draft_unbound is only valid when launch.draft_model is retained without launch.draft_files".into());
+    }
+    if l.draft_model.is_some() && l.draft_files.is_empty() && !l.draft_unbound {
+        return Err("launch.draft_files must list the exact drafter file(s) and content SHA-256 when launch.draft_model is set".into());
+    }
+    for f in &l.draft_files {
+        if f.path.trim().is_empty() || f.path.chars().any(char::is_control) {
+            return Err("launch.draft_files[].path must be a non-empty file path without control characters".into());
+        }
+        if f.sha256.len() != 64
+            || !f.sha256.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err("launch.draft_files[].sha256 must be 64 lowercase hex characters".into());
+        }
+    }
     if let Some(p) = &l.profile {
         if p.trim().is_empty() || p.chars().count() > 96 || has_control(p) {
             return Err(format!(
