@@ -1,6 +1,6 @@
 """Local-only references for author-validated packages. No engine loader."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -208,8 +208,10 @@ _store_lock = threading.Lock()
 
 
 @contextmanager
-def database(db, mode):
-    with _store_lock:
+def database(db, mode, *, readers=None):
+    # On POSIX, closing any descriptor for the database drops this process's
+    # record locks. End the transaction, close extra readers, then unlock.
+    with _store_lock, (readers if readers is not None else nullcontext()):
         if mode == "import" and not os.path.lexists(db.parent):
             author.require(not os.path.lexists(db.parent.parent / db.name), CONFLICT)
             with first_import(db) as conn:
@@ -259,10 +261,10 @@ def bind(profile, raw, expected, engine, confirmation):
 
 
 @contextmanager
-def checked_binding(profile, expected, engine):
+def checked_binding(profile, expected, engine, *, readers=None):
     """Keep the rollback-mode read transaction through a short host handoff."""
     db = location(profile)
-    with database(db, "check") as conn:
+    with database(db, "check", readers=readers) as conn:
         conn.execute("BEGIN")
         row = conn.execute("SELECT raw, binding FROM packages WHERE digest=?", (expected,)).fetchone()
         author.require(row is not None and row[1] is not None, "no active binding")

@@ -21,8 +21,7 @@ def _snapshot(view, definition, files):
     # A store edit conservatively asks for fresh consent. The SQLite rollback
     # header change counter also covers filesystems with coarse timestamps.
     db = binding.location(view["profile"])
-    # On POSIX even closing a separate descriptor for the database can release
-    # SQLite's process locks. Close it only after the transaction has ended.
+    # The store owns the reader stack through transaction cleanup.
     stream = files.enter_context(db.open("rb"))
     stream.seek(24)
     counter = stream.read(4)
@@ -41,7 +40,8 @@ class FirstLaunch:
     def request(self, profile, expected, engine, definition):
         with self._lock:
             self._pending = None
-            with ExitStack() as files, binding.checked_binding(profile, expected, engine) as view:
+            files = ExitStack()
+            with binding.checked_binding(profile, expected, engine, readers=files) as view:
                 snapshot = _snapshot(view, definition, files)
                 token = secrets.token_hex(32)
                 self._pending = token, snapshot
@@ -61,7 +61,8 @@ class FirstLaunch:
             pending, self._pending = self._pending, None
         author.require(pending is not None and type(token) is str and token.isascii()
                        and secrets.compare_digest(token, pending[0]), "confirm this start")
-        with ExitStack() as files, binding.checked_binding(profile, expected, engine) as view:
+        files = ExitStack()
+        with binding.checked_binding(profile, expected, engine, readers=files) as view:
             author.require(_snapshot(view, definition, files) == pending[1],
                            "selection or instance changed; request a new start")
             yield

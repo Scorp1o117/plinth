@@ -1,9 +1,12 @@
 """Synthetic binding fixtures. The Rust test owns the sole fake child process."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 import os
 import subprocess
 import sys
@@ -94,6 +97,87 @@ class FirstLaunchTests(unittest.TestCase):
             conn.execute("UPDATE packages SET raw=?", (RAW + b" ",))
         self.assertRaisesRegex(author.Invalid, "digest mismatch", self.start, token)
         self.assertEqual(self.starts, [])
+
+    def check_cleanup(self, action):
+        # Two independent host sessions, one process and one SQLite file.
+        earlier = launch.FirstLaunch()
+        if action != "request":
+            previous = earlier.request(*self.args)["start_confirmation"]
+        token = self.request()
+        closing, resume, ended = Event(), Event(), Event()
+        snapshot, transaction = launch._snapshot, binding.transaction
+
+        @contextmanager
+        def track_transaction(*args, **kwargs):
+            try:
+                with transaction(*args, **kwargs) as conn:
+                    yield conn
+            finally:
+                ended.set()
+
+        def pause_close():
+            # LIFO: immediately before the separate header descriptor closes.
+            closing.set()
+            self.assertTrue(resume.wait(15))
+
+        def track_snapshot(view, definition, files):
+            result = snapshot(view, definition, files)
+            files.callback(pause_close)
+            return result
+
+        def first():
+            if action == "request":
+                earlier.request(*self.args)
+            elif action == "confirm":
+                with earlier.confirm(previous, *self.args):
+                    pass
+            else:
+                with self.assertRaisesRegex(RuntimeError, "fake failure"):
+                    with earlier.confirm(previous, *self.args):
+                        raise RuntimeError("fake failure")
+
+        def revoke():
+            return subprocess.run([sys.executable, "-IBS", str(HERE / "binding.py"),
+                                   "revoke", str(self.profile), DIGEST, "--confirm"],
+                                  capture_output=True, timeout=15)
+
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                with patch.object(launch, "_snapshot", track_snapshot), \
+                        patch.object(binding, "transaction", track_transaction):
+                    prior = pool.submit(first)
+                    self.assertTrue(closing.wait(10))
+                self.assertTrue(ended.is_set(), "transaction must end before descriptor close")
+                # If the lock was released early, force the dangerous ordering:
+                # let the next reader enter before the old descriptor closes.
+                serialized = binding._store_lock.locked()
+                if serialized:
+                    resume.set()
+                    prior.result(timeout=10)
+                with self.host.confirm(token, *self.args):
+                    resume.set()
+                    prior.result(timeout=10)
+                    blocked = revoke()
+                    self.assertEqual(blocked.returncode, 1, "revoked during handoff")
+                    self.assertIn(b"check the local file and private profile", blocked.stderr)
+                    self.assertTrue(serialized)
+            finally:
+                resume.set()
+        self.assertTrue(binding.check(*self.args[:3])["bound"])
+        self.assertEqual(revoke().returncode, 0)
+        self.assertRaisesRegex(author.Invalid, "no active binding", self.request)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-scoped record locks")
+    def test_request_cleanup_preserves_next_handoff(self):
+        self.check_cleanup("request")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-scoped record locks")
+    def test_confirmation_cleanup_preserves_next_handoff(self):
+        self.check_cleanup("confirm")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process-scoped record locks")
+    def test_failed_confirmation_cleanup_preserves_next_handoff(self):
+        self.check_cleanup("exception")
 
     def test_direct_revocation_before_confirmation(self):
         token = self.request()
