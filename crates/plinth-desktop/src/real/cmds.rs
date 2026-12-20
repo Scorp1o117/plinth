@@ -1043,7 +1043,12 @@ pub async fn byok_save(req: super::byok::Save) -> R<super::byok::Profile> {
 }
 
 #[tauri::command]
-pub async fn byok_delete(req: super::byok::Remove) -> R<()> {
+pub async fn byok_check_target(req: super::byok::KeyRef) -> R<super::byok::Profile> {
+    super::byok::check_target(req).map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn byok_delete(req: super::byok::KeyRef) -> R<()> {
     super::byok::delete(req).map_err(String::from)
 }
 

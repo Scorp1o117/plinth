@@ -1,0 +1,40 @@
+import { describeService } from '../service-discovery.mjs';
+
+// Session-only preview. A successful check is a snapshot, never permission to send.
+// Local chat stays suspended until the user explicitly returns, including on failure.
+export function chatTarget(api) {
+  let state = { kind: 'local' };
+  return {
+    get state() { return state; },
+    local() { state = { kind: 'local' }; },
+    invalidate() {
+      if (state.kind !== 'local') state = { kind: 'failed' };
+    },
+    async preview() {
+      // A recheck must not implicitly select a replacement created in another process.
+      const previous = state.kind === 'verified' ? state : null;
+      const pending = { kind: 'checking' };
+      state = pending;
+      try {
+        const saved = previous || await api.byok();
+        if (state !== pending) return;
+        if (!saved) {
+          state = { kind: 'missing' };
+          return;
+        }
+        const { baseUrl, model, keyRef } = saved;
+        const service = describeService('openai', baseUrl);
+        if (!keyRef || !model) throw new Error();
+        const checked = await api.checkByokTarget(keyRef);
+        if (state !== pending) return;
+        if (checked.keyRef !== keyRef || checked.baseUrl !== baseUrl || checked.model !== model) {
+          throw new Error();
+        }
+        // Keep the exact stored URL for comparison. The descriptor only formats the preview.
+        state = { kind: 'verified', keyRef, model, baseUrl, displayUrl: service.baseUrl };
+      } catch {
+        if (state === pending) state = { kind: 'failed' };
+      }
+    },
+  };
+}

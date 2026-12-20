@@ -35,6 +35,15 @@ async function call(cmd, req) {
 
 export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
 
+// Even a failed readback can follow a successful mutation. Invalidate previews
+// before the operation and invalidate any selection started while it was pending.
+export const byokChanges = new EventTarget();
+async function mutateByok(cmd, req) {
+  byokChanges.dispatchEvent(new Event('change'));
+  try { return await call(cmd, req); }
+  finally { byokChanges.dispatchEvent(new Event('change')); }
+}
+
 export const api = {
   hardware: () => call('hardware_profile'),
   search: (query, sort = 'trending') => call('hub_search', { query, sort }),
@@ -101,8 +110,9 @@ export const api = {
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
-  saveByok: (req) => call('byok_save', req),
-  deleteByok: (keyRef) => call('byok_delete', { keyRef }),
+  checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
+  saveByok: (req) => mutateByok('byok_save', req),
+  deleteByok: (keyRef) => mutateByok('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
   // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.

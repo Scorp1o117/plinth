@@ -15,7 +15,7 @@ import { mkdtempSync, readFileSync, writeFileSync, cpSync, existsSync } from 'no
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -280,4 +280,53 @@ test('summary events are isolated, cancellation and a late result cannot change 
   assert.deepEqual(S.chat.messages, []);
   assert.equal(original.at(-1).content, 'reply');
   assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req.id === 'summary-2'));
+});
+
+test('offline BYOK selection sends only the reference and never dispatches the local draft', async () => {
+  reset();
+  const view = fakeEl();
+  const orig = document.querySelector;
+  const invoke = window.__TAURI__.core.invoke;
+  const profile = { model: 'offline<model>', baseUrl: 'https://example.invalid/proxy/v1', keyRef: 'opaque-only' };
+  const seen = [];
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_delete') return;
+    return invoke(cmd, args);
+  };
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ kind: 'text', name: 'private.txt', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    assert.equal(seen.length, 0);
+    await actions['chat-byok']();
+    assert.match(view.innerHTML, /offline&lt;model&gt;/);
+    assert.match(view.innerHTML, /example\.invalid\/proxy\/v1/);
+    assert.doesNotMatch(view.innerHTML, /opaque-only|chat-send|local history|local draft|private\.txt/);
+    assert.equal(await send('never send'), false);
+    await chat.summarize();
+    await actions['chat-suggest']({ dataset: { text: 'no' } });
+    assert.deepEqual(seen, [['byok_get', {}], ['byok_check_target', { req: { keyRef: 'opaque-only' } }]]);
+    const { api } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    await api.deleteByok(profile.keyRef);
+    assert.doesNotMatch(view.innerHTML, /example\.invalid/);
+    assert.equal(await send('no fallback'), false);
+    assert.equal(seen.length, 3);
+    actions['chat-local']();
+    assert.equal(chat.draftText(), 'local draft');
+    assert.equal(S.chat.attachments[0].text, 'private');
+    assert.equal(S.chat.messages[0].content, 'local history');
+    chatBehavior = () => 'explicit-local';
+    assert.equal(await send('local only'), true);
+    assert.equal(seen.filter(([cmd]) => cmd === 'chat_send').length, 1);
+    assert.equal(JSON.stringify(seen.at(-1)).includes('opaque-only'), false);
+    await actions['chat-byok']();
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_get').length, 1);
+    clearChat();
+  } finally {
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = orig;
+  }
 });

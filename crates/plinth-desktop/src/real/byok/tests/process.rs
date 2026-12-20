@@ -70,7 +70,7 @@ fn participant() {
         assert!(gate.try_enter().unwrap().is_none());
         fs::write(root.join("ready"), []).unwrap();
         let store = Fake(root, false);
-        gate.run(|| remove(&store, Remove { key_ref: first() })).unwrap();
+        gate.run(|| remove(&store, KeyRef { key_ref: first() })).unwrap();
         return;
     }
     let store = Fake(root.clone(), true);
@@ -81,7 +81,7 @@ fn participant() {
             req.api_key = "synthetic-replacement".into();
             save(&store, req, second())?;
         } else if role == "delete" {
-            remove(&store, Remove { key_ref: first() })?;
+            remove(&store, KeyRef { key_ref: first() })?;
         } else {
             store.pause();
         }
@@ -95,7 +95,7 @@ fn old_delete_and_replace_recheck_after_another_process_rotates_the_key() {
     let dir = tmp.path();
     let store = Fake(dir.to_owned(), false);
     save(&store, input(), first()).unwrap();
-    let stale = Remove { key_ref: first() };
+    let stale = KeyRef { key_ref: first() };
     let mut replacement = input();
     replacement.previous_ref = Some(first());
     let mut other = child(dir, "replace");

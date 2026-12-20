@@ -267,6 +267,7 @@ pub fn run() {
             cmds::instance_logs,
             cmds::gateway_status,
             cmds::byok_get,
+            cmds::byok_check_target,
             cmds::byok_save,
             cmds::byok_delete,
             cmds::settings_get,

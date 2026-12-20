@@ -35,7 +35,7 @@ pub struct Save {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Remove {
+pub struct KeyRef {
     key_ref: String,
 }
 
@@ -115,10 +115,12 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
     Ok(binding.profile)
 }
 
-fn remove(store: &dyn SecretStore, req: Remove) -> Result<()> {
-    if read(store)?.is_none_or(|p| p.key_ref != req.key_ref) {
-        return Err(STALE);
-    }
+fn checked_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
+    read(store)?.filter(|p| p.key_ref == key_ref).ok_or(STALE)
+}
+
+fn remove(store: &dyn SecretStore, req: KeyRef) -> Result<()> {
+    checked_profile(store, &req.key_ref)?;
     store.delete(SLOT).map_err(|_| STORE)?;
     // CredentialStore::delete is best effort, including when Windows refused the deletion.
     if store.get(SLOT).map_err(|_| STORE)?.is_some() {
@@ -161,7 +163,12 @@ pub fn replace(req: Save) -> Result<Profile> {
     })
 }
 
-pub fn delete(req: Remove) -> Result<()> {
+// A snapshot for offline selection only. Never authorize a later send with this result.
+pub fn check_target(req: KeyRef) -> Result<Profile> {
+    with_store(|store| checked_profile(store, &req.key_ref))
+}
+
+pub fn delete(req: KeyRef) -> Result<()> {
     with_store(|store| remove(store, req))
 }
 

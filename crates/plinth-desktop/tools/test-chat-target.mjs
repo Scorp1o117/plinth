@@ -1,0 +1,107 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { chatTarget } from '../ui/js/screens/chat-target.mjs';
+import { describeService, parseModels } from '../lib/service-discovery.mjs';
+import * as bundled from '../ui/js/service-discovery.mjs';
+
+const profile = { keyRef: 'ref-a', baseUrl: 'https://example.invalid', model: 'CaseSensitive' };
+
+test('the compatibility entry and the desktop share one service descriptor and parser', () => {
+  assert.equal(describeService, bundled.describeService);
+  assert.equal(parseModels, bundled.parseModels);
+});
+
+test('cancel before lookup completes or switch during verification discards late results', async () => {
+  const lookup = Promise.withResolvers();
+  const check = Promise.withResolvers();
+  const seen = [];
+  const target = chatTarget({
+    byok: () => lookup.promise,
+    checkByokTarget(ref) { seen.push(ref); return check.promise; },
+  });
+  assert.equal(target.state.kind, 'local');
+  const first = target.preview();
+  target.local();
+  lookup.resolve(profile);
+  await first;
+  assert.deepEqual(seen, []);
+  const second = target.preview();
+  await Promise.resolve();
+  assert.deepEqual(seen, ['ref-a']);
+  target.local();
+  check.resolve(profile);
+  await second;
+  assert.deepEqual(target.state, { kind: 'local' });
+});
+
+test('missing, stale, malformed or unavailable bindings never select a fallback', async () => {
+  for (const change of [{ keyRef: 'ref-b' }, { model: 'new' }, { baseUrl: 'https://other.invalid' }, null]) {
+    const target = chatTarget({
+      byok: async () => profile,
+      checkByokTarget: async () => change ? { ...profile, ...change } : null,
+    });
+    await target.preview();
+    assert.deepEqual(target.state, { kind: 'failed' });
+  }
+  for (const saved of [null, { ...profile, baseUrl: 'https://example.invalid/?secret=value' }]) {
+    const target = chatTarget({ byok: async () => saved });
+    await target.preview();
+    assert.deepEqual(target.state, { kind: saved ? 'failed' : 'missing' });
+  }
+  const denied = chatTarget({ byok: async () => { throw new Error('private'); } });
+  await denied.preview();
+  assert.deepEqual(denied.state, { kind: 'failed' });
+});
+
+test('a revoked selection cannot overwrite a newer preview even if its check completes last', async () => {
+  const slow = Promise.withResolvers();
+  const next = { ...profile, keyRef: 'ref-b', model: 'next' };
+  let saved = profile;
+  const target = chatTarget({
+    byok: async () => saved,
+    checkByokTarget: ref => ref === profile.keyRef ? slow.promise : next,
+  });
+  const old = target.preview();
+  await Promise.resolve();
+  target.invalidate();
+  saved = next;
+  await target.preview();
+  slow.resolve(profile);
+  await old;
+  assert.deepEqual(target.state, { kind: 'verified', ...next, displayUrl: 'https://example.invalid/v1' });
+});
+
+test('mock dispatch rechecks only the chosen reference and refuses rotation or deletion', async () => {
+  const deliveries = [];
+  const requests = [];
+  let bound = profile;
+  const target = chatTarget({
+    byok: async () => bound,
+    checkByokTarget: async ref => {
+      requests.push(ref);
+      if (ref !== bound?.keyRef) throw new Error('stale');
+      return bound;
+    },
+  });
+  // The fake sink exists only in this test. Production has no outbound BYOK route.
+  const dispatch = () => {
+    const selected = target.state;
+    if (selected.kind !== 'verified' || selected.keyRef !== bound?.keyRef) return;
+    deliveries.push(bound.model);
+  };
+  await target.preview();
+  dispatch();
+  bound = { ...profile, keyRef: 'rotated', model: 'replacement' };
+  await target.preview();
+  assert.equal(target.state.kind, 'failed');
+  dispatch();
+  assert.deepEqual(requests, ['ref-a', 'ref-a']);
+  await target.preview();
+  dispatch();
+  bound = null;
+  await target.preview();
+  dispatch();
+  assert.deepEqual(deliveries, ['CaseSensitive', 'replacement']);
+  assert.deepEqual(requests, ['ref-a', 'ref-a', 'rotated', 'rotated']);
+  assert.equal(target.state.kind, 'failed');
+});

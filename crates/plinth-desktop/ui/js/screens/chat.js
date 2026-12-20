@@ -7,13 +7,22 @@
 // the running model can see (the same facts the library card shows).
 import { $, esc, ico, bad, toast, gb, hint, errorBlock, redrawKeepFocus } from '../util.js';
 import { S, running, applyChat } from '../store.js';
-import { api } from '../api.js';
+import { api, byokChanges } from '../api.js';
+import { chatTarget } from './chat-target.mjs';
 import { t, th, ta, lz, raw } from '../i18n.js';
 import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, addToList, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
 
 import { compact, context, canCompact } from '../chat-context.js';
 
 const el = () => $('[data-view=chat]');
+const target = chatTarget(api);
+const local = () => target.state.kind === 'local';
+byokChanges.addEventListener('change', () => {
+  if (local()) return;
+  target.invalidate();
+  if (el() && !el().hidden) render();
+});
+
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
 /** The chat settings as saved: no number means no limit from Plinth, and thinking is on unless switched off. */
 const chatSet = () => S.settings?.chat || {};
@@ -154,7 +163,27 @@ function spaceHtml() {
     ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${pendingFiles || c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
 }
 
+function renderPreview() {
+  const { kind, displayUrl, model } = target.state;
+  const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
+    failed: 'chat.target_failed', verified: 'chat.target_verified' }[kind];
+  redrawKeepFocus(el(), () => {
+    el().innerHTML = `
+      <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
+      <section class="card">
+        <h2 class="t-card">${t('chat.target_preview')}</h2>
+        ${kind === 'verified' ? `<p class="t-item">${esc(model)}</p><p class="t-meta">${esc(displayUrl)}</p>` : ''}
+        <p role="status">${t(label)}</p>
+        <div class="chips">
+          <button class="btn btn-primary" data-action="chat-local">${t('chat.target_return')}</button>
+          ${kind === 'checking' ? '' : `<button class="btn btn-outline" data-action="chat-byok">${t('chat.target_retry')}</button>`}
+        </div>
+      </section>`;
+  });
+}
+
 export function render() {
+  if (!local()) return renderPreview();
   const c = S.chat, on = running(), i = S.instance;
   if (on) ensureCaps();
   else { capsFor = null; c.caps = null; }
@@ -186,6 +215,8 @@ export function render() {
     <aside class="chat-side">
       <section class="card chat-opts">
         <header><h2 class="t-card">${t('chat.controls')}</h2><span id="chat-stats" class="chat-stats">${hint('toks', '?')}</span></header>
+        <div class="chips"><span class="chip">${t('chat.target_local')}</span>
+          <button class="btn btn-outline sm" data-action="chat-byok" ${c.busy ? 'disabled' : ''}>${t('chat.target_preview')}</button></div>
         ${on ? `<div id="chat-space">${spaceHtml()}</div>` : ''}
         <label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
         <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
@@ -212,7 +243,7 @@ export function render() {
 }
 
 export function update(what) {
-  if (what !== 'chat') return render();
+  if (!local() || what !== 'chat') return render();
   // streaming: patch the last message and stats, keep the composer and its focus alone
   const c = S.chat, l = $('#chat-list');
   // a turn the backend refused is marked once, here: the message stays, the history drops it, the words come back
@@ -250,6 +281,7 @@ export function clearChat() {
 
 export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }) {
   const c = S.chat;
+  if (!local()) return false;
   const atts = c.attachments || [];
   if (!text.trim() && !atts.length) return;
   if (c.busy) return;
@@ -325,7 +357,7 @@ async function readAttachment(f) {
 
 /** Adds files the person picked, dropped or pasted, refusing each with the reason in words. */
 async function addFiles(files) {
-  if (!files?.length) return;
+  if (!local() || !files?.length) return;
   if (!running()) { toast(t('chat.no_model_is_running_yet'), 'error'); return; }
   const c = S.chat;
   let list = c.attachments || [];
@@ -374,6 +406,7 @@ document.addEventListener('paste', (e) => {
 
 // Summary streams are isolated from applyChat. Buffer bridge events until the id arrives.
 export async function summarize() {
+  if (!local()) return;
   const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
   if (c.attachments?.length || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
   const job = { cancelled: false, receive() {}, cancel() {
@@ -419,7 +452,16 @@ export async function summarize() {
 }
 
 export const actions = {
+  async 'chat-byok'() {
+    if (S.chat.busy || target.state.kind === 'checking') return;
+    const pending = target.preview();
+    render();
+    await pending;
+    if (!local() && el() && !el().hidden) render();
+  },
+  'chat-local'() { target.local(); render(); },
   async 'chat-send'(b) {
+    if (!local()) return;
     if (S.chat.busy) return;
     const box = $('#chat-in'); const text = box.value;
     if (!text.trim() && !(S.chat.attachments || []).length) return bad(box);
@@ -437,6 +479,7 @@ export const actions = {
   'chat-stop'() { stopChat(); },
   'chat-clear'() { clearChat(); render(); },
   async 'chat-suggest'(b) {
+    if (!local()) return;
     const request = send(b.dataset.text);
     render();
     $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
