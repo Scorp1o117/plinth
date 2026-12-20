@@ -1,6 +1,6 @@
 //! One optional OpenAI-compatible profile for desktop Chat and Agent.
 //! The whole binding lives in one credential. Neither settings file can redirect a saved key.
-//! There is no command to reveal a key, select a provider or send a request.
+//! Chat can request a native confirmation but cannot choose a URL or read a key.
 use super::diag;
 use plinth_runtime::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
@@ -213,7 +213,18 @@ pub fn delete(req: KeyRef) -> Result<()> {
 #[cfg(test)]
 mod tests;
 
-// Private until the confirmation UI owns a per-window session. No IPC registration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Draft {
+    key_ref: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ticket {
+    pub id: String,
+}
+
 #[cfg(windows)]
-#[allow(dead_code)]
-mod turn;
+pub mod turn;
