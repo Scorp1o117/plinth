@@ -760,12 +760,19 @@ export async function onChange(e) {
   // setCurrent notifies 'current', which redraws this page and starts the one plan for the new choice
   // (joined in flight by ensurePlan); the handler itself starts nothing more (issue #76).
   if (e.target.id === 'loc') {
-    // The saved answer is the page's copy of the settings again, as every other settings handler takes it
-    // (`S.settings = await api.setSettings(...)`): without it the storage card (Models > Downloaded) and the
-    // cross-library checks kept the folder the page had before the save while the backend, the list, the plan and the
-    // run request all named the chosen one (#289's observation). `P.root` is what the list and the next plan read.
-    P.root = e.target.value;
-    S.settings = await api.setSettings({ library_root: P.root });
+    // A rejected or still-pending location must never become a plan input.
+    const select = e.target;
+    select.disabled = true;
+    try {
+      S.settings = await api.setSettings({ library_root: select.value });
+      P.root = S.settings.library_root;
+    } catch (error) {
+      P.root = null;
+      select.value = S.settings?.library_root || '';
+      toast(error.message || String(error), 'error');
+    } finally {
+      select.disabled = false;
+    }
     render();
   }
   if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); }

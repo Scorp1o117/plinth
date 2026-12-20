@@ -47,6 +47,25 @@ pub(super) fn ev_err(h: &AppHandle, task: &str, step: &str, u: &UiErr) {
     ev(h, task, step, "error", json!({ "error": u.json(), "message": u.coded.to_json() }));
 }
 
+// A plan can outlive its approval. Recheck at the write, in the same lock
+// order as Settings and Storage. A download to the current root needs no switch.
+async fn remember_plan_library(app: &Arc<App>, root: &Path) -> Result<(), UiErr> {
+    if app.settings().active_library.as_deref() == Some(root) {
+        return Ok(());
+    }
+    let Some(_change) = super::audio_hosts::begin_audio_library_change(app).await else {
+        let current = app.library_root().await;
+        if plinth_runtime::library::resolved_display(&current) == plinth_runtime::library::resolved_display(root) {
+            return Ok(());
+        }
+        return Err(errors::ui(Code::LibMoveBlockedRunning, &[], &[]));
+    };
+    let root = root.to_path_buf();
+    app.change_settings(move |s| s.active_library = Some(root))
+        .await
+        .map_err(|e| errors::from_runtime(&e))
+}
+
 fn pick_variant<'a>(variants: &'a [Variant], file: &str, recommended: Option<&str>) -> Option<&'a Variant> {
     let f = file.to_ascii_lowercase();
     let ok = |v: &&Variant| v.complete && !v.files.is_empty();
@@ -1132,14 +1151,9 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
         ev_err(&h, &task, "check", &u);
         return;
     }
-    {
-        if app.settings().active_library.as_deref() != Some(plan.library_root.as_path()) {
-            let root = plan.library_root.clone();
-            if let Err(e) = app.change_settings(move |s| s.active_library = Some(root)).await {
-                ev_err(&h, &task, "check", &errors::from_runtime(&e));
-                return;
-            }
-        }
+    if let Err(error) = remember_plan_library(&app, &plan.library_root).await {
+        ev_err(&h, &task, "check", &error);
+        return;
     }
     let lib = match Library::open(&plan.library_root) {
         Ok(l) => l,
@@ -1714,6 +1728,24 @@ mod tests {
         a.observe(Some("mirror"));
         assert_eq!(a.observe(None), (Some("mirror".into()), true));
         assert_eq!(b.observe(None), (Some("ms".into()), false));
+    }
+
+    #[tokio::test]
+    async fn approved_plan_cannot_switch_the_library_during_audio_start() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        let current = d.path().join("current");
+        let other = d.path().join("other");
+        std::fs::create_dir(&current).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        app.settings.lock().unwrap().active_library = Some(current.clone());
+        let launch = app.audio_library.read().await;
+        assert!(remember_plan_library(&app, &other).await.is_err());
+        assert!(remember_plan_library(&app, &current).await.is_ok());
+        assert_eq!(app.settings().active_library.as_ref(), Some(&current));
+        drop(launch);
+        assert!(remember_plan_library(&app, &other).await.is_ok());
+        assert_eq!(app.settings().active_library, Some(other));
     }
 
     #[test]

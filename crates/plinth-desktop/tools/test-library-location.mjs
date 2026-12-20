@@ -107,8 +107,9 @@ const onModule = 'data:text/javascript;base64,' + Buffer.from([
   `const S = { settings: { library_root: ${held}, library_roots_info: [{ path: ${held}, active: true }], theme: 'system' } };`,
   'const api = { setSettings: async (patch) => { state.patches.push(patch); return { ...S.settings, library_root: patch.library_root, library_roots_info: [{ path: patch.library_root, active: true }] }; } };',
   'const setCurrent = async () => {};',
+  'const toast = (message, kind) => { state.failure = [message, kind]; };',
   onSrc,
-  'export { P, S, state, onChange };',
+  'export { P, S, state, onChange, api };',
 ].join('\n')).toString('base64');
 
 test('choosing another folder saves it and makes the saved answer the page\'s copy of the settings', async () => {
@@ -129,4 +130,21 @@ test('choosing an engine still saves nothing itself and leaves the location alon
   await m.onChange({ target: { id: 'eng', value: 'strata' } });
   assert.equal(m.S.settings.library_root, before, 'an engine change is not a location change');
   assert.deepEqual(m.state.patches, [], 'nothing was saved by this handler');
+});
+
+test('a refused library change cannot leak into a later Prepare plan', async () => {
+  const m = await import(onModule + '#busy');
+  const before = m.S.settings.library_root;
+  const target = { id: 'loc', value: '/another/library' };
+  let refuse;
+  m.api.setSettings = () => new Promise((_, reject) => { refuse = reject; });
+  const saving = m.onChange({ target });
+  const during = m.P.root || m.S.settings.library_root;
+  refuse(new Error('Stop the running model first'));
+  await saving;
+  assert.equal(during, before);
+  assert.equal(m.P.root || m.S.settings.library_root, before);
+  assert.equal(m.S.settings.library_root, before);
+  assert.equal(target.value, before);
+  assert.deepEqual(m.state.failure, ['Stop the running model first', 'error']);
 });
