@@ -790,6 +790,136 @@ async fn desktop_chat_bound_to_runner_after_peer_proof() {
     assert!(outcomes.iter().all(|(result, delta)| result != "ok" && *delta == 0), "{outcomes:?}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_user_stop_wins_over_update_and_recovery() {
+    let rig = SplitRig::new().await;
+    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
+    app.gateway_is_live(host.gateway.addr());
+    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
+    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
+    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
+    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let update = || {
+        let (app, handle) = (app.clone(), handle.clone());
+        let generation = host.adopted_run().unwrap().generation;
+        tokio::spawn(async move {
+            let cancel = crate::real::engupd::begin(&app).unwrap();
+            let result = crate::real::engupd::rv_accept_run_update(
+                &app, &handle, "poly-user-stop", EngineId::Polystrata, cancel, true,
+                plinth_engines::host::IfRunning::StopIfGeneration(generation), None,
+            ).await.unwrap();
+            let mut status = app.eng_update.lock().unwrap();
+            status.busy = false;
+            status.cancel = None;
+            result
+        })
+    };
+    rig.start(None).await.unwrap();
+    let staged = update().await.unwrap();
+    assert_eq!(staged["model"]["kept_running"], true, "{staged}");
+    // The preflight will reject the unprepared tokenizer. A queued Stop can
+    // still stop the retained process before the updater synchronizes its page.
+    let veto = app.sync_test_gate("engupd.before_preflight");
+    let waiting = veto.clone();
+    let reached = tokio::task::spawn_blocking(move || waiting.wait_reached());
+    let task = update();
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached).await.unwrap().unwrap();
+    let mut stop = Box::pin(engine::stop_instance(app, handle));
+    tokio::select! {
+        biased;
+        early = &mut stop => panic!("Stop did not queue during preflight: {early:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    veto.open();
+    stop.await.unwrap();
+    let refused = task.await.unwrap();
+    eprintln!("STOP_PREFLIGHT model={} running={}", refused["model"], host.running().is_some());
+    assert!(host.running().is_none());
+    assert_eq!(refused["model"]["rolled_back"], true);
+    assert_eq!(refused["model"]["stopped_by_user"], true);
+    assert_eq!(refused["model"]["kept_running"], false);
+    rig.start(None).await.unwrap();
+    let dir = "0.1.67+deadbeef-cuda13";
+    let build = plinth_engines::engine_build::installed_from(&lib.build_dir(EngineId::Polystrata, dir)).unwrap();
+    let tokenizer = prepare_tokenizer_with_adapter(lib, &build, &rig.shard1).unwrap().join("tokenizer.json");
+
+    // Stop takes the switch gate and queues on the host operation held by the update.
+    let gate = app.sync_test_gate("engupd.before_preflight");
+    let waiting = gate.clone();
+    let reached = tokio::task::spawn_blocking(move || waiting.wait_reached());
+    let task = update();
+    tokio::time::timeout(std::time::Duration::from_secs(30), reached).await.unwrap().unwrap();
+    let mut stop = Box::pin(engine::stop_instance(app, handle));
+    tokio::select! {
+        biased;
+        early = &mut stop => panic!("Stop did not wait on the update: {early:?}"),
+        _ = std::future::ready(()) => {}
+    }
+    assert!(app.switch_gate.try_lock().is_err());
+    gate.open();
+    stop.await.unwrap();
+    let switched = task.await.unwrap();
+    let revived = host.running().is_some();
+    eprintln!("STOP_SWITCH model={} running={revived}", switched["model"]);
+    assert_eq!(switched["outcome"], "switched", "{switched}");
+    assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, dir);
+    if revived { engine::stop_instance_locked_inner(app, None).await.unwrap(); }
+    rig.start(None).await.unwrap();
+    assert_eq!(desktop_turn(app, handle, "explicit-after-stop").await, "ok");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+
+    // Fail the replacement after preflight. Stop while rollback is about to
+    // restart the old build, then exercise the same recovery without a Stop.
+    let mut restored = Vec::new();
+    for user_stop in [true, false] {
+        plinth_engines::active::write(lib, EngineId::Polystrata, "0.1.66-cuda13", None, "fixture").unwrap();
+        rig.start(None).await.unwrap();
+        let stopped = app.test_gate("engupd.stopped");
+        let recovery = app.test_gate("engupd.recovery.before_start");
+        let task = update();
+        tokio::time::timeout(std::time::Duration::from_secs(30), stopped.reached()).await.unwrap();
+        let saved = fs::read(&tokenizer).unwrap();
+        fs::remove_file(&tokenizer).unwrap();
+        stopped.open();
+        tokio::time::timeout(std::time::Duration::from_secs(30), recovery.reached()).await.unwrap();
+        if user_stop { engine::stop_instance(app, handle).await.unwrap(); }
+        recovery.open();
+        let failed = task.await.unwrap();
+        fs::write(&tokenizer, saved).unwrap();
+        let running = host.running().is_some();
+        eprintln!("STOP_RECOVERY user_stop={user_stop} model={} running={running}", failed["model"]);
+        assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, "0.1.66-cuda13");
+        restored.push((failed, running));
+        if !running { rig.start(None).await.unwrap(); }
+        assert_eq!(desktop_turn(app, handle, "after-rollback").await, "ok");
+        engine::stop_instance_locked_inner(app, None).await.unwrap();
+    }
+    assert!(!revived && !restored[0].1 && restored[1].1);
+    assert_eq!(switched["model"]["stopped_by_user"], true);
+    assert_eq!(restored[0].0["model"]["stopped_by_user"], true);
+    assert_eq!(restored[0].0["model"]["rolled_back"], true);
+    assert!(restored[0].0["model"]["old_build_restarted"].is_null());
+    assert_eq!(restored[1].0["model"]["old_build_restarted"], true);
+
+    // Capture the same command that Tauri queues, but let a later explicit
+    // start win before the executor polls it. Stop belongs to the old run only.
+    rig.start(None).await.unwrap();
+    let old = host.adopted_run().unwrap();
+    let _cancel = crate::real::engupd::begin(app).unwrap();
+    let delayed = engine::stop_instance(app, handle);
+    assert_eq!(app.eng_update.lock().unwrap().stop_requested, Some(engine::adopted_page_token(&old)));
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+    *app.eng_update.lock().unwrap() = Default::default();
+    rig.start(None).await.unwrap();
+    let successor = host.adopted_run().unwrap();
+    assert_ne!(successor, old);
+    delayed.await.unwrap();
+    assert_eq!(host.adopted_run(), Some(successor));
+    assert_eq!(desktop_turn(app, handle, "successor-after-late-stop").await, "ok");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
 fn shard_reads(log: &[(PathBuf, u64)], shard: &Path) -> (u64, u64) {
     log.iter()
         .filter(|(p, _)| p == shard || p.canonicalize().ok() == shard.canonicalize().ok())

@@ -711,9 +711,9 @@ pub async fn instance_switch(handle: AppHandle, app: A<'_>, req: StartReq) -> R<
 
 #[tauri::command]
 pub fn instance_stop(handle: AppHandle, app: A<'_>) {
-    let app = app.inner().clone();
+    let stop = engine::stop_instance(app.inner(), &handle);
     tauri::async_runtime::spawn(async move {
-        let _ = engine::stop_instance(&app, &handle).await;
+        let _ = stop.await;
     });
 }
 

@@ -1145,12 +1145,40 @@ fn stop_failed_error(detail: String) -> UiErr {
     UiErr::of(Coded::new(Code::StopFailed).with("detail", detail))
 }
 
-/// Explicit workspace Stop: serialized with the one model switch, and routed to the owning
-/// registry run when the active publication was adopted. A failed stop leaves the process state
-/// truthfully reported (never a fake "stopped") and does not detach a still-running backend.
-pub async fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> Result<(), UiErr> {
-    let _gate = app.switch_gate.lock().await;
-    stop_instance_locked(app, handle).await
+/// Capture intent synchronously at command admission. A delayed Stop must not
+/// retarget a later explicit start, even if it reuses the same model alias.
+pub fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> impl std::future::Future<Output = Result<(), UiErr>> + Send + 'static {
+    let (app, handle) = (app.clone(), handle.clone());
+    let target = {
+        let mut status = app.eng_update.lock().unwrap();
+        let page = app.instance.lock().unwrap();
+        let id = status.staging_instance.clone().filter(|id| page.instance_id == *id || page.state == "stopped")
+            .or_else(|| {
+                // The update may still be looking up the build or capturing the
+                // workbench. Don't lose an earlier Stop when staging is recorded.
+                (status.busy && page.state == "running" && page.engine == EngineId::Polystrata.as_str()
+                    && page.instance_id.starts_with("adopted:")).then(|| page.instance_id.clone())
+            });
+        if id.is_some() {
+            status.stop_requested = id.clone();
+        }
+        id
+    };
+    let target = target.map(|id| (id, app.instances.lock().unwrap().as_ref().map(Arc::downgrade)));
+    async move {
+        let _gate = app.switch_gate.lock().await;
+        let Some((id, layer)) = target else { return stop_instance_locked(&app, &handle).await };
+        let Some(host) = current_host(&app).await else { return Ok(()) };
+        let _op = host.operation().await;
+        let Some(layer) = layer.and_then(|l| l.upgrade()) else { return Ok(()) };
+        if !app.instances.lock().unwrap().as_ref().is_some_and(|active| Arc::ptr_eq(active, &layer)) {
+            return Ok(());
+        }
+        if let Some(ad) = host.adopted_run().filter(|ad| adopted_page_token(ad) == id) {
+            stop_adopted_under_operation(&app, Some(&handle), &host, ad).await?;
+        }
+        Ok(())
+    }
 }
 
 /// The body of Stop for a caller that already holds `switch_gate` (the model switch itself).

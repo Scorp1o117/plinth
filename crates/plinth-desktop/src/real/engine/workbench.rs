@@ -411,13 +411,22 @@ impl Restart {
         Ok(Some((restart, page)))
     }
 
+    /// False means Workspace Stop withdrew permission to start this exact run.
     pub(in crate::real) async fn resume(
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
         build: Option<BuildRef>,
-    ) -> Result<(), UiErr> {
+    ) -> Result<bool, UiErr> {
         let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
         let _library = app.library_switch.lock().await;
+        let original = adopted_page_token(&self.ad);
+        let stopped = || {
+            let status = app.eng_update.lock().unwrap();
+            status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original)
+        };
+        if stopped() {
+            return Ok(false);
+        }
         let layer = instances::layer(app)?;
         if host.running().is_some() || host.supervisor.status().await.is_some()
             || !same_host_root(&app.library_root().await, self.req.library.root())
@@ -429,9 +438,11 @@ impl Restart {
         let mut req = self.req.clone();
         req.opts.build = build;
         req.hw = host.hardware_after_stop(&req.hw);
-        let Some(Outcome::Started(report, watch, restart)) =
-            start(app, req, host, layer, Some(self), || Ok(true)).await?
-        else {
+        let started = start(app, req, host, layer, Some(self), || Ok(!stopped())).await;
+        if stopped() && started.is_err() && host.running().is_none() {
+            return Ok(false);
+        }
+        let Some(Outcome::Started(report, watch, restart)) = started? else {
             return Err(changed("could not restore the approved workbench launch"));
         };
         page.instance_id = adopted_page_token(&restart.ad);
@@ -447,13 +458,25 @@ impl Restart {
         page.started_ms = now_ms();
         page.vram_mb = 0;
         page.ram_mb = proc_mem_mb(page.pid);
-        {
+        // Stop can arrive during adoption. Serialize its last check with replacing
+        // the page, so the command either vetoes this launch or sees the new page.
+        let cancelled = {
             let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
-            *app.instance.lock().unwrap() = page;
-            *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
-            *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
+            let status = app.eng_update.lock().unwrap();
+            if status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original) {
+                true
+            } else {
+                *app.instance.lock().unwrap() = page;
+                *app.launch_spec.lock().unwrap() = Some(report.spec.command_line());
+                *app.run_dir.lock().unwrap() = Some(report.status.run_dir);
+                false
+            }
+        };
+        if cancelled {
+            host.stop_adopted_for_switch(&restart.ad).await.map_err(|e| errors::from_engines(&e))?;
+            return Ok(false);
         }
-        watch_page(app, handle, host, watch, restart).await
+        watch_page(app, handle, host, watch, restart).await.map(|()| true)
     }
 }
 

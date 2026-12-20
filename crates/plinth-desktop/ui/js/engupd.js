@@ -96,7 +96,11 @@ export function smokeHtml(s, prefix = '') {
 function modelHtml(m, outcome, prefix) {
   if (!m) return '';
   const lines = [];
-  if (m.kept_running) {
+  if (m.stopped_by_user) {
+    if (m.rollback_failed) lines.push(t('engupd.model.restore_failed'));
+    else if (m.rolled_back) lines.push(t('engupd.model.rolled_back'));
+    lines.push(t('engupd.model.stopped'));
+  } else if (m.kept_running) {
     if (m.rollback_failed) lines.push(t('engupd.model.restore_failed'));
     else if (m.rolled_back) lines.push(t('engupd.model.rolled_back'));
     lines.push(t('engupd.model.kept_running'));

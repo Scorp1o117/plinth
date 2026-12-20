@@ -47,6 +47,9 @@ pub struct Status {
     pub busy: bool,
     /// Only this workbench publication can serve desktop turns during deferred replacement.
     pub(super) staging_instance: Option<String>,
+    /// Workspace Stop vetoes both automatic starts for this publication. This
+    /// is independent of cancelling the download or an explicit later launch.
+    pub(super) stop_requested: Option<String>,
     pub progress: Option<Value>,
     pub last: Option<Value>,
     pub cancel: Option<Arc<AtomicBool>>,
@@ -252,6 +255,7 @@ pub(super) fn begin(app: &App) -> Result<Arc<AtomicBool>, Coded> {
     }
     let c = Arc::new(AtomicBool::new(false));
     g.busy = true;
+    g.stop_requested = None;
     g.cancel = Some(c.clone());
     g.progress = None;
     Ok(c)
@@ -630,6 +634,8 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             let plan = plan.clone();
             let (app, handle, id) = (app.clone(), handle.clone(), page.instance_id.clone());
             host.update_engine_with_preflight(&updater, engine, &update_options, if_running, &sink, move |report| {
+                #[cfg(test)]
+                app.cross_sync_test_gate("engupd.before_preflight");
                 let expected = report.to.as_deref().ok_or_else(|| "the update did not name the build it made active".to_string())?;
                 plan.preflight_update_build(expected).map_err(|u| u.english())?;
                 // Only a successful preflight leads to an actual stop under the host lock.
@@ -660,15 +666,19 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 plan.resume(app, handle, host, page.clone(), build).await
             } else {
                 let matched = adopted_restart.as_ref().expect("checked restart");
-                super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await
+                super::prepare::start_adopted_inner_for_update(app, Some(handle), matched, None, follow, true, previous_build.clone()).await.map(|()| true)
             }
         }
     };
     let should_restart = has_restart && host.adopted_run().is_none() && res.is_ok() && host.running().is_none();
+    let mut stopped_by_user = false;
     let restart_error = if should_restart {
         #[cfg(test)]
         app.cross_test_gate("engupd.stopped").await;
-        restart(follow_active).await.err()
+        match restart(follow_active).await {
+            Ok(started) => { stopped_by_user = !started; None }
+            Err(err) => Some(err),
+        }
     } else {
         None
     };
@@ -701,14 +711,25 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 #[cfg(test)]
                 app.cross_test_gate("engupd.recovery.before_start").await;
                 match restart(false).await {
-                    Ok(()) => recovered = true,
+                    Ok(true) => recovered = true,
+                    Ok(false) => stopped_by_user = true,
                     Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
                 }
             }
         }
     }
     sync_instance(app, handle, &host, model_up).await;
-    app.eng_update.lock().unwrap().staging_instance = None;
+    {
+        let mut status = app.eng_update.lock().unwrap();
+        // A refused preflight may retain the original process, then release
+        // the operation lock to its queued Stop before we synchronize the page.
+        if status.stop_requested.is_some() && status.stop_requested == status.staging_instance
+            && res.as_ref().is_ok_and(|r| r.kept_running) && host.running().is_none() {
+            stopped_by_user = true;
+        }
+        status.staging_instance = None;
+        status.stop_requested = None;
+    }
     let mut r = res.map_err(|e| match &e {
         // a model the person did not agree to stop is running now: nothing was stopped
         plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
@@ -721,7 +742,16 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             host.adopted_run().is_some_and(|ad| engine::adopted_page_token(&ad) == page.instance_id)
         });
     }
-    if recovered {
+    if stopped_by_user && pointer_restored {
+        r.rolled_back = Some(true);
+        if let Some(u) = &mut r.update {
+            u.outcome = UpdateOutcome::Failed;
+            u.failed_step = Some("restart".into());
+            u.active_version = previous_build.as_ref().map(|build| build.version.clone());
+            u.result = Coded::new(Code::UpdateSwitchFailed);
+            u.message = format!("{} The previous build was restored. The model stayed stopped at the user's request.", u.message);
+        }
+    } else if recovered {
         if let Some(u) = &mut r.update {
             u.outcome = UpdateOutcome::Failed;
             u.failed_step = Some("restart".into());
@@ -756,7 +786,11 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         app.log(handle, if u.outcome == UpdateOutcome::Failed { "warn" } else { "info" }, "engines", u.message.clone());
     }
     let mut value = update_result(&r);
-    if let Some(err) = restart_error {
+    if stopped_by_user {
+        value["model"]["stopped_by_user"] = json!(true);
+        value["model"]["restarted"] = json!(false);
+        value["model"]["restart_error"] = json!(restart_error.is_some());
+    } else if let Some(err) = restart_error {
         value["model"]["restarted"] = json!(false);
         value["model"]["restart_error"] = json!(true);
         value["model"]["restart_detail"] = json!(err.english());
