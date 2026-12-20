@@ -1,0 +1,171 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { externalModelPreview } from '../ui/js/external-model-preview.mjs';
+
+// Only the DOM operations used by the standalone view. No browser or network.
+class Element {
+  children = [];
+  style = {};
+  attrs = {};
+  selectedIndex = 0;
+  constructor(tag, doc) { this.tag = tag; this.ownerDocument = doc; }
+  set innerHTML(_) { throw new Error('Unexpected HTML'); }
+  set textContent(value) { this.text = value; this.children = []; }
+  get textContent() { return [this.text, ...this.children.map(c => c.textContent)].join(''); }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.text = ''; this.children = nodes; }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  all(tag) { return [this, ...this.children.flatMap(c => c.all(tag))].filter(c => c.tag === tag); }
+  querySelector(tag) { return this.all(tag)[0]; }
+  focus() { this.ownerDocument.activeElement = this; }
+  click() { if (!this.disabled) { this.focus(); return this.onclick(); } }
+}
+
+const profile = { protocol: 'openai', baseUrl: 'https://one.invalid', keyRef: 'fixture-ref', model: 'saved' };
+const other = { protocol: 'ollama', baseUrl: 'http://[::1]:11434' };
+const result = { data: [{ id: 'Same' }, { id: '<img src=x>' }] };
+
+function mount(lang, listModels, checkByokTarget = () => profile) {
+  const doc = { createElement(tag) { return new Element(tag, this); } };
+  const root = doc.createElement('main');
+  const changes = new EventTarget();
+  const view = externalModelPreview(root, {
+    localModel: 'Same', lang, changes, host: { listModels, checkByokTarget },
+  });
+  const first = () => root.querySelector('button');
+  const cancel = () => root.all('button').at(-1).click();
+  const pick = index => {
+    const select = root.querySelector('select');
+    select.selectedIndex = index;
+    select.onchange();
+  };
+  return { root, view, first, cancel, pick, changes };
+}
+
+for (const lang of ['zh-CN', 'en']) {
+  const zh = lang === 'zh-CN';
+  const local = zh ? '本地模型 · Same' : 'Local model · Same';
+  test(lang + ' clearly separates local, service and candidate without auto-selecting', async () => {
+    const calls = [];
+    const { root, view, first, pick, cancel } = mount(lang, target => { calls.push(target); return result; });
+    view.prepare(profile);
+    assert.ok(root.textContent.includes(local));
+    assert.ok(root.textContent.includes(zh ? '外部服务 · 兼容 OpenAI' : 'External service · OpenAI-compatible'));
+    assert.ok(root.textContent.includes('https://one.invalid/v1/models'));
+    assert.ok(root.textContent.includes(zh ? '使用已保存的凭据' : 'Use saved credentials'));
+    assert.equal(first().textContent, zh ? '确认获取模型列表' : 'Confirm and load models');
+    assert.equal(calls.length, 0);
+    assert.doesNotMatch(root.textContent, /fixture-ref/);
+    const confirm = first();
+    await confirm.click();
+    // Replay a stale handler without focusing a detached button.
+    await confirm.onclick();
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].keyRef, profile.keyRef);
+    assert.ok(root.textContent.includes(zh ? '尚未验证' : 'unverified'));
+    const select = root.querySelector('select');
+    assert.equal(root.ownerDocument.activeElement, select);
+    assert.equal(select.attrs['aria-label'], zh ? '选择外部候选模型' : 'Choose an external candidate');
+    assert.equal(select.children[2].textContent, '<img src=x>');
+    assert.equal(first().disabled, true);
+    pick(1);
+    assert.equal(view.candidate, undefined);
+    await first().click();
+    assert.ok(root.textContent.includes(local));
+    assert.ok(root.textContent.includes(zh ? '外部候选模型 · Same' : 'External candidate · Same'));
+    assert.deepEqual(view.candidate, { protocol: 'openai', baseUrl: profile.baseUrl, model: 'Same' });
+    await cancel();
+    assert.equal(view.candidate, undefined);
+    assert.equal(root.textContent, local);
+  });
+
+  test(lang + ' empty, invalid and failed services preserve local choice and redact errors', async () => {
+    let calls = 0;
+    const { root, view, first } = mount(lang, () => {
+      if (calls++) throw new Error('private diagnostic');
+      return { models: [] };
+    });
+    view.prepare(other);
+    assert.ok(root.textContent.includes('Ollama'));
+    assert.ok(root.textContent.includes(zh ? '不使用凭据' : 'No credentials'));
+    assert.ok(root.textContent.includes('http://[::1]:11434/api/tags'));
+    await first().click();
+    assert.ok(root.textContent.includes(zh ? '没有返回可选模型' : 'returned no models'));
+    assert.equal(root.querySelector('select'), undefined);
+    view.prepare(other);
+    await first().click();
+    const failed = root.textContent;
+    assert.ok(failed.includes(local));
+    assert.ok(failed.includes(zh ? '无法完成预览' : 'Preview unavailable'));
+    assert.doesNotMatch(failed, /private diagnostic/);
+    view.prepare({ ...profile, baseUrl: 'https://fixture-ref@one.invalid' });
+    assert.equal(root.textContent, failed);
+    assert.equal(calls, 2);
+    assert.equal(view.candidate, undefined);
+  });
+
+  test(lang + ' profile change during selection retires the candidate and late response', async () => {
+    let resolve, count = 0;
+    const check = new Promise(done => { resolve = done; });
+    const { root, view, changes, first, pick } = mount(lang, () => result, () => ++count === 3 ? check : profile);
+    view.prepare(profile);
+    await first().click();
+    pick(2);
+    const pending = first().click();
+    changes.dispatchEvent(new Event('change'));
+    resolve(profile);
+    await pending;
+    assert.equal(view.candidate, undefined);
+    assert.ok(root.textContent.includes(local));
+    assert.ok(root.textContent.includes(zh ? '授权已变更' : 'Authorization changed'));
+    assert.doesNotMatch(root.textContent, /one\.invalid|<img/);
+  });
+}
+
+test('an old response cannot erase a newer selection or reactivate a detached control', async () => {
+  let resolve, oldSignal;
+  const pending = new Promise(done => { resolve = done; });
+  const { root, view, first, pick } = mount('en', (target, signal) => {
+    if (target.protocol === 'openai') return result;
+    oldSignal = signal;
+    return pending;
+  });
+  view.prepare(other);
+  const old = first().click();
+  await Promise.resolve();
+  const oldCancel = first();
+  view.prepare(profile);
+  assert.equal(oldSignal.aborted, true);
+  await first().click();
+  pick(1);
+  const selected = root.querySelector('select');
+  await oldCancel.click();
+  resolve({ models: [{ name: 'Late' }] });
+  await old;
+  assert.equal(root.querySelector('select'), selected);
+  assert.equal(selected.selectedIndex, 1);
+  await first().click();
+  assert.equal(view.candidate.protocol, 'openai');
+  view.revoke();
+  assert.equal(view.candidate, undefined);
+});
+
+for (const action of ['cancel', 'destroy']) {
+  test(action + ' aborts the pending host and ignores late failure', async () => {
+    let reject, signal;
+    const pending = new Promise((_, fail) => { reject = fail; });
+    const { root, view, first, cancel, changes } = mount('en', (_, s) => { signal = s; return pending; });
+    view.prepare(other);
+    const loading = first().click();
+    await Promise.resolve();
+    assert.match(root.textContent, /Loading models/);
+    if (action === 'cancel') await cancel();
+    else view.destroy();
+    assert.equal(signal.aborted, true);
+    reject(new Error('late failure'));
+    await loading;
+    changes.dispatchEvent(new Event('change'));
+    assert.equal(root.textContent, action === 'cancel' ? 'Local model · Same' : '');
+    assert.equal(view.candidate, undefined);
+  });
+}
