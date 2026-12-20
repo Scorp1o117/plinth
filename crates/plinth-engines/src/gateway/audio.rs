@@ -484,6 +484,120 @@ mod tests {
     use crate::manage::{BoxFut, LibraryModel, LoadOutcome, LoadRequest};
     use std::result::Result;
 
+    #[tokio::test]
+    async fn a_missing_audio_kind_never_falls_through_to_text_and_stays_unavailable() {
+        use axum::body::Body;
+        use axum::extract::{ConnectInfo, State};
+        use axum::http::{header, Request};
+        use std::time::Duration;
+
+        let gw = Gateway::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let asr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asr_port = asr.local_addr().unwrap().port();
+        let text = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let text_port = text.local_addr().unwrap().port();
+        gw.set_backend(Some(ActiveBackend {
+            port: text_port,
+            alias: "text".into(),
+            native_messages: false,
+            engine: None,
+        }));
+        gw.set_audio_hosts(Some(asr_port), None).unwrap();
+        let status = gw.audio_status();
+        assert!(status.transcriptions.configured && status.transcriptions.ready);
+        assert!(!status.speech.configured && !status.speech.ready);
+
+        let request = Request::post("/v1/audio/speech")
+            .header(header::HOST, "127.0.0.1")
+            .body(Body::from(r#"{"input":"hello","response_format":"wav"}"#))
+            .unwrap();
+        let resp = handle(State(gw.state.clone()), ConnectInfo(gw.addr()), request).await;
+        assert_eq!(resp.status(), 503);
+        let bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        let text_body = String::from_utf8_lossy(&bytes);
+        assert!(text_body.contains("no local audio host is configured for this route"), "{text_body}");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), text.accept()).await.is_err(),
+            "the text backend must receive no connection for a missing audio route"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), asr.accept()).await.is_err(),
+            "a missing sibling audio route must not connect to the other audio host"
+        );
+        gw.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn external_attachment_cannot_replace_a_managed_route() {
+        let gw = Gateway::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let ports = Arc::new(PortRegistry::new());
+        let runner = Arc::new(
+            InstanceRunner::new("audio-transcriptions", Library::new(tmp.path()), ports).unwrap(),
+        );
+        {
+            let mut slot = gw.audio_slots[0].owner.lock().await;
+            *slot = Some(Owner {
+                state: gw.state.clone(),
+                kind: AudioKind::Transcriptions,
+                runner: runner.clone(),
+            });
+        }
+        gw.state.audio.write().unwrap().0[0] = Some(Arc::new(Route {
+            port: 12345,
+            target: Target::Managed(runner),
+        }));
+        assert!(gw.audio_route_configured(AudioKind::Transcriptions));
+
+        // Legacy external attachment must not clear or replace an existing managed route.
+        assert!(gw.set_audio_hosts(None, None).is_err());
+        let kept = gw.audio_status();
+        assert!(kept.transcriptions.configured && kept.transcriptions.ready);
+        assert!(!kept.speech.configured && !kept.speech.ready);
+        assert!(gw.audio_route_configured(AudioKind::Transcriptions));
+
+        gw.state.audio.write().unwrap().0[0] = None;
+        *gw.audio_slots[0].owner.lock().await = None;
+        gw.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_audio_attachment_preserves_the_existing_route() {
+        let gw = Gateway::start(GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let asr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let asr_port = asr.local_addr().unwrap().port();
+        gw.set_audio_hosts(Some(asr_port), None).unwrap();
+        assert!(gw.audio_route_configured(AudioKind::Transcriptions));
+        assert!(!gw.audio_route_configured(AudioKind::Speech));
+
+        // Rejecting an invalid replacement must not disturb the already attached route.
+        assert!(gw.set_audio_hosts(None, Some(0)).is_err());
+        let kept = gw.audio_status();
+        assert!(kept.transcriptions.configured && kept.transcriptions.ready);
+        assert!(!kept.speech.configured && !kept.speech.ready);
+        assert!(gw.audio_route_configured(AudioKind::Transcriptions));
+
+        gw.set_audio_hosts(None, None).unwrap();
+        let cleared = gw.audio_status();
+        assert!(!cleared.transcriptions.configured && !cleared.transcriptions.ready);
+        gw.shutdown().await;
+    }
+
     #[test]
     fn late_exit_cannot_detach_a_successor_on_the_same_port() {
         let tmp = tempfile::tempdir().unwrap();

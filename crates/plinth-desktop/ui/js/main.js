@@ -16,6 +16,7 @@ import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
 import * as help from './screens/help.js';
 import * as monitor from './screens/monitor.js';
+import * as audio from './screens/audio.js';
 import * as settings from './screens/settings.js';
 import * as feedback from './screens/feedback.js';
 import * as onboarding from './onboarding.js';
@@ -29,7 +30,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -133,6 +134,7 @@ async function route(first) {
       const other = name === 'params' ? 'tuning' : 'params';
       $(`[data-view="${other}"]`).replaceChildren();
     }
+    if (current && current !== name) SCREENS[current]?.destroy?.();
     current = name; currentView = r.view;
     $$('[data-view]').forEach((s) => { s.hidden = s !== target; });
     $('#main').removeAttribute('aria-busy');

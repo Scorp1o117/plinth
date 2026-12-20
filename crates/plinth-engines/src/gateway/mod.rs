@@ -28,7 +28,9 @@
 pub mod admin;
 pub mod admin_settings;
 mod audio;
+mod audio_status;
 pub use audio::{AudioKind, AudioStart};
+pub use audio_status::{AudioRouteStatus, AudioStatus};
 mod chat;
 pub mod anthropic;
 pub mod security;

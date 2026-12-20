@@ -1,5 +1,5 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go } from '../util.js';
 import { S, refresh, notify, refreshRemote } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
@@ -15,7 +15,7 @@ import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostBusy: '', audioHostError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -135,6 +135,55 @@ function updateCard() {
   </section>`;
 }
 
+
+function audioHostRouteBlock(kind, status, candidates) {
+  const ready = status?.ready === true && status?.configured === true;
+  const engines = Array.isArray(candidates?.engines) ? candidates.engines : [];
+  const models = Array.isArray(candidates?.[kind]) ? candidates[kind] : [];
+  const heading = t(kind === 'transcriptions' ? 'audio.host_kind_transcription' : 'audio.host_kind_speech');
+  const pill = ready
+    ? `<span class="badge sage plain">${ico('check', true)}${t('audio.host_status_ready')}</span>`
+    : `<span class="badge sand">${ico('info', true)}${t('audio.host_status_unconfigured')}</span>`;
+  if (ready) {
+    return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="ready">
+      <p class="t-item">${esc(heading)} ${pill}</p>
+      <p class="t-meta">${t('audio.host_ready_detail')}</p>
+      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-stop" data-kind="${esc(kind)}" ${T.audioHostBusy ? 'aria-disabled="true"' : ''}>${ico('stop', true)}${t('audio.host_stop')}</button></div>
+    </div>`;
+  }
+  const chooser = engines.length && models.length
+    ? `<div class="field"><label for="audio-host-engine-${esc(kind)}">${t('audio.host_engine')}</label><select class="input" id="audio-host-engine-${esc(kind)}" data-audio-host-engine="${esc(kind)}">${engines.map((e) => `<option value="${esc(e.id)}">${esc(e.label)}</option>`).join('')}</select></div>
+      <div class="field"><label for="audio-host-model-${esc(kind)}">${t('audio.host_model')}</label><select class="input" id="audio-host-model-${esc(kind)}" data-audio-host-model="${esc(kind)}">${models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select></div>
+      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-start" data-kind="${esc(kind)}" ${T.audioHostBusy ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('audio.host_apply')}</button></div>`
+    : `<p class="t-meta" data-audio-host-empty="${esc(kind)}">${t('audio.host_no_candidates')}</p>`;
+  return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="unconfigured">
+    <p class="t-item">${esc(heading)} ${pill}</p>
+    ${chooser}
+    <p class="t-meta">${t('audio.host_unconfigured_guide')}</p>
+  </div>`;
+}
+
+function audioEntryCard() {
+  const view = T.audioHosts;
+  const ready = view?.transcriptions?.ready === true || view?.speech?.ready === true;
+  const badge = ready
+    ? `<span class="badge sage plain">${ico('check', true)}${t('audio.host_status_ready')}</span>`
+    : `<span class="badge mist">${ico('pulse', true)}${t('audio.host_status_unconfigured')}</span>`;
+  const body = !view
+    ? `<p class="t-meta" role="status">${esc(T.audioHostsLoading ? t('common.reading') : t('audio.entry_note'))}</p>`
+    : `${audioHostRouteBlock('transcriptions', view.transcriptions, view.candidates)}
+       ${audioHostRouteBlock('speech', view.speech, view.candidates)}
+       <p class="t-meta">${t('audio.host_ready_detail')}</p>`;
+  return `<section class="card" id="sec-audio-entry" aria-labelledby="h-audio-entry">
+    <header><h2 class="t-card" id="h-audio-entry">${t('audio.entry_title')}</h2>${badge}</header>
+    <p class="t-meta">${t('audio.entry_note')}</p>
+    <div class="stack-sm">${body}
+      ${T.audioHostError ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${esc(T.audioHostError)}</p></div></div>` : ''}
+      <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-refresh">${ico('refresh', true)}${t('audio.host_refresh')}</button><button class="btn btn-outline sm" type="button" data-action="open-audio">${ico('start', true)}${t('audio.entry_open')}</button></div>
+    </div>
+  </section>`;
+}
+
 function startupCard() {
   const s = S.settings || {};
   return `<section class="card" aria-labelledby="h-start">
@@ -170,6 +219,15 @@ async function loadCli() {
   T.cli = null;
   try { T.cli = await api.cliInfo(); } catch { T.cli = null; }
   if (T.cli && el()?.offsetParent !== null) render();
+}
+async function loadAudioHosts(force = false) {
+  if (!force && T.audioHosts !== undefined) return;
+  if (T.audioHostsLoading) return;
+  T.audioHostsLoading = true;
+  try { T.audioHosts = await api.audioHosts(); T.audioHostError = null; }
+  catch (e) { T.audioHosts = null; T.audioHostError = e.message || String(e); }
+  T.audioHostsLoading = false;
+  if (el()?.offsetParent !== null) render();
 }
 async function cliPathChange(box) {
   box.disabled = true;
@@ -704,7 +762,7 @@ const groups = [
   ['network', 'globe', () => networkCard() + netCheckCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
-  ['general', 'tuning', () => startupCard() + cliCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
+  ['general', 'tuning', () => startupCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
   ['project', 'info', () => '<div id="project-body" class="stack"></div>'],
 ];
 
@@ -770,6 +828,7 @@ export function render() {
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
   if (T.cli === undefined) loadCli();
+  if (T.audioHosts === undefined) loadAudioHosts();
 }
 
 export function update(what) {
@@ -811,6 +870,31 @@ async function patch(p, msg = lz('settings.settings_saved')) {
 }
 
 export const actions = {
+  'open-audio'() { go('audio'); },
+  async 'audio-host-refresh'() {
+    T.audioHostError = null;
+    T.audioHosts = undefined;
+    await loadAudioHosts(true);
+  },
+  async 'audio-host-start'(b) {
+    if (T.audioHostBusy) return;
+    const kind = b.dataset.kind === 'speech' ? 'speech' : 'transcriptions';
+    const engine_id = document.getElementById(`audio-host-engine-${kind}`)?.value || '';
+    const model_id = document.getElementById(`audio-host-model-${kind}`)?.value || '';
+    if (!engine_id || !model_id) { T.audioHostError = t('audio.host_no_candidates'); render(); return; }
+    T.audioHostBusy = kind; T.audioHostError = null; render();
+    try { await api.audioHostStart({ kind, engine_id, model_id }); toast(t('audio.host_started'), 'success'); }
+    catch (e) { T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error'); }
+    T.audioHostBusy = ''; T.audioHosts = undefined; await loadAudioHosts(true);
+  },
+  async 'audio-host-stop'(b) {
+    if (T.audioHostBusy) return;
+    const kind = b.dataset.kind === 'speech' ? 'speech' : 'transcriptions';
+    T.audioHostBusy = kind; T.audioHostError = null; render();
+    try { await api.audioHostStop({ kind }); toast(t('audio.host_stopped'), 'success'); }
+    catch (e) { T.audioHostError = e.message || String(e); toast(T.audioHostError, 'error'); }
+    T.audioHostBusy = ''; T.audioHosts = undefined; await loadAudioHosts(true);
+  },
   'settings-jump'(b) {
     const d = document.getElementById('settings-' + b.dataset.group);
     d.open = true;

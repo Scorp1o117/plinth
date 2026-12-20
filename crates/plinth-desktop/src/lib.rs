@@ -6,6 +6,7 @@
 //! used by the UI walkthrough scripts in `tools/`).
 
 pub mod app_id;
+pub mod audio_contract;
 pub mod i18n;
 pub mod release;
 pub mod single_instance;
@@ -15,6 +16,8 @@ pub mod window_fit;
 mod catalog;
 #[cfg(feature = "mock-backend")]
 mod cmds;
+#[cfg(feature = "mock-backend")]
+mod mock_audio;
 #[cfg(feature = "mock-backend")]
 mod gateway;
 #[cfg(feature = "mock-backend")]
@@ -158,6 +161,12 @@ pub fn run() {
             cmds::chat_send,
             cmds::chat_capabilities,
             cmds::chat_cancel,
+            mock_audio::audio_transcribe,
+            mock_audio::audio_speech,
+            mock_audio::audio_cancel,
+            mock_audio::audio_hosts_status,
+            mock_audio::audio_host_start,
+            mock_audio::audio_host_stop,
             cmds::mtp_status,
             cmds::mtp_check,
             cmds::mtp_plan,

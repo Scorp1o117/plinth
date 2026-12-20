@@ -1,0 +1,32 @@
+/* Isolated audio panel. Visual roles and motion come from Plinth's existing tokens/components. */
+.audio-workbench { min-width: 0; }
+.audio-workbench [hidden] { display: none !important; }
+.audio-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--layout-card-gap); align-items: start; }
+.audio-mode-panel { display: grid; gap: var(--space-16); min-width: 0; }
+.audio-mode-panel > header { flex-wrap: wrap; }
+.audio-mode-panel form { display: grid; gap: var(--space-16); }
+.audio-mode-panel .input { min-width: 0; max-width: 100%; }
+.audio-mode-panel input[type="file"] { padding: var(--space-8); overflow-wrap: anywhere; }
+.audio-mode-panel textarea { min-height: 9rem; resize: vertical; }
+.audio-mode-panel .chips { align-items: center; }
+.audio-field-meta { display: flex; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; }
+.audio-status { min-width: 0; }
+.audio-status > :first-child { margin-top: 0; }
+.audio-status .t-item, .audio-status .t-meta { overflow-wrap: anywhere; }
+/* Danger and warning details sit on the tinted wash: use the normal text role instead of the quieter secondary role. */
+.audio-workbench .err-block .t-meta, .audio-workbench .notice.caution .t-meta { color: var(--color-text); }
+.audio-workbench [aria-invalid="true"]:focus { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
+.audio-output { margin: 0; padding: var(--space-12) var(--space-16); max-height: 18rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius-panel); background: var(--color-pebble); font: var(--type-body); color: var(--color-text); }
+.audio-playback { width: 100%; min-height: var(--layout-control-h); }
+.audio-loading { display: grid; gap: var(--space-8); }
+.audio-connection { white-space: normal; height: auto; }
+@media (max-width: 980px) {
+  .audio-grid { grid-template-columns: minmax(0, 1fr); }
+  .audio-workbench .page-head { flex-direction: column; align-items: stretch; gap: var(--space-12); }
+  .audio-workbench .page-head > * { min-width: 0; }
+  .audio-workbench .page-head .t-display, .audio-workbench .page-head .t-eyebrow, .audio-workbench .page-head > .t-meta { overflow-wrap: anywhere; }
+  .audio-workbench .page-head .audio-connection { align-self: flex-start; }
+}
+@media (max-width: 520px) {
+  .audio-mode-panel .chips .btn { flex: 1 1 auto; }
+}

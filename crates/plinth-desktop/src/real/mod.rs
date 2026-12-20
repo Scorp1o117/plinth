@@ -2,6 +2,8 @@
 //! catalog) and plinth-engines (llama.cpp, supervisor, gateway). The command contract is the one the mock follows.
 
 mod appdata;
+mod audio;
+mod audio_hosts;
 mod basalt_pack;
 mod cache;
 mod chat;
@@ -86,6 +88,7 @@ fn build_app() -> Arc<App> {
         ui: Mutex::new(ui),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),
+        audio_ports: Arc::new(plinth_engines::port::PortRegistry::new()),
         gateway_error: Mutex::new(None),
         gateway_addr: Mutex::new(String::new()),
         instance: Mutex::new(state::Instance::stopped()),
@@ -268,6 +271,12 @@ pub fn run() {
             cmds::chat_send,
             cmds::chat_capabilities,
             cmds::chat_cancel,
+            audio::audio_transcribe,
+            audio::audio_speech,
+            audio::audio_cancel,
+            audio_hosts::audio_hosts_status,
+            audio_hosts::audio_host_start,
+            audio_hosts::audio_host_stop,
             cmds::quit_app,
             cmds::update_status,
             cmds::update_check,
