@@ -173,7 +173,7 @@ fn safe_file_in(model: &Path, name: &str) -> bool {
             .is_some_and(|canon| canon.starts_with(model))
 }
 
-fn model_files(model: &Path) -> (bool, bool) {
+fn model_inputs(model: &Path) -> (Option<Vec<PathBuf>>, Option<Vec<PathBuf>>) {
     // Mirror the host's find_file: first by suffix priority, then lexical
     // order in this directory. Validate the actual winner, never skip an
     // escaping link and advertise a different file than the host will load.
@@ -187,17 +187,42 @@ fn model_files(model: &Path) -> (bool, bool) {
         .collect();
     files.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
     let find = |suffix: &str| files.iter().find(|name| name.ends_with(suffix));
-    let tokens = find("tokens.txt").is_some_and(|name| safe_file_in(model, name));
+    let checked = |names: &[&str]| {
+        names.iter().all(|name| safe_file_in(model, name))
+            .then(|| names.iter().map(|name| model.join(name)).collect::<Vec<_>>())
+    };
     let encoder = find("encoder.int8.onnx").or_else(|| find("encoder.onnx"));
     let decoder = find("decoder.int8.onnx").or_else(|| find("decoder.onnx"));
-    let lexicon = safe_file_in(model, "lexicon.txt");
-    let asr = tokens && match (encoder, decoder) {
-        (Some(e), Some(d)) => safe_file_in(model, e) && safe_file_in(model, d),
-        _ => !lexicon && find("model.int8.onnx").or_else(|| find("model.onnx"))
-            .is_some_and(|name| safe_file_in(model, name)),
-    };
-    let speech = safe_file_in(model, "model.onnx") && safe_file_in(model, "tokens.txt") && lexicon;
+    let asr = find("tokens.txt").and_then(|tokens| match (encoder, decoder) {
+        (Some(e), Some(d)) => checked(&[tokens, e, d]),
+        _ if !safe_file_in(model, "lexicon.txt") => find("model.int8.onnx")
+            .or_else(|| find("model.onnx"))
+            .and_then(|m| checked(&[tokens, m])),
+        _ => None,
+    });
+    let speech = checked(&["model.onnx", "tokens.txt", "lexicon.txt"]);
     (asr, speech)
+}
+
+fn model_files(model: &Path) -> (bool, bool) {
+    let (asr, speech) = model_inputs(model);
+    (asr.is_some(), speech.is_some())
+}
+
+// The runner needs the directory for the sidecar, but removal takes exclusive
+// locks on individual files. Give the watcher the exact inputs until cleanup.
+fn lock_audio_model(model: &Path, speech: bool) -> Result<Vec<plinth_engines::mtp::FileLock>, String> {
+    let selected = || {
+        let (asr, tts) = model_inputs(model);
+        if speech { tts } else { asr }
+    };
+    let changed = "The selected audio model changed. Refresh the library and try again.";
+    let files = selected().ok_or(changed)?;
+    let locks = plinth_engines::mtp::lock_paths(&files).map_err(|e| e.to_string())?;
+    if selected().as_ref() != Some(&files) {
+        return Err(changed.into());
+    }
+    Ok(locks)
 }
 
 fn model_name(repo: &str) -> String {
@@ -493,7 +518,8 @@ pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
         label: String::new(),
         summary: String::new(),
     };
-    let mut request = LaunchRequest::new(engine.clone(), &prepared, &preset, &hw, Vec::new(), "plinth_audio");
+    let locks = lock_audio_model(&model_choice.dir, kind == AudioKind::Speech)?;
+    let mut request = LaunchRequest::new(engine.clone(), &prepared, &preset, &hw, locks, "plinth_audio");
     request.poll_interval = Some(Duration::from_millis(100));
 
     let started = control
@@ -549,6 +575,32 @@ mod tests {
         drop(change);
         assert!(app.audio_library.try_read().is_ok());
         assert!(begin_audio_library_change(&app).await.is_some());
+    }
+
+    #[test]
+    fn managed_audio_locks_all_selected_inputs_and_refuses_maintenance() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        for (speech, names) in [
+            (true, &["model.onnx", "tokens.txt", "lexicon.txt"][..]),
+            (false, &["small-encoder.int8.onnx", "small-decoder.onnx", "small-tokens.txt"][..]),
+            (false, &["model.int8.onnx", "tokens.txt"][..]),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            for name in names {
+                std::fs::write(root.join(name), b"fixture").unwrap();
+            }
+            let held = lock_audio_model(&root, speech).unwrap();
+            for name in names {
+                assert!(plinth_engines::mtp::maintenance_lock(&root.join(name)).is_err());
+            }
+            drop(held);
+            for name in names {
+                let exclusive = plinth_engines::mtp::maintenance_lock(&root.join(name)).unwrap();
+                assert!(lock_audio_model(&root, speech).is_err());
+                drop(exclusive);
+            }
+        }
     }
 
     #[test]
