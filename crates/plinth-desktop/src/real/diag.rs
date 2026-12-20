@@ -41,6 +41,11 @@ static KNOWN_SECRETS: RwLock<Vec<String>> = RwLock::new(Vec::new());
 /// Shortest value that counts as a secret (a shorter one would blank ordinary words).
 const MIN_SECRET_LEN: usize = 8;
 
+#[cfg(test)]
+pub(super) fn is_tracked(value: &str) -> bool {
+    KNOWN_SECRETS.read().unwrap_or_else(|p| p.into_inner()).iter().any(|v| v == value)
+}
+
 /// Remember one secret value for redaction.
 pub fn track_secret(v: &str) {
     let v = v.trim();

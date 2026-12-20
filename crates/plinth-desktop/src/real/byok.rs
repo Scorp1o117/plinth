@@ -97,7 +97,6 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
     };
     let binding = Binding { profile, api_key: req.api_key };
     binding.validate()?;
-    diag::track_secret(&binding.api_key);
     if read(store)?.map(|p| p.key_ref) != req.previous_ref {
         return Err(STALE);
     }
@@ -107,6 +106,8 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
     if raw.len() > windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
         return Err("byok_too_large");
     }
+    // Retain only candidates that reach the vault, including writes with uncertain outcomes.
+    diag::track_secret(&binding.api_key);
     store.set(SLOT, &raw).map_err(|_| STORE)?;
     if store.get(SLOT).map_err(|_| STORE)?.as_deref() != Some(raw.as_str()) {
         return Err(STORE);

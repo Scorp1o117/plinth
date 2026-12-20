@@ -92,6 +92,36 @@ fn failed_write_preserves_old_binding_and_read_errors_do_not_overwrite() {
     assert_eq!(read(&store).err(), Some(STORE));
 }
 
+#[cfg(windows)]
+#[test]
+fn oversized_replacements_do_not_enter_the_redaction_list() {
+    let store = MemorySecrets::default();
+    save(&store, input(), first()).unwrap();
+    let prior = store.get(SLOT).unwrap().unwrap();
+    store.fail_writes.store(true, Ordering::SeqCst);
+    for i in 0..32 {
+        let mut req = input();
+        req.previous_ref = Some(first());
+        req.model = r#"模型"\"#.into();
+        let key = format!("synthetic-growth-{i:02}-{}", "k".repeat(3000));
+        req.api_key = key.clone();
+        assert_eq!(save(&store, req, second()).err(), Some("byok_too_large"));
+        assert!(!diag::is_tracked(&key));
+    }
+    assert!(store.get(SLOT).unwrap().as_deref() == Some(prior.as_str()));
+    assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
+    assert!(!diag::redact(FAKE).contains(FAKE));
+
+    // Once a write is attempted, its outcome may be uncertain. Keep masking the candidate.
+    let mut req = input();
+    req.previous_ref = Some(first());
+    let candidate = "synthetic-attempted-write";
+    req.api_key = candidate.into();
+    assert_eq!(save(&store, req, second()).err(), Some(STORE));
+    assert!(!diag::redact(candidate).contains(candidate));
+    assert!(!format!("{store:?}").contains(FAKE));
+}
+
 #[derive(Debug, Default)]
 struct Sticky(MemorySecrets);
 
