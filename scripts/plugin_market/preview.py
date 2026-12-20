@@ -20,6 +20,11 @@ DEMO = {"build": "/demo/build", "model": "/demo/model.gguf", "format": "gguf",
 
 
 def preview(catalog: Catalog, source: str | bytes, profile: dict, *, expected=None):
+    view, _ = resolve_preview(catalog, source, profile, expected=expected)
+    return view
+
+
+def resolve_preview(catalog: Catalog, source: str | bytes, profile: dict, *, expected=None):
     """Resolve once. Only immutable bytes checked by the catalog reach the author."""
     if isinstance(source, str):
         if expected is not None:
@@ -33,7 +38,15 @@ def preview(catalog: Catalog, source: str | bytes, profile: dict, *, expected=No
             raise ValueError("package exceeds 16 KiB")
         entry = catalog.offline(raw, expected)
     parameters = author.preview(author.decode(raw), profile)
-    return {"package": asdict(entry), "preview": parameters}
+    return {"package": asdict(entry), "preview": parameters}, raw
+
+
+def demo_catalog():
+    alice = Account("alice")
+    market = Catalog([alice])
+    with FIREFLY.open("rb") as sample:
+        market.submit(alice, sample.read(author.LIMIT + 1), FIREFLY_SHA256)
+    return market
 
 
 def main(args):
@@ -43,10 +56,7 @@ def main(args):
     if len(args) not in (required, required + 1):
         raise ValueError(usage)
     profile = author.decode(args[required].encode()) if len(args) > required else DEMO
-    alice = Account("alice")
-    market = Catalog([alice])
-    with FIREFLY.open("rb") as sample:
-        market.submit(alice, sample.read(author.LIMIT + 1), FIREFLY_SHA256)
+    market = demo_catalog()
     if offline:
         return preview(market, sys.stdin.buffer.read(author.LIMIT + 1), profile,
                        expected=args[1].lower())

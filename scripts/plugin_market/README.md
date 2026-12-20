@@ -66,3 +66,45 @@ The author is simulated and `verified` stays false. Nothing is installed or run.
 
 Run the cross-module tests / 运行跨模块测试
 `python -IBS scripts/plugin_market/test_preview.py -v`.
+
+## Confirm a local reference / 确认本机引用
+
+Choose an existing private profile directory and an absolute regular file
+outside the [binding store](../../tools/engine-package/README.md). Preview reads
+and hashes the selected file without running it or writing the profile. The
+parameter example is separate from the file selection. Keep paths and output
+private. Stop after preview to cancel.
+选择已有的私人配置目录和存储区外的普通文件绝对路径。预览只读取所选文件计算摘要，
+不执行文件或写入配置。示例参数不会替你选择文件。请保密本地路径和输出，取消时停在预览即可。
+
+```sh
+python -IBS scripts/plugin_market/link.py preview "$PROFILE" "$FILE" alice/firefly-demo@1.0.0
+```
+
+Review the source, version, digest, parameters, profile and file. Only after
+explicit consent, copy the full `confirmation` into `TOKEN` and repeat the same inputs.
+核对来源、版本、摘要、参数、配置目录和文件。仅在明确同意后，将完整的
+`confirmation` 复制到 `TOKEN`，使用相同输入导入。
+
+```sh
+python -IBS scripts/plugin_market/link.py import "$PROFILE" "$FILE" alice/firefly-demo@1.0.0 --confirm "$TOKEN"
+```
+
+For offline bytes replace the share in **both** commands with `- "$SHA256"`
+and append `< "$PACKAGE"` to each. Optional parameter JSON goes before
+`--confirm`. Import checks the current catalog again. Use `link.plan` and
+`link.confirm_import` with the same live catalog for withdrawal history.
+The CLI creates a fresh demo per call. Confirmation detects changed inputs
+and grants no trust or authentication.
+离线包须在两条命令中都用 `- "$SHA256"` 替代分享标识，并在各自末尾添加
+`< "$PACKAGE"`。导入时重新核对当前目录。跨操作检查撤回需传入同一内存目录，
+命令行每次重建演示目录。确认值仅检测输入变化，不授予信任或认证身份。
+
+To remove only the local reference after consent, use the package digest.
+The original bytes and engine file remain. 明确同意后用包摘要撤销本机引用，保留原包和引擎文件。
+
+```sh
+python -IBS scripts/plugin_market/link.py revoke "$PROFILE" "$SHA256" --confirm
+```
+
+Focused tests / 定向测试 `python -IBS scripts/plugin_market/test_link.py -v`.
