@@ -358,6 +358,55 @@ fn content_store_public_model_identity_is_allowlisted_not_private() {
 }
 
 #[test]
+fn full_gpu_offload_sentinel_is_reported_as_all_not_99_layers() {
+    let args = "-t 8 -ngl 99 -np 1 -b 512 -fa on --cache-type-k f16 --cache-type-v f16"
+        .split_whitespace()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    assert_eq!(project_flags(&args)["n_gpu_layers"], json!("all"));
+    let args = "-t 8 -ngl 32"
+        .split_whitespace()
+        .map(String::from)
+        .collect::<Vec<_>>();
+    assert_eq!(project_flags(&args)["n_gpu_layers"], json!(32));
+
+    let root = Path::new("fixture");
+    let run = RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef {
+            engine: EngineId::LlamaCpp,
+            version: "b1234".into(),
+            backend: Backend::Cpu,
+        },
+        commit: None,
+        model_name: "hidden-name".into(),
+        model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
+        options: Default::default(),
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts {
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+            gpus: vec![],
+        },
+        origin: crate::host::LoadOrigin::Manual,
+        port: 0,
+        alias: "hidden-alias".into(),
+        instance: "hidden-instance".into(),
+        ready_ms: 0,
+        generation: 1,
+    };
+    let props = json!({
+        "default_generation_settings": {"n_ctx": 16384},
+        "n_gpu_layers": "all", "n_threads": 8, "n_batch": 512, "flash_attn": true,
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+    });
+    let (report, issues) = metadata(root, &run, &props, Some("AMD Example 123".into()), false);
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(report["settings"]["gpu_layers"], json!("all"));
+}
+
+#[test]
 fn missing_runtime_settings_are_not_comparable() {
     let root = Path::new("fixture");
     let run = RunInfo {

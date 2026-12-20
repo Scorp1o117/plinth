@@ -450,8 +450,15 @@ fn project_flags(args: &[String]) -> Value {
     let kv = flag("--cache-type-k")
         .filter(|k| Some(*k) == flag("--cache-type-v"))
         .filter(|s| matches!(*s, "f16" | "f32" | "bf16" | "q8_0" | "q4_0"));
+    // llama.cpp's `-ngl 99` is Plinth's full-offload sentinel, not a claim that the
+    // model has 99 layers. Keep explicit counts as numbers and report the sentinel as "all".
+    let gpu_layers = flag("-ngl")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|v| *v <= 1_000_000_000)
+        .map(|n| if n == 99 { json!("all") } else { json!(n) })
+        .unwrap_or(Value::Null);
     json!({
-      "n_gpu_layers":number("-ngl"), "n_threads":number("-t"), "n_batch":number("-b"),
+      "n_gpu_layers":gpu_layers, "n_threads":number("-t"), "n_batch":number("-b"),
       "flash_attn":match flag("-fa"){Some("on")=>Some(true),Some("off")=>Some(false),_=>None},
       "cache_type_k":kv, "total_slots":number("-np")
     })
@@ -525,9 +532,19 @@ fn metadata(
         .or_else(|| props["default_generation_settings"]["cache_type_k"].as_str())
         .filter(|s| matches!(*s, "f16" | "f32" | "bf16" | "q8_0" | "q4_0"))
         .filter(|s| props["cache_type_v"].as_str().is_none_or(|v| v == *s));
+    let raw_gpu_layers = if !props["n_gpu_layers"].is_null() {
+        &props["n_gpu_layers"]
+    } else {
+        &props["default_generation_settings"]["n_gpu_layers"]
+    };
+    let gpu_layers = if raw_gpu_layers.as_str() == Some("all") {
+        json!("all")
+    } else {
+        value("n_gpu_layers").map(|n| json!(n)).unwrap_or(Value::Null)
+    };
     let settings = json!({
         "context_tokens":ctx, "cache":"off", "thinking":"off", "custom":custom,
-        "gpu_layers":value("n_gpu_layers"), "threads":value("n_threads").filter(|v|*v>0),
+        "gpu_layers":gpu_layers, "threads":value("n_threads").filter(|v|*v>0),
         "batch_size":value("n_batch").filter(|v|*v>0),
         "flash_attention":match flash {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},
         "kv_type":kv, "parallel_slots":value("total_slots").filter(|v|*v>0)
