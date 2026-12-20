@@ -2473,6 +2473,7 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 
 #[cfg(test)]
 mod tests {
+    mod poly_workbench;
     use super::*;
     use crate::real::{instances, settings};
     use plinth_core::msg::HasCode as _;
