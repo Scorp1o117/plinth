@@ -920,6 +920,180 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     engine::stop_instance_locked_inner(app, None).await.unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_restart_failure_and_stop() {
+    use plinth_engines::active;
+    use tokio::io::AsyncWriteExt;
+    use tokio::time::{timeout, Duration};
+    const WAIT: Duration = Duration::from_secs(30);
+    const OLD: &str = "0.1.66-cuda13";
+    const NEW: &str = "0.1.67+deadbeef-cuda13";
+    let rig = SplitRig::new().await;
+    let (app, lib, host, handle) = (&rig.app, &rig.lib, &rig.host, &rig.handle);
+    app.gateway_is_live(host.gateway.addr());
+    let (asset, archive) = poly_release_archive("0.1.67", "deadbeef12345678", &plinth_engines::contract::fake::helper_executable());
+    let feed = PolyUpdateFeed::start("v0.2.20-poly.13", asset, archive);
+    let _env = PolyGithubEnv(std::env::var_os("PLINTH_TEST_GITHUB"), std::env::var_os("PLINTH_NO_MIRROR"));
+    std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+    std::env::set_var("PLINTH_NO_MIRROR", "1");
+    let engine = EngineId::Polystrata;
+    let update = || {
+        let (app, handle) = (app.clone(), handle.clone());
+        let generation = host.adopted_run().unwrap().generation;
+        tokio::spawn(async move {
+            let cancel = crate::real::engupd::begin(&app).unwrap();
+            let result = crate::real::engupd::rv_accept_run_update(
+                &app, &handle, "poly-overlap", EngineId::Polystrata, cancel, true,
+                plinth_engines::host::IfRunning::StopIfGeneration(generation), None,
+            ).await.unwrap();
+            *app.eng_update.lock().unwrap() = Default::default();
+            result
+        })
+    };
+    let starts = lib.root().join("control/python/plinth-test-starts");
+    fs::write(&starts, b"").unwrap();
+    let count = || fs::read_to_string(&starts).unwrap().lines().count();
+    let pointer = || active::read(lib, engine).unwrap();
+    rig.start(None).await.unwrap();
+    assert_eq!(count(), 1);
+    assert_eq!(update().await.unwrap()["model"]["kept_running"], true);
+    let build = plinth_engines::engine_build::installed_from(&lib.build_dir(engine, NEW)).unwrap();
+    prepare_tokenizer_with_adapter(lib, &build, &rig.shard1).unwrap();
+
+    // Hold the real replacement child before it listens. Record Stop either
+    // while it is alive or after its launch error has reached resume.
+    for early in [true, false] {
+        let before = count();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        fs::write(starts.with_extension("gate"), listener.local_addr().unwrap().port().to_string()).unwrap();
+        let failed = app.test_gate("workbench.resume_failed");
+        let task = update();
+        let (mut child, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+        fs::remove_file(starts.with_extension("gate")).unwrap();
+        assert_eq!(pointer().active, NEW);
+        let mut stop = early.then(|| engine::stop_instance(app, handle));
+        child.write_all(b"F").await.unwrap();
+        timeout(WAIT, failed.reached()).await.unwrap();
+        if !early { stop = Some(engine::stop_instance(app, handle)); }
+        failed.open();
+        stop.unwrap().await.unwrap();
+        let result = task.await.unwrap();
+        let active = pointer().active;
+        eprintln!("OVERLAP early={early} active={active} starts={} running={} outcome={} model={}",
+            count() - before, host.running().is_some(), result["outcome"], result["model"]);
+        assert!(host.running().is_none());
+        assert_eq!(count() - before, 1);
+        assert_eq!(active, OLD);
+        assert_eq!(result["outcome"], "failed");
+        assert_eq!(result["failed_step"], "restart");
+        assert_eq!(result["model"]["stopped_by_user"], true);
+        assert_eq!(result["model"]["restart_error"], true);
+        assert!(result["model"]["restart_detail"].as_str().unwrap().contains("fixture replacement launch failed"));
+        assert_eq!(result["model"]["rolled_back"], true);
+        assert_eq!(result["active_version"], "0.1.66");
+        rig.start(None).await.unwrap();
+        assert_eq!(host.running().unwrap().build.version, "0.1.66");
+        assert_eq!(count() - before, 2);
+    }
+
+    // Stop before the replacement is spawned is a pure cancellation.
+    let before = count();
+    let registered = app.test_gate("workbench.registered");
+    let task = update();
+    timeout(WAIT, registered.reached()).await.unwrap();
+    let stop = engine::stop_instance(app, handle);
+    registered.open();
+    stop.await.unwrap();
+    let cancelled = task.await.unwrap();
+    eprintln!("PURE_STOP active={} starts={} model={}", pointer().active, count() - before, cancelled["model"]);
+    assert_eq!(pointer().active, NEW);
+    assert_eq!(count(), before);
+    assert!(host.running().is_none());
+    assert_eq!(cancelled["model"]["restart_error"], false);
+    assert_eq!(cancelled["model"]["stopped_by_user"], true);
+
+    for case in ["ordinary", "restore_error", "reselected", "after_restore", "successor", "stop_ready", "success"] {
+        active::write(lib, engine, OLD, None, "fixture").unwrap();
+        rig.start(None).await.unwrap();
+        let before = count();
+        let blocker = lib.engines_dir(engine).join("active.json.tmp");
+        let mut chosen = None;
+        let mut successor = None;
+        let result = if case == "success" {
+            update().await.unwrap()
+        } else if case == "stop_ready" {
+            let ready = app.test_gate("workbench.after_start_checked");
+            let task = update();
+            timeout(WAIT, ready.reached()).await.unwrap();
+            let stop = engine::stop_instance(app, handle);
+            ready.open();
+            stop.await.unwrap();
+            task.await.unwrap()
+        } else {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            fs::write(starts.with_extension("gate"), listener.local_addr().unwrap().port().to_string()).unwrap();
+            let restore = app.test_gate(if case == "after_restore" { "engupd.recovery.before_start" } else { "engupd.before_restore" });
+            let task = update();
+            let (mut child, _) = timeout(WAIT, listener.accept()).await.unwrap().unwrap();
+            fs::remove_file(starts.with_extension("gate")).unwrap();
+            child.write_all(b"F").await.unwrap();
+            timeout(WAIT, restore.reached()).await.unwrap();
+            match case {
+                "restore_error" => {
+                    engine::stop_instance(app, handle).await.unwrap();
+                    fs::create_dir(&blocker).unwrap();
+                }
+                "reselected" | "after_restore" => {
+                    // Even a new selection of the same directory belongs to its writer.
+                    assert_eq!(pointer().active, if case == "after_restore" { OLD } else { NEW });
+                    chosen = Some(active::write(lib, engine, NEW, None, "explicit user selection").unwrap());
+                }
+                "successor" => {
+                    rig.start(None).await.unwrap();
+                    successor = host.adopted_run();
+                    assert!(successor.is_some());
+                }
+                _ => {}
+            }
+            restore.open();
+            task.await.unwrap()
+        };
+        let m = &result["model"];
+        eprintln!("CASE {case} active={} starts={} running={} outcome={} model={m}",
+            pointer().active, count() - before, host.running().is_some(), result["outcome"]);
+        assert_eq!(count() - before, if matches!(case, "ordinary" | "successor") { 2 } else { 1 });
+        assert_eq!(pointer().active, if case == "ordinary" { OLD } else { NEW });
+        assert_eq!(host.running().is_some(), matches!(case, "ordinary" | "successor" | "success"));
+        if matches!(case, "success" | "stop_ready") {
+            assert_eq!(m["restart_error"], false);
+            assert_eq!(m["restarted"], case == "success");
+            if case == "stop_ready" { assert_eq!(m["stopped_by_user"], true); }
+        } else {
+            assert_eq!(result["outcome"], "failed");
+            assert_eq!(m["restart_error"], true);
+            assert!(m["restart_detail"].as_str().unwrap().contains("fixture replacement launch failed"));
+            assert_eq!(m["rollback_failed"], case != "ordinary");
+            if case == "ordinary" {
+                assert_eq!(m["old_build_restarted"], true);
+                assert_eq!(host.running().unwrap().build.version, "0.1.66");
+            } else {
+                assert!(m["rollback_error"].as_str().is_some_and(|s| !s.is_empty()));
+                assert_eq!(result["active_version"], build.build.version);
+            }
+        }
+        if case == "restore_error" {
+            assert_eq!(m["stopped_by_user"], true);
+            fs::remove_dir(&blocker).unwrap();
+        }
+        if let Some(selected) = chosen { assert_eq!(pointer(), selected); }
+        if let Some(ad) = successor { assert_eq!(host.adopted_run(), Some(ad)); }
+        if host.running().is_some() {
+            assert_eq!(desktop_turn(app, handle, case).await, "ok");
+            engine::stop_instance_locked_inner(app, None).await.unwrap();
+        }
+    }
+}
+
 fn shard_reads(log: &[(PathBuf, u64)], shard: &Path) -> (u64, u64) {
     log.iter()
         .filter(|(p, _)| p == shard || p.canonicalize().ok() == shard.canonicalize().ok())

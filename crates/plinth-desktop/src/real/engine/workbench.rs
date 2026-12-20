@@ -411,6 +411,12 @@ impl Restart {
         Ok(Some((restart, page)))
     }
 
+    fn stopped_by_user(&self, app: &App) -> bool {
+        let original = adopted_page_token(&self.ad);
+        let status = app.eng_update.lock().unwrap();
+        status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original)
+    }
+
     /// False means Workspace Stop withdrew permission to start this exact run.
     pub(in crate::real) async fn resume(
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
@@ -420,11 +426,7 @@ impl Restart {
         let _op = host.operation().await;
         let _library = app.library_switch.lock().await;
         let original = adopted_page_token(&self.ad);
-        let stopped = || {
-            let status = app.eng_update.lock().unwrap();
-            status.stop_requested.as_ref() == Some(&original) && status.staging_instance.as_ref() == Some(&original)
-        };
-        if stopped() {
+        if self.stopped_by_user(app) {
             return Ok(false);
         }
         let layer = instances::layer(app)?;
@@ -438,11 +440,18 @@ impl Restart {
         let mut req = self.req.clone();
         req.opts.build = build;
         req.hw = host.hardware_after_stop(&req.hw);
-        let started = start(app, req, host, layer, Some(self), || Ok(!stopped())).await;
-        if stopped() && started.is_err() && host.running().is_none() {
+        // Stop is a launch veto, not a settings error. A genuine error must
+        // reach the updater even when Stop arrived while the child was starting.
+        let started = start(app, req, host, layer, Some(self), || Ok(true)).await;
+        #[cfg(test)]
+        if started.is_err() {
+            app.cross_test_gate("workbench.resume_failed").await;
+        }
+        let started = started?;
+        if started.is_none() && self.stopped_by_user(app) {
             return Ok(false);
         }
-        let Some(Outcome::Started(report, watch, restart)) = started? else {
+        let Some(Outcome::Started(report, watch, restart)) = started else {
             return Err(changed("could not restore the approved workbench launch"));
         };
         page.instance_id = adopted_page_token(&restart.ad);
@@ -620,6 +629,10 @@ pub(super) async fn start(
     let (launch, token) = if let Some(registered) = registration {
         #[cfg(test)]
         app.cross_test_gate("workbench.registered").await;
+        if previous.is_some_and(|plan| plan.stopped_by_user(app)) {
+            registry.retire_workbench(&alias, registered).await;
+            return Ok(None);
+        }
         let receipt = match PublishedLaunch::start_workbench(
             registry,
             registered,
@@ -644,6 +657,10 @@ pub(super) async fn start(
     };
     #[cfg(test)]
     app.cross_test_gate("workbench.after_start_checked").await;
+    if previous.is_some_and(|plan| plan.stopped_by_user(app)) {
+        instances::stop_generation_reported(&layer, &alias, token).await?;
+        return Ok(None);
+    }
     let result = async {
         let fresh = match launch {
             Start::Observe(plan) => plan,

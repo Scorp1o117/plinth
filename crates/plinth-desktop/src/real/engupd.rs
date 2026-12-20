@@ -687,8 +687,11 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let mut recovery_error = None;
     let mut recovered = false;
     let mut pointer_restored = false;
+    let mut restored_selection = None;
     if follow_active {
         if let Some(err) = restart_error.as_ref().filter(|err| err.coded.code != Code::SwitchBusy) {
+            #[cfg(test)]
+            app.cross_test_gate("engupd.before_restore").await;
             // Serialize the successor check and pointer restoration with host starts. If a
             // successor won first, its model and the update it observed are left alone. If the
             // restore wins first, a later successor legitimately starts after the old pointer.
@@ -698,7 +701,13 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             } else {
                 match old_pointer.as_ref() {
                     Some(pointer) => {
-                        match plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, "restored after adopted update restart failed") {
+                        let note = "restored after adopted update restart failed";
+                        let restore = if engine == EngineId::Polystrata && workbench.is_some() {
+                            updater.restore_polystrata_switch(pointer, note).map(|p| restored_selection = Some(p))
+                        } else {
+                            plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, note)
+                        };
+                        match restore {
                             Ok(()) => pointer_restored = true,
                             Err(e) => recovery_error = Some(e.to_string()),
                         }
@@ -710,10 +719,15 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             if pointer_restored {
                 #[cfg(test)]
                 app.cross_test_gate("engupd.recovery.before_start").await;
-                match restart(false).await {
-                    Ok(true) => recovered = true,
-                    Ok(false) => stopped_by_user = true,
-                    Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
+                if restored_selection.is_some() && plinth_engines::active::read(&EngLibrary::new(&root), engine) != restored_selection {
+                    pointer_restored = false;
+                    recovery_error = Some("the selected build changed before recovery; it was left untouched".into());
+                } else {
+                    match restart(false).await {
+                        Ok(true) => recovered = true,
+                        Ok(false) => stopped_by_user = true,
+                        Err(recovery) => recovery_error = Some(format!("{err:?}; {recovery:?}")),
+                    }
                 }
             }
         }
@@ -724,7 +738,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         // A refused preflight may retain the original process, then release
         // the operation lock to its queued Stop before we synchronize the page.
         if status.stop_requested.is_some() && status.stop_requested == status.staging_instance
-            && res.as_ref().is_ok_and(|r| r.kept_running) && host.running().is_none() {
+            && (res.as_ref().is_ok_and(|r| r.kept_running) || restart_error.is_some()) && host.running().is_none() {
             stopped_by_user = true;
         }
         status.staging_instance = None;
@@ -742,12 +756,22 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             host.adopted_run().is_some_and(|ad| engine::adopted_page_token(&ad) == page.instance_id)
         });
     }
-    if stopped_by_user && pointer_restored {
+    // Read only the selected record for reporting. Listing all installed builds
+    // here could recover unrelated records after a concurrent change of selection.
+    let selected_version = || {
+        let lib = EngLibrary::new(&root);
+        let pointer = plinth_engines::active::read(&lib, engine)?;
+        let name = Path::new(&pointer.active);
+        if name.file_name()? != name.as_os_str() { return None; }
+        let record = lib.build_dir(engine, &pointer.active).join("engine.json");
+        serde_json::from_slice::<Value>(&std::fs::read(record).ok()?).ok()?.get("version")?.as_str().map(str::to_string)
+    };
+    if stopped_by_user && pointer_restored && recovery_error.is_none() {
         r.rolled_back = Some(true);
         if let Some(u) = &mut r.update {
             u.outcome = UpdateOutcome::Failed;
             u.failed_step = Some("restart".into());
-            u.active_version = previous_build.as_ref().map(|build| build.version.clone());
+            u.active_version = selected_version();
             u.result = Coded::new(Code::UpdateSwitchFailed);
             u.message = format!("{} The previous build was restored. The model stayed stopped at the user's request.", u.message);
         }
@@ -772,14 +796,22 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 u.outcome = UpdateOutcome::Failed;
                 u.failed_step = Some("restart".into());
                 u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
-                u.active_version = old_pointer.as_ref().and_then(|pointer| {
-                    let record = EngLibrary::new(&root).build_dir(engine, &pointer.active).join("engine.json");
-                    serde_json::from_slice::<Value>(&std::fs::read(record).ok()?).ok()?.get("version")?.as_str().map(str::to_string)
-                });
+                u.active_version = selected_version();
                 u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
             } else {
+                if engine == EngineId::Polystrata && workbench.is_some() {
+                    u.outcome = UpdateOutcome::Failed;
+                    u.failed_step = Some("restart".into());
+                    u.result = Coded::new(Code::UpdateSwitchFailed);
+                    u.active_version = selected_version();
+                }
                 u.message = format!("{} The adopted model could not be restored either: {why}", u.message);
             }
+        }
+    }
+    if let (Some(err), Some(u)) = (&restart_error, &mut r.update) {
+        if u.failed_step.as_deref() == Some("restart") {
+            u.result = Coded::new(Code::UpdateSwitchFailed).with("detail", err.english());
         }
     }
     if let Some(u) = &r.update {
@@ -790,11 +822,12 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         value["model"]["stopped_by_user"] = json!(true);
         value["model"]["restarted"] = json!(false);
         value["model"]["restart_error"] = json!(restart_error.is_some());
-    } else if let Some(err) = restart_error {
+    }
+    if let Some(err) = restart_error {
         value["model"]["restarted"] = json!(false);
         value["model"]["restart_error"] = json!(true);
         value["model"]["restart_detail"] = json!(err.english());
-    } else if should_restart {
+    } else if should_restart && !stopped_by_user {
         value["model"]["restarted"] = json!(true);
         value["model"]["restart_error"] = json!(false);
         value["model"]["old_build_restarted"] = json!(false);

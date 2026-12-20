@@ -161,6 +161,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     };
+    // A private control-Python fixture can count real child starts and hold a
+    // specific launch before /health. Help, version and tokenizer probes don't count.
+    let exe = std::env::current_exe()?;
+    let starts = exe.with_file_name("plinth-test-starts");
+    if starts.is_file() {
+        use std::io::{Read, Write};
+        writeln!(std::fs::OpenOptions::new().append(true).open(&starts)?, "{}", std::process::id())?;
+        let gate = starts.with_extension("gate");
+        if gate.is_file() {
+            let control: u16 = std::fs::read_to_string(gate)?.parse()?;
+            let mut socket = std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, control))?;
+            socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+            let mut action = [0];
+            socket.read_exact(&mut action)?;
+            if action[0] == b'F' {
+                eprintln!("fixture replacement launch failed");
+                std::process::exit(73);
+            }
+        }
+    }
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
         Ok(l) => l,
         Err(e) => {

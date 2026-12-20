@@ -37,6 +37,27 @@ pub fn read(lib: &Library, engine: EngineId) -> Option<ActivePointer> {
 
 /// Writes the pointer atomically (temp file, then rename).
 pub fn write(lib: &Library, engine: EngineId, active: &str, previous: Option<&str>, note: &str) -> Result<ActivePointer> {
+    // A desktop recovery races with explicit selections (including other processes).
+    // Use a reserved key that cannot name a build. Never hold it during a launch.
+    let _lock = if engine == EngineId::Polystrata {
+        Some(crate::engine_build::lock_destination(lib, engine, "\0active.json")?)
+    } else { None };
+    write_pointer(lib, engine, active, previous, note)
+}
+
+/// Only undo this update's write, including its timestamp, note and previous build.
+pub(crate) fn restore_polystrata(
+    lib: &Library, expected: &ActivePointer, old: &ActivePointer, note: &str,
+) -> Result<ActivePointer> {
+    let engine = EngineId::Polystrata;
+    let _lock = crate::engine_build::lock_destination(lib, engine, "\0active.json")?;
+    if read(lib, engine).as_ref() != Some(expected) {
+        return Err(Error::Unsupported("the active selection changed before recovery; it was left untouched".into()));
+    }
+    write_pointer(lib, engine, &old.active, old.previous.as_deref(), note)
+}
+
+fn write_pointer(lib: &Library, engine: EngineId, active: &str, previous: Option<&str>, note: &str) -> Result<ActivePointer> {
     let p = ActivePointer {
         active: active.to_string(),
         previous: previous.map(str::to_string),

@@ -1399,6 +1399,22 @@ impl Updater {
         })
     }
 
+    fn select_update_build(&self, engine: EngineId, new: &str, old: &str, note: &str) -> crate::error::Result<()> {
+        let pointer = active::write(&self.lib, engine, new, Some(old), note)?;
+        if engine == EngineId::Polystrata {
+            *self.polystrata_switch.lock().unwrap() = Some(pointer);
+        }
+        Ok(())
+    }
+
+    /// Undo this job's switch only while it still owns the selection. The desktop
+    /// uses a fresh updater per job and separately checks the live process owner.
+    pub fn restore_polystrata_switch(&self, old: &active::ActivePointer, note: &str) -> crate::error::Result<active::ActivePointer> {
+        let expected = self.polystrata_switch.lock().unwrap().take()
+            .ok_or_else(|| crate::error::Error::Unsupported("no PolyStrata switch to restore".into()))?;
+        active::restore_polystrata(&self.lib, &expected, old, note)
+    }
+
     /// The build `target` offers is already in the library: it is tested again and made active, nothing is downloaded.
     fn switch_to_existing(&self, current: &InstalledBuild, existing: &InstalledBuild, target: &EngineTarget, opts: &UpdateOptions, t0: Instant) -> UpdateReport {
         let engine = current.build.engine;
@@ -1415,7 +1431,7 @@ impl Updater {
         }
         let _ = crate::caps::record_build(&self.lib, existing);
         let (new_dir, old_dir) = (active::dir_name(existing), active::dir_name(current));
-        if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &format!("update {from} -> {to} (already in the library)")) {
+        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &format!("update {from} -> {to} (already in the library)")) {
             let f = OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}."));
             return self.failed_other(current, Some(target), f, t0, Some(log_dir));
         }
@@ -1625,7 +1641,7 @@ impl Updater {
         }
         let new_dir = to_ref.dir_name();
         let note = format!("update {from} -> {}", target.version);
-        if let Err(e) = active::write(&self.lib, engine, &new_dir, Some(&old_dir), &note) {
+        if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &note) {
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The active build could not be changed: {e}.")).into());
         }
         if let Some(aside) = &replaces {

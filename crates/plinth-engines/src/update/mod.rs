@@ -393,6 +393,8 @@ pub struct Updater {
     basalt_converter_pins: Vec<(String, assets::Asset)>,
     // Reuse a checked tag within the preflight and installation of a single update.
     converter_cache: std::sync::Mutex<Option<other::TargetFile>>,
+    // A desktop job owns its updater. Keep the exact write, not a later read of active.json.
+    polystrata_switch: std::sync::Mutex<Option<crate::active::ActivePointer>>,
 }
 
 impl Updater {
@@ -414,6 +416,7 @@ impl Updater {
             default_proxy: proxy.map(str::to_string),
             basalt_converter_pins: Vec::new(),
             converter_cache: Default::default(),
+            polystrata_switch: Default::default(),
             manifest: crate::engine_manifest::Cache::default(),
             manifest_trust: std::sync::Mutex::new(None),
             manifest_override: None,
