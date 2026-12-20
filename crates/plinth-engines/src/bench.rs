@@ -117,6 +117,23 @@ struct Active {
     cancel: watch::Sender<bool>,
 }
 
+/// Clears the reservation this standard run owns on every exit path, including a panic. It must
+/// never clear a newer run that already took the slot after this one reported completion.
+struct ClearActive<'a> {
+    bench: &'a BenchState,
+    id: u64,
+}
+
+impl Drop for ClearActive<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.bench.slots.lock() {
+            if s.active.as_ref().is_some_and(|a| a.progress.id == self.id) {
+                s.active = None;
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct Slots {
     standard: Option<Value>,
@@ -182,19 +199,13 @@ pub(crate) async fn start(me: &Arc<Inner>, standard: bool) -> Result<Value, Mana
     tokio::spawn(async move {
         if standard {
             // Even if standard::run panics, its active reservation must not stay stuck.
-            struct ClearActive<'a>(&'a BenchState);
-            impl Drop for ClearActive<'_> {
-                fn drop(&mut self) {
-                    if let Ok(mut s) = self.0.slots.lock() {
-                        s.active = None;
-                    }
-                }
-            }
-            let _clear = ClearActive(&me2.bench);
+            let _clear = ClearActive { bench: &me2.bench, id };
             let report = standard::run(&me2, &host, &run, rx).await;
             let mut s = me2.bench.slots.lock().unwrap();
             s.standard = Some(report);
-            s.active = None;
+            if s.active.as_ref().is_some_and(|a| a.progress.id == id) {
+                s.active = None;
+            }
             return;
         }
         let result = run_all(&me2, &host, &run, id, rx).await;
@@ -675,6 +686,48 @@ pub fn read_results(lib: &Library, model: Option<&str>, engine: Option<&str>, li
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standard_cleanup_guard_only_clears_its_own_reservation() {
+        let state = BenchState::default();
+        let (tx1, _rx1) = watch::channel(false);
+        state.slots.lock().unwrap().active = Some(Active {
+            progress: BenchProgress {
+                id: 1,
+                started_ms: 1,
+                model: "first".into(),
+                step: "starting".into(),
+                steps_done: 0,
+                steps_total: 10,
+            },
+            cancel: tx1,
+        });
+        let old_guard = ClearActive { bench: &state, id: 1 };
+        // The old run reported idle and released its lock; the next run reserves the slot
+        // before the old guard's Drop acquires the lock again.
+        let (tx2, mut rx2) = watch::channel(false);
+        state.slots.lock().unwrap().active = Some(Active {
+            progress: BenchProgress {
+                id: 2,
+                started_ms: 2,
+                model: "second".into(),
+                step: "starting".into(),
+                steps_done: 0,
+                steps_total: 10,
+            },
+            cancel: tx2,
+        });
+        drop(old_guard);
+        assert_eq!(
+            state.slots.lock().unwrap().active.as_ref().map(|a| a.progress.id),
+            Some(2),
+            "the old run's guard must not erase the next run's active slot"
+        );
+        assert!(state.cancel(), "the next run still has its cancellation handle");
+        assert!(*rx2.borrow_and_update());
+        drop(ClearActive { bench: &state, id: 2 });
+        assert!(state.slots.lock().unwrap().active.is_none(), "its own guard still clears it");
+    }
 
     #[test]
     fn prompts_have_the_asked_number_of_words_and_do_not_repeat_as_one_block() {
