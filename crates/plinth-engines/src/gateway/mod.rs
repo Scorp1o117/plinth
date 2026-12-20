@@ -2903,6 +2903,14 @@ fn observe_models(mut stream: ByteStream, discovered: Arc<Mutex<DiscoveredModels
     }))
 }
 
+fn direct_model_listing(method: &Method, path_and_query: &str, url: &str, up: &reqwest::Response) -> bool {
+    // Reqwest normalizes HTTP :80 away. Compare both complete URLs under the same rules.
+    method == Method::GET
+        && matches!(path_and_query, "/v1/models" | "/v1/models/")
+        && up.status() == StatusCode::OK
+        && reqwest::Url::parse(url).is_ok_and(|requested| &requested == up.url())
+}
+
 async fn proxy(
     st: &Arc<GwState>,
     mut g: LogGuard,
@@ -2932,8 +2940,7 @@ async fn proxy(
                 .unwrap_or_else(|| HeaderValue::from_static("application/json"));
             let is_sse = ct.to_str().is_ok_and(|c| c.starts_with("text/event-stream"));
             let tap = g.attach_tap(is_sse);
-            let listing = method == Method::GET && matches!(path_and_query, "/v1/models" | "/v1/models/")
-                && status == StatusCode::OK && up.url().as_str() == url;
+            let listing = direct_model_listing(method, path_and_query, &url, &up);
             let stream: ByteStream = Box::pin(up.bytes_stream().map(move |r| {
                 if let (Ok(b), Some(t)) = (&r, &tap) {
                     t.lock().unwrap().push(b);
@@ -3977,6 +3984,41 @@ async fn management(st: &Arc<GwState>, mut g: LogGuard, method: &Method, path: &
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn direct_model_listing_matches_the_normalized_request_only() {
+        use reqwest::{ResponseBuilderExt, Url};
+
+        let response = |target: &str, status: u16| {
+            let raw = axum::http::Response::builder()
+                .status(status)
+                .url(Url::parse(target).unwrap())
+                .body(r#"{"data":[{"id":"bge-reranker"}]}"#)
+                .unwrap();
+            reqwest::Response::from(raw)
+        };
+        let path = "/v1/models";
+        let requested = "http://127.0.0.1:80/v1/models";
+        let direct = response(requested, 200);
+        assert_eq!(direct.url().as_str(), "http://127.0.0.1/v1/models");
+        assert!(direct_model_listing(&Method::GET, path, requested, &direct), "{requested} -> {}", direct.url());
+
+        let other = "http://127.0.0.1:8080/v1/models/";
+        assert!(direct_model_listing(&Method::GET, "/v1/models/", other, &response(other, 200)));
+        assert!(!direct_model_listing(&Method::POST, path, requested, &direct));
+        assert!(!direct_model_listing(&Method::GET, path, requested, &response(requested, 302)));
+        let query = "http://127.0.0.1:80/v1/models?extra=1";
+        assert!(!direct_model_listing(&Method::GET, "/v1/models?extra=1", query, &response(query, 200)));
+        for redirected in [
+            "https://127.0.0.1/v1/models",
+            "http://localhost/v1/models",
+            "http://127.0.0.1:8080/v1/models",
+            "http://127.0.0.1/v1/models/",
+            "http://127.0.0.1/v1/models?extra=1",
+        ] {
+            assert!(!direct_model_listing(&Method::GET, path, requested, &response(redirected, 200)), "{redirected}");
+        }
+    }
 
     fn row(id: &str, modalities: Value) -> Value {
         json!({ "id": id, "object": "model", "architecture": { "input_modalities": modalities } })
