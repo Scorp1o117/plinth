@@ -140,8 +140,16 @@ fn full_text_len(v: &Value) -> usize {
     }
     if let Some(items) = v.get("output").and_then(Value::as_array) {
         for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
             if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                n += parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::len).sum::<usize>();
+                n += parts
+                    .iter()
+                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("output_text"))
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .map(str::len)
+                    .sum::<usize>();
             }
         }
     }
