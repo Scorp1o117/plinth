@@ -458,6 +458,9 @@ pub struct UpdateAndRestart {
     pub update: Option<crate::update::UpdateReport>,
     /// The update itself could not start or was cancelled (plain words).
     pub update_error: Option<String>,
+    /// The same adopted runner remained published throughout the deferred update.
+    /// Restoring the active pointer does not mean the process was restarted.
+    pub kept_running: bool,
     /// Whether the model was started again on the build the update made active (only when it was stopped for
     /// the update).
     pub restarted: Option<bool>,
@@ -1882,29 +1885,19 @@ impl EngineHost {
                                         report.engine.label(), report.to.clone().unwrap_or_default(), why,
                                         report.from.clone().unwrap_or_default(), report.to.clone().unwrap_or_default()
                                     );
-                                    restarted = Some(false);
-                                    restart_error = Some(why);
                                     rolled_back = Some(true);
-                                    old_build_restarted = Some(true);
                                 }
                                 Err(e) => {
                                     report.outcome = crate::update::UpdateOutcome::Failed;
                                     report.failed_step = Some("restart".into());
                                     report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready ({why}) and the previous active pointer could not be restored: {e}"));
                                     report.message = format!("{} The updated build {} was not ready to run ({}), and the previous active pointer could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
-                                    restarted = Some(false);
-                                    restart_error = Some(why);
                                     rolled_back = Some(false);
                                     rollback_error = Some(e.to_string());
-                                    old_build_restarted = Some(true);
                                 }
                             }
                         }
                     }
-                } else if report.outcome == crate::update::UpdateOutcome::Failed {
-                    restarted = Some(false);
-                    rolled_back = Some(true);
-                    old_build_restarted = Some(true);
                 }
             }
         }
@@ -1992,7 +1985,8 @@ impl EngineHost {
                 }
             }
         }
-        Ok(UpdateAndRestart { update, update_error, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
+        let kept_running = deferred_adopted.as_ref().is_some_and(|ad| self.adopted_run().as_ref() == Some(ad));
+        Ok(UpdateAndRestart { update, update_error, kept_running, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
     }
 
     /// Points `engine` back at its previous build. The engine must not run from the build that is left: a running model is

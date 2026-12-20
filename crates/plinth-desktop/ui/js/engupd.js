@@ -92,17 +92,21 @@ export function smokeHtml(s, prefix = '') {
     <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
 }
 
-/** What became of the user's model when the update stopped it. */
+/** Report process continuity independently from restoring the active build. */
 function modelHtml(m, outcome, prefix) {
   if (!m) return '';
   const lines = [];
-  if (m.rolled_back) {
+  if (m.kept_running) {
+    if (m.rollback_failed) lines.push(t('engupd.model.restore_failed'));
+    else if (m.rolled_back) lines.push(t('engupd.model.rolled_back'));
+    lines.push(t('engupd.model.kept_running'));
+  } else if (m.rolled_back) {
     lines.push(t('engupd.model.rolled_back'));
     lines.push(m.old_build_restarted ? t('engupd.model.old_build_restarted') : t('engupd.model.old_build_not_restarted'));
   } else if (m.rollback_failed) { lines.push(t('engupd.model.restart_failed')); lines.push(t('engupd.model.rollback_failed')); }
   else if (m.restart_error || !m.restarted) lines.push(t('engupd.model.restart_failed'));
   else lines.push(['updated', 'switched'].includes(outcome) ? t('engupd.model.restarted') : t('engupd.model.restarted_same'));
-  return `<ul class="plain-list" id="${prefix}engupd-model" data-restarted="${!!m.restarted}" data-rolled-back="${!!m.rolled_back}" data-old-build-restarted="${!!m.old_build_restarted}" data-rollback-failed="${!!m.rollback_failed}">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
+  return `<ul class="plain-list" id="${prefix}engupd-model" data-kept-running="${!!m.kept_running}" data-restarted="${!!m.restarted}" data-rolled-back="${!!m.rolled_back}" data-old-build-restarted="${!!m.old_build_restarted}" data-rollback-failed="${!!m.rollback_failed}">${lines.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>`;
 }
 
 function resultHtml(prefix) {

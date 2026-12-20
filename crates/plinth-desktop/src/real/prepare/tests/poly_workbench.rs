@@ -548,6 +548,14 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert!(lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13").is_dir());
     engine::stop_instance_locked_inner(&app, None).await.unwrap();
     assert!(!rv_accept_pid_alive(new_page.pid));
+    eprintln!("KEPT_MODEL {}", first["model"]);
+    eprintln!("RESTARTED_MODEL {}", second["model"]);
+    assert!(first["model"]["old_build_restarted"].is_null(), "the old process never stopped: {}", first["model"]);
+    assert_eq!(first["model"]["kept_running"], true);
+    assert_eq!(first["model"]["restarted"], false);
+    assert_eq!(first["model"]["restart_error"], false);
+    assert_eq!(second["model"]["restarted"], true);
+    assert_ne!(second["model"]["kept_running"], true);
 }
 
 // ---- #0002: one full shard read per routed launch, with launch-scoped content rechecks ----

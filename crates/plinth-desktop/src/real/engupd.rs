@@ -361,9 +361,22 @@ impl Progress for Sink {
 
 /// The result of an update as the window shows it: what happened, the start-up test, and what became of the user's model.
 fn update_result(r: &UpdateAndRestart) -> Value {
+    let model = (r.kept_running || r.restarted.is_some() || r.rolled_back.is_some() || r.rollback_error.is_some() || r.old_build_restarted.is_some()).then(|| json!({
+        "kept_running": r.kept_running,
+        "restarted": r.restarted.unwrap_or(false),
+        "restart_error": r.restart_error.is_some(),
+        "rolled_back": r.rolled_back,
+        "rollback_failed": r.rollback_error.is_some(),
+        "rollback_error": r.rollback_error,
+        "old_build_restarted": r.old_build_restarted,
+    }));
     let Some(u) = &r.update else {
         let detail = r.update_error.clone().unwrap_or_default();
-        return json!({ "outcome": "error", "result": Coded::new(Code::EngineError).with("detail", detail).to_json() });
+        let mut error = json!({ "outcome": "error", "result": Coded::new(Code::EngineError).with("detail", detail).to_json() });
+        if r.kept_running {
+            error["model"] = json!(model);
+        }
+        return error;
     };
     let smoke = u.smoke.as_ref().map(|s| {
         json!({
@@ -375,14 +388,6 @@ fn update_result(r: &UpdateAndRestart) -> Value {
             "failure": s.failure_code.as_ref().map(|c| c.to_json()),
         })
     });
-    let model = (r.restarted.is_some() || r.rolled_back.is_some() || r.rollback_error.is_some() || r.old_build_restarted.is_some()).then(|| json!({
-        "restarted": r.restarted.unwrap_or(false),
-        "restart_error": r.restart_error.is_some(),
-        "rolled_back": r.rolled_back,
-        "rollback_failed": r.rollback_error.is_some(),
-        "rollback_error": r.rollback_error,
-        "old_build_restarted": r.old_build_restarted,
-    }));
     json!({
         "engine": u.engine.as_str(),
         "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
@@ -598,7 +603,8 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         drop(g);
         app.emit_instance(handle);
     }
-    app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if model_up { " (the running model is stopped and started again afterwards)" } else { "" }));
+    let stop_first = model_up && !(engine == EngineId::Polystrata && workbench.is_some());
+    app.log(handle, "info", "engines", format!("Updating {}{}", engine.label(), if stop_first { " (the running model is stopped and started again afterwards)" } else { "" }));
     let sink = Sink { app: app.clone(), handle: handle.clone(), task: task.to_string(), engine, cancel, stage: Mutex::new("lookup".into()), last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)) };
     emit(app, handle, json!({ "task_id": task, "kind": "update", "engine": engine.as_str(), "state": "running", "stage": "lookup", "pct": Value::Null, "ts_ms": now_ms() }), false);
     let update_options = UpdateOptions { smoke_model: sample, ..Default::default() };
@@ -685,6 +691,13 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         plinth_engines::Error::AlreadyRunning { id } => UiErr::new(Coded::new(Code::EngineUpdateNeedsStop).with("model", id.clone()), &[]),
         _ => errors::from_engines(&e),
     })?;
+    // The desktop may have resumed a model after the host returned. A successor
+    // must never inherit the original runner's uninterrupted status.
+    if r.kept_running {
+        r.kept_running = workbench.as_ref().is_some_and(|(_, page)| {
+            host.adopted_run().is_some_and(|ad| engine::adopted_page_token(&ad) == page.instance_id)
+        });
+    }
     if recovered {
         if let Some(u) = &mut r.update {
             u.outcome = UpdateOutcome::Failed;
@@ -1001,6 +1014,7 @@ mod tests {
         let mut r = UpdateAndRestart {
             update: Some(report),
             update_error: None,
+            kept_running: false,
             restarted: Some(false),
             restart_error: Some("the new build did not start".into()),
             rolled_back: Some(false),
@@ -1015,6 +1029,7 @@ mod tests {
         assert_eq!(v["model"]["rollback_failed"], true, "the desktop shows the rollback failure: {v}");
         assert!(v["model"]["rollback_error"].as_str().is_some_and(|e| e.contains("could not be restored")), "{v}");
         assert_eq!(v["model"]["old_build_restarted"], false);
+        assert_eq!(v["model"]["kept_running"], false);
         // A completed rollback still reads as rolled_back=true / rollback_failed=false.
         r.rolled_back = Some(true);
         r.rollback_error = None;
@@ -1024,5 +1039,34 @@ mod tests {
         assert_eq!(ok["model"]["rolled_back"], true, "{ok}");
         assert_eq!(ok["model"]["rollback_failed"], false, "{ok}");
         assert!(ok["model"]["rollback_error"].is_null(), "{ok}");
+        assert_eq!(ok["model"]["old_build_restarted"], true);
+        assert_eq!(ok["model"]["kept_running"], false);
+
+        // An update can fail before switching, with or without an existing process.
+        r.restarted = None;
+        r.restart_error = None;
+        r.old_build_restarted = None;
+        r.rolled_back = None;
+        r.update.as_mut().unwrap().outcome = UpdateOutcome::Failed;
+        assert!(update_result(&r)["model"].is_null());
+        r.kept_running = true;
+        let kept = update_result(&r);
+        assert_eq!(kept["model"]["kept_running"], true);
+        assert!(kept["model"]["rolled_back"].is_null());
+        assert!(kept["model"]["old_build_restarted"].is_null());
+        assert_eq!(kept["model"]["restart_error"], false);
+        r.rolled_back = Some(false);
+        r.rollback_error = Some("pointer restore failed".into());
+        let failed = update_result(&r);
+        assert_eq!(failed["model"]["kept_running"], true);
+        assert_eq!(failed["model"]["rollback_failed"], true);
+        assert!(failed["model"]["old_build_restarted"].is_null());
+        r.update = None;
+        r.rolled_back = None;
+        r.rollback_error = None;
+        r.update_error = Some("cancelled".into());
+        assert_eq!(update_result(&r)["model"]["kept_running"], true);
+        r.kept_running = false;
+        assert!(update_result(&r)["model"].is_null());
     }
 }
