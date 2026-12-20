@@ -18,11 +18,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Bytes;
-use axum::extract::{Multipart, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, MethodRouter};
 use axum::{Json, Router};
 use plinth_engines::adapter::SideInputs;
 use plinth_engines::contract::{
@@ -324,7 +324,10 @@ pub async fn run_server_with_names(
     };
     let app = Router::new()
         .route("/health", get(health))
-        .route("/v1/audio/transcriptions", post(transcribe))
+        .route(
+            "/v1/audio/transcriptions",
+            transcription_route(post(transcribe)),
+        )
         .with_state(state);
     serve(host, port, app).await
 }
@@ -340,6 +343,37 @@ async fn serve(host: &str, port: u16, app: Router) -> Result<(), String> {
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
+}
+
+// Match the desktop WAV contract. Allow bounded space for the filename,
+// model identity, MIME headers and boundaries, including non-ASCII labels.
+const MAX_TRANSCRIPTION_FILE: usize = 8 * 1024 * 1024;
+const MAX_TRANSCRIPTION_OVERHEAD: usize = 16 * 1024;
+const MAX_TRANSCRIPTION_BODY: usize = MAX_TRANSCRIPTION_FILE + MAX_TRANSCRIPTION_OVERHEAD;
+
+fn transcription_route<S: Clone + Send + Sync + 'static>(route: MethodRouter<S>) -> MethodRouter<S> {
+    route.layer(DefaultBodyLimit::max(MAX_TRANSCRIPTION_BODY))
+}
+
+async fn transcription_upload(request: Request, names: &[String]) -> Result<Bytes, Response> {
+    // Multipart may finish at the closing boundary without reading the entire
+    // stream. Count the full body first, including chunked uploads and epilogues.
+    let (parts, body) = request.into_parts();
+    let bytes = axum::body::to_bytes(body, MAX_TRANSCRIPTION_BODY)
+        .await
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+    let total = bytes.len();
+    let request = Request::from_parts(parts, Body::from(bytes));
+    let form = Multipart::from_request(request, &())
+        .await
+        .map_err(IntoResponse::into_response)?;
+    let audio = transcription_file(form, names).await.map_err(bad_request)?;
+    if audio.len() > MAX_TRANSCRIPTION_FILE
+        || total.saturating_sub(audio.len()) > MAX_TRANSCRIPTION_OVERHEAD
+    {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
+    }
+    Ok(audio)
 }
 
 async fn transcription_file(
@@ -362,7 +396,9 @@ async fn transcription_file(
                     .bytes()
                     .await
                     .map_err(|e| format!("the file field could not be read: {e}"))?;
-                audio = Some(bytes);
+                if audio.replace(bytes).is_some() {
+                    return Err("the file field must appear at most once".into());
+                }
             }
             "model" => {
                 let bytes = field
@@ -398,10 +434,10 @@ async fn transcription_file(
         .ok_or_else(|| "the request has no non-empty file field".into())
 }
 
-async fn transcribe(State(state): State<AppState>, multipart: Multipart) -> Response {
-    let audio = match transcription_file(multipart, &state.model_names).await {
+async fn transcribe(State(state): State<AppState>, request: Request) -> Response {
+    let audio = match transcription_upload(request, &state.model_names).await {
         Ok(audio) => audio,
-        Err(e) => return bad_request(e),
+        Err(response) => return response,
     };
     let (sample_rate, samples) = match decode_wav(&audio) {
         Ok(v) => v,
@@ -545,8 +581,55 @@ fn find_file(dir: &Path, suffix: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
-    use axum::extract::{FromRequest, Request};
+
+    #[tokio::test]
+    async fn transcription_upload_limits_are_local_and_include_multipart_overhead() {
+        async fn receive(req: Request) -> Response {
+            match transcription_upload(req, &["fixture".into()]).await {
+                Ok(audio) => audio.len().to_string().into_response(),
+                Err(response) => response,
+            }
+        }
+        let app = Router::new()
+            .route("/v1/audio/transcriptions", transcription_route(post(receive)))
+            .route("/control", post(|_: Bytes| async { StatusCode::OK }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(10)).build().unwrap();
+        let send = |body: Vec<u8>| client
+            .post(format!("http://{addr}/v1/audio/transcriptions"))
+            .header("content-type", "multipart/form-data; boundary=test")
+            .body(body)
+            .send();
+        let form = |size| {
+            let mut body = b"--test\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.wav\"\r\nContent-Type: audio/wav\r\n\r\n".to_vec();
+            body.resize(body.len() + size, 0);
+            body.extend_from_slice(b"\r\n--test\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nfixture\r\n--test--\r\n");
+            body
+        };
+        for size in [2 * 1024 * 1024 + 1, MAX_TRANSCRIPTION_FILE] {
+            let response = send(form(size)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.text().await.unwrap(), size.to_string());
+        }
+        let mut exact = form(MAX_TRANSCRIPTION_FILE);
+        exact.resize(MAX_TRANSCRIPTION_BODY, b' ');
+        assert_eq!(send(exact.clone()).await.unwrap().status(), StatusCode::OK);
+        exact.push(b' ');
+        assert_eq!(send(exact).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(send(form(MAX_TRANSCRIPTION_FILE + 1)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut padded = form(64);
+        padded.resize(64 + MAX_TRANSCRIPTION_OVERHEAD + 1, b' ');
+        assert_eq!(send(padded).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let mut duplicate = b"--test\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nwav\r\n".to_vec();
+        duplicate.extend_from_slice(&form(64));
+        assert_eq!(send(duplicate).await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let control = client.post(format!("http://{addr}/control"))
+            .body(vec![0; 2 * 1024 * 1024 + 1]).send().await.unwrap();
+        assert_eq!(control.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        server.abort();
+    }
 
     // Exercise the multipart parser without a native model or a network listener.
     async fn request(models: &[&[u8]], names: &[String]) -> Result<Bytes, String> {
