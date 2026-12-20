@@ -13,7 +13,7 @@ import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, lin
 
 import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
-import { speechHostOptions } from '../../audio-workbench/host-options.js';
+import { speechHostOptions } from '../audio-host-options.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };

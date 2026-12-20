@@ -124,7 +124,7 @@ test('offline managed audio retains explicit stop and retry until cleanup finish
 });
 
 test('speech host options keep explicit names and numeric IDs independent of defaults', async () => {
-  const { speechHostOptions } = await import('../ui/audio-workbench/host-options.js');
+  const { speechHostOptions } = await import('../ui/js/audio-host-options.js');
   assert.deepEqual(speechHostOptions('', ''), {});
   assert.deepEqual(speechHostOptions(' 甲 ', '0'), { tts_voice: ' 甲 ', tts_sid: 0 });
   assert.deepEqual(speechHostOptions('2', ''), { tts_voice: '2' });
