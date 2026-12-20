@@ -82,6 +82,29 @@ class PrivateCatalogTest(unittest.TestCase):
         self.assertTrue(tool.binding.check(self.a, SHA, self.engine)["bound"])
         self.assertEqual(self.engine.read_bytes(), b"synthetic")
 
+    def test_withdrawal_before_first_import_across_processes(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        if os.name == "nt":
+            # Both spellings address the same directory on case-insensitive volumes.
+            alias = self.store.with_name(self.store.name.upper())
+            if alias.exists() and alias.samefile(self.store):
+                self.store = alias
+        offline = self.call("fetch", SHARE)
+        self.assertEqual(offline, RAW)
+        profile = self.b / "test profile"
+        profile.mkdir()
+        plans = []
+        for route, data in (((SHARE,), b""), (("-", SHA.upper()), offline)):
+            args = (profile, self.engine, *route)
+            view = self.call("preview", *args, data=data)
+            plans.append((args, data, view["confirmation"]))
+        self.call("withdraw", "alice", SHARE)
+        for args, data, token in plans:
+            error = self.call("import", *args, "--confirm", token, data=data, reject=True)
+            self.assertIn(b"withdrawn", error)
+        self.assertEqual(list(profile.iterdir()), [])
+        self.assertEqual(self.engine.read_bytes(), b"synthetic")
+
     def test_confirmation_cannot_move_to_an_identical_catalog(self):
         self.call("submit", "alice", SHA, data=RAW)
         args = (self.b, self.engine, SHARE)
@@ -94,7 +117,8 @@ class PrivateCatalogTest(unittest.TestCase):
 
     def test_concurrent_writers_and_held_lock(self):
         with tool.locked(self.store):
-            self.call("submit", "alice", SHA, data=RAW, reject=True)
+            error = self.call("submit", "alice", SHA, data=RAW, reject=True)
+            self.assertIn(b"catalog busy", error)
         with subprocess.Popen(self.command("submit", "alice", SHA), stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as left, \
              subprocess.Popen(self.command("submit", "bob", SHA), stdin=subprocess.PIPE,
@@ -106,7 +130,8 @@ class PrivateCatalogTest(unittest.TestCase):
         winner, = self.call("search")
         self.assertEqual(self.call("fetch", winner["share"]), RAW)
         with tool.locked(self.store):
-            self.call("withdraw", winner["author"], winner["share"], reject=True)
+            error = self.call("withdraw", winner["author"], winner["share"], reject=True)
+            self.assertIn(b"catalog busy", error)
         self.assertEqual(self.call("search"), [winner])
 
     def test_withdrawal_cannot_interleave_with_binding_commit(self):
@@ -144,6 +169,17 @@ class PrivateCatalogTest(unittest.TestCase):
         self.call("fetch", SHARE, reject=True)
         self.call("withdraw", "alice", SHARE, reject=True)
         self.assertEqual(path.read_bytes(), damaged)
+
+
+class PrivateCreationTest(unittest.TestCase):
+    def test_denied_private_acl_leaves_no_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "unused"
+            with patch.object(tool.binding, "check_creation_access",
+                              side_effect=tool.author.Invalid("denied")):
+                with self.assertRaisesRegex(ValueError, "private catalog"):
+                    tool.main([path, "init"])
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":

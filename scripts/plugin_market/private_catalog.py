@@ -36,7 +36,11 @@ def locked(root):
     with marker.open("r+b") as handle:
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError as error:
+                # The Windows CRT reports a contested nonblocking lock as EACCES.
+                raise BlockingIOError from error
         else:
             import fcntl
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -96,6 +100,11 @@ def main(args):
     path = root / "catalog"
     if action == "init":
         author.require(not rest, usage)
+        # A private Windows DACL can deny the creating AppContainer access too.
+        try:
+            binding.check_creation_access()
+        except author.Invalid as error:
+            raise author.Invalid("cannot create private catalog in this session") from error
         root.mkdir(mode=0o700)
         fd = os.open(root / "owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "wb") as marker:
