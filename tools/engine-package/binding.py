@@ -41,27 +41,39 @@ def regular_file(info):
             and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
-def reference(engine):
+@contextmanager
+def open_selection(engine):
     # Only the user's explicit file choice can initiate a read. Neither a package
     # nor a stored record can redirect this tool to another file.
     path = Path(engine)
     first = path.lstat()
     author.require(path.is_absolute() and regular_file(first),
                    "choose an absolute regular file without a link")
-    digest = sha256()
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
         before = os.fstat(stream.fileno())
         author.require(regular_file(before) and selection_stamp(first) == selection_stamp(before),
                        "engine changed during selection")
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-        # Within each API keep the full stamp, including ctime.
-        last = path.lstat()
-        author.require(regular_file(last) and stamp(last) == stamp(first)
-                       and stamp(os.fstat(stream.fileno())) == stamp(before),
-                       "engine changed during hashing")
+        yield path, stream, first, before
+
+
+def fingerprint(selection):
+    path, stream, first, before = selection
+    digest = sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
+    stream.seek(0)
+    # Within each API keep the full stamp, including ctime.
+    last = path.lstat()
+    author.require(regular_file(last) and stamp(last) == stamp(first)
+                   and stamp(os.fstat(stream.fileno())) == stamp(before),
+                   "engine changed during hashing")
     return {"path": str(path), "identity": stamp(before), "sha256": digest.hexdigest()}
+
+
+def reference(engine):
+    with open_selection(engine) as selection:
+        return fingerprint(selection)
 
 
 def location(profile):

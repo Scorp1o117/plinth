@@ -54,8 +54,9 @@ class FirstLaunch:
         """Consume even on failure. Enter only after an explicit user action.
 
         Hold the binding read lock only for the checked start handoff. Never
-        wait for user input under it. The host must still pin its own executable
-        and use start_for on the same definition. No reusable permit is returned.
+        wait for user input under it. The simulated host borrows a read-only
+        file, never a path to reopen. This does not prevent in-place writes
+        after verification or establish a production execution boundary.
         """
         with self._lock:
             pending, self._pending = self._pending, None
@@ -63,6 +64,15 @@ class FirstLaunch:
                        and secrets.compare_digest(token, pending[0]), "confirm this start")
         files = ExitStack()
         with binding.checked_binding(profile, expected, engine, readers=files) as view:
+            # Hold one descriptor across the consent comparison and handoff.
+            # The store closes it after the transaction, before unlocking.
+            local = view["local"]
+            selection = files.enter_context(binding.open_selection(local["path"]))
+            _, stream, _, info = selection
+            author.require(binding.stamp(info) == local["identity"],
+                           "engine changed before confirmation")
             author.require(_snapshot(view, definition, files) == pending[1],
                            "selection or instance changed; request a new start")
-            yield
+            author.require(binding.fingerprint(selection) == local,
+                           "engine changed before handoff")
+            yield stream
