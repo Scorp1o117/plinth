@@ -205,6 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/rerank", post(rerank))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/responses", post(responses))
         .route("/v1/audio/transcriptions", post(audio))
@@ -374,6 +375,42 @@ async fn embeddings(
                 "body":request,"query":uri.query(),
                 "credential":credential,
             }
+        }),
+    )
+}
+
+// A ranked pair in reverse input order. Only expose credential presence in the test probe.
+async fn rerank(
+    State(st): State<Arc<FakeState>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    // Leave a JSON body incomplete until the test disconnects.
+    if uri.query() == Some("hold=1") {
+        use futures_util::{stream, StreamExt};
+        let first = stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"{")) });
+        return Response::builder()
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(first.chain(stream::pending())))
+            .unwrap();
+    }
+    if request["documents"] == json!([]) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            &json!({"error":{"message":"empty documents","type":"invalid_request_error","code":400}}),
+        );
+    }
+    let credential = ["authorization", "x-api-key", "cookie"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "model":request["model"],
+            "results":[{"index":2,"relevance_score":0.875},{"index":0,"relevance_score":0.25}],
+            "probe":{"alias":st.alias,"body":request,"query":uri.query(),"credential":credential}
         }),
     )
 }

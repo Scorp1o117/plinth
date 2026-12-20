@@ -278,3 +278,6 @@ async fn published_embeddings() {
     gw.shutdown().await;
     reg.shutdown().await;
 }
+
+#[path = "embeddings_gateway/rerank.rs"]
+mod rerank;

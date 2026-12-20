@@ -3,6 +3,7 @@
 //! * `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, and `/v1/responses`
 //!   are proxied with streaming bodies (SSE passes through chunk by chunk, nothing is buffered).
 //!   `/v1/responses` is native pass-through only: no protocol translation and no silent fallback.
+//! * `POST /v1/rerank` passes through to an already running backend without switching models.
 //! * `/v1/messages` (Anthropic) is passed through when the engine has it and translated to chat
 //!   completions otherwise ([`anthropic`]).
 //! * [`Gateway::set_audio_hosts`] opts into local transcription and speech without switching the text engine.
@@ -65,7 +66,7 @@ use security::{Decision, FailureLimiter, RouteClass};
 
 use crate::error::{Error, Result};
 use crate::instances::registry::{
-    IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteOutcome, RoutingMap,
+    IdResolution, InstanceRegistry, QueuePermit, QueueRefusal, RegistryInstance, RouteKind, RouteOutcome, RoutingMap,
 };
 use crate::instances::{AutoLoad, Instance, InstanceLauncher};
 use crate::library::utc_iso;
@@ -1928,7 +1929,7 @@ async fn route(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
+        && matches!(path, "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses" | "/v1/rerank");
     let is_get_models = method == Method::GET && matches!(path, "/v1/models" | "/v1/models/");
     if !is_post_api && !is_get_models {
         return openai_error(
@@ -1970,8 +1971,16 @@ async fn route(
     if g.entry.auth == Some("chat_session") && backend.as_ref().map(|b| &b.alias) != g.entry.model.as_ref() {
         return no_model_running(&mut g);
     }
+    // Reranking has no generic launch mode. Never silently switch or substitute the active model.
+    if path == "/v1/rerank" {
+        if let (Some(b), Some(id)) = (&backend, g.entry.model.as_deref().map(str::trim)) {
+            if !id.is_empty() && !id.eq_ignore_ascii_case(&b.alias) {
+                return unknown_rerank_model(id.to_owned(), vec![b.alias.clone()], &mut g);
+            }
+        }
+    }
     // Auto-load: the request names a model that is not the running one and that is allowed to start on request.
-    if let (true, Some(mg), Some(name)) = (is_post_api, &mg, g.entry.model.clone()) {
+    if let (true, Some(mg), Some(name)) = (is_post_api && path != "/v1/rerank", &mg, g.entry.model.clone()) {
         if backend.as_ref().is_none_or(|b| b.alias != name) {
             let ask = crate::autoload::AutoLoadAsk {
                 model: name,
@@ -2186,7 +2195,7 @@ async fn route_instances(
     }
 
     let is_post_api = method == Method::POST
-        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses");
+        && matches!(inner_path.as_str(), "/v1/chat/completions" | "/v1/completions" | "/v1/embeddings" | "/v1/messages" | "/v1/responses" | "/v1/rerank");
     if !is_post_api {
         return openai_error(
             404,
@@ -2226,6 +2235,10 @@ async fn route_instances(
             }
         },
         None => match map.route_model(g.entry.model.as_deref()) {
+            // Compat would redirect an explicit unknown id to the sole registered instance.
+            RouteOutcome::Instance { kind: RouteKind::Compat, .. } if inner_path == "/v1/rerank" => {
+                return unknown_rerank_model(g.entry.model.clone().unwrap_or_default(), map.known_ids(), &mut g);
+            }
             RouteOutcome::Instance { alias, kind } => (alias, kind.as_str()),
             RouteOutcome::Conflict { id, aliases } => {
                 let msg = format!("the name {id:?} is claimed by more than one instance ({}); Plinth refuses to guess which one you mean", aliases.join(", "));
@@ -2266,7 +2279,7 @@ async fn route_instances(
     // request from another device — when the gateway's own switch agrees (`gateway.auto_load_remote`,
     // which a management-authenticated request also satisfies). Nothing else starts an instance,
     // and nothing here ever stops one (section 9, invariant 2).
-    let auto_load_ok = is_post_api && g.entry.auth != Some("chat_session")
+    let auto_load_ok = is_post_api && inner_path != "/v1/rerank" && g.entry.auth != Some("chat_session")
         && inst.definition.auto_load == AutoLoad::Allow
         && (!g.entry.remote || st.auto_load().remote || admitted.is_some_and(|a| a.is_management()));
     let Some(q) = reg.queue_handle(&alias).await else {
@@ -3114,6 +3127,12 @@ fn names_the_model(definition: &Instance, asked: &str) -> bool {
         || asked.eq_ignore_ascii_case(stem)
         || asked.eq_ignore_ascii_case(&definition.alias)
         || definition.model_alias.as_deref().is_some_and(|m| asked.eq_ignore_ascii_case(m))
+}
+
+fn unknown_rerank_model(id: String, known: Vec<String>, g: &mut LogGuard) -> Response {
+    let msg = format!("no instance declares {id:?}; known ids: {}", known.join(", "));
+    let c = Coded::new(Code::ModelNotFound).with("id", id).with("known", json!(known));
+    openai_error(404, c, &msg, "model_not_found", g)
 }
 
 /// The 503 0.1.7 answered with when no model was running (`no_model_running`), used by the two

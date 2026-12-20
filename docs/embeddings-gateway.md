@@ -32,3 +32,29 @@ and an empty user profile.
 ```sh
 cargo test --locked --offline -j1 -p plinth-engines --test embeddings_gateway -- --test-threads=1
 ```
+
+## Rerank
+
+`POST /v1/rerank` forwards native requests to a running backend. The tested
+shape follows the [llama.cpp server routes](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server.cpp)
+and [response formatter](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+Use a backend configured for reranking. The gateway does not start a model,
+convert embeddings into scores, or retry another endpoint.
+
+| Case | Expected HTTP behavior |
+| --- | --- |
+| Query, ordered documents, top_n and encoded query string | Pass through unchanged to the selected engine |
+| Ranked subset | Preserve results in engine order, including original indices and relevance_score |
+| Missing access key or management key on inference | 401 with key_required |
+| Bearer access key with cookie | Neither credential reaches the fake engine |
+| Fake engine rejects empty documents under x-api-key access | Preserve status 400 and the entire error object |
+| Explicit unknown model, even with one backend | 404 with model_not_found |
+| Registered model_alias or explicit /i/alpha/ path | Resolve alias, path wins, body model stays unchanged |
+| Unknown path alias | 404 with instance_unknown |
+| Client disconnects during a partial body | Release the selected instance queue slot |
+| Stopped alpha, running beta | 503 for alpha, beta still answers |
+
+Run the command above for both matrices. Append `rerank::` after
+`--test-threads=1` for just the two rerank tests. The synthetic ranking and
+error exercise transport only. Engine support and scoring accuracy require
+separate validation. Other endpoint spellings are outside this contract.
