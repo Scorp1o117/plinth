@@ -84,6 +84,25 @@
 
 <dialog id="dlg-download" aria-labelledby="dd-t"></dialog>
 
+<dialog id="dlg-byok" aria-labelledby="byok-title" aria-describedby="byok-info">
+  <div class="in">
+    <h2 class="t-section" id="byok-title" data-i18n="byok.title"></h2>
+    <p class="t-meta" id="byok-info" data-i18n="byok.intro"></p>
+    <div class="field"><label for="byok-base" data-i18n="byok.base"></label>
+      <input class="input mono" id="byok-base" type="url" autocomplete="off" spellcheck="false" placeholder="https://example.com/v1"></div>
+    <div class="field"><label for="byok-model" data-i18n="byok.model"></label>
+      <input class="input mono" id="byok-model" autocomplete="off" spellcheck="false"></div>
+    <div class="field"><label for="byok-key" data-i18n="byok.key"></label>
+      <input class="input mono" id="byok-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off"></div>
+    <p class="t-meta" id="byok-status" role="status"></p>
+    <div class="foot">
+      <button class="btn btn-ghost" id="byok-remove" data-action="byok-remove" data-i18n="common.remove" hidden></button>
+      <button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-byok" data-i18n="common.close"></button>
+      <button class="btn btn-primary" id="byok-save" data-action="byok-save" data-i18n="byok.save"></button>
+    </div>
+  </div>
+</dialog>
+
 <dialog id="dlg-confirm" aria-labelledby="dc-t">
   <div class="in">
     <h2 class="t-section" id="dc-t"></h2>

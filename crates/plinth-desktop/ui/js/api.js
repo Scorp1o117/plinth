@@ -96,6 +96,9 @@ export const api = {
   status: () => call('instance_status'),
   gateway: () => call('gateway_status'),
   catalogRefresh: () => call('catalog_refresh'),
+  byok: () => call('byok_get'),
+  saveByok: (req) => call('byok_save', req),
+  deleteByok: (keyRef) => call('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
   // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.

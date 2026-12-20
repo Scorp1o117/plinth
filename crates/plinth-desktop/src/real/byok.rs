@@ -1,0 +1,159 @@
+//! One optional OpenAI-compatible profile for desktop Chat and Agent.
+//! The whole binding lives in one credential. Neither settings file can redirect a saved key.
+//! There is no command to reveal a key, select a provider or send a request.
+use super::diag;
+use plinth_runtime::secrets::SecretStore;
+use serde::{Deserialize, Serialize};
+
+const SLOT: &str = "byok_openai_v1";
+const STORE: &str = "byok_store";
+const INVALID: &str = "byok_invalid";
+const STALE: &str = "byok_stale";
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+/// Only this projection may cross back to the webview.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Profile {
+    base_url: String,
+    model: String,
+    key_ref: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Save {
+    base_url: String,
+    model: String,
+    api_key: String,
+    previous_ref: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Remove {
+    key_ref: String,
+}
+
+// No Debug on the input or the stored credential. Never return serde / platform error text.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    profile: Profile,
+    api_key: String,
+}
+
+impl Binding {
+    fn validate(&self) -> Result<()> {
+        let p = &self.profile;
+        let key = self.api_key.as_str();
+        let base = &p.base_url;
+        let url = reqwest::Url::parse(base).map_err(|_| INVALID)?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.host().is_none()
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || base.contains(['\\', '@'])
+            || base.contains(char::is_whitespace)
+            || base.contains(char::is_control)
+            || !base.split_once("://").is_some_and(|(_, rest)| !rest.starts_with('/'))
+            || p.model.trim().is_empty()
+            || p.model.contains(char::is_control)
+            || key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_graphic())
+            || base.contains(key)
+            || p.model.contains(key)
+            || p.key_ref == key
+            || p.key_ref.len() != 43
+            || !p.key_ref.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+}
+
+fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
+    let Some(raw) = store.get(SLOT).map_err(|_| STORE)? else {
+        return Ok(None);
+    };
+    let binding: Binding = serde_json::from_str(&raw).map_err(|_| STORE)?;
+    diag::track_secret(&binding.api_key);
+    binding.validate().map_err(|_| STORE)?;
+    Ok(Some(binding.profile))
+}
+
+fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> {
+    let profile = Profile {
+        base_url: req.base_url.trim().to_owned(),
+        model: req.model.trim().to_owned(),
+        key_ref,
+    };
+    let binding = Binding { profile, api_key: req.api_key };
+    binding.validate()?;
+    diag::track_secret(&binding.api_key);
+    if read(store)?.map(|p| p.key_ref) != req.previous_ref {
+        return Err(STALE);
+    }
+    let raw = serde_json::to_string(&binding).map_err(|_| STORE)?;
+    store.set(SLOT, &raw).map_err(|_| STORE)?;
+    if store.get(SLOT).map_err(|_| STORE)?.as_deref() != Some(raw.as_str()) {
+        return Err(STORE);
+    }
+    Ok(binding.profile)
+}
+
+fn remove(store: &dyn SecretStore, req: Remove) -> Result<()> {
+    if read(store)?.is_none_or(|p| p.key_ref != req.key_ref) {
+        return Err(STALE);
+    }
+    store.delete(SLOT).map_err(|_| STORE)?;
+    // CredentialStore::delete is best effort, including when Windows refused the deletion.
+    if store.get(SLOT).map_err(|_| STORE)?.is_some() {
+        return Err(STORE);
+    }
+    Ok(())
+}
+
+// Do not even compile the file-backed fallback into the BYOK path.
+#[cfg(not(windows))]
+fn with_store<T>(_op: impl FnOnce(&dyn SecretStore) -> Result<T>) -> Result<T> {
+    Err("byok_unavailable")
+}
+
+#[cfg(windows)]
+fn with_store<T>(op: impl FnOnce(&dyn SecretStore) -> Result<T>) -> Result<T> {
+    use plinth_runtime::secrets::CredentialStore;
+    use std::sync::Mutex;
+    static GATE: Mutex<()> = Mutex::new(());
+
+    // A disposable data directory must never silently pick up the signed-in user's prefix.
+    if std::env::var_os("PLINTH_DATA_DIR").is_some()
+        && std::env::var("PLINTH_CRED_TARGET").map_or(true, |s| s.trim().is_empty())
+    {
+        return Err("byok_unavailable");
+    }
+    let _guard = GATE.lock().map_err(|_| STORE)?;
+    op(&CredentialStore::for_user())
+}
+
+pub fn current() -> Result<Option<Profile>> {
+    with_store(read)
+}
+
+pub fn replace(req: Save) -> Result<Profile> {
+    with_store(|store| {
+        let key_ref = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
+        save(store, req, key_ref)
+    })
+}
+
+pub fn delete(req: Remove) -> Result<()> {
+    with_store(|store| remove(store, req))
+}
+
+#[cfg(test)]
+mod tests;

@@ -279,6 +279,8 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
         track_secret(&t);
     }
     track_secrets(&app.settings());
+    // Register the credential for value redaction even before Settings has been opened.
+    let _ = super::byok::current();
     // the local management token never leaves this PC's Credential Manager, and no diagnostics file shows it
     if let Some(t) = super::hub::local_token() {
         track_secret(t.expose());

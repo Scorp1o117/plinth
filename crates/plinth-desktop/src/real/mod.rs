@@ -3,6 +3,7 @@
 
 mod appdata;
 mod basalt_pack;
+mod byok;
 mod cache;
 mod chat;
 mod cli;
@@ -260,6 +261,9 @@ pub fn run() {
             cmds::instances_restart,
             cmds::instance_logs,
             cmds::gateway_status,
+            cmds::byok_get,
+            cmds::byok_save,
+            cmds::byok_delete,
             cmds::settings_get,
             cmds::settings_set,
             storage::library_root_add,

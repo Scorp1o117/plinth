@@ -11,6 +11,7 @@ import { linuxView } from '../linuxupdate.js';
 import { cliPathState } from '../clipath.js';
 import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
 
+import { actions as byokActions } from './byok.js';
 import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 
@@ -701,7 +702,12 @@ function advancedCard() {
 // Keep controls mounted while navigating between groups, including unsaved input.
 const groups = [
   ['updates', 'download', () => updateCard() + engUpdCard()],
-  ['network', 'globe', () => networkCard() + netCheckCard()],
+  ['network', 'globe', () => networkCard() + netCheckCard() + `
+    <section class="card" aria-labelledby="h-byok">
+      <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
+      <p class="t-meta">${t('byok.intro')}</p>
+      <button class="btn btn-outline sm" data-action="byok-open">${t('byok.manage')}</button>
+    </section>`],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
   ['general', 'tuning', () => startupCard() + cliCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
@@ -826,6 +832,7 @@ export const actions = {
     d.scrollIntoView({ block: 'start' });
   },
   ...engUpdActions,
+  ...byokActions,
   // ---- the network check (0.1.8): probe every source, show what answered, and apply the suggested order only
   // when the person clicks it. The report itself writes nothing.
   async 'netdiag-run'() {

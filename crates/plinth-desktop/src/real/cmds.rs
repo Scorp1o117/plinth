@@ -1026,6 +1026,22 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
+// Credential-only commands. Keep the API key out of settings patches, events and logs.
+#[tauri::command]
+pub async fn byok_get() -> R<Option<super::byok::Profile>> {
+    super::byok::current().map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn byok_save(req: super::byok::Save) -> R<super::byok::Profile> {
+    super::byok::replace(req).map_err(String::from)
+}
+
+#[tauri::command]
+pub async fn byok_delete(req: super::byok::Remove) -> R<()> {
+    super::byok::delete(req).map_err(String::from)
+}
+
 #[tauri::command]
 pub async fn settings_get(app: A<'_>) -> R<Value> {
     Ok(settings::get(app.inner()).await)
