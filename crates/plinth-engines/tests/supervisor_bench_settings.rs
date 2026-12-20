@@ -6,7 +6,7 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::FakeAdapter;
 use plinth_engines::gateway::{Gateway, GatewayConfig};
@@ -108,4 +108,97 @@ async fn supervisor_switch_binds_bench_settings_to_the_published_instance() {
     let second_settings = host.bench_settings(&second.instance).await;
     assert!(second_settings.is_object(), "{second_settings}");
     host.stop().await.expect("supervisor run stops");
+    assert_eq!(
+        host.bench_settings(&second.instance).await,
+        serde_json::Value::Null,
+        "a stopped supervisor instance must not keep serving its old bench settings"
+    );
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &str) {
+    let deadline = Instant::now() + within;
+    loop {
+        if check() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_bench_settings_is_null_after_crash() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let metrics = MetricsService::start(MetricsConfig {
+        gpu: GpuMode::Off,
+        probe_engine: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let host = EngineHost::with_metrics(lib, gw, metrics);
+
+    let model = own_model(&dir, "alpha", "model-alpha.gguf");
+    let mut alpha = FakeAdapter::new(&host.library, "alpha");
+    alpha.llama = true;
+    let report = host
+        .switch_to(
+            Arc::new(alpha),
+            &model,
+            &LaunchOptions::default(),
+            PresetId::Balanced,
+            &HardwareFacts::default(),
+            &fast(),
+            &plinth_engines::adapter::NoProgress,
+        )
+        .await
+        .expect("supervisor switch publishes");
+    let first = host.running().expect("published run");
+    assert!(host.bench_settings(&first.instance).await.is_object());
+
+    let pid = report.status.pid.expect("published supervisor pid");
+    kill_pid(pid);
+    wait_until(
+        || host.running().is_none(),
+        Duration::from_secs(10),
+        "supervisor crash clears the live publication",
+    )
+    .await;
+    assert_eq!(
+        host.bench_settings(&first.instance).await,
+        serde_json::Value::Null,
+        "a crashed supervisor instance must not keep serving its old bench settings"
+    );
+    // Querying must be read-only: the restart record is still intact, so a later stop/restart
+    // path can take it, and no benchmark result or user data file is written here.
+    let results = dir.join("lib/metrics/benchmarks.jsonl");
+    assert!(!results.exists(), "querying bench settings writes no user data");
+    host.stop().await.expect("stopping the crashed host is a no-op");
 }

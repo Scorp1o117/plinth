@@ -532,3 +532,57 @@ async fn joining_a_crash_relaunch_keeps_missing_started_metadata_missing() {
     );
     let _ = reg.stop("alpha").await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarting_same_alias_never_borrows_old_started_settings_even_on_reused_port() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = InstanceStore::new(&lib);
+    store.put(&definition("alpha", RestartPolicy::default())).unwrap();
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let engine: Arc<LlamaFlagsEngine> = Arc::new(LlamaFlagsEngine::new(helper()));
+    let engine_dyn: Arc<dyn Engine> = engine.clone();
+    let prepared = prepared_for(&engine, &dir, "alpha");
+    let runner = reg.runner_handle("alpha").await.unwrap();
+
+    let out1 = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port1 = out1.port.expect("first published port");
+    let token1 = runner.token();
+    assert_eq!(
+        reg.started_bench_settings("alpha", token1, port1).await,
+        Some(expected_settings())
+    );
+    let stopped = reg.stop("alpha").await.unwrap();
+    assert!(stopped.error.is_none(), "{:?}", stopped.error);
+
+    let out2 = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port2 = out2.port.expect("second published port");
+    let token2 = runner.token();
+    assert_ne!(token2.generation, token1.generation, "same alias advanced to a new generation");
+    assert_eq!(
+        reg.started_bench_settings("alpha", token2, port2).await,
+        Some(expected_settings()),
+        "the new generation has its own started settings"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", token1, port2).await,
+        None,
+        "the old generation token cannot borrow the replacement's settings"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", token2, port1).await,
+        None,
+        "the new generation token is bound to its own port"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", token1, port1).await,
+        None,
+        "the stopped generation and its old port are stale whether or not the port is reused"
+    );
+    let _ = reg.stop("alpha").await;
+}

@@ -501,7 +501,16 @@ impl EngineHost {
             .filter(|r| r.bench_settings.0 == instance)
             .map(|r| r.bench_settings.1.clone());
         if let Some(value) = from_last_switch {
-            return value;
+            // The restart record stays intact for `update_engine`; expose its settings only while
+            // that exact supervisor publication is still the live one. A stop/crash or an adopted
+            // takeover must read as missing instead of serving the ended launch's settings.
+            let live = {
+                let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+                self.running()
+                    .is_some_and(|run| run.instance == instance)
+                    && self.adopted_run().is_none()
+            };
+            return if live { value } else { serde_json::Value::Null };
         }
         // An adopted registry run on #368 has no supervisor Restart record. Its effective
         // settings come from the registry entry's recorded start, bound to the exact runner
