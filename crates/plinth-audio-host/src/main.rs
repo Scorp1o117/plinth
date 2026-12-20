@@ -24,12 +24,26 @@ struct Args {
     /// A sherpa-onnx model folder (Whisper tiny export or SenseVoice small).
     #[arg(long)]
     model: PathBuf,
+    /// Public name accepted in the optional multipart model field.
+    #[arg(long)]
+    model_name: Option<String>,
+    /// Additional request identifier for the same loaded model.
+    #[arg(long)]
+    alias: Option<String>,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    if let Err(e) = plinth_audio_host::run_server(&args.host, args.port, &args.model).await {
+    if let Err(e) = plinth_audio_host::run_server_with_names(
+        &args.host,
+        args.port,
+        &args.model,
+        args.model_name,
+        args.alias,
+    )
+    .await
+    {
         eprintln!("plinth-audio-host: {e}");
         std::process::exit(1);
     }

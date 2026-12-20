@@ -88,6 +88,7 @@ use crate::types::{Backend, EngineId, PresetId};
 
 pub mod adopt;
 pub mod gateway_lock;
+pub mod identity;
 pub mod launch;
 pub mod migrate;
 pub mod model;
@@ -1126,11 +1127,17 @@ enum Unreadable {
 #[derive(Debug, Clone)]
 pub struct InstanceStore {
     lib: Library,
+    // Clones of the hosting store can check live evidence. An independent
+    // reader can only compare a cleanly stopped historical launch.
+    publications: identity::store::Publications,
 }
 
 impl InstanceStore {
     pub fn new(lib: &Library) -> Self {
-        Self { lib: lib.clone() }
+        Self {
+            lib: lib.clone(),
+            publications: Default::default(),
+        }
     }
 
     pub fn library(&self) -> &Library {
@@ -1238,6 +1245,30 @@ impl InstanceStore {
         self.ensure_dir()?;
         self.check_conflicts(inst)?;
         self.write_locked(inst)
+    }
+
+    /// Compare and update in the same cross-process critical section. Never
+    /// recreate a removed alias or overwrite a concurrent schema-one edit.
+    fn update_current(
+        &self,
+        expected: &Instance,
+        update: impl FnOnce(&mut Instance),
+    ) -> StoreResult<Instance> {
+        let _lock = self.lock_write()?;
+        let mut disk = self.get(&expected.alias)?;
+        if &disk != expected {
+            return Err(mem_err(
+                409,
+                Code::InstanceInvalid,
+                "instance changed on disk",
+            ));
+        }
+        update(&mut disk);
+        disk.validate()
+            .map_err(|reason| mem_err(400, Code::InstanceInvalid, reason))?;
+        self.check_conflicts(&disk)?;
+        self.write_locked(&disk)?;
+        self.get(&disk.alias)
     }
 
     /// Removes `<alias>.json`. `Ok(true)` when a file was removed, `Ok(false)` when there was

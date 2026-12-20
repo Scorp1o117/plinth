@@ -1408,7 +1408,8 @@ mod native_pack_approval {
     }
 
     /// [`fixture`] with a Strata build of `version` (the engine record a plan is made against).
-    fn fixture_with(version: &str) -> Fx {
+    /// [`fixture_with`] with a chosen pack file name (for renamed builds such as SC117's Balanced-v3-abliterated).
+    fn fixture_with_pack(version: &str, pack_name: &str) -> Fx {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let scratch = t.path().join("scratch");
@@ -1416,7 +1417,7 @@ mod native_pack_approval {
         let build = install(&lib, &scratch, EngineId::Strata, version, "strata-q4-lite.exe", &crate::strata::GGUF_TOOLS);
         let dir = t.path().join("model");
         std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
-        let pack = dir.join("m.strata");
+        let pack = dir.join(pack_name);
         std::fs::write(&pack, b"pack of a native model").unwrap();
         // the PLE table is a GGUF file: `native_model` reads its tensor list
         gguf(&dir, crate::qwen4::NATIVE_PLE.file_name(), true, 1);
@@ -1430,6 +1431,11 @@ mod native_pack_approval {
         assert!(matches!(st, plinth_core::fingerprint::Status::Missing));
         stamp(&tdir, &inputs, "tokenizer/tokenizer.json");
         Fx { _t: t, lib, model, strata }
+    }
+
+    /// [`fixture_with_pack`] with the short test pack name `m.strata`.
+    fn fixture_with(version: &str) -> Fx {
+        fixture_with_pack(version, "m.strata")
     }
 
     /// The plan the user approves: the pack and the PLE read once (with progress), and the plan made for them.
@@ -1460,6 +1466,11 @@ mod native_pack_approval {
     /// [`engine_says_vision`], and the build's control has been asked about the pack too: `kept` is its answer (it keeps `--vision`, or it
     /// drops it). A Yes also names the pack the way the control reads it, as the real test does.
     fn engine_and_control_say(fx: &Fx, version: &str, kept: crate::caps::Tri) {
+        engine_and_control_say_family(fx, version, kept, Some("qwen4-35b-a3b-compact"));
+    }
+
+    /// [`engine_and_control_say`] with the control's own family name for the pack (e.g. `qwen4-35b-a3b-balanced`).
+    fn engine_and_control_say_family(fx: &Fx, version: &str, kept: crate::caps::Tri, family: Option<&str>) {
         use crate::caps::record::{self, ControlRecord, Key, ModelRecord, Now, Observation, Record};
         use crate::caps::{Cap, Evidence, Tri};
         let build = crate::engine_build::installed_builds(&fx.lib, EngineId::Strata).into_iter().next().unwrap();
@@ -1480,14 +1491,21 @@ mod native_pack_approval {
         let (size, mtime_ns) = (meta.len(), record::mtime_ns(&meta));
         let mut raw = std::collections::BTreeMap::new();
         if kept == Tri::Yes {
-            raw.insert(crate::caps::probe::FAMILY_NAME_KEY.to_string(), "qwen4-35b-a3b-compact".to_string());
+            if let Some(name) = family {
+                raw.insert(crate::caps::probe::FAMILY_NAME_KEY.to_string(), name.to_string());
+            }
         }
-        let output = if kept == Tri::Yes { "--vision kept (model_name qwen4-35b-a3b-compact)" } else { "--vision dropped (model_name m)" };
+        let output = if kept == Tri::Yes {
+            format!("--vision kept (model_name {})", family.unwrap_or("m"))
+        } else {
+            "--vision dropped (model_name m)".to_string()
+        };
         let at = "2026-12-08T00:00:00.000Z".to_string();
         let model = ModelRecord {
             file: pack.file_name().unwrap().to_string_lossy().into_owned(),
             size,
             mtime_ns,
+            backend: build.build.backend.as_str().to_string(),
             asked: false,
             why: Some("the stub exe does not run".into()),
             observations: vec![Observation {
@@ -1594,6 +1612,86 @@ mod native_pack_approval {
         let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
         let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
         assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
+    }
+
+    /// Issue #386: a renamed Balanced-v3 pack gets the control's Balanced family name while the person's alias stays the model's name
+    /// for clients (`aliases`), the pack's own picture companion is handed to the engine, and Off or a missing companion stays text only.
+    #[test]
+    fn a_renamed_balanced_pack_plans_vision_and_keeps_the_alias_while_off_and_missing_file_stay_off() {
+        let args_of = |cfg: &serde_json::Value| -> Vec<String> { cfg["args"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().to_string()).collect() };
+        let fx = fixture_with_pack("0.1.77", "Qwen4-35B-A3B-Balanced-v3-abliterated.strata");
+        engine_and_control_say_family(&fx, "0.1.77", crate::caps::Tri::Yes, Some("qwen4-35b-a3b-balanced"));
+        let companion = fx.model.first().parent().unwrap().join(crate::qwen4::NATIVE_VISION.file_name());
+        let alias = "我的 Balanced 别名 / api-name";
+        std::fs::write(&companion, b"a picture shard").unwrap();
+
+        // Auto with the picture companion: pictures requested, Balanced family name in the run config, alias preserved.
+        let opts = LaunchOptions { alias: Some(alias.into()), ..Default::default() };
+        let plan = fx.strata.plan(&fx.model, &opts).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images requested:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains("engine 0.1.77") && sentence.contains(crate::qwen4::NATIVE_VISION.file_name()), "{sentence}");
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.write_cap = Some(1 << 30);
+        let prepared = fx.strata.prepare(&resolved, &NoProgress).unwrap();
+        let spec = fx.strata.launch_spec(&prepared, &fx.strata.presets().remove(0), &HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        let args = args_of(&cfg);
+        let at = args.iter().position(|a| a == "--vision").unwrap_or_else(|| panic!("no --vision: {args:?}"));
+        assert_eq!(args[at + 1], companion.to_string_lossy(), "{args:?}");
+        assert_eq!(args.iter().filter(|a| *a == "--vision").count(), 1, "{args:?}");
+        assert_eq!(cfg["model_name"], "qwen4-35b-a3b-balanced", "{cfg}");
+        assert_eq!(cfg["aliases"], serde_json::json!([alias]), "the API alias stays the person's name: {cfg}");
+        assert!(cfg.get("vision").is_none(), "a native pack has no vision section: {cfg}");
+        let view = std::path::PathBuf::from(&spec.env["STRATA_COMPONENTS_DIR"]);
+        assert!(view.join("shapes").join("q4_lite").join("engine").join("0.1.77").join("engine-component.json").is_file(), "{view:?}");
+
+        // A projector chosen by hand on the native route is still the pack's own picture companion, never the foreign file.
+        let chosen = fx.model.first().parent().unwrap().join("some-mmproj.gguf");
+        std::fs::write(&chosen, b"not a gguf").unwrap();
+        let manual = LaunchOptions { alias: Some(alias.into()), mmproj: Some(MmprojChoice::File(chosen)), ..Default::default() };
+        let plan = fx.strata.plan(&fx.model, &manual).unwrap();
+        assert!(
+            plan.steps.iter().any(|s| s.starts_with("Images requested:") && s.contains(crate::qwen4::NATIVE_VISION.file_name())),
+            "{:?}",
+            plan.steps
+        );
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.write_cap = Some(1 << 30);
+        let prepared = fx.strata.prepare(&resolved, &NoProgress).unwrap();
+        let spec = fx.strata.launch_spec(&prepared, &fx.strata.presets().remove(0), &HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        let args = args_of(&cfg);
+        assert!(args.windows(2).any(|a| a[0] == "--vision" && a[1] == companion.to_string_lossy()), "{args:?}");
+        assert!(!args.iter().any(|a| a.contains("some-mmproj")), "the hand-picked foreign projector is not passed: {args:?}");
+
+        // Off wins even with the companion present: no --vision, the alias stays model_name, no family alias, no components folder.
+        let off = LaunchOptions { alias: Some(alias.into()), mmproj: Some(MmprojChoice::Off), ..Default::default() };
+        let plan = fx.strata.plan(&fx.model, &off).unwrap();
+        assert!(plan.steps.iter().any(|s| s.starts_with("Images are off: you turned pictures off")), "{:?}", plan.steps);
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.write_cap = Some(1 << 30);
+        let prepared = fx.strata.prepare(&resolved, &NoProgress).unwrap();
+        let spec = fx.strata.launch_spec(&prepared, &fx.strata.presets().remove(0), &HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        assert!(!args_of(&cfg).iter().any(|a| a == "--vision"), "{:?}", args_of(&cfg));
+        assert_eq!(cfg["model_name"], alias, "off keeps the person's name and invents no family name: {cfg}");
+        assert!(cfg.get("aliases").is_none() && !spec.env.contains_key("STRATA_COMPONENTS_DIR"), "{cfg}");
+
+        // Auto without the companion: pictures off with the companion named, and the start asks for nothing.
+        std::fs::remove_file(&companion).unwrap();
+        let plan = fx.strata.plan(&fx.model, &LaunchOptions { alias: Some(alias.into()), ..Default::default() }).unwrap();
+        let sentence = plan.steps.iter().find(|s| s.starts_with("Images are off:")).unwrap_or_else(|| panic!("{:?}", plan.steps));
+        assert!(sentence.contains(crate::qwen4::NATIVE_VISION.file_name()) && sentence.contains("is needed for pictures"), "{sentence}");
+        let mut resolved = fx.strata.resolve_inputs(plan, &NoProgress).unwrap();
+        resolved.write_cap = Some(1 << 30);
+        let prepared = fx.strata.prepare(&resolved, &NoProgress).unwrap();
+        let spec = fx.strata.launch_spec(&prepared, &fx.strata.presets().remove(0), &HardwareFacts::default());
+        let file = spec.files.iter().find(|f| f.name == "strata-run.json").unwrap();
+        let cfg: serde_json::Value = serde_json::from_str(&file.contents).unwrap();
+        assert!(!args_of(&cfg).iter().any(|a| a == "--vision") && cfg["model_name"] == alias && cfg.get("aliases").is_none(), "{cfg}");
     }
 
     /// Replaces the pack or the PLE table, leaving the four tokenizer files as they were.

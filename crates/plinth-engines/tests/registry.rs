@@ -1053,3 +1053,65 @@ async fn an_engine_that_never_becomes_healthy_leaves_its_words_and_the_run_folde
         "the failed start's reservation went back to the registry"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_crash_restart_releases_the_original_run_for_cache_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let reg = registry(dir.path(), Arc::new(PortRegistry::new()));
+    let mut def = reg.store().get("coder").unwrap();
+    def.restart = plinth_engines::instances::RestartPolicy {
+        mode: plinth_engines::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![1],
+    };
+    reg.store().put(&def).unwrap();
+    assert!(reg.refresh().await);
+    let prepared = prepared_for(&FakeEngine::new(helper()), dir.path(), "coder");
+    let engine: Arc<dyn Engine> = Arc::new(FakeEngine::new(helper()));
+    let first = start_alias(&reg, &engine, &prepared, dir.path(), "coder").await;
+    let runner = reg.runner_handle("coder").await.unwrap();
+    let original = runner.token();
+    let old_dir = first.run_dir.unwrap();
+    let running = reg.store().get("coder").unwrap();
+    assert_eq!(running.last_run.as_ref().unwrap().state, "running");
+    kill_pid(first.pid.unwrap());
+    wait_until(
+        || {
+            let view = runner.view();
+            view.published && view.generation > original.generation
+        },
+        Duration::from_secs(20),
+        "automatic restart to publish",
+    )
+    .await;
+    let (view, current) = runner.view_with_token();
+    let refused = reg.stop_generation("coder", original).await.unwrap();
+    let live = plinth_engines::cache::scan(reg.library().root(), 1);
+    let protected = runner.view().published && reg.store().get("coder").unwrap() == running;
+    let stopped = reg.stop_generation("coder", current).await.unwrap();
+    assert!(stopped.error.is_none(), "{:?}", stopped.error);
+    assert!(refused.error.is_some() && protected);
+    assert_eq!(view.restart_attempts, 1);
+    assert_ne!(view.run_dir.as_ref(), Some(&old_dir));
+    assert_eq!(stopped.run_dir, view.run_dir);
+    assert!(live.runs.is_empty());
+    assert_eq!(live.runs_in_use, 1);
+    let disk = reg.store().get("coder").unwrap();
+    let plan = plinth_engines::cache::scan(reg.library().root(), 1);
+    eprintln!(
+        "generation {} -> {}, different_dir=true, live_in_use={}, stopped_in_use={}, old_listed={}, state={}, port_cleared={}",
+        original.generation, current.generation, live.runs_in_use, plan.runs_in_use,
+        plan.runs.iter().any(|item| item.path == old_dir),
+        disk.last_run.as_ref().unwrap().state, disk.port.is_none()
+    );
+    assert_eq!(plan.runs_in_use, 0);
+    assert_eq!(plan.runs.len(), 1);
+    assert_eq!(plan.runs[0].path, old_dir);
+    assert!(old_dir.join("stderr.log").exists());
+    let last = disk.last_run.unwrap();
+    assert_eq!(last.state, "stopped");
+    assert_eq!(reg.library().root().join(last.run_dir), view.run_dir.unwrap());
+    assert_eq!(last.started_at, view.started_at);
+    assert_eq!(last.pid, None);
+    assert_eq!(disk.port, None);
+}
