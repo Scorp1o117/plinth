@@ -5,6 +5,7 @@
 //!   `/v1/responses` is native pass-through only: no protocol translation and no silent fallback.
 //! * `/v1/messages` (Anthropic) is passed through when the engine has it and translated to chat
 //!   completions otherwise ([`anthropic`]).
+//! * [`Gateway::set_audio_hosts`] opts into local transcription and speech without switching the text engine.
 //! * Switching the engine changes [`Gateway::set_backend`]; the client address never changes.
 //! * By default only loopback addresses can be bound, requests with a foreign `Host` or a non-local
 //!   `Origin` are refused (DNS rebinding and drive-by browser pages).
@@ -27,6 +28,7 @@
 
 pub mod admin;
 pub mod admin_settings;
+mod audio;
 mod chat;
 pub mod anthropic;
 pub mod security;
@@ -284,6 +286,7 @@ struct GwState {
     log: Mutex<Option<File>>,
     mode: AtomicU8,
     http: reqwest::Client,
+    audio: RwLock<Option<Arc<audio::AudioHosts>>>,
     seq: AtomicU64,
     started: Instant,
     /// Where the gateway listens now (changes with [Gateway::rebind]).
@@ -304,9 +307,8 @@ struct GwState {
     api_thinking_off: AtomicBool,
     /// The challenges handed out to programs on this PC that want to change something (see [`plinth_runtime::local_peer`]).
     challenges: plinth_runtime::local_peer::Challenges,
-    /// Inference requests being served now, and when the last one started or ended (for the idle timer).
-    in_flight: AtomicU64,
-    last_activity: Mutex<Instant>,
+    /// A consistent count and idle timestamp for each scope, including during cancellation.
+    activity: Mutex<ActivityState>,
     /// Who has been asking, for the app's Settings and the `/admin` page: address, first and last request, count.
     clients: Mutex<HashMap<IpAddr, ClientInfo>>,
     /// The last access log lines, held in memory (50) so the page can show them without reading a file.
@@ -426,10 +428,53 @@ impl GwState {
 /// How busy the gateway is, see [Gateway::activity].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Activity {
-    /// Inference requests (the POST routes) that have not finished.
+    /// Inference requests, including configured audio routes, that have not finished.
     pub in_flight: u64,
     /// Time since the last such request started or finished.
     pub idle_for: Duration,
+}
+
+#[derive(Clone, Copy)]
+enum Inference {
+    Text,
+    Audio,
+}
+
+struct ActivityState {
+    in_flight: u64,
+    last: Instant,
+    text_in_flight: u64,
+    last_text: Instant,
+}
+
+impl ActivityState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self { in_flight: 0, last: now, text_in_flight: 0, last_text: now }
+    }
+
+    fn start(&mut self, kind: Inference) {
+        self.in_flight += 1;
+        if matches!(kind, Inference::Text) {
+            self.text_in_flight += 1;
+        }
+        self.touch(kind);
+    }
+
+    fn finish(&mut self, kind: Inference) {
+        self.in_flight -= 1;
+        if matches!(kind, Inference::Text) {
+            self.text_in_flight -= 1;
+        }
+        self.touch(kind);
+    }
+
+    fn touch(&mut self, kind: Inference) {
+        self.last = Instant::now();
+        if matches!(kind, Inference::Text) {
+            self.last_text = self.last;
+        }
+    }
 }
 
 /// One accept loop: the address it holds, the signal that stops it, and its task.
@@ -505,6 +550,7 @@ impl Gateway {
             chat_generation: AtomicU64::new(0),
             log: Mutex::new(None),
             mode: AtomicU8::new(cfg.messages_mode as u8),
+            audio: RwLock::new(None),
             http: crate::download::http_client_builder()
                 .connect_timeout(Duration::from_secs(5))
                 .no_proxy()
@@ -522,8 +568,7 @@ impl Gateway {
             local_token: RwLock::new(cfg.local_token.clone()),
             api_thinking_off: AtomicBool::new(cfg.api_thinking_off),
             challenges: plinth_runtime::local_peer::Challenges::default(),
-            in_flight: AtomicU64::new(0),
-            last_activity: Mutex::new(Instant::now()),
+            activity: Mutex::new(ActivityState::new()),
             clients: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             admin: RwLock::new(cfg.admin.clone()),
@@ -826,14 +871,21 @@ impl Gateway {
         *self.state.auto_load.read().unwrap()
     }
 
-    /// Requests in flight and the time since the last one. The idle unload of an auto-loaded model reads this.
+    /// All inference requests, including independent audio hosts.
     pub fn activity(&self) -> Activity {
-        Activity { in_flight: self.state.in_flight.load(Ordering::Relaxed), idle_for: self.state.last_activity.lock().unwrap().elapsed() }
+        let a = self.state.activity.lock().unwrap();
+        Activity { in_flight: a.in_flight, idle_for: a.last.elapsed() }
+    }
+
+    /// Only requests using the text backend can keep an auto-loaded model busy.
+    pub(crate) fn text_activity(&self) -> Activity {
+        let a = self.state.activity.lock().unwrap();
+        Activity { in_flight: a.text_in_flight, idle_for: a.last_text.elapsed() }
     }
 
     /// Counts as activity now (a model that just became ready, a speed test).
     pub fn touch_activity(&self) {
-        *self.state.last_activity.lock().unwrap() = Instant::now();
+        self.state.activity.lock().unwrap().touch(Inference::Text);
     }
 
     pub fn set_messages_mode(&self, m: MessagesMode) {
@@ -961,8 +1013,8 @@ struct Entry {
     client: Option<IpAddr>,
     remote: bool,
     auth: Option<&'static str>,
-    /// This request goes into the performance history (the inference POST routes).
-    record: bool,
+    /// Recorded at admission and retained until the response or cancelled stream drops.
+    record: Option<Inference>,
     prompt_chars: u64,
     alias: Option<String>,
     /// Which precedence row routed this request (`id`, `default`, `compat`, `path`), for the
@@ -1013,10 +1065,9 @@ impl LogGuard {
     }
 
     /// Counts the request as running and has its record written when it ends.
-    fn start_recording(&mut self, prompt_chars: u64, backend: Option<&ActiveBackend>) {
-        self.entry.record = true;
-        self.st.in_flight.fetch_add(1, Ordering::Relaxed);
-        *self.st.last_activity.lock().unwrap() = Instant::now();
+    fn start_recording(&mut self, kind: Inference, prompt_chars: u64, backend: Option<&ActiveBackend>) {
+        self.entry.record = Some(kind);
+        self.st.activity.lock().unwrap().start(kind);
         self.entry.prompt_chars = prompt_chars;
         self.entry.alias = backend.map(|b| b.alias.clone());
         self.entry.engine = backend.and_then(|b| b.engine);
@@ -1069,7 +1120,7 @@ impl LogGuard {
 
     /// A tap that reads token counts out of the engine's answer as it passes.
     fn attach_tap(&mut self, stream: bool) -> Option<Arc<Mutex<UsageTap>>> {
-        if !self.entry.record {
+        if self.entry.record.is_none() {
             return None;
         }
         let t = Arc::new(Mutex::new(UsageTap::new(stream, self.started)));
@@ -1120,9 +1171,8 @@ impl Drop for LogGuard {
         if let Some(f) = self.st.log.lock().unwrap().as_mut() {
             let _ = writeln!(f, "{line}");
         }
-        if e.record {
-            self.st.in_flight.fetch_sub(1, Ordering::Relaxed);
-            *self.st.last_activity.lock().unwrap() = Instant::now();
+        if let Some(kind) = e.record {
+            self.st.activity.lock().unwrap().finish(kind);
             if let Some(m) = self.st.metrics.read().unwrap().clone() {
                 let mut rec = RequestRecord {
                     ts_ms: self.ts_ms,
@@ -1749,6 +1799,13 @@ async fn route(
     if security::classify(path) == RouteClass::Management {
         return management(st, g, &method, path, query, body, max_body, admitted, from_this_pc).await;
     }
+    // Explicit audio hosts share the inference guards above, independently of text routing.
+    if method == Method::POST && matches!(path, "/v1/audio/transcriptions" | "/v1/audio/speech") {
+        let audio = st.audio.read().unwrap().clone();
+        if let Some(hosts) = audio {
+            return hosts.forward(g, path, headers, body, max_body).await;
+        }
+    }
     // Multi-backend mode (docs/instances-v1.md section 4): everything below `/i/<alias>/...`
     // or `/v1/...` is routed through the registry. Without a registry the 0.1.7 single-backend
     // path below runs unchanged.
@@ -1813,7 +1870,7 @@ async fn route(
         }
     };
     if is_post_api {
-        g.start_recording(0, backend.as_ref());
+        g.start_recording(Inference::Text, 0, backend.as_ref());
     }
     // The body is read before the model is looked for: the `model` field may name a model to start.
     let bytes = if is_post_api {
@@ -1843,9 +1900,9 @@ async fn route(
                 remote: g.entry.remote,
                 management_auth: admitted.is_some_and(|a| a.is_management()),
                 embeddings: path == "/v1/embeddings",
-                // This request is already counted (`start_recording` above); anything beyond it is another request, and
-                // switching will not stop the running model under one of those (issue #240).
-                others_in_flight: st.in_flight.load(Ordering::Relaxed).saturating_sub(1),
+                // This request is already counted (`start_recording` above); only other text requests can be
+                // interrupted by switching away from the running model (issue #240).
+                others_in_flight: st.activity.lock().unwrap().text_in_flight.saturating_sub(1),
             };
             match mg.auto_load(ask).await {
                 crate::autoload::AutoLoadAnswer::NotApplicable => {}
@@ -2069,7 +2126,7 @@ async fn route_instances(
             openai_error(status, c, msg, kind, g)
         }
     };
-    g.start_recording(0, None);
+    g.start_recording(Inference::Text, 0, None);
     let bytes = match axum::body::to_bytes(body, max_body).await {
         Ok(b) => b,
         Err(_) => return err(&mut g, 413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large"),

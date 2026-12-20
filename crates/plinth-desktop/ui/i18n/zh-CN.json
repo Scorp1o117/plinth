@@ -1043,6 +1043,8 @@
   "instances.routing_off_hint": "网关上的 /i/{alias}/v1 要等工作台的启动也走注册表之后才出现；在那之前，每一行的端口就是这个实例的地址",
   "instances.routing_on": "这个应用的网关按实例路由：每个别名都以自己的名字在 /v1 上应答",
   "instances.run_dir": "运行目录",
+  "instances.saved_device": "设备设置：{device}",
+  "instances.saved_device_auto": "自动",
   "instances.serves": "在 {url} 提供服务",
   "instances.started": "{alias} 已启动",
   "instances.state_failed": "启动失败",

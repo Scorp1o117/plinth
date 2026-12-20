@@ -808,6 +808,7 @@ mod tests {
             commit: None,
             model_name: model.into(),
             model_path: "m.gguf".into(),
+            model_library_id: None,
             options: Default::default(),
             preset: PresetId::Balanced,
             hardware: Default::default(),

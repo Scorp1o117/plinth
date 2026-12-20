@@ -3418,7 +3418,7 @@ mod tests {
         let stale = plinth_engines::host::RunInfo {
             engine: plinth_engines::types::EngineId::LlamaCpp,
             build: plinth_engines::types::BuildRef { engine: plinth_engines::types::EngineId::LlamaCpp, version: "old".into(), backend: plinth_engines::types::Backend::Cpu },
-            commit: None, model_name: "alpha".into(), model_path: PathBuf::from("model.gguf"), options: plinth_engines::types::LaunchOptions::default(),
+            commit: None, model_name: "alpha".into(), model_path: PathBuf::from("model.gguf"), model_library_id: None, options: plinth_engines::types::LaunchOptions::default(),
             preset: PresetId::Balanced, hardware: HardwareFacts::default(), origin: plinth_engines::host::LoadOrigin::Manual,
             port: 1, alias: "alpha".into(), instance: "old".into(), ready_ms: 0, generation: 0,
         };

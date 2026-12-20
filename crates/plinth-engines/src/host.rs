@@ -277,6 +277,7 @@ enum Conversions {
 }
 
 struct Restart {
+    bench_settings: (String, serde_json::Value),
     adapter: Arc<dyn EngineAdapter>,
     model: ModelFiles,
     opts: LaunchOptions,
@@ -305,6 +306,11 @@ pub struct RunInfo {
     pub model_name: String,
     /// The first (or only) GGUF file.
     pub model_path: std::path::PathBuf,
+    /// The library id (`owner/repo/revision/file.gguf`) this instance was resolved from, when
+    /// known. Used only to recover an allowlisted public benchmark identity when an adopted
+    /// runner loads its content-store copy; never serialized with RunInfo.
+    #[serde(skip)]
+    pub model_library_id: Option<String>,
     pub options: LaunchOptions,
     pub preset: PresetId,
     pub hardware: HardwareFacts,
@@ -487,6 +493,62 @@ pub struct RunReport {
 }
 
 impl EngineHost {
+    /// The typed standard-benchmark settings of the run named by `instance`, or `null` when
+    /// that instance is unknown/stale/missing metadata. Also called by the loopback and
+    /// supervisor switch integration tests.
+    #[doc(hidden)]
+    pub async fn bench_settings(&self, instance: &str) -> serde_json::Value {
+        let from_last_switch = self
+            .last_switch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|r| r.bench_settings.0 == instance)
+            .map(|r| r.bench_settings.1.clone());
+        if let Some(value) = from_last_switch {
+            // The restart record stays intact for `update_engine`; expose its settings only while
+            // that exact supervisor publication is still the live one. A stop/crash or an adopted
+            // takeover must read as missing instead of serving the ended launch's settings.
+            let live = {
+                let _serial = self.publication.lock().unwrap_or_else(|p| p.into_inner());
+                self.running()
+                    .is_some_and(|run| run.instance == instance)
+                    && self.adopted_run().is_none()
+            };
+            return if live { value } else { serde_json::Value::Null };
+        }
+        // An adopted registry run on #368 has no supervisor Restart record. Its effective
+        // settings come from the registry entry's recorded start, bound to the exact runner
+        // generation and port that is published now; a stale or missing record stays missing.
+        let Some(adopted) = self.adopted_run() else {
+            return serde_json::Value::Null;
+        };
+        let Some(run) = self.running() else {
+            return serde_json::Value::Null;
+        };
+        if run.instance != instance || run.generation != adopted.generation {
+            return serde_json::Value::Null;
+        }
+        let registry = self
+            .adopted_registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(registry) = registry else {
+            return serde_json::Value::Null;
+        };
+        registry
+            .started_bench_settings(&adopted.alias, adopted.runner_token(), run.port)
+            .await
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// Publishes a run for the loopback standard-benchmark test without starting a real engine.
+    #[cfg(test)]
+    pub(crate) fn publish_running_for_test(&self, info: RunInfo) {
+        self.publish_running(info);
+    }
+
     /// Must be called inside a Tokio runtime: it starts a small task that detaches the gateway
     /// from an engine that crashed, so clients get "no model is running" instead of a refused
     /// connection.
@@ -1578,13 +1640,16 @@ impl EngineHost {
                         native_messages: native,
                         engine: Some(adapter.id()),
                     }));
-                    *self.last_switch.lock().unwrap() = Some(Restart { adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
+                    *self.last_switch.lock().unwrap() = Some(Restart {
+                        bench_settings: (status.id.clone(), crate::bench::launch_settings(&spec, opts)),
+                        adapter: adapter.clone(), model: model.clone(), opts: opts.clone(), preset: preset.id, hw: launch_hw.clone(), ready_timeout: start.ready_timeout, origin });
                     self.publish_running_locked(RunInfo {
                         engine: plan.engine,
                         build: plan.build.build.clone(),
                         commit: plan.build.commit.clone(),
                         model_name: model.name.clone(),
                         model_path: model.shards.first().cloned().unwrap_or_default(),
+                        model_library_id: None,
                         options: opts.clone(),
                         preset: preset.id,
                         hardware: launch_hw.clone(),

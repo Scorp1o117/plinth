@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::process_gone;
+use common::{process_gone, FakeAdapter};
 use std::collections::BTreeMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,7 @@ use plinth_engines::contract::{
 };
 use plinth_engines::gateway::{Gateway, GatewayConfig};
 use plinth_engines::hardware::{Devices, HardwareFacts};
+use plinth_engines::supervisor::StartOptions;
 use plinth_engines::host::{adopted_ended_reason, AdoptedRun, Ended, EngineHost, LoadOrigin, RunInfo};
 use plinth_engines::instances::registry::InstanceStart;
 use plinth_engines::instances::{
@@ -28,7 +29,7 @@ use plinth_engines::library::Library;
 use plinth_engines::metrics::ModelState;
 use plinth_engines::port::PortRegistry;
 use plinth_engines::runner::{InstanceView, RunnerEvent, RunnerState, RunnerToken};
-use plinth_engines::types::{Backend, BuildRef, EngineId, LaunchOptions, Preset, PresetId, Tuning};
+use plinth_engines::types::{Backend, BuildRef, EngineId, LaunchOptions, ModelFiles, Preset, PresetId, Tuning};
 
 fn helper() -> PathBuf {
     if let Some(path) = std::env::var_os("PLINTH_FAKE_ENGINE") {
@@ -98,6 +99,7 @@ fn run_info(alias: &str, port: u16) -> RunInfo {
         commit: None,
         model_name: "model.gguf".into(),
         model_path: PathBuf::from("model.gguf"),
+        model_library_id: None,
         options: LaunchOptions::default(),
         preset: PresetId::Balanced,
         hardware: HardwareFacts::default(),
@@ -521,4 +523,70 @@ async fn old_runner_identity_cannot_affect_recreated_runner_gateway_queue_or_mon
     wait_until(|| host.running().is_none() && host.gateway.backend().is_none(), Duration::from_secs(10), "new publication clears").await;
     wait_until(|| process_gone(new_pid), Duration::from_secs(10), "new child exits").await;
     wait_until(|| host.metrics.model_status().state != ModelState::Ready, Duration::from_secs(5), "monitor leaves ready").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopted_takeover_never_serves_previous_supervisor_bench_settings() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let rig = rig().await;
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let host = Arc::new(EngineHost::new(rig.lib.clone(), gw));
+    host.set_adopted_registry(Some(rig.reg.clone()));
+
+    let model_file = rig.dir.join("model-alpha.gguf");
+    std::fs::write(&model_file, b"GGUF").unwrap();
+    let model = ModelFiles {
+        name: "alpha".into(),
+        shards: vec![model_file],
+        total_bytes: 4,
+        facts: Default::default(),
+        companions: vec![],
+    };
+    let mut adapter = FakeAdapter::new(&rig.lib, "alpha");
+    adapter.llama = true;
+    adapter.use_helper = true;
+    host.switch_to(
+        Arc::new(adapter),
+        &model,
+        &LaunchOptions::default(),
+        PresetId::Balanced,
+        &HardwareFacts::default(),
+        &StartOptions {
+            ready_timeout: Duration::from_secs(20),
+            poll_interval: Duration::from_millis(25),
+        },
+        &plinth_engines::adapter::NoProgress,
+    )
+    .await
+    .expect("the supervisor run publishes");
+    let old = host.running().expect("supervisor run");
+    assert_eq!(old.alias, "alpha");
+    assert!(host.bench_settings(&old.instance).await.is_object());
+
+    let runner = rig.reg.runner_handle("alpha").await.unwrap();
+    let events = runner.subscribe();
+    let out = start_alias(&rig.reg, &rig.engine, &rig.prepared, &rig.dir, "alpha").await;
+    let port = out.port.expect("adopted port");
+    let token = runner.token();
+    host.adopt_runner_run(run_info("alpha", port), token.generation, runner.clone(), events)
+        .expect("the adopted publication replaces the supervisor publication");
+    let new = host.running().expect("adopted run");
+    assert_eq!(new.alias, "alpha", "same-name takeover");
+    assert_ne!(new.instance, old.instance);
+    assert_eq!(
+        host.bench_settings(&old.instance).await,
+        serde_json::Value::Null,
+        "the replaced supervisor publication must not keep serving its old settings"
+    );
+    assert!(
+        host.bench_settings(&new.instance).await.is_null(),
+        "the adopted generation has no started llama settings of its own and must not inherit old supervisor ones"
+    );
+    let _ = rig.reg.stop("alpha").await;
+    let _ = host.stop().await;
 }

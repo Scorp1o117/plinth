@@ -505,6 +505,10 @@ pub(crate) struct Inner {
     pub(crate) bench: crate::bench::BenchState,
     /// Hardware to judge fit against instead of probing this PC (tests).
     pub(crate) hw_override: Mutex<Option<HardwareFacts>>,
+    /// Test-only CPU label for the standard benchmark. `Some(label)` supplies a deterministic
+    /// public name (`Some(None)` simulates a host with no usable CPU metadata); `None` probes the host.
+    #[cfg(test)]
+    pub(crate) cpu_label_override: Mutex<Option<Option<String>>>,
 }
 
 pub struct HostManager {
@@ -529,6 +533,8 @@ impl HostManager {
             idle_tick_ms: std::sync::atomic::AtomicU64::new(15_000),
             bench: crate::bench::BenchState::default(),
             hw_override: Mutex::new(None),
+            #[cfg(test)]
+            cpu_label_override: Mutex::new(None),
         });
         let m = Arc::new(Self { inner });
         host.gateway.set_management(Some(m.clone()));
@@ -601,6 +607,11 @@ pub(crate) fn manage_error(e: &Error, status: u16, code: Code) -> ManageError {
 }
 
 impl Inner {
+    #[cfg(test)]
+    pub(crate) fn set_cpu_label_for_test(&self, label: Option<String>) {
+        *self.cpu_label_override.lock().unwrap() = Some(label);
+    }
+
     /// The library listing, at most a few seconds old; `loaded` is always current.
     pub(crate) async fn models(self: &Arc<Self>) -> Arc<Vec<LibraryModel>> {
         let cached = {
@@ -808,6 +819,7 @@ pub fn run_info_for_instance(
         commit: def.engine.commit.clone(),
         model_name: def.alias.clone(),
         model_path: ident.path,
+        model_library_id: Some(def.model.library_id.clone()),
         options,
         preset: def.launch.preset,
         hardware: HardwareFacts::probe_basic(),

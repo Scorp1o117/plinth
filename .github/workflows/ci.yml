@@ -67,6 +67,11 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The adopted standard-benchmark unit tests start the real plinth_fake_engine helper. `--lib`
+      # does not build binary targets, so build the helper fixture before running the unit tests.
+      - name: Build fake engine helper for adopted standard-benchmark unit tests
+        run: cargo build -p plinth-engines --bin plinth_fake_engine
+
       - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}

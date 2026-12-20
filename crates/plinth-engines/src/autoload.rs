@@ -15,7 +15,7 @@
 //! 2. The model is already running: the request is forwarded.
 //! 3. Another model is running: **switching on request** ([`AutoLoadConfig::switch_on_request`], default on) stops it and
 //!    loads the named one, then forwards the request. Two things bound it. It never interrupts a request: when another
-//!    request is in flight the answer is `409 switch_busy` with `Retry-After`, and for the length of the switch every
+//!    text request is in flight the answer is `409 switch_busy` with `Retry-After`, and for the length of the switch every
 //!    request that names another model gets `409 another_model_loading` ("… is being loaded", also with `Retry-After`)
 //!    instead of being handed to the model that is about to be stopped. And it is switched off in the auto-load settings,
 //!    where a request for another model gets `409 another_model_running` and the model that runs is left alone. Switching
@@ -41,7 +41,7 @@
 //! 7. Requests that arrive while the model loads share that one load (single flight).
 //!
 //! **Idle unload** ([`AutoLoadConfig::idle_unload_minutes`], default 0 = off): a model that was started by an
-//! auto-load and has had no request for that long, and has none running, is stopped. A model somebody loaded by
+//! auto-load and has had no text request for that long, and has none running, is stopped. A model somebody loaded by
 //! hand ([`crate::host::LoadOrigin::Manual`]) is never stopped this way.
 //!
 //! `GET /v1/models` then lists the running model and every model allowed to auto-load, each with `loaded`.
@@ -157,7 +157,7 @@ pub struct AutoLoadAsk {
     pub management_auth: bool,
     /// The route is `/v1/embeddings`.
     pub embeddings: bool,
-    /// Requests the gateway is serving besides this one (an answer that is still streaming, a request waiting for a
+    /// Text requests the gateway is serving besides this one (an answer that is still streaming, a request waiting for a
     /// load). Switching never interrupts one: with any of these the answer is `409 switch_busy`.
     pub others_in_flight: u64,
 }
@@ -522,7 +522,7 @@ async fn idle_check(me: &Arc<Inner>) {
         return;
     }
     let limit = Duration::from_millis(u64::from(minutes) * me.idle_minute_ms.load(Relaxed));
-    let a = host.gateway.activity();
+    let a = host.gateway.text_activity();
     if a.in_flight == 0 && a.idle_for >= limit {
         host.sync_point("idle.observed").await;
         // Stop only the instance that was looked at: if somebody replaced it since, it is not idle at all.

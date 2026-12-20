@@ -57,6 +57,7 @@
 //! manifest is a [`StructuralBlock`] with [`BlockCode::UntrustedManifest`], never a way to run a
 //! program. See [`check_manifest`] and [`EngineManifest::resolve`].
 
+pub mod custom;
 pub mod fake;
 pub mod runner;
 

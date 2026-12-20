@@ -1379,3 +1379,8 @@ mod tests {
         assert!(!volumes_source().contains("P1"), "a user-facing note does not carry a planning label: {}", volumes_source());
     }
 }
+
+/// CPU label only, without a new GPU inventory or subprocess probes.
+pub fn cpu_label() -> Option<String> {
+    native_cpu().map(|cpu| cpu.name)
+}

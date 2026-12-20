@@ -461,6 +461,7 @@ impl LiveGeneration<'_> {
             let info = crate::host::RunInfo {
                 engine: fresh.build.id, build, commit: fresh.build.commit.clone(),
                 model_name: launch.prepared.model.name.clone(), model_path, options,
+                model_library_id: Some(proof.planned.instance().model.library_id.clone()),
                 preset: launch.preset.id, hardware, origin: crate::host::LoadOrigin::Manual,
                 port, alias: alias.clone(), instance: String::new(), generation: 0,
                 ready_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)

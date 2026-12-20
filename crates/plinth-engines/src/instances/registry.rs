@@ -787,6 +787,12 @@ struct Started {
     context: Option<u32>,
     engine: Arc<dyn Engine>,
     spec: LaunchSpec,
+    /// The runner launch generation this spec actually started. A crash relaunch advances the
+    /// runner generation without a new `start_checked`; the older spec then reads as stale and
+    /// is never presented as the new launch's configuration.
+    generation: u64,
+    /// Typed settings projected once from this spec and the started launch options.
+    bench_settings: serde_json::Value,
 }
 
 impl Entry {
@@ -877,6 +883,8 @@ impl Entry {
                 context: s.context,
                 engine: s.engine.clone(),
                 spec: s.spec.clone(),
+                generation: s.generation,
+                bench_settings: s.bench_settings.clone(),
             })
     }
 }
@@ -1070,6 +1078,30 @@ impl InstanceRegistry {
         let started = entry.started.lock().unwrap_or_else(|p| p.into_inner());
         let run = started.as_ref()?;
         run.context.filter(|n| *n > 0 && run.spec.endpoint.port == port)
+    }
+
+    /// Typed standard-benchmark settings for the exact runner identity and launch generation
+    /// that is published now. The value was projected from `Entry.started.spec` (and the options
+    /// that started it) when that generation was recorded. A newer/relaunched generation, a
+    /// stopped or replaced runner, a different port or a non-llama/custom launch returns `None`
+    /// so the caller reports missing metadata instead of borrowing a stale preset.
+    pub async fn started_bench_settings(
+        &self,
+        alias: &str,
+        expected: RunnerToken,
+        port: u16,
+    ) -> Option<serde_json::Value> {
+        let entry = self.entry(alias).await?;
+        let (view, token) = entry.runner.view_with_token();
+        if token != expected || !view.is_published() || view.port != Some(port) {
+            return None;
+        }
+        let started = entry.started.lock().unwrap_or_else(|p| p.into_inner());
+        let run = started.as_ref()?;
+        if run.generation != expected.generation || run.spec.endpoint.port != port {
+            return None;
+        }
+        (!run.bench_settings.is_null()).then(|| run.bench_settings.clone())
     }
 
     /// The runner handle for `alias` (case-insensitive), to forward to and to read state from.
@@ -1412,7 +1444,7 @@ impl InstanceRegistry {
         let outcome = entry.runner.start_captured(req, &mut spawned).await;
         let store = &self.inner.store;
         match (outcome.published, outcome.port) {
-            (true, Some(_)) => {
+            (true, Some(port)) => {
                 let Some((generation, spec)) = spawned else {
                     // Idempotent return or joined restart. Keep the real stop
                     // spec, context, queue and on-disk diagnostics untouched.
@@ -1421,10 +1453,22 @@ impl InstanceRegistry {
                         .transpose()?;
                     return Ok((outcome, receipt));
                 };
+                // Bind settings to the captured launch, even if a restart raced publication.
+                let view = entry.runner.view();
+                let bench_settings = if view.generation == generation
+                    && view.is_published()
+                    && view.port == Some(port)
+                {
+                    crate::bench::launch_settings_contract(&spec, &args.prepared.options)
+                } else {
+                    serde_json::Value::Null
+                };
                 *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
                     context: args.prepared.options.context,
                     engine: args.engine.clone(),
                     spec,
+                    generation,
+                    bench_settings,
                 });
                 entry.queue.reset_for(entry.runner.view().generation);
                 let recorded = self.write_back_diagnostics(&entry, &definition, &outcome);
@@ -1481,6 +1525,7 @@ impl InstanceRegistry {
         RunnerOutcome {
             alias: v.alias,
             published: false,
+            spawned: false,
             port: None,
             pid: None,
             run_dir: v.run_dir,
@@ -1561,6 +1606,7 @@ impl InstanceRegistry {
                 RunnerOutcome {
                     alias: v.alias.clone(),
                     published: false,
+                    spawned: false,
                     port: None,
                     pid: None,
                     run_dir: v.run_dir.clone(),

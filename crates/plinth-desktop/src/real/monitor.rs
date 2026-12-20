@@ -624,6 +624,7 @@ mod tests {
             commit: None,
             model_name: "Qwen3-0.6B-Q8_0.gguf".into(),
             model_path: std::path::PathBuf::from("D:/Plinth/models/Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf"),
+            model_library_id: None,
             options: plinth_engines::LaunchOptions { context: Some(4096), ..Default::default() },
             preset: plinth_engines::PresetId::Balanced,
             hardware: plinth_engines::HardwareFacts::default(),
