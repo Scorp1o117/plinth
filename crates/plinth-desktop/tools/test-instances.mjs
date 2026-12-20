@@ -8,7 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync, cpSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
@@ -53,7 +53,7 @@ globalThis.window.__TAURI__ = {
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-instances-'));
 cpSync(js, dir, { recursive: true });
 writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
-const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
+const file = (n) => pathToFileURL(path.join(dir, n));
 const i18n = await import(file('i18n.js'));
 const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
 const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
@@ -163,6 +163,29 @@ test('one row per definition: the alias, the engine build and version, the model
   assert.ok(out.includes(t('instances.state_running')), 'a running one says so, in the current language');
   assert.ok(out.includes(t('instances.state_stopped')), 'and a stopped one says stopped');
   assert.ok(out.includes(t('instances.port', { port: 17880 })), 'a running one shows the port it serves on');
+});
+
+test('saved devices stay with each alias, including stopped instances and missing definitions', () => {
+  const withDevices = (row, devices) => ({ ...row, definition: { ...row.definition, launch: { devices } } });
+  try {
+    for (const [lang, label, auto] of [['en', 'Configured devices: ', 'Automatic'], ['zh-CN', '设备设置：', '自动']]) {
+      i18n.setLanguage(lang);
+      setup({ rows: [withDevices(CODER, '2, 0'), withDevices(WRITER, 'cpu'),
+        withDevices({ ...CODER, alias: 'reader' }, 'auto'), BROKEN] });
+      const rows = html().split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 4);
+      for (const [index, expected] of ['GPU 2, 0', 'CPU', auto].entries()) {
+        assert.ok(rows[index].includes(label + expected + '</span>'), lang + ' row ' + index);
+      }
+      assert.ok(!rows[3].includes(label));
+      setup({ rows: [CODER, withDevices(WRITER, '0')] });
+      const refreshed = html().split('class="row ins-row"').slice(1);
+      assert.ok(!refreshed[0].includes(label), 'no device guess without launch data');
+      assert.ok(refreshed[1].includes(label + 'GPU 0</span>'));
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
 });
 
 test('a running instance shows what it serves; a stopped one shows its last exit', () => {

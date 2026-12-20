@@ -429,19 +429,29 @@ pub fn structure(path: &Path) -> GgufStructure {
 /// when its filename has no projector spelling; an unreadable header keeps the conservative name
 /// rule (true draft protection, issues #163/#170).
 pub fn file_role(path: &Path) -> plinth_core::native::PackRole {
+    file_role_with_arch(path).0
+}
+
+/// The library can label a main model from the same header read used to check for projectors.
+/// The optional architecture is descriptive only. It never changes the file role.
+pub fn file_role_with_arch(path: &Path) -> (plinth_core::native::PackRole, Option<String>) {
     use plinth_core::native::PackRole;
     let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
     let role = plinth_core::native::file_role(&path.to_string_lossy());
     if role == PackRole::Draft && structure(path) == GgufStructure::CompleteModelWithMtp {
-        return PackRole::Main;
+        return (PackRole::Main, None);
     }
-    if role == PackRole::Main
-        && name.to_ascii_lowercase().ends_with(".gguf")
-        && import_metadata(path).is_some_and(|m| m.is_projector())
-    {
-        return PackRole::Vision;
+    if role == PackRole::Main && name.to_ascii_lowercase().ends_with(".gguf") {
+        if let Some(metadata) = import_metadata(path) {
+            if metadata.is_projector() {
+                return (PackRole::Vision, None);
+            }
+            if metadata.kind.as_deref().is_none_or(|kind| kind.eq_ignore_ascii_case("model")) {
+                return (role, metadata.architecture);
+            }
+        }
     }
-    role
+    (role, None)
 }
 
 /// Whether `path` is a companion of a model family rather than a model, with a draft-named GGUF

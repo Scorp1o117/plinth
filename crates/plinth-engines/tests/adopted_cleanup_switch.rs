@@ -80,6 +80,7 @@ fn run_info(alias: &str, port: u16) -> RunInfo {
         commit: None,
         model_name: "model.gguf".into(),
         model_path: PathBuf::from("model.gguf"),
+        model_library_id: None,
         options: LaunchOptions::default(),
         preset: PresetId::Balanced,
         hardware: HardwareFacts::default(),
