@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { chatTarget } from '../ui/js/screens/chat-target.mjs';
@@ -104,4 +105,47 @@ test('mock dispatch rechecks only the chosen reference and refuses rotation or d
   assert.deepEqual(deliveries, ['CaseSensitive', 'replacement']);
   assert.deepEqual(requests, ['ref-a', 'ref-a', 'rotated', 'rotated']);
   assert.equal(target.state.kind, 'failed');
+});
+
+test('the original descriptor and saved-profile checks share raw URL cases', async () => {
+  const cases = JSON.parse(readFileSync(new URL('./byok-url-cases.json', import.meta.url), 'utf8'));
+  for (const [baseUrl, allowed] of cases) {
+    const saved = { ...profile, baseUrl };
+    if (!allowed) assert.throws(() => describeService('openai', baseUrl), TypeError);
+    const refs = [];
+    const target = chatTarget({
+      byok: async () => saved,
+      checkByokTarget: async ref => {
+        refs.push(ref);
+        if (!allowed) throw { raw: 'byok_dot_segment' };
+        return saved;
+      },
+    });
+    await target.preview();
+    assert.deepEqual(refs, [saved.keyRef]);
+    if (allowed) {
+      assert.equal(target.state.kind, 'verified');
+      assert.equal(target.state.baseUrl, baseUrl);
+    } else {
+      assert.deepEqual(target.state, { kind: 'repair' });
+    }
+  }
+});
+
+test('a late legacy error cannot replace a corrected preview', async () => {
+  const old = Promise.withResolvers();
+  let saved = { ...profile, baseUrl: 'https://example.invalid/a/../v1' };
+  const target = chatTarget({
+    byok: async () => saved,
+    checkByokTarget: ref => ref === profile.keyRef ? old.promise : saved,
+  });
+  const pending = target.preview();
+  await Promise.resolve();
+  target.invalidate();
+  saved = { ...profile, keyRef: 'new-ref' };
+  await target.preview();
+  old.reject({ raw: 'byok_dot_segment' });
+  await pending;
+  assert.equal(target.state.kind, 'verified');
+  assert.equal(target.state.keyRef, saved.keyRef);
 });

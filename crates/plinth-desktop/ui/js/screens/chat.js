@@ -166,7 +166,7 @@ function spaceHtml() {
 function renderPreview() {
   const { kind, displayUrl, model } = target.state;
   const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
-    failed: 'chat.target_failed', verified: 'chat.target_verified' }[kind];
+    repair: 'chat.target_repair', failed: 'chat.target_failed', verified: 'chat.target_verified' }[kind];
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
       <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>

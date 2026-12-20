@@ -23,17 +23,17 @@ export function chatTarget(api) {
           return;
         }
         const { baseUrl, model, keyRef } = saved;
-        const service = describeService('openai', baseUrl);
         if (!keyRef || !model) throw new Error();
         const checked = await api.checkByokTarget(keyRef);
         if (state !== pending) return;
         if (checked.keyRef !== keyRef || checked.baseUrl !== baseUrl || checked.model !== model) {
           throw new Error();
         }
+        const service = describeService('openai', baseUrl);
         // Keep the exact stored URL for comparison. The descriptor only formats the preview.
         state = { kind: 'verified', keyRef, model, baseUrl, displayUrl: service.baseUrl };
-      } catch {
-        if (state === pending) state = { kind: 'failed' };
+      } catch (error) {
+        if (state === pending) state = { kind: error?.raw === 'byok_dot_segment' ? 'repair' : 'failed' };
       }
     },
   };

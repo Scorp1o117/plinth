@@ -254,3 +254,49 @@ fn target_check_only_accepts_the_current_reference_and_returns_public_metadata()
     remove(&store, KeyRef { key_ref: second() }).unwrap();
     assert_eq!(checked_profile(&store, &second()).err(), Some(STALE));
 }
+
+#[test]
+fn raw_dot_segments_are_rejected_without_losing_legacy_profiles() {
+    let cases: Vec<(String, bool)> = serde_json::from_str(include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"), "/tools/byok-url-cases.json"
+    ))).unwrap();
+    for (base_url, allowed) in cases {
+        let store = MemorySecrets::default();
+        let req = || Save { base_url: base_url.clone(), ..input() };
+        if allowed {
+            save(&store, req(), first()).unwrap();
+            assert_eq!(preview_profile(&store, &first()).unwrap().base_url, base_url);
+            continue;
+        }
+        store.fail_writes.store(true, Ordering::SeqCst);
+        assert_eq!(save(&store, req(), first()).err(), Some("byok_dot_segment"));
+        assert!(store.get(SLOT).unwrap().is_none());
+        store.fail_writes.store(false, Ordering::SeqCst);
+        save(&store, input(), first()).unwrap();
+        let prior = store.get(SLOT).unwrap();
+        let replacement = Save { previous_ref: Some(first()), ..req() };
+        assert_eq!(save(&store, replacement, second()).err(), Some("byok_dot_segment"));
+        assert!(store.get(SLOT).unwrap() == prior);
+
+        // Simulate a credential saved before the raw-path check was introduced.
+        let mut legacy: Binding = serde_json::from_str(&prior.unwrap()).unwrap();
+        legacy.profile.base_url = base_url.clone();
+        let raw = serde_json::to_string(&legacy).unwrap();
+        store.set(SLOT, &raw).unwrap();
+        let public = read(&store).unwrap().unwrap();
+        assert_eq!(public.base_url, base_url);
+        assert!(!serde_json::to_string(&public).unwrap().contains(FAKE));
+        assert_eq!(preview_profile(&store, &second()).err(), Some(STALE));
+        assert_eq!(preview_profile(&store, &first()).err(), Some("byok_dot_segment"));
+        assert_eq!(remove(&store, KeyRef { key_ref: second() }), Err(STALE));
+        assert!(store.get(SLOT).unwrap().as_deref() == Some(raw.as_str()));
+        let fixed = Save { previous_ref: Some(first()), ..input() };
+        save(&store, fixed, second()).unwrap();
+        assert_eq!(preview_profile(&store, &first()).err(), Some(STALE));
+        assert_eq!(preview_profile(&store, &second()).unwrap().base_url, input().base_url);
+
+        store.set(SLOT, &raw).unwrap();
+        remove(&store, KeyRef { key_ref: first() }).unwrap();
+        assert!(read(&store).unwrap().is_none());
+    }
+}

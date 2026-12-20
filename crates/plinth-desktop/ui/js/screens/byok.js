@@ -25,6 +25,11 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
       status.textContent = t('byok.too_large');
       return;
     }
+    if (error?.raw === 'byok_dot_segment') {
+      status.textContent = t('byok.dot_segment');
+      $('#byok-base').focus();
+      return;
+    }
     if (error?.raw === 'byok_invalid') {
       status.textContent = t('byok.invalid');
       return;
@@ -57,7 +62,7 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
         await api.deleteByok(previousRef);
       } else {
         const request = api.saveByok({
-          baseUrl: $('#byok-base').value.trim(), model: $('#byok-model').value.trim(),
+          baseUrl: $('#byok-base').value, model: $('#byok-model').value.trim(),
           apiKey: key.value, previousRef,
         });
         key.value = '';

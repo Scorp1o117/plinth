@@ -1,0 +1,18 @@
+[
+  ["https://api.example.invalid/./v1", false],
+  ["https://api.example.invalid/team/../v1", false],
+  ["https://api.example.invalid/path/.", false],
+  ["https://api.example.invalid/..", false],
+  ["https://api.example.invalid/%2e/v1", false],
+  ["https://api.example.invalid/team/%2E", false],
+  ["https://api.example.invalid/team/.%2E/v1", false],
+  ["https://api.example.invalid/%2e./v1", false],
+  ["https://api.example.invalid/%2E%2e/v1", false],
+  ["https://api.example.invalid/%2e%2E", false],
+  ["https://api.example.invalid", true],
+  ["http://127.0.0.1:9080/tenant/v1", true],
+  ["https://api.v2.example.invalid/team.alpha/.well-known/v1", true],
+  ["https://api.example.invalid/v1.0/three.../...", true],
+  ["https://api.example.invalid/tenant%2Eone/v2/", true],
+  ["https://api.example.invalid/gateway/custom-prefix", true]
+]

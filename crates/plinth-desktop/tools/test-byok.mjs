@@ -174,3 +174,36 @@ test('an old save cannot clear or close a reopened editor', async () => {
   assert.equal(f.$('#byok-model').value, 'next');
   assert.deepEqual(f.notices, []);
 });
+
+test('a legacy dot path remains editable and removable with confirmation', async () => {
+  const legacy = { ...saved, baseUrl: 'https://service.invalid/team/%2E./v1' };
+  for (const approved of [false, true]) {
+    const f = setup(legacy, approved);
+    await f.actions['byok-open']();
+    assert.equal(f.$('#byok-base').value, legacy.baseUrl);
+    f.$('#byok-key').value = fake;
+    f.api.saveByok = async req => {
+      assert.equal(req.baseUrl, legacy.baseUrl);
+      assert.equal(req.previousRef, saved.keyRef);
+      throw { raw: 'byok_dot_segment' };
+    };
+    await f.actions['byok-save']();
+    assert.equal(f.$('#byok-status').textContent, 'byok.dot_segment');
+    assert.equal(f.$('#byok-key').value, '');
+    assert.equal(f.$('#byok-base').disabled, false);
+    assert.equal(f.$('#byok-remove').hidden, false);
+    assert.ok(!JSON.stringify([f.nodes, f.notices]).includes(fake));
+    await f.actions['byok-remove']();
+    assert.deepEqual(f.calls, approved ? ['get', 'delete'] : ['get']);
+    if (!approved) {
+      f.$('#byok-base').value = saved.baseUrl;
+      f.$('#byok-key').value = fake;
+      f.api.saveByok = async req => {
+        assert.equal(req.baseUrl, saved.baseUrl);
+        assert.equal(req.previousRef, saved.keyRef);
+      };
+      await f.actions['byok-save']();
+      assert.deepEqual(f.notices, ['common.saved']);
+    }
+  }
+});

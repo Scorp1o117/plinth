@@ -89,9 +89,21 @@ fn read(store: &dyn SecretStore) -> Result<Option<Profile>> {
     Ok(Some(binding.profile))
 }
 
+// Match describeService before URL parsing can collapse literal or encoded dot segments.
+// Keep this out of read(): older profiles must remain editable and removable.
+fn check_path(base: &str) -> Result<()> {
+    for segment in base.split('/') {
+        if matches!(segment.to_ascii_lowercase().as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
+            return Err("byok_dot_segment");
+        }
+    }
+    Ok(())
+}
+
 fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> {
+    check_path(&req.base_url)?;
     let profile = Profile {
-        base_url: req.base_url.trim().to_owned(),
+        base_url: req.base_url,
         model: req.model.trim().to_owned(),
         key_ref,
     };
@@ -117,6 +129,12 @@ fn save(store: &dyn SecretStore, req: Save, key_ref: String) -> Result<Profile> 
 
 fn checked_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
     read(store)?.filter(|p| p.key_ref == key_ref).ok_or(STALE)
+}
+
+fn preview_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
+    let profile = checked_profile(store, key_ref)?;
+    check_path(&profile.base_url)?;
+    Ok(profile)
 }
 
 fn remove(store: &dyn SecretStore, req: KeyRef) -> Result<()> {
@@ -165,7 +183,7 @@ pub fn replace(req: Save) -> Result<Profile> {
 
 // A snapshot for offline selection only. Never authorize a later send with this result.
 pub fn check_target(req: KeyRef) -> Result<Profile> {
-    with_store(|store| checked_profile(store, &req.key_ref))
+    with_store(|store| preview_profile(store, &req.key_ref))
 }
 
 pub fn delete(req: KeyRef) -> Result<()> {
