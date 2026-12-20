@@ -65,3 +65,61 @@ cargo test --locked --offline -p plinth-engines --example preview_pec
 python3 -I -B tools/engine-package/author.py pec < tools/engine-package/firefly.json |
   cargo run --quiet --locked --offline -p plinth-engines --example preview_pec -- gguf
 ```
+
+## Bind a local reference after review
+
+Use Python with SQLite support from this folder. Choose an existing private
+profile directory and the absolute path of a local regular file. Obtain the
+expected lowercase SHA-256 independently. A catalog caller can pass the exact
+bytes from `entry, raw = catalog.fetch(share)` and `entry.sha256`. For the
+offline route use the same original bytes and expected digest as the catalog
+preview. Re-encoding a preview or JSON document changes its byte identity.
+
+```sh
+python3 -IBS binding.py preview "$PROFILE" "$SHA256" "$FILE" < firefly.json
+```
+
+Review the profile, package ID, version, declared arguments, chosen path and
+file digest. Preview hashes the whole file without executing it or writing
+a profile. Cancel by stopping here. Only after the user agrees, copy the
+`confirmation` value into `TOKEN` and run the import with the same inputs.
+
+```sh
+python3 -IBS binding.py import "$PROFILE" "$SHA256" "$FILE" --confirm "$TOKEN" < firefly.json
+python3 -IBS binding.py check "$PROFILE" "$SHA256" "$FILE"
+```
+
+To remove only this reference while keeping the original package, run
+
+```sh
+python3 -IBS binding.py revoke "$PROFILE" "$SHA256" --confirm
+```
+
+Use a local profile directory controlled by the current user. On first
+confirmed import the tool creates a private `.plinth-engine-bindings-v1`
+subdirectory for the database and its SQLite journals. Keep all user files
+outside that subdirectory. Its ownership record binds the directory and
+database file identities to this profile. The database stores the validated
+bytes and local reference separately. Never share the store, preview output
+or shell history. Share only the public package from `author.py export`.
+
+A different version or digest needs its own confirmation. Revoke before
+replacing an existing reference. Check reads only an engine file explicitly
+selected by the caller and fails on a stale reference.
+
+An existing top-level `engine-bindings-v1.sqlite3`, a copied or incomplete
+store, links inside it, or unexpected entries including SQLite sidecars stop
+access. If another writer is active, wait for it to finish and retry. If the
+conflict remains, preserve the entire profile for inspection and recovery.
+Use a separate fresh profile to start over. The tool never migrates an old
+database or removes an ambiguous journal. File identities must remain stable.
+Ownership checks assume other processes do not tamper with the private
+directory during an operation.
+
+The confirmation detects changed inputs. It cannot authenticate a person or
+protect a profile from its owner. A caller such as Pi must wait for explicit
+user consent before importing or revoking. The check is a point-in-time
+comparison. It neither establishes executable provenance nor checks catalog
+withdrawals. No engine is installed, launched, trusted or uploaded.
+
+Run `python3 -IBS test_binding.py -v` for the isolated fixture tests.
