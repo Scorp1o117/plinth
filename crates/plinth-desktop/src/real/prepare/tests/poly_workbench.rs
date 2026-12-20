@@ -958,6 +958,96 @@ async fn ready_update(rig: &SplitRig) -> (PolyUpdateFeed, PolyGithubEnv, Install
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poly_deferred_rollback_respects_another_hosts_selection() {
+    use plinth_engines::{active, gateway::{Gateway, GatewayConfig}, host::{EngineHost, IfRunning}};
+    const OLD: &str = "0.1.66-cuda13";
+    let rig = SplitRig::new().await;
+    let (_feed, _env, build, starts) = ready_update(&rig).await;
+    let (host, lib, engine) = (&rig.host, &rig.lib, EngineId::Polystrata);
+    let owner = host.adopted_run().unwrap();
+    let other = Arc::new(EngineHost::new(plinth_engines::Library::new(lib.root()), Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+    }).await.unwrap()));
+    let path = lib.engines_dir(engine).join("active.json");
+    let blocker = path.with_extension("json.tmp");
+    let mut failures = vec![];
+    for stop in [false, true] {
+        // With no registered stop path the host refuses without disturbing the live runner.
+        if stop { host.set_adopted_registry(None); }
+        for case in ["different", "same", "unchanged", "io"] {
+            let old = active::write(lib, engine, OLD, None, "fixture").unwrap();
+            let updater = tokio::task::block_in_place(|| crate::real::engupd::make_updater(&rig.app, lib.root())).unwrap();
+            let peer = other.clone();
+            let new = active::dir_name(&build);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let result = host.update_engine_with_preflight(
+                &updater, engine, &Default::default(), IfRunning::StopIfGeneration(owner.generation),
+                &plinth_engines::adapter::NoProgress, move |_| {
+                    // Synchronous boundary after selection, before either rollback. Only the
+                    // second host writes here, while the first still holds its operation lock.
+                    let lib = &peer.library;
+                    let selected = active::read(lib, engine).unwrap();
+                    assert_eq!(selected.active, new);
+                    if case == "different" {
+                        active::write(lib, engine, OLD, Some(&new), "explicit selection").unwrap();
+                    } else if case == "same" {
+                        // Use the same note and previous build too. Wait only for the timestamp
+                        // precision of active.json, never for a racing operation to finish.
+                        let start = std::time::Instant::now();
+                        while plinth_engines::library::utc_iso(std::time::SystemTime::now()) == selected.switched_at {
+                            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        let next = active::write(lib, engine, &new, selected.previous.as_deref(), &selected.note).unwrap();
+                        assert_ne!(next.switched_at, selected.switched_at);
+                    } else if case == "io" {
+                        fs::create_dir(lib.engines_dir(engine).join("active.json.tmp")).unwrap();
+                    }
+                    tx.send(fs::read(lib.engines_dir(engine).join("active.json")).unwrap()).unwrap();
+                    if stop { Ok(()) } else { Err("fixture preflight refusal".into()) }
+                },
+            ).await;
+            let before = rx.try_recv().expect("preflight ran");
+            if case == "io" { fs::remove_dir(&blocker).unwrap(); }
+            let after = active::read(lib, engine).unwrap();
+            let restored = case == "unchanged";
+            let diagnostic = if case == "io" { "active.json.tmp" } else { "selection changed before recovery" };
+            let pointer_ok = if restored {
+                after.active == old.active && after.previous == old.previous
+            } else {
+                fs::read(&path).unwrap() == before
+            };
+            let diagnostic_ok = if stop {
+                let plinth_engines::Error::Refused { code, message, params } = result.unwrap_err() else { panic!("expected stop refusal") };
+                assert_eq!(code, plinth_core::msg::Code::StopFailed);
+                assert!(message.contains("no exact stop path"));
+                assert_eq!(params["detail"], message);
+                message.contains("could not be restored") != restored && (restored || message.contains(diagnostic))
+            } else {
+                let r = result.unwrap();
+                assert!(r.kept_running && r.restarted.is_none());
+                let report = r.update.unwrap();
+                assert!(report.message.contains("fixture preflight refusal"));
+                assert_eq!(report.failed_step.as_deref(), Some("restart"));
+                r.rolled_back == Some(restored) && r.rollback_error.is_some() != restored
+                    && (restored || (report.active_version.is_none() && report.previous_build.is_none()
+                        && r.rollback_error.as_deref().is_some_and(|e| e.contains(diagnostic))))
+                    && report.message.contains("could not be restored") != restored
+            };
+            assert_eq!(host.adopted_run().as_ref(), Some(&owner));
+            assert_eq!(fs::read_to_string(&starts).unwrap().lines().count(), 1);
+            eprintln!("DEFERRED stop={stop} case={case} active={} pointer_ok={pointer_ok} diagnostic_ok={diagnostic_ok} starts=1", after.active);
+            if !pointer_ok || !diagnostic_ok { failures.push((stop, case)); }
+        }
+    }
+    host.set_adopted_registry(Some(rig.layer.registry.clone()));
+    assert_eq!(desktop_turn(&rig.app, &rig.handle, "still serving").await, "ok");
+    engine::stop_instance_locked_inner(&rig.app, None).await.unwrap();
+    Arc::try_unwrap(other).ok().unwrap().shutdown().await;
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poly_ready_stop_failure_keeps_build_and_retries() {
     ready_stop_failure(false).await;
 }

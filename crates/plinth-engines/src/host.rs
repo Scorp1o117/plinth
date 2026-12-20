@@ -1826,8 +1826,8 @@ impl EngineHost {
 
     /// Same as [`update_engine`], but keeps an adopted registry runner alive while `preflight` examines the
     /// updated build. It runs under the host operation lock after the update selected a new active build and
-    /// before the adopted runner is stopped. A refusal restores the previous active pointer and leaves the
-    /// running publication untouched; the update report says the build was installed but not activated.
+    /// before the adopted runner is stopped. A refusal leaves the running publication untouched and tries
+    /// to restore the previous pointer without overwriting a newer PolyStrata selection.
     #[doc(hidden)]
     pub async fn update_engine_with_preflight<F>(
         &self, updater: &crate::update::Updater, engine: EngineId, opts: &crate::update::UpdateOptions,
@@ -1923,22 +1923,28 @@ impl EngineHost {
             if let Some(report) = update.as_mut() {
                 let switched = matches!(report.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting);
                 if switched {
+                    // The host lock cannot exclude a different host selecting a build during
+                    // preflight or stop. Compare this job's full pointer under the writer lock.
+                    let restore = |note: &str| {
+                        let pointer = old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into()))?;
+                        if engine == EngineId::Polystrata {
+                            updater.restore_polystrata_switch(pointer, note).map(|_| ())
+                        } else {
+                            crate::active::restore(&self.library, engine, pointer, note)
+                        }
+                    };
                     let check = preflight.take().expect("deferred adopted update needs its preflight");
                     match check(report) {
                         Ok(()) => {
                             if let Err(e) = self.stop_adopted_for_switch(ad).await {
-                                if let Some(pointer) = old_pointer.as_ref() {
-                                    let _ = crate::active::restore(&self.library, engine, pointer, "restored after the adopted runner could not be stopped for the deferred update");
+                                if let Err(err) = restore("restored after the adopted runner could not be stopped for the deferred update") {
+                                    return Err(adopted_stop_refusal(format!("{e}. The previous active pointer could not be restored: {err}")));
                                 }
                                 return Err(e);
                             }
                         }
                         Err(why) => {
-                            let restore = match old_pointer.as_ref() {
-                                Some(pointer) => crate::active::restore(&self.library, engine, pointer, "restored because the updated build was not ready"),
-                                None => Err(crate::error::Error::Unsupported("there was no active build to put back".into())),
-                            };
-                            match restore {
+                            match restore("restored because the updated build was not ready") {
                                 Ok(()) => {
                                     report.outcome = crate::update::UpdateOutcome::Failed;
                                     report.failed_step = Some("restart".into());
@@ -1955,6 +1961,9 @@ impl EngineHost {
                                 Err(e) => {
                                     report.outcome = crate::update::UpdateOutcome::Failed;
                                     report.failed_step = Some("restart".into());
+                                    // The selection in the original update report may no longer be ours.
+                                    report.active_version = None;
+                                    report.previous_build = None;
                                     report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready ({why}) and the previous active pointer could not be restored: {e}"));
                                     report.message = format!("{} The updated build {} was not ready to run ({}), and the previous active pointer could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
                                     rolled_back = Some(false);
