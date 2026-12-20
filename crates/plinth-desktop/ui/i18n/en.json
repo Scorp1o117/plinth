@@ -1043,6 +1043,8 @@
   "instances.routing_off_hint": "The gateway's /i/{alias}/v1 path comes when the workspace start itself goes onto the registry; until then each row's port is that instance's address.",
   "instances.routing_on": "This app's gateway routes the instances: each alias answers on /v1 under its own name.",
   "instances.run_dir": "Run folder",
+  "instances.saved_device": "Configured devices: {device}",
+  "instances.saved_device_auto": "Automatic",
   "instances.serves": "Serves {url}",
   "instances.started": "{alias} is started.",
   "instances.state_failed": "Start failed",
