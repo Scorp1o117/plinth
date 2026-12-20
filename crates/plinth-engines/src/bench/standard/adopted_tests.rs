@@ -50,6 +50,8 @@ pub(super) struct LlamaFlagsEngine {
     manifest: EngineManifest,
     threads: u32,
     batch: u32,
+    gpu_layers: u32,
+    cpu_moe_flags: Vec<String>,
 }
 
 impl LlamaFlagsEngine {
@@ -66,7 +68,24 @@ impl LlamaFlagsEngine {
         let inner = FakeEngine::with_config(executable, config);
         let mut manifest = inner.manifest().clone();
         manifest.engine_id = EngineKey::new("llama_cpp").expect("valid engine key");
-        Self { inner, manifest, threads, batch }
+        Self {
+            inner,
+            manifest,
+            threads,
+            batch,
+            gpu_layers: 0,
+            cpu_moe_flags: Vec::new(),
+        }
+    }
+
+    pub(super) fn with_gpu_layers(mut self, gpu_layers: u32) -> Self {
+        self.gpu_layers = gpu_layers;
+        self
+    }
+
+    pub(super) fn with_cpu_moe_flags(mut self, flags: &[&str]) -> Self {
+        self.cpu_moe_flags = flags.iter().map(|flag| (*flag).to_string()).collect();
+        self
     }
 }
 
@@ -94,13 +113,14 @@ impl Engine for LlamaFlagsEngine {
         spec.engine_id = self.manifest.engine_id.clone();
         spec.args.extend(vec![
             "-t".to_string(), self.threads.to_string(),
-            "-ngl".to_string(), "0".to_string(),
+            "-ngl".to_string(), self.gpu_layers.to_string(),
             "-b".to_string(), self.batch.to_string(),
             "-np".to_string(), "1".to_string(),
             "-fa".to_string(), "on".to_string(),
             "--cache-type-k".to_string(), "f16".to_string(),
             "--cache-type-v".to_string(), "f16".to_string(),
         ]);
+        spec.args.extend(self.cpu_moe_flags.iter().cloned());
         Ok(spec)
     }
 
@@ -219,7 +239,8 @@ pub(super) fn expected_settings() -> serde_json::Value {
         "n_batch": 512,
         "flash_attn": true,
         "cache_type_k": "f16",
-        "total_slots": 1
+        "total_slots": 1,
+        "cpu_moe": "off"
     })
 }
 
@@ -272,6 +293,7 @@ async fn adopted_standard_settings_come_from_the_started_spec_not_a_later_preset
     edited.launch.preset = PresetId::LongContext;
     edited.launch.threads = Some(99);
     edited.launch.batch_size = Some(4096);
+    edited.launch.n_cpu_moe = Some(12);
     store.put(&edited).unwrap();
     let _ = reg.refresh().await;
     let after_edit = host.bench_settings(&instance).await;
@@ -585,4 +607,103 @@ async fn restarting_same_alias_never_borrows_old_started_settings_even_on_reused
         "the stopped generation and its old port are stale whether or not the port is reused"
     );
     let _ = reg.stop("alpha").await;
+}
+
+async fn adopted_cpu_moe_observation(
+    cpu_moe_flags: &[&str],
+) -> (serde_json::Value, Vec<&'static str>, serde_json::Value) {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = InstanceStore::new(&lib);
+    store.put(&definition("alpha", RestartPolicy::default())).unwrap();
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let engine: Arc<LlamaFlagsEngine> = Arc::new(
+        LlamaFlagsEngine::new(helper())
+            .with_gpu_layers(99)
+            .with_cpu_moe_flags(cpu_moe_flags),
+    );
+    let engine_dyn: Arc<dyn Engine> = engine.clone();
+    let prepared = prepared_for(&engine, &dir, "alpha");
+    let runner = reg.runner_handle("alpha").await.unwrap();
+    let events = runner.subscribe();
+    let out = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port = out.port.expect("published port");
+    let token = runner.token();
+
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let metrics = MetricsService::start(MetricsConfig {
+        gpu: GpuMode::Off,
+        probe_engine: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let host = Arc::new(EngineHost::with_metrics(lib.clone(), gw, metrics));
+    host.set_adopted_registry(Some(reg.clone()));
+    let mut info = run_info("alpha", port);
+    info.build.version = "b1234".into();
+    info.model_path = lib
+        .root()
+        .join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf");
+    info.options = LaunchOptions {
+        alias: Some("alpha".into()),
+        tuning: Tuning {
+            devices: Some(Devices::Auto),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    info.hardware = hardware();
+    host.adopt_runner_run(info, token.generation, runner.clone(), events)
+        .expect("adopted publication");
+    let run = host.running().expect("adopted run");
+    let flags = host.bench_settings(&run.instance).await;
+    let mut props = serde_json::json!({"default_generation_settings": {"n_ctx": 16384}});
+    if let Some(fields) = flags.as_object() {
+        for (key, value) in fields {
+            props[key] = value.clone();
+        }
+    }
+    let (report, issues) = super::metadata(
+        lib.root(),
+        &run,
+        &props,
+        Some("AMD Example 123".into()),
+        false,
+    );
+    let _ = host.stop().await;
+    let _ = reg.stop("alpha").await;
+    (report, issues, flags)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adopted_automatic_cpu_expert_placement_disqualifies_comparability() {
+    let (off_report, off_issues, off_flags) = adopted_cpu_moe_observation(&[]).await;
+    assert_eq!(off_flags["n_gpu_layers"], serde_json::json!("all"));
+    assert_eq!(off_flags["cpu_moe"], serde_json::json!("off"));
+    assert_eq!(off_report["settings"]["cpu_moe"], serde_json::json!("off"));
+    assert!(off_issues.is_empty(), "{off_issues:?}");
+
+    let (split_report, split_issues, split_flags) =
+        adopted_cpu_moe_observation(&["--n-cpu-moe", "12"]).await;
+    assert_eq!(split_flags["n_gpu_layers"], serde_json::json!("all"));
+    assert_eq!(split_flags["cpu_moe"], serde_json::json!(12));
+    assert_eq!(split_report["settings"]["gpu_layers"], serde_json::json!("all"));
+    assert_eq!(split_report["settings"]["cpu_moe"], serde_json::json!(12));
+    assert_eq!(split_report["settings"]["custom"], serde_json::json!(true));
+    assert_eq!(
+        split_issues,
+        vec!["custom"],
+        "automatic CPU expert split must not be comparable"
+    );
+    assert_ne!(off_report["settings"], split_report["settings"]);
 }

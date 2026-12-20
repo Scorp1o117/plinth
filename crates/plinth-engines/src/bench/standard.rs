@@ -457,10 +457,55 @@ fn project_flags(args: &[String]) -> Value {
         .filter(|v| *v <= 1_000_000_000)
         .map(|n| if n == 99 { json!("all") } else { json!(n) })
         .unwrap_or(Value::Null);
+    // CPU expert placement is part of the effective placement: `--cpu-moe` keeps all
+    // experts on the CPU and `--n-cpu-moe N` keeps the first N layers' experts there.
+    // A malformed or partial flag is unknown (null), never silently treated as off.
+    let mut cpu_moe = json!("off");
+    let mut cpu_moe_unknown = false;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--cpu-moe" | "-cmoe" => {
+                cpu_moe = json!("all");
+                i += 1;
+            }
+            "--n-cpu-moe" | "-ncmoe" => {
+                let Some(next) = args.get(i + 1) else {
+                    cpu_moe_unknown = true;
+                    break;
+                };
+                match next.parse::<u32>().ok().filter(|v| *v <= 1_000_000_000) {
+                    Some(0) => {
+                        cpu_moe = json!("off");
+                        i += 2;
+                    }
+                    Some(n) => {
+                        cpu_moe = json!(n);
+                        i += 2;
+                    }
+                    None => {
+                        cpu_moe_unknown = true;
+                        break;
+                    }
+                }
+            }
+            _ if arg.starts_with("--cpu-moe")
+                || arg.starts_with("-cmoe")
+                || arg.starts_with("--n-cpu-moe")
+                || arg.starts_with("-ncmoe") =>
+            {
+                cpu_moe_unknown = true;
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let cpu_moe = if cpu_moe_unknown { Value::Null } else { cpu_moe };
     json!({
       "n_gpu_layers":gpu_layers, "n_threads":number("-t"), "n_batch":number("-b"),
       "flash_attn":match flag("-fa"){Some("on")=>Some(true),Some("off")=>Some(false),_=>None},
-      "cache_type_k":kv, "total_slots":number("-np")
+      "cache_type_k":kv, "total_slots":number("-np"), "cpu_moe":cpu_moe
     })
 }
 
@@ -503,17 +548,37 @@ fn metadata(
     {
         issues.push("missing_metadata");
     }
+    let raw_cpu_moe = if !props["cpu_moe"].is_null() {
+        &props["cpu_moe"]
+    } else {
+        &props["default_generation_settings"]["cpu_moe"]
+    };
+    let cpu_moe = match raw_cpu_moe {
+        Value::String(s) if s == "off" => json!("off"),
+        Value::String(s) if s == "all" => json!("all"),
+        Value::Number(n) if n.as_u64() == Some(0) => json!("off"),
+        Value::Number(n) => n
+            .as_u64()
+            .filter(|n| *n > 0 && *n <= 1_000_000_000)
+            .map(|n| json!(n))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    };
+    let effective_cpu_moe = matches!(cpu_moe.as_str(), Some("all"))
+        || cpu_moe.as_u64().is_some_and(|n| n > 0);
     let o = &run.options;
     let t = &o.tuning;
     let custom = !o.extra_args.is_empty()
         || o.mtp
         || o.draft_model.is_some()
         || o.n_cpu_moe.is_some()
+        || o.cpu_moe_all
         || o.ple_gguf.is_some()
         || t.drafting.is_some()
         || t.devices
             .as_ref()
             .is_some_and(|devices| *devices != crate::hardware::Devices::Auto)
+        || effective_cpu_moe
         || !run.hardware.gpus.is_empty() && o.force_cpu;
     if custom {
         issues.push("custom");
@@ -547,7 +612,8 @@ fn metadata(
         "gpu_layers":gpu_layers, "threads":value("n_threads").filter(|v|*v>0),
         "batch_size":value("n_batch").filter(|v|*v>0),
         "flash_attention":match flash {Some(true)=>"on",Some(false)=>"off",None=>"unknown"},
-        "kv_type":kv, "parallel_slots":value("total_slots").filter(|v|*v>0)
+        "kv_type":kv, "parallel_slots":value("total_slots").filter(|v|*v>0),
+        "cpu_moe":cpu_moe
     });
     if settings["parallel_slots"] != 1
         || settings

@@ -172,7 +172,7 @@ fn launch_projection_rejects_untyped_values() {
     let args="-t 8 -ngl 32 -np 1 -b 1024 -fa on --cache-type-k f16 --cache-type-v f16 --alias private --key secret".split_whitespace().map(String::from).collect::<Vec<_>>();
     assert_eq!(
         project_flags(&args),
-        json!({"n_threads":8,"n_gpu_layers":32,"total_slots":1,"n_batch":1024,"flash_attn":true,"cache_type_k":"f16"})
+        json!({"n_threads":8,"n_gpu_layers":32,"total_slots":1,"n_batch":1024,"flash_attn":true,"cache_type_k":"f16","cpu_moe":"off"})
     );
     let bad = project_flags(&[
         "-t".into(),
@@ -180,7 +180,173 @@ fn launch_projection_rejects_untyped_values() {
         "--cache-type-k".into(),
         "secret".into(),
     ]);
-    assert!(bad.as_object().unwrap().values().all(Value::is_null));
+    assert!(bad["n_threads"].is_null());
+    assert!(bad["cache_type_k"].is_null());
+    assert_eq!(bad["cpu_moe"], json!("off"));
+    assert!(!bad.to_string().contains("private"));
+    assert!(!bad.to_string().contains("secret"));
+}
+
+#[test]
+fn cpu_expert_offload_projection_is_typed_or_unknown() {
+    let flags = |args: &str| {
+        project_flags(&args.split_whitespace().map(String::from).collect::<Vec<_>>())
+    };
+    assert_eq!(flags("-t 8 -ngl 99")["cpu_moe"], json!("off"));
+    assert_eq!(flags("-t 8 -ngl 99 --cpu-moe")["cpu_moe"], json!("all"));
+    assert_eq!(flags("-t 8 -ngl 99 --n-cpu-moe 12")["cpu_moe"], json!(12));
+    assert_eq!(flags("-t 8 -ngl 99 --n-cpu-moe 0")["cpu_moe"], json!("off"));
+    assert!(flags("-t 8 -ngl 99 --n-cpu-moe")["cpu_moe"].is_null());
+    assert!(flags("-t 8 -ngl 99 --n-cpu-moe twelve")["cpu_moe"].is_null());
+    assert!(flags("-t 8 -ngl 99 --n-cpu-moe=12")["cpu_moe"].is_null());
+    assert!(flags("-t 8 -ngl 99 --cpu-moe=1")["cpu_moe"].is_null());
+}
+
+#[test]
+fn cpu_expert_offload_follows_effective_settings_and_keeps_user_choice() {
+    let root = Path::new("fixture");
+    let make = |options: crate::types::LaunchOptions| RunInfo {
+        engine: EngineId::LlamaCpp,
+        build: BuildRef {
+            engine: EngineId::LlamaCpp,
+            version: "b1234".into(),
+            backend: Backend::Cpu,
+        },
+        commit: None,
+        model_name: "hidden-name".into(),
+        model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
+        options,
+        preset: PresetId::Balanced,
+        hardware: HardwareFacts {
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+            gpus: vec![],
+        },
+        origin: crate::host::LoadOrigin::Manual,
+        port: 0,
+        alias: "hidden-alias".into(),
+        instance: "hidden-instance".into(),
+        ready_ms: 0,
+        generation: 1,
+    };
+    let props_with = |cpu_moe: Option<Value>| {
+        let mut p = json!({
+            "default_generation_settings": {"n_ctx": 16384},
+            "n_gpu_layers": "all", "n_threads": 8, "n_batch": 512, "flash_attn": true,
+            "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+        });
+        if let Some(value) = cpu_moe {
+            p["cpu_moe"] = value;
+        }
+        p
+    };
+    let automatic = make(crate::types::LaunchOptions::default());
+    assert!(automatic.options.n_cpu_moe.is_none());
+
+    let (report, issues) = metadata(
+        root,
+        &automatic,
+        &props_with(Some(json!("off"))),
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert!(issues.is_empty(), "{issues:?}");
+    assert_eq!(report["settings"]["cpu_moe"], json!("off"));
+    assert_eq!(report["settings"]["custom"], false);
+    assert_eq!(case(512, rounds(512), issues, false)["comparable"], true);
+
+    for enabled in [json!(12), json!("all")] {
+        let (report, issues) = metadata(
+            root,
+            &automatic,
+            &props_with(Some(enabled.clone())),
+            Some("AMD Example 123".into()),
+            false,
+        );
+        assert_eq!(issues, vec!["custom"], "{enabled}");
+        assert_eq!(report["settings"]["cpu_moe"], enabled);
+        assert_eq!(report["settings"]["custom"], true);
+        let result = case(512, rounds(512), issues, false);
+        assert_eq!(result["status"], "complete");
+        assert_eq!(result["comparable"], false);
+    }
+
+    for unknown in [
+        None,
+        Some(json!("bogus")),
+        Some(json!(true)),
+        Some(json!(false)),
+        Some(json!(-1)),
+    ] {
+        let (report, issues) = metadata(
+            root,
+            &automatic,
+            &props_with(unknown.clone()),
+            Some("AMD Example 123".into()),
+            false,
+        );
+        assert!(issues.contains(&"unknown_settings"), "{unknown:?}: {issues:?}");
+        assert_eq!(report["settings"]["cpu_moe"], Value::Null);
+        assert_eq!(case(512, rounds(512), issues, false)["comparable"], false);
+    }
+
+    let explicit = make(crate::types::LaunchOptions {
+        n_cpu_moe: Some(12),
+        ..Default::default()
+    });
+    let (report, issues) = metadata(
+        root,
+        &explicit,
+        &props_with(Some(json!("off"))),
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert_eq!(issues, vec!["custom"]);
+    assert_eq!(report["settings"]["cpu_moe"], json!("off"));
+    assert_eq!(report["settings"]["custom"], true);
+
+    let explicit_all = make(crate::types::LaunchOptions {
+        cpu_moe_all: true,
+        ..Default::default()
+    });
+    let (_, issues) = metadata(
+        root,
+        &explicit_all,
+        &props_with(Some(json!("off"))),
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert_eq!(issues, vec!["custom"]);
+
+    let projected = |args: &str| {
+        let flags = project_flags(&args.split_whitespace().map(String::from).collect::<Vec<_>>());
+        let mut p = json!({"default_generation_settings": {"n_ctx": 16384}});
+        for (key, value) in flags.as_object().unwrap() {
+            p[key] = value.clone();
+        }
+        p
+    };
+    let base = "-t 8 -ngl 99 -b 512 -np 1 -fa on --cache-type-k f16 --cache-type-v f16";
+    let (_, issues) = metadata(
+        root,
+        &automatic,
+        &projected(base),
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert!(issues.is_empty(), "{issues:?}");
+    let (report, issues) = metadata(
+        root,
+        &automatic,
+        &projected(&format!("{base} --n-cpu-moe 12")),
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert_eq!(issues, vec!["custom"]);
+    assert_eq!(report["settings"]["gpu_layers"], json!("all"));
+    assert_eq!(report["settings"]["cpu_moe"], json!(12));
+    assert_eq!(case(512, rounds(512), issues, false)["comparable"], false);
 }
 
 #[test]
@@ -217,7 +383,7 @@ fn automatic_devices_are_not_custom_but_explicit_devices_are() {
     let props = json!({
         "default_generation_settings": {"n_ctx": 16384},
         "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
-        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1, "cpu_moe": "off"
     });
     for devices in [None, Some(crate::hardware::Devices::Auto)] {
         let (report, issues) = metadata(root, &make(devices.clone()), &props, Some("AMD Example 123".into()), false);
@@ -300,7 +466,7 @@ fn content_store_public_model_identity_is_allowlisted_not_private() {
     let props = json!({
         "default_generation_settings": {"n_ctx": 16384},
         "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
-        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1, "cpu_moe": "off"
     });
     let tmp = tempfile::tempdir().unwrap();
     let (lib, def) = content_store_instance_fixture(
@@ -399,7 +565,7 @@ fn full_gpu_offload_sentinel_is_reported_as_all_not_99_layers() {
     let props = json!({
         "default_generation_settings": {"n_ctx": 16384},
         "n_gpu_layers": "all", "n_threads": 8, "n_batch": 512, "flash_attn": true,
-        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1, "cpu_moe": "off"
     });
     let (report, issues) = metadata(root, &run, &props, Some("AMD Example 123".into()), false);
     assert!(issues.is_empty(), "{issues:?}");
@@ -480,7 +646,7 @@ fn missing_or_unrecognized_cpu_metadata_is_rejected() {
     let props = json!({
         "default_generation_settings": {"n_ctx": 16384},
         "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
-        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1, "cpu_moe": "off"
     });
     let (_, good) = metadata(root, &run, &props, Some("AMD Example 123".into()), false);
     assert!(good.is_empty(), "{good:?}");
@@ -532,7 +698,7 @@ fn synthetic_export() {
         ready_ms: 0,
         generation: 1,
     };
-    let props = json!({"default_generation_settings":{"n_ctx":16384},"n_gpu_layers":32,"n_threads":8,"n_batch":512,"flash_attn":true,"cache_type_k":"f16","total_slots":1,"log":"hidden-log"});
+    let props = json!({"default_generation_settings":{"n_ctx":16384},"n_gpu_layers":32,"n_threads":8,"n_batch":512,"flash_attn":true,"cache_type_k":"f16","total_slots":1,"cpu_moe":"off","log":"hidden-log"});
     let (mut report, issues) = metadata(root, &run, &props, Some("AMD Example 123".into()), true);
     assert!(issues.is_empty(), "{issues:?}");
     report["warmup"] = json!("ok");
@@ -615,7 +781,7 @@ async fn loopback_server(listener: tokio::net::TcpListener, facts: std::sync::Ar
                     json!({
                         "default_generation_settings": {"n_ctx": 16384},
                         "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
-                        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+                        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1, "cpu_moe": "off"
                     }).to_string(),
                 ),
                 ("POST", "/tokenize") => {
