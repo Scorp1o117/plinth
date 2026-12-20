@@ -1021,9 +1021,13 @@ fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
                 "pool_workers",
                 "prefill",
                 "conversation_cache_mib",
+                "mmap_experts",
                 "projector_on_cpu",
+                "vision_gpu",
+                "vision_max_tokens",
                 "drafting",
                 "devices",
+                "yarn_target",
             ];
             match t.as_object() {
                 Some(obj) => {
@@ -1414,8 +1418,8 @@ impl InstanceStore {
     /// Refuses an alias or model alias another instance already claims. Compares against the
     /// usable definitions and against the file names on disk (a broken file's alias is its
     /// file name, and claiming it would collide with the file the person still has to fix).
-    /// Caller holds the write lock. The check only reads: a broken file already on disk
-    /// stays exactly where it is (section 1.5), whatever the write decides.
+    /// Writers must check under the lock even after a read-only preflight. A broken
+    /// file stays exactly where it is (section 1.5), whatever the write decides.
     fn check_conflicts(&self, inst: &Instance) -> StoreResult<()> {
         let claimed = |id: &str, owner: &str| -> StoreResult<()> {
             Err(mem_err(
@@ -1426,8 +1430,7 @@ impl InstanceStore {
             .with("alias", id.to_string())
             .with("other", owner.to_string()))
         };
-        // A read-only scan, never `list`: the conflict check runs inside the write lock
-        // and must not touch a broken file as a side effect of a write that may be refused.
+        // A read-only scan must not touch a broken file even when the write is refused.
         let (others, unusable_stems) = self.scan_readonly();
         for other in &others {
             if other.alias.eq_ignore_ascii_case(&inst.alias) {

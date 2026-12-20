@@ -320,7 +320,9 @@ pub fn migrate_default(
     );
     // The instance format has no content binding for a selected PLE table. Never
     // replace it with a different table or run without that explicit input.
-    if resolved.ple.is_some() || (resolved.engine == EngineId::Strata && meta.ple_gguf.is_some()) {
+    if crate::adapter::SideInputs::for_engine(resolved.engine).ple
+        && (resolved.ple.is_some() || meta.ple_gguf.is_some())
+    {
         return Err(ManageError::new(400, Code::InstanceInvalid,
             "the selected PLE table cannot be bound to an instance; nothing was written"));
     }
@@ -344,24 +346,7 @@ pub fn migrate_default(
         .unwrap_or(resolved.engine);
     let engine_ref = engine_ref_for(lib, engine_id);
 
-    // The content hash: the digest record, else one hashing pass, else (with `--no-hash`) none.
     let model_path = resolved.model_path.clone();
-    let sha256: Option<String> = if no_hash {
-        notes.push("no hash was taken (--no-hash); the first start of default hashes the model file and fills it in".into());
-        None
-    } else if let Some(s) = crate::model_digest::known(lib, &model_path) {
-        Some(s)
-    } else {
-        match crate::model_digest::ensure(lib, "weights", &model_path, &crate::adapter::NoProgress)
-        {
-            Ok(s) => Some(s),
-            Err(e) => {
-                notes.push(format!("the model file could not be hashed ({e}); the record was written without a hash and the first start fills it in"));
-                None
-            }
-        }
-    };
-
     let keep_warm_minutes = if sources.autoload_present || sources.autoload.idle_unload_minutes > 0
     {
         sources.autoload.idle_unload_minutes
@@ -380,10 +365,11 @@ pub fn migrate_default(
 
     let mut inst = Instance::new(
         "default",
-        Some(model_alias),
+        // Routing already exposes the instance name. Keep a distinct user alias only.
+        (!model_alias.eq_ignore_ascii_case("default")).then_some(model_alias),
         engine_ref,
         ModelRef {
-            sha256,
+            sha256: None,
             library_id: library_id.clone(),
             name: file_name_of(&model_path, &row.name),
             size_bytes: row.size_bytes,
@@ -400,6 +386,33 @@ pub fn migrate_default(
     };
     inst.queue = QueueParams::default();
 
+    // Refuse an occupied route before creating a digest or backup. Hashing a large
+    // model may take a while, so repeat this check under the writer lock below.
+    let check_names = |inst: &Instance| store.check_conflicts(inst).map_err(|e| {
+        if e.code == "instance_alias_conflict" {
+            ManageError::new(e.status, Code::InstanceInvalid, e.message.clone())
+        } else {
+            e
+        }
+    });
+    check_names(&inst)?;
+
+    inst.model.sha256 = if no_hash {
+        notes.push("no hash was taken (--no-hash); the first start of default hashes the model file and fills it in".into());
+        None
+    } else if let Some(s) = crate::model_digest::known(lib, &model_path) {
+        Some(s)
+    } else {
+        match crate::model_digest::ensure(lib, "weights", &model_path, &crate::adapter::NoProgress)
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                notes.push(format!("the model file could not be hashed ({e}); the record was written without a hash and the first start fills it in"));
+                None
+            }
+        }
+    };
+
     if let Err(reason) = inst.validate() {
         return Err(ManageError::new(
             400,
@@ -408,8 +421,6 @@ pub fn migrate_default(
         ));
     }
 
-    // Backup first (section 6.3): if a copy fails, the migration writes nothing and says why.
-    let backup_dir = backup(lib, &sources)?;
     // put() also updates an existing alias. Recheck under the cross-process writer
     // lock so another instance writer that won the race keeps its definition.
     let _lock = store.lock_write()?;
@@ -419,13 +430,8 @@ pub fn migrate_default(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_err(&target, e)),
     }
-    store.check_conflicts(&inst).map_err(|e| {
-        if e.code == "instance_alias_conflict" {
-            ManageError::new(e.status, Code::InstanceInvalid, e.message.clone())
-        } else {
-            e
-        }
-    })?;
+    check_names(&inst)?;
+    let backup_dir = backup(lib, &sources)?;
     store.write_locked(&inst)?;
     Ok(MigrationOutcome::Created {
         instance: inst,
@@ -895,7 +901,7 @@ mod tests {
             (b"{".to_vec(), "params_file_invalid"),
             (serde_json::json!({"schemaVersion": 99, "model": MODEL}).to_string().into_bytes(), "params_file_invalid"),
             (serde_json::json!({"schemaVersion": 1, "model": "o/r/main/other.gguf"}).to_string().into_bytes(), "params_file_invalid"),
-            (serde_json::json!({"schemaVersion": 1, "model": MODEL, "ple_gguf": "o/r/main/table.gguf"}).to_string().into_bytes(), "instance_invalid"),
+            (serde_json::json!({"schemaVersion": 1, "model": MODEL, "engine": "strata", "ple_gguf": "o/r/main/table.gguf"}).to_string().into_bytes(), "instance_invalid"),
         ] {
             let (_l, data, lib) = fixture();
             let path = params_path(data.path());
@@ -904,6 +910,181 @@ mod tests {
             assert_eq!(err.code, code, "{err:?}");
             assert_eq!(std::fs::read(path).unwrap(), value);
             assert!(!lib.instances_dir().exists());
+            assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
+        }
+    }
+
+    // Use the wire values written by the Parameters editor, including explicit false and zero.
+    fn round_trip_tuning(engine: EngineId, key: &str, value: Value) {
+        let (_l, data, lib) = fixture();
+        let path = params_path(data.path());
+        let tuning = serde_json::json!({ (key): value });
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1, "model": MODEL, "engine": engine, "tuning": tuning
+        })).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(migrate_default(&lib, Some(data.path()), true).unwrap().created());
+        let reopened = Library::new(lib.root().to_owned());
+        let instance = InstanceStore::new(&reopened).get("default").unwrap();
+        assert_eq!(instance.engine.id, engine);
+        assert_eq!(instance.launch.tuning.as_ref(), Some(&tuning));
+        let opts = crate::manage::instance_options(&instance).unwrap();
+        assert_eq!(serde_json::to_value(opts.tuning).unwrap()[key], value);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn params_keep_yarn_target() {
+        round_trip_tuning(EngineId::LlamaCpp, "yarn_target", 32768.into());
+    }
+
+    #[test]
+    fn params_keep_mmap_experts() {
+        round_trip_tuning(EngineId::Strata, "mmap_experts", false.into());
+    }
+
+    #[test]
+    fn params_keep_vision_gpu() {
+        round_trip_tuning(EngineId::Strata, "vision_gpu", false.into());
+    }
+
+    #[test]
+    fn params_keep_vision_max_tokens() {
+        round_trip_tuning(EngineId::Strata, "vision_max_tokens", 0.into());
+    }
+
+    #[test]
+    fn params_invalid_tuning_never_creates_an_instance() {
+        for (engine, tuning) in [
+            (EngineId::LlamaCpp, serde_json::json!({"yarn_target": 255})),
+            (EngineId::Strata, serde_json::json!({"mmap_experts": 0})),
+            (EngineId::Strata, serde_json::json!({"vision_gpu": "false"})),
+            (EngineId::Strata, serde_json::json!({"vision_max_tokens": -1})),
+        ] {
+            let (_l, data, lib) = fixture();
+            let path = params_path(data.path());
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1, "model": MODEL, "engine": engine, "tuning": tuning
+            })).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+            assert_eq!(err.code, "params_file_invalid", "{tuning}");
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(!lib.instances_dir().exists());
+            assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
+            let launch = LaunchParams { tuning: Some(tuning), ..Default::default() };
+            assert!(super::super::validate_launch(&launch).is_err());
+        }
+        let unknown = LaunchParams {
+            tuning: Some(serde_json::json!({"vision_future": true})),
+            ..Default::default()
+        };
+        assert!(super::super::validate_launch(&unknown).unwrap_err().contains("unknown field"));
+    }
+
+    #[test]
+    fn params_keep_unused_ple_on_disk_when_switching_engines() {
+        for engine in [EngineId::LlamaCpp, EngineId::Polystrata, EngineId::Basalt] {
+            let (_l, data, lib) = fixture();
+            let mut profile = LaunchProfile::new("old");
+            profile.engine = EngineId::Strata;
+            let table = Some("o/r/main/table.gguf".to_string());
+            set_saved(&lib, &crate::modelmeta::ModelMeta {
+                ple_gguf: table.clone(),
+                profiles: vec![profile],
+                default_profile: Some("old".into()),
+                ..Default::default()
+            });
+            let mut file = crate::launchfile::LaunchFile::new(MODEL, engine);
+            file.ple_gguf = table;
+            let path = params_path(data.path());
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(migrate_default(&lib, Some(data.path()), true).unwrap().created());
+            assert_eq!(InstanceStore::new(&lib).get("default").unwrap().engine.id, engine);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn params_strata_refuses_an_unbound_model_level_ple_before_writes() {
+        let (_l, data, lib) = fixture();
+        set_saved(&lib, &crate::modelmeta::ModelMeta {
+            ple_gguf: Some("o/r/main/table.gguf".into()),
+            ..Default::default()
+        });
+        let saved = lib.root().join("models").join(MODEL).parent().unwrap().join(crate::modelmeta::FILE_NAME);
+        let before = std::fs::read(&saved).unwrap();
+        let path = params_path(data.path());
+        let file = crate::launchfile::LaunchFile::new(MODEL, EngineId::Strata);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (400, "instance_invalid"));
+        assert!(err.message.contains("PLE"));
+        assert_eq!(std::fs::read(saved).unwrap(), before);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert!(!lib.instances_dir().exists());
+        assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
+    }
+
+    #[test]
+    fn params_keep_one_default_route_and_preserve_a_later_user_edit() {
+        for alias in ["default", "DeFaUlT"] {
+            let (_l, data, lib) = fixture();
+            let path = params_path(data.path());
+            let mut file = crate::launchfile::LaunchFile::new(MODEL, EngineId::LlamaCpp);
+            file.alias = Some(alias.into());
+            file.context = Some(8192);
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(migrate_default(&lib, Some(data.path()), true).unwrap().created());
+            let store = InstanceStore::new(&lib);
+            let mut inst = store.get("default").unwrap();
+            assert_eq!(inst.model.library_id, MODEL);
+            assert_eq!(inst.launch.context, Some(8192));
+            assert_eq!(inst.model_alias, None);
+            assert_eq!(crate::manage::instance_options(&inst).unwrap().alias.as_deref(), Some("default"));
+            inst.launch.context = Some(16384);
+            store.put(&inst).unwrap();
+            let target = store.path("default").unwrap();
+            let edited = std::fs::read(&target).unwrap();
+            assert!(matches!(migrate_default(&lib, Some(data.path()), false).unwrap(),
+                MigrationOutcome::AlreadyExists { .. }));
+            assert_eq!(std::fs::read(target).unwrap(), edited);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn params_other_instance_names_are_never_reused_or_overwritten() {
+        for (claimed, requested) in [("Default", "default"), ("taken", "TAKEN"), ("taken", "OTHER")] {
+            let (_l, data, lib) = fixture();
+            let store = InstanceStore::new(&lib);
+            let other = Instance::new(
+                "other", Some(claimed.into()), EngineRef::no_build_selected(EngineId::LlamaCpp),
+                ModelRef {
+                    sha256: None, library_id: "o/r/main/other.gguf".into(),
+                    name: "other.gguf".into(), size_bytes: 1, shards: 1,
+                },
+                LaunchParams::default(),
+            );
+            store.put(&other).unwrap();
+            let target = store.path("other").unwrap();
+            let original = std::fs::read(&target).unwrap();
+            let path = params_path(data.path());
+            let mut file = crate::launchfile::LaunchFile::new(MODEL, EngineId::LlamaCpp);
+            file.alias = Some(requested.into());
+            let bytes = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let before = std::fs::read_dir(lib.instances_dir()).unwrap().count();
+            let err = migrate_default(&lib, Some(data.path()), false).unwrap_err();
+            assert_eq!(err.status, 409);
+            assert!(err.message.contains("other"));
+            assert_eq!(std::fs::read(target).unwrap(), original);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            assert!(!store.exists("default"));
+            assert_eq!(std::fs::read_dir(lib.instances_dir()).unwrap().count(), before);
             assert!(crate::model_digest::known(&lib, &lib.root().join("models").join(MODEL)).is_none());
         }
     }
