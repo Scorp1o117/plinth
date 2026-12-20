@@ -3137,6 +3137,8 @@
   "studio.current_model_and_engine": "Current model and engine",
   "studio.current_run_profile": "Current run profile",
   "studio.didnt_start": "Didn't start",
+  "studio.stop_failed": "Couldn’t stop the model",
+  "studio.retry_stop": "Retry stop",
   "studio.engine_fallback": "fallback",
   "studio.engine_folder_added": "Engine folder added; no file was moved",
   "studio.engine_folder_removed": "Folder removed; no file was deleted",

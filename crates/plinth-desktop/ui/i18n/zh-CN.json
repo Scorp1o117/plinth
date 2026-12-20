@@ -3137,6 +3137,8 @@
   "studio.current_model_and_engine": "当前模型和引擎",
   "studio.current_run_profile": "当前运行配置",
   "studio.didnt_start": "没有启动起来",
+  "studio.stop_failed": "未能停止模型",
+  "studio.retry_stop": "重试停止",
   "studio.engine_fallback": "兜底",
   "studio.engine_folder_added": "已添加引擎文件夹，没有移动任何文件",
   "studio.engine_folder_removed": "已移除这个文件夹，没有删除任何文件",

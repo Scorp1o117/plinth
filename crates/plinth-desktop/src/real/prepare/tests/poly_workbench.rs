@@ -1039,6 +1039,7 @@ async fn ready_stop_failure(during_recovery: bool) {
         assert!(model["restart_detail"].as_str().unwrap().contains("fixture replacement launch failed"));
     }
     assert_eq!(page.state, "error");
+    let retry = serde_json::to_value(&page).unwrap()["stop_retry"].as_str().unwrap().to_owned();
     assert_eq!(page.message.unwrap().code, Code::StopFailed);
     let owner = host.adopted_run().unwrap();
     assert_eq!(owner.runner_token(), token);
@@ -1046,12 +1047,24 @@ async fn ready_stop_failure(during_recovery: bool) {
     assert_eq!(page.pid, live.pid.unwrap());
     assert_eq!(page.alias, alias);
     let delayed_retry = engine::stop_instance(app, handle);
-    assert_eq!(engine::stop_instance(app, handle).await.unwrap_err().coded.code, Code::StopFailed);
+    // Both clicks refer to one displayed failure. Only one may enter cleanup.
+    let (a, b) = tokio::join!(
+        engine::retry_failed_stop(app, handle, &retry),
+        engine::retry_failed_stop(app, handle, &retry),
+    );
+    assert_ne!(a.is_err(), b.is_err());
+    assert_eq!(a.and(b).unwrap_err().coded.code, Code::StopFailed);
+    let next = app.instance.lock().unwrap().stop_retry.clone().unwrap();
+    assert_ne!(next, retry);
+    engine::retry_failed_stop(app, handle, &retry).await.unwrap();
+    assert_eq!(app.instance.lock().unwrap().stop_retry.as_ref(), Some(&next));
     assert_eq!(count(), expected);
 
     // Retry only this failed generation. A delayed Stop must not retarget its successor.
     timeout(WAIT, async {
-        while let Err(e) = engine::stop_instance(app, handle).await {
+        loop {
+            let current = app.instance.lock().unwrap().stop_retry.clone().unwrap();
+            let Err(e) = engine::retry_failed_stop(app, handle, &current).await else { break };
             assert_eq!(e.coded.code, Code::StopFailed);
             assert_eq!(host.adopted_run().as_ref(), Some(&owner));
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1060,9 +1073,11 @@ async fn ready_stop_failure(during_recovery: bool) {
     assert!(runner.view().pid.is_none());
     assert!(host.adopted_run().is_none());
     assert_eq!(app.instance.lock().unwrap().state, "stopped");
+    assert!(app.instance.lock().unwrap().stop_retry.is_none());
     rig.start(None).await.unwrap();
     let successor = host.adopted_run().unwrap();
     assert_ne!(successor.runner_token(), token);
+    engine::retry_failed_stop(app, handle, &next).await.unwrap();
     delayed.await.unwrap();
     delayed_retry.await.unwrap();
     assert_eq!(host.adopted_run(), Some(successor));

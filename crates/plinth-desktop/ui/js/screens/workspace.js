@@ -14,12 +14,17 @@ import { phaseText } from './downloads.js';
 
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
+let retrying = null;
+
+const stopRetry = (i) => i.state === 'error' && i.message?.code === 'stop_failed' && i.stop_retry;
 
 const haveFiles = (cur) => !!librarySelection(cur);
 
 function head() {
   const i = S.instance, cur = S.current, c = selectedCard(cur);
   const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
+  const retry = stopRetry(i);
+  if (retry) return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.stop_failed'), main: ['stop', t('studio.retry_stop')], err: true, retry };
   if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
   if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: i.name || i.repo, main: ['chat', t('studio.chat_now')], to: 'chat' };
   if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: i.name || i.repo, main: ['download', t('studio.view_downloads')], busy: true, to: 'downloads' };
@@ -198,7 +203,7 @@ export function render() {
   // block (or the start's own error) does that.
   const blocking = check?.severity === 'warn' ? null : check;
   const advice = check?.severity === 'warn' ? check : null;
-  if (blocking) {
+  if (blocking && !h.retry) {
     if (!h.err) {
       h.eyebrow = ENGINE_NAME[cur.engine] || cur.engine;
       h.title = t('launchCheck.before');
@@ -208,7 +213,7 @@ export function render() {
   }
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
-  if (h.err && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
+  if (h.err && !h.retry && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
   if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
   // Only a plain "slower" verdict is worth a line here. A backend that labels a slow one (`level_label`: unverified,
   // e.g. the architecture list does not name it, there is no estimate, or it is an embedding model) has already said
@@ -234,10 +239,10 @@ export function render() {
       ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
-      ${blocking ? launchNotice(blocking, { preview: !h.err }) : ''}
+      ${h.retry ? `<p class="launch-check" role="alert">${esc(msgText(i.message))}</p>` : blocking ? launchNotice(blocking, { preview: !h.err }) : ''}
       ${advice ? launchAdvice(advice) : ''}
       <div class="acts">
-        <button class="btn btn-slab" id="slab-main" data-action="ws-main" ${h.busy && !h.to ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
+        <button class="btn btn-slab" id="slab-main" ${h.retry ? `data-action="ws-retry-stop" data-retry="${esc(h.retry)}"` : 'data-action="ws-main"'} ${(h.busy && !h.to) || (h.retry && retrying === h.retry) ? 'aria-disabled="true"' : ''}>${ico(h.main[0], true)}<span>${esc(h.main[1])}</span></button>
         ${h.state === 'empty' ? `<button id="ws-import" class="btn btn-slab-ghost" data-action="import-open">${ico('folder', true)}${t('studio.import_local')}</button>` : ''}
         ${!transfer && !h.busy && cur && (!on || (cur.repo === i.repo && cur.file === i.file)) ? `<button id="ws-params" class="btn btn-slab-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('assets.launch_params')}</button>` : ''}
         ${on ? `<button id="ws-stop" class="btn btn-slab-ghost" data-action="asset-stop">${ico('stop', true)}${t('common.stop')}</button>` : ''}
@@ -285,9 +290,23 @@ export const actions = {
     go('models/downloaded');
   },
   async 'hf-dismiss'(b) { try { await api.hfDismiss(b.dataset.repo); S.settings = await api.settings(); notify('refresh'); } catch (e) { toast(e.message, 'error'); } },
+  async 'ws-retry-stop'(btn) {
+    const retry = btn.dataset.retry;
+    if (!retry || retry !== stopRetry(S.instance) || retrying === retry) return;
+    retrying = retry;
+    btn.setAttribute('aria-disabled', 'true');
+    try { await api.retryStop(retry); }
+    catch (e) { toast(e.message, 'error'); }
+    finally {
+      if (retrying === retry) retrying = null;
+      const current = el()?.querySelector('[data-action="ws-retry-stop"]');
+      if (current?.dataset.retry === retry) current.removeAttribute('aria-disabled');
+    }
+  },
   async 'ws-main'(btn) {
     const i = S.instance, cur = S.current;
     const h = head();
+    if (h.retry) return;
     if (h.to) return go(h.to);
     if (i.state === 'starting' || i.state === 'stopping') return;
     if (!cur) return go('models/find');

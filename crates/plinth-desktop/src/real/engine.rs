@@ -954,6 +954,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         fallback: None,
         owner: Owner::Ui,
         instance_id: rep.status.id.clone(),
+        stop_retry: None,
         // What the engine was really given: the host resolved an automatic projector to the
         // effective file (or Off), so the page and the chat's vision check do not re-pair a
         // different row or lose a pinned revision's projector.
@@ -1185,6 +1186,25 @@ pub fn stop_instance(app: &Arc<App>, handle: &AppHandle) -> impl std::future::Fu
     }
 }
 
+/// A stale desktop action must never fall through to Stop on the current model.
+/// Check after both gates so duplicate clicks cannot retry a subsequent failure.
+pub(super) async fn retry_failed_stop(app: &Arc<App>, handle: &AppHandle, retry: &str) -> Result<(), UiErr> {
+    let _gate = app.switch_gate.lock().await;
+    let Some(host) = current_host(app).await else { return Ok(()) };
+    let _op = host.operation().await;
+    let Some(ad) = host.adopted_run() else { return Ok(()) };
+    {
+        let page = app.instance.lock().unwrap();
+        if page.state != "error" || page.stop_retry.as_deref() != Some(retry)
+            || !page.message.as_ref().is_some_and(|m| m.code == Code::StopFailed)
+            || page.instance_id != adopted_page_token(&ad)
+        {
+            return Ok(());
+        }
+    }
+    stop_adopted_under_operation(app, Some(handle), &host, ad).await
+}
+
 /// The body of Stop for a caller that already holds `switch_gate` (the model switch itself).
 pub(super) async fn stop_instance_locked(app: &Arc<App>, handle: &AppHandle) -> Result<(), UiErr> {
     stop_instance_locked_inner(app, Some(handle)).await
@@ -1244,21 +1264,27 @@ async fn stop_adopted_under_operation(
 ) -> Result<(), UiErr> {
     let token_before = app.instance.lock().unwrap().instance_id.clone();
     set_instance_opt(app, handle, |i| {
+        i.stop_retry = None;
         i.state = "stopping";
         i.message = Some(Coded::new(Code::InstStopping));
     });
+    let failed = |detail: String| {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        set_instance_opt(app, handle, |i| {
+            if i.instance_id == token_before {
+                i.state = "error";
+                i.message = Some(Coded::new(Code::StopFailed).with("detail", detail.clone()));
+                if token_before == adopted_page_token(&ad) {
+                    i.stop_retry = Some(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
+                }
+            }
+        });
+        stop_failed_error(detail)
+    };
     let layer = match super::instances::layer(app) {
         Ok(l) => l,
-        Err(u) => {
-            let coded = Coded::new(Code::StopFailed).with("detail", u.english());
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before {
-                    i.state = "error";
-                    i.message = Some(coded.clone());
-                }
-            });
-            return Err(stop_failed_error(u.english()));
-        }
+        Err(u) => return Err(failed(u.english())),
     };
     // A newer same-alias launch, or a runner removed and recreated with the same numeric
     // generation, is not the run this workspace published: clear only the stale publication
@@ -1321,14 +1347,7 @@ async fn stop_adopted_under_operation(
             if let Some(handle) = handle {
                 app.log(handle, "error", "engines", format!("The instance could not be stopped: {detail}"));
             }
-            let coded = Coded::new(Code::StopFailed).with("detail", detail.clone());
-            set_instance_opt(app, handle, |i| {
-                if i.instance_id == token_before {
-                    i.state = "error";
-                    i.message = Some(coded.clone());
-                }
-            });
-            Err(stop_failed_error(detail))
+            Err(failed(detail))
         }
     }
 }

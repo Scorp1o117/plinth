@@ -718,6 +718,11 @@ pub fn instance_stop(handle: AppHandle, app: A<'_>) {
 }
 
 #[tauri::command]
+pub async fn instance_retry_stop(handle: AppHandle, app: A<'_>, req: String) -> R<()> {
+    engine::retry_failed_stop(app.inner(), &handle, &req).await.map_err(|u| u.json().to_string())
+}
+
+#[tauri::command]
 pub fn instance_status(app: A<'_>) -> Value {
     json!({ "instance": app.instance.lock().unwrap().clone(), "launch_spec": app.launch_spec.lock().unwrap().clone() })
 }

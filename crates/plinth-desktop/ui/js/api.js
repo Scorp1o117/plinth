@@ -93,6 +93,7 @@ export const api = {
   // start's own coded error; progress arrives as instance://state events.
   switchTo: (repo, file, engine, preset, profile, revision, library_id = null) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}) }),
   stop: () => call('instance_stop'),
+  retryStop: (retry) => call('instance_retry_stop', retry),
   status: () => call('instance_status'),
   gateway: () => call('gateway_status'),
   catalogRefresh: () => call('catalog_refresh'),

@@ -248,6 +248,7 @@ pub fn run() {
             engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,
+            cmds::instance_retry_stop,
             cmds::instance_status,
             // The 0.1.9 instance definitions (`docs/instances-v1.md` sections 2.3, 4.6 and 6.3): the commands the
             // instances screen calls. The lifecycle three carry the plural prefix because the 0.1.7 workspace above

@@ -159,6 +159,9 @@ pub struct Instance {
     pub started_ms: u64,
     pub tok_s_hint: f64,
     pub message: Option<Coded>,
+    /// One cleanup failure on the desktop. Never send the internal run identity to the UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_retry: Option<String>,
     /// The `model` name API clients use (the alias llama-server was started with).
     pub alias: String,
     /// Who loaded it: `manual` (this app or a person on the management API), `auto` (the gateway, for a request) or `external`
@@ -218,6 +221,7 @@ impl Instance {
             fallback: None,
             owner: Owner::None,
             instance_id: String::new(),
+            stop_retry: None,
             mmproj: None,
         }
     }
