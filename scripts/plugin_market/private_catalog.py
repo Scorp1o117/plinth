@@ -1,0 +1,149 @@
+"""Explicit, local test catalog. Each command opens one private directory."""
+
+from contextlib import contextmanager
+from dataclasses import asdict
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from scripts.plugin_market import link
+from scripts.plugin_market.catalog import Account, Catalog
+
+author, binding = link.author, link.binding
+CONFLICT = "private catalog conflict or corruption; preserve the directory for inspection"
+
+
+def identity(path, directory=False):
+    result = binding.owned_id(path, directory=directory)
+    if os.name == "posix":
+        author.require(not path.lstat().st_mode & 0o077, CONFLICT)
+    return result
+
+
+@contextmanager
+def locked(root):
+    # The marker never moves. Closing its handle releases the OS lock on errors too.
+    marker = root / "owner"
+    root_id = identity(root, directory=True)
+    marker_id = identity(marker)
+    with marker.open("r+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        nonce = handle.read(33)
+        author.require(len(nonce) == 32 and identity(marker) == marker_id, CONFLICT)
+        yield sha256(author.encode(["plinth.catalog/v1", root_id, marker_id, nonce.hex()])).hexdigest()
+
+
+def checksum(catalog_id, path, data):
+    return sha256(author.encode([catalog_id, identity(path)]) + data).digest()
+
+
+def save(path, catalog_id, events):
+    data = author.encode(events)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        stage = Path(out.name)
+        out.write(checksum(catalog_id, stage, data) + data)
+        out.flush()
+        os.fsync(out.fileno())
+    # Never publish a partial write. Unexpected leftovers block further access.
+    if events:
+        os.replace(stage, path)
+    else:
+        # First publication must never replace an existing entry.
+        os.link(stage, path)
+        stage.unlink()
+
+
+def restore(path, catalog_id, actor):
+    author.require(set(path.parent.iterdir()) == {path, path.parent / "owner"}, CONFLICT)
+    identity(path)
+    saved = path.read_bytes()
+    author.require(saved[:32] == checksum(catalog_id, path, saved[32:]), CONFLICT)
+    events = json.loads(saved[32:].decode("utf-8"))
+    # Rebuild ownership, exact package bytes and tombstones via the original rules.
+    names = {event[1] for event in events}
+    if actor is not None:
+        names.add(actor)
+    accounts = {name: Account(name) for name in names}
+    market = Catalog(list(accounts.values()), catalog_id=catalog_id)
+    for action, name, value, digest in events:
+        if action == "submit":
+            market.submit(accounts[name], value.encode(), digest)
+        else:
+            author.require(action == "withdraw" and digest is None, CONFLICT)
+            market.withdraw(accounts[name], value)
+    return market, accounts.get(actor), events
+
+
+def main(args):
+    usage = ("private_catalog.py DIR (init | submit AUTHOR SHA256 | withdraw AUTHOR SHARE | "
+             "search [QUERY] | fetch SHARE | preview ... | import ...)")
+    author.require(len(args) >= 2, usage)
+    directory, action, *rest = args
+    root = Path(directory)
+    author.require(root.is_absolute(), "choose an absolute private catalog directory")
+    path = root / "catalog"
+    if action == "init":
+        author.require(not rest, usage)
+        root.mkdir(mode=0o700)
+        fd = os.open(root / "owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as marker:
+            marker.write(os.urandom(32))
+        with locked(root) as catalog_id:
+            save(path, catalog_id, [])
+        return {"catalog_id": catalog_id}
+
+    change = action in ("submit", "withdraw")
+    if change:
+        author.require(len(rest) == 2, usage)
+    if action == "submit":
+        raw = sys.stdin.buffer.read(author.LIMIT + 1)
+        digest = rest[1].lower()
+        binding.inspect_package(raw, digest)
+    # Hold one lock from the fresh read through binding commit or catalog update.
+    with locked(root) as catalog_id:
+        market, actor, events = restore(path, catalog_id, rest[0] if change else None)
+        if action == "search" and len(rest) <= 1:
+            return [dict(asdict(item), share=item.share) for item in market.search(*rest)]
+        if action == "fetch" and len(rest) == 1:
+            return market.fetch(rest[0])[1]
+        if action in ("preview", "import") and len(rest) >= 3:
+            for choice in rest[:2]:
+                author.require(not Path(choice).resolve().is_relative_to(root.resolve()),
+                               "keep profiles and selected files outside the catalog")
+            return link.main([action, *rest], market=market)
+        if action == "submit":
+            item = market.submit(actor, raw, digest)
+            events.append([action, actor.name, raw.decode(), digest])
+            result = dict(asdict(item), share=item.share)
+        elif action == "withdraw":
+            market.withdraw(actor, rest[1])
+            events.append([action, actor.name, rest[1], None])
+            result = {"withdrawn": rest[1]}
+        else:
+            raise ValueError(usage)
+        save(path, catalog_id, events)
+        return result
+
+
+if __name__ == "__main__":
+    try:
+        result = main(sys.argv[1:])
+        sys.stdout.buffer.write(result if isinstance(result, bytes) else author.encode(result) + b"\n")
+    except BlockingIOError:
+        sys.exit("catalog busy; retry the command")
+    except (OSError, UnicodeError, sqlite3.Error, RuntimeError):
+        sys.exit(CONFLICT)
+    except ValueError as error:
+        sys.exit(str(error))

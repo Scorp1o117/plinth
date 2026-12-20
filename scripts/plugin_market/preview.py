@@ -38,7 +38,10 @@ def resolve_preview(catalog: Catalog, source: str | bytes, profile: dict, *, exp
             raise ValueError("package exceeds 16 KiB")
         entry = catalog.offline(raw, expected)
     parameters = author.preview(author.decode(raw), profile)
-    return {"package": asdict(entry), "preview": parameters}, raw
+    view = {"package": asdict(entry), "preview": parameters}
+    if catalog.catalog_id is not None:
+        view["catalog_id"] = catalog.catalog_id
+    return view, raw
 
 
 def demo_catalog():

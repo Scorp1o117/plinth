@@ -45,7 +45,7 @@ def revoke(profile, digest, *, confirmed=False):
     return binding.revoke(profile, digest.lower())
 
 
-def main(args):
+def main(args, *, market=None):
     usage = ("usage: link.py (preview|import) PROFILE FILE (SHARE|- SHA256) "
              "[PARAMS_JSON] [--confirm TOKEN] or link.py revoke PROFILE SHA256 --confirm")
     author.require(len(args) >= 4, usage)
@@ -65,7 +65,8 @@ def main(args):
         source = sys.stdin.buffer.read(author.LIMIT + 1)
     author.require(len(rest) <= 1, usage)
     params = author.decode(rest[0].encode()) if rest else DEMO
-    market = demo_catalog()
+    if market is None:
+        market = demo_catalog()
     if action == "preview":
         return plan(market, source, profile, engine, expected=expected, params=params)
     return confirm_import(market, source, profile, engine, expected=expected, params=params,

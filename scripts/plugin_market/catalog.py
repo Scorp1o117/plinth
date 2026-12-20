@@ -73,7 +73,8 @@ class Account:
 class Catalog:
     """The test harness supplies authenticated authors. Package fields never set ownership."""
 
-    def __init__(self, accounts: list[Account]):
+    def __init__(self, accounts: list[Account], *, catalog_id=None):
+        self.catalog_id = catalog_id
         self._accounts = set(accounts)
         if (any(not _component(a.name) for a in accounts)
                 or len({a.name for a in accounts}) != len(accounts)):

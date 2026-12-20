@@ -1,0 +1,150 @@
+"""Separate command processes, two synthetic profiles, no executable engine."""
+
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+with patch.object(sys, "path", [str(ROOT), *sys.path]):
+    from scripts.plugin_market import private_catalog as tool
+    from scripts.plugin_market.preview import FIREFLY
+
+RAW = FIREFLY.read_bytes() + b"\n"
+SHA = sha256(RAW).hexdigest()
+SHARE = "alice/firefly-demo@1.0.0"
+
+
+class PrivateCatalogTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.store = root / "market"
+        self.a, self.b = root / "alice", root / "bob"
+        self.a.mkdir()
+        self.b.mkdir()
+        self.engine = root / "PRIVATE"
+        self.engine.write_bytes(b"synthetic")
+        self.call("init")
+
+    def command(self, *args):
+        return [sys.executable, "-IBS", tool.__file__, str(self.store), *map(str, args)]
+
+    def call(self, *args, data=b"", reject=False):
+        proc = subprocess.run(self.command(*args), input=data, capture_output=True, timeout=10)
+        if reject:
+            self.assertEqual(proc.returncode, 1, proc.stdout)
+            self.assertFalse(proc.stdout)
+            self.assertNotIn(b"Traceback", proc.stderr)
+            self.assertNotIn(b"PRIVATE", proc.stderr)
+            return proc.stderr
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout if args[0] == "fetch" else json.loads(proc.stdout)
+
+    def test_restart_withdraw_and_reject_both_old_confirmations(self):
+        entry = self.call("submit", "alice", SHA, data=RAW)
+        self.assertEqual(entry["share"], SHARE)
+        self.assertEqual(self.call("search", "firefly"), [entry])
+        offline = self.b / "offline.json"
+        offline.write_bytes(self.call("fetch", SHARE))
+        self.assertEqual(offline.read_bytes(), RAW)
+        self.call("withdraw", "bob", SHARE, reject=True)
+        changed = RAW + b" "
+        self.call("submit", "alice", sha256(changed).hexdigest(), data=changed, reject=True)
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+
+        first = (self.a, self.engine, SHARE)
+        token = self.call("preview", *first)["confirmation"]
+        self.assertTrue(self.call("import", *first, "--confirm", token)["bound"])
+        plans = []
+        for route, data, origin in (((SHARE,), b"", "catalog"),
+                                    (("-", SHA), offline.read_bytes(), "offline")):
+            args = (self.b, self.engine, *route)
+            view = self.call("preview", *args, data=data)
+            self.assertEqual(view["package"]["source"], origin)
+            self.assertFalse(view["package"]["verified"])
+            plans.append((args, data, view["confirmation"]))
+        self.call("withdraw", "alice", SHARE)
+        for args, data, token in plans:
+            error = self.call("import", *args, "--confirm", token, data=data, reject=True)
+            self.assertIn(b"withdrawn", error)
+        self.assertEqual(self.call("search"), [])
+        self.call("fetch", SHARE, reject=True)
+        self.call("submit", "alice", SHA, data=RAW, reject=True)
+        self.assertEqual(list(self.b.iterdir()), [offline])
+        self.assertEqual(offline.read_bytes(), RAW)
+        self.assertTrue(tool.binding.check(self.a, SHA, self.engine)["bound"])
+        self.assertEqual(self.engine.read_bytes(), b"synthetic")
+
+    def test_confirmation_cannot_move_to_an_identical_catalog(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        args = (self.b, self.engine, SHARE)
+        token = self.call("preview", *args)["confirmation"]
+        self.store = self.store.with_name("second")
+        self.call("init")
+        self.call("submit", "alice", SHA, data=RAW)
+        self.call("import", *args, "--confirm", token, reject=True)
+        self.assertEqual(list(self.b.iterdir()), [])
+
+    def test_concurrent_writers_and_held_lock(self):
+        with tool.locked(self.store):
+            self.call("submit", "alice", SHA, data=RAW, reject=True)
+        with subprocess.Popen(self.command("submit", "alice", SHA), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as left, \
+             subprocess.Popen(self.command("submit", "bob", SHA), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as right:
+            for proc in (left, right):
+                proc.stdin.write(RAW)
+                proc.stdin.close()
+            self.assertEqual(sorted(p.wait(timeout=10) for p in (left, right)), [0, 1])
+        winner, = self.call("search")
+        self.assertEqual(self.call("fetch", winner["share"]), RAW)
+        with tool.locked(self.store):
+            self.call("withdraw", winner["author"], winner["share"], reject=True)
+        self.assertEqual(self.call("search"), [winner])
+
+    def test_withdrawal_cannot_interleave_with_binding_commit(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        args = (self.b, self.engine, SHARE)
+        token = self.call("preview", *args)["confirmation"]
+        bind = tool.binding.bind
+
+        def competing_withdrawal(*inputs):
+            self.call("withdraw", "alice", SHARE, reject=True)
+            return bind(*inputs)
+
+        with patch.object(tool.binding, "bind", competing_withdrawal):
+            result = tool.main([self.store, "import", *args, "--confirm", token])
+        self.assertTrue(result["bound"])
+        self.call("withdraw", "alice", SHARE)
+        self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+
+    def test_conflicts_and_tampered_storage_are_preserved(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        path = self.store / "catalog"
+        original = path.read_bytes()
+        self.call("init", reject=True)
+        other = self.store / "unrelated"
+        other.write_bytes(b"keep")
+        self.call("withdraw", "alice", SHARE, reject=True)
+        self.assertEqual(other.read_bytes(), b"keep")
+        self.assertEqual(path.read_bytes(), original)
+        other.unlink()
+        os.link(path, self.store.parent / "alias")
+        self.call("withdraw", "alice", SHARE, reject=True)
+        (self.store.parent / "alias").unlink()
+        damaged = original[:-1] + b"!"
+        path.write_bytes(damaged)
+        self.call("fetch", SHARE, reject=True)
+        self.call("withdraw", "alice", SHARE, reject=True)
+        self.assertEqual(path.read_bytes(), damaged)
+
+
+if __name__ == "__main__":
+    unittest.main()

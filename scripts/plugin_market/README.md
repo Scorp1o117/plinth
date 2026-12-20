@@ -3,7 +3,7 @@
 Run `python -IBS -m unittest discover -s scripts/plugin_market -v` from the
 repository root with Python 3.10 or newer. No dependencies or network are needed.
 
-This single-threaded fixture simulates discovery and package transfer. It has
+The default in-memory fixture simulates discovery and package transfer. It has
 no service, disk store, installer or connection to Plinth's trust decisions.
 The host supplies distinct mock accounts. The first successful submission
 reserves an exact, case-sensitive ID for its author for this catalog's lifetime.
@@ -32,6 +32,46 @@ local = market.offline(original_bytes)
   unattributed. Offline withdrawal checks see only this catalog's history.
 - `verified` stays false even on a match. No signature, author identity outside
   the simulation, engine compatibility or runtime behavior has been verified.
+
+## Private test catalog across processes / 跨进程私有测试目录
+
+Use `private_catalog.py` with an **absolute, unused** directory path in a
+private local parent. Only `init` creates it. Choose a filesystem with stable
+file identities, hard links, locking and atomic replacement. Use a separate
+test profile and inert file outside the catalog. In a POSIX shell, set
+`DIR`, `PROFILE` and `FILE` first. Each line runs a new process.
+使用私有本地目录下尚不存在的绝对路径作为 `DIR`。只有显式初始化才创建目录。
+另选目录外的测试配置目录和无执行用途的普通文件作为 `PROFILE`、`FILE`。
+
+```sh
+market() { python3 -IBS scripts/plugin_market/private_catalog.py "$DIR" "$@"; }
+market init
+SHA256=0158f62eb1f3a003d5d24c978be691bff8c136e31328135272aff00ba3f43e81
+market submit alice "$SHA256" < tools/engine-package/firefly.json
+market search firefly
+market preview "$PROFILE" "$FILE" alice/firefly-demo@1.0.0
+market withdraw alice alice/firefly-demo@1.0.0
+```
+
+Before withdrawal, `market fetch alice/firefly-demo@1.0.0` emits the exact
+exported bytes. For import after explicit consent, use the same arguments
+as preview with `market import` and append `--confirm "$TOKEN"`. Use
+`- "$SHA256"` and redirect the original bytes on both calls for offline input.
+After withdrawal both routes reject the old confirmation. The version stays
+reserved. Existing bindings, selected files and offline copies remain intact.
+撤回前可用 `fetch` 获取原包。明确确认后才能用相同参数和确认值导入。
+同一目录撤回后，分享与离线入口均拒绝旧确认，版本仍保留，已有引用和文件不受影响。
+
+Commands lock this catalog through the entire operation, including binding
+commit. Retry a busy command. Preserve a conflicting or damaged directory for
+inspection. The checksum detects accidental damage, not forgery or rollback
+by its owner. Actor names simulate users under one OS account. No authentication,
+network or cross-catalog withdrawal service is provided. Always reopen the same
+directory. The standalone demo below has no access to this history.
+占用时请重试。冲突或损坏时请保留现场。作者名仅模拟身份，校验不能防范目录所有者
+伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
+
+Run `python3 -IBS scripts/plugin_market/test_private_catalog.py -v`.
 
 ## Preview a share or offline package / 预览分享或离线包
 
