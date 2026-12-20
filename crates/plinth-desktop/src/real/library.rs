@@ -37,8 +37,8 @@ pub(super) fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, u64)>, depth:
 /// `mmproj` for a vision projector (a GGUF `mmproj*.gguf`, a `Vision.strata`), `draft` for a draft layer (a GGUF
 /// `*-MTP.gguf`, an `MTP/` `.strata` pack), `ple` for a per-layer token table, `model` for everything else. No companion
 /// is a model of its own (issues #75, #94 and #163): the screen lists it under the family with its role and size.
-pub(super) fn file_kind(path: &Path) -> &'static str {
-    match plinth_runtime::gguf_peek::file_role(path) {
+fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
+    match role {
         plinth_core::native::PackRole::Vision => "mmproj",
         plinth_core::native::PackRole::Draft => "draft",
         plinth_core::native::PackRole::Ple => "ple",
@@ -138,18 +138,20 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                 // A file imported from another volume is not linked into the folder: the sidecar names where it stays.
                 let (files, capped) = index.listing(&rev.path());
                 caps.extend(capped);
-                let all: Vec<&FolderFile> = files.iter().filter(|f| is_weights(&f.path)).collect();
                 // A model family's companions (a Vision picture file or a GGUF `mmproj`, an MTP draft layer or a GGUF
                 // `*-MTP.gguf`) are not models of their own (issues #75, #94 and #163): the row lists the model under
                 // them, with every file and its role, so the picker can show each one. A folder that holds only
                 // companions keeps them listed, so the model is still visible and its plan can say what is missing.
-                let main: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) == "model").collect();
-                let companions: Vec<&FolderFile> = all.iter().copied().filter(|f| file_kind(&f.absolute) != "model").collect();
-                let listed: Vec<&FolderFile> = if main.is_empty() { all.clone() } else { main.iter().copied().chain(companions).collect() };
-                if listed.is_empty() {
+                let (main, companions): (Vec<_>, Vec<_>) = files.iter().filter(|f| is_weights(&f.path)).map(|f| {
+                    let (role, arch) = plinth_runtime::gguf_peek::file_role_with_arch(&f.absolute);
+                    // Only short architecture identifiers are useful as display hints in the library.
+                    (f, file_kind(role), arch.filter(|a| a.len() <= 64))
+                }).partition(|(_, kind, _)| *kind == "model");
+                if main.is_empty() && companions.is_empty() {
                     continue;
                 }
-                let size: u64 = (if main.is_empty() { &all } else { &main }).iter().map(|f| f.size).sum();
+                let size: u64 = (if main.is_empty() { &companions } else { &main }).iter().map(|(f, _, _)| f.size).sum();
+                let listed = main.into_iter().chain(companions);
                 let import = owner == "local";
                 let added = std::fs::metadata(rev.path()).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
                 let mut row = json!({
@@ -158,7 +160,7 @@ pub fn list_with_warnings(root: &Path) -> (Vec<Value>, Vec<FolderCap>) {
                     "name": repo_name,
                     "source": if import { "import" } else { "download" },
                     "path": rev.path().to_string_lossy(),
-                    "files": listed.iter().map(|f| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": file_kind(&f.absolute) })).collect::<Vec<_>>(),
+                    "files": listed.map(|(f, kind, arch)| json!({ "name": f.path, "size_gb": gb(f.size), "size_bytes": f.size, "hash_state": "ok", "id": format!("{owner}/{repo_name}/{revision}/{}", f.path), "kind": kind, "gguf_arch": arch })).collect::<Vec<_>>(),
                     "size_gb": gb(size),
                     "added_ms": added,
                 });
@@ -3048,6 +3050,27 @@ mod tests {
         write(&only.join("Mixed-MTP-Q8_0.gguf"), &[2u8; 300]);
         let rows = list(&library);
         assert_eq!(rows.iter().filter(|r| r["repo"] == "local/OnlyDraft").count(), 1);
+    }
+
+    #[test]
+    fn library_architecture_belongs_to_the_main_file_only() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let rev = d.path().join("models/local/Mixed/imported");
+        for (file, arch) in [("a.gguf", "deepseekocr"), ("b.gguf", "flux"), ("OCR.gguf", "future"), ("c.gguf", "clip"), ("mmproj-x.gguf", "flux")] {
+            write(&rev.join(file), &minimal_gguf_arch(arch));
+        }
+        write(&rev.join("broken.gguf"), b"GGUF");
+        let rows = list(d.path());
+        let files = rows[0]["files"].as_array().unwrap();
+        assert_eq!(files.len(), 6);
+        let by = |name: &str| files.iter().find(|f| f["name"] == name).unwrap();
+        assert_eq!(by("a.gguf")["gguf_arch"], "deepseekocr");
+        assert_eq!(by("b.gguf")["gguf_arch"], "flux");
+        assert_eq!(by("OCR.gguf")["gguf_arch"], "future");
+        assert!(by("broken.gguf")["gguf_arch"].is_null());
+        assert!(files[..4].iter().all(|f| f["kind"] == "model"));
+        assert!(files[4..].iter().all(|f| f["kind"] == "mmproj" && f["gguf_arch"].is_null()));
     }
 
     /// A vision model whose local files hold no projector is carded as one (issue #73): the card says it
