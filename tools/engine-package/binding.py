@@ -96,37 +96,110 @@ def owned_id(path, *, directory=False):
     return info.st_dev, info.st_ino
 
 
-def prepare_store(db, allow_create):
+INIT_DENIED = "cannot create private binding storage; retry with write access in a user session"
+
+
+def check_creation_access():
+    if os.name == "nt":
+        # Python's private (0700) Windows DACL excludes the AppContainer SID.
+        # Even removal of an empty staging directory can then be denied.
+        import ctypes
+
+        flag = ctypes.c_uint32()
+        size = ctypes.c_uint32()
+        # GetCurrentThreadEffectiveToken pseudo-handle, TokenIsAppContainer.
+        query = ctypes.WinDLL("advapi32", use_last_error=True).GetTokenInformation
+        if not query(ctypes.c_void_p(-6), 29, ctypes.byref(flag), ctypes.sizeof(flag),
+                     ctypes.byref(size)) or flag.value:
+            raise author.Invalid(INIT_DENIED)
+
+
+def publish(source, destination):
+    # POSIX rename alone can replace an unrelated empty directory.
+    if os.name == "nt":
+        os.rename(source, destination)
+        return
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(destination)
+    if sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+        result = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+        result = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+    else:
+        raise author.Invalid("exclusive directory publication unavailable")
+    if result:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+def store_identity(destination, directory_id, database_id):
+    return author.encode(["plinth.engine-bindings/v1", str(destination), directory_id, database_id])
+
+
+def validate_store(db, destination, *, new=False):
     # SQLite can recover or remove sidecars even before the first SQL statement.
-    # Never point it at the user-facing directory or adopt an existing folder.
     store = db.parent
     marker = store / "owner"
-    if os.path.lexists(store.parent / db.name):
-        raise author.Invalid(CONFLICT)  # No implicit migration of an earlier DB.
-    create = allow_create and not os.path.lexists(store)
-    if create:
-        store.mkdir(mode=0o700)
-        os.close(os.open(db, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
-    identity = author.encode(["plinth.engine-bindings/v1", str(store),
-                              owned_id(store, directory=True), owned_id(db)])
-    if create:
-        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(identity)
+    author.require(not os.path.lexists(destination.parent / db.name), CONFLICT)
+    identity = store_identity(destination, owned_id(store, directory=True), owned_id(db))
     # Reject *all* extra entries, including dangling links, hot journals and WAL.
     # No cleanup, recovery or SQLite open on ambiguous ownership.
     author.require(set(store.iterdir()) == {db, marker}, CONFLICT)
     owned_id(marker)
     with marker.open("rb") as stream:
         author.require(stream.read(len(identity) + 1) == identity, CONFLICT)
-    if not create:
+    if not new:
         # Only our rollback-format database may reach SQLite. Opening a WAL
         # database can create auxiliary files even for an initial metadata query.
         with db.open("rb") as stream:
             header = stream.read(72)
         author.require(header.startswith(b"SQLite format 3\0") and header[18:20] == b"\1\1"
                        and header[68:72] == b"PEC1", CONFLICT)
-    return create
+
+
+@contextmanager
+def first_import(db):
+    check_creation_access()
+    destination = db.parent
+    stage = destination.with_name(".plinth-init-" + os.urandom(16).hex())
+    pending = stage / db.name
+    files = {}
+    stage_id = None
+    try:
+        stage.mkdir(mode=0o700)
+        stage_id = owned_id(stage, directory=True)
+        for path in (pending, stage / "owner"):
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                info = os.fstat(fd)
+                files[path] = info.st_dev, info.st_ino
+                if path != pending:
+                    stream.write(store_identity(destination, stage_id, files[pending]))
+        validate_store(pending, destination, new=True)
+        with transaction(pending, "import", create=True) as conn:
+            yield conn
+        # Only expose a committed, closed database. A concurrent winner stays put.
+        validate_store(pending, destination)
+        author.require(owned_id(stage, directory=True) == stage_id and all(
+            owned_id(path) == identity for path, identity in files.items()), CONFLICT)
+        publish(stage, destination)
+        stage_id = None
+    except PermissionError as error:
+        raise author.Invalid(INIT_DENIED) from error
+    except FileExistsError as error:
+        raise author.Invalid(CONFLICT) from error
+    finally:
+        if stage_id is not None:
+            # No recursive cleanup or recovery of leftovers from earlier attempts.
+            author.require(owned_id(stage, directory=True) == stage_id
+                           and set(stage.iterdir()) == set(files)
+                           and all(owned_id(path) == identity
+                                   for path, identity in files.items()), CONFLICT)
+            for path in files:
+                path.unlink()
+            stage.rmdir()
 
 
 # Closing a separate header reader can release SQLite's POSIX locks held by
@@ -136,13 +209,19 @@ _store_lock = threading.Lock()
 
 @contextmanager
 def database(db, mode):
-    with _store_lock, transaction(db, mode) as conn:
-        yield conn
+    with _store_lock:
+        if mode == "import" and not os.path.lexists(db.parent):
+            author.require(not os.path.lexists(db.parent.parent / db.name), CONFLICT)
+            with first_import(db) as conn:
+                yield conn
+        else:
+            validate_store(db, db.parent)
+            with transaction(db, mode) as conn:
+                yield conn
 
 
 @contextmanager
-def transaction(db, mode):
-    create = prepare_store(db, mode == "import")
+def transaction(db, mode, *, create=False):
     access = "ro" if mode == "check" else "rw"
     with closing(sqlite3.connect(db.as_uri() + "?mode=" + access, uri=True)) as conn, conn:
         conn.execute("PRAGMA trusted_schema=OFF")

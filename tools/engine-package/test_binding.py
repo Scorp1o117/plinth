@@ -166,6 +166,80 @@ class BindingTests(unittest.TestCase):
         (self.b / "alias").unlink()
         self.intact()
 
+    def test_retry_after_initialization_failure(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        db = tool.location(self.a)
+        args = (self.a, RAW, digest(RAW), self.file)
+        token = tool.plan(*args)["confirmation"]
+        original = os.open
+
+        def deny(path, flags, *rest):
+            if Path(path).name == DB and flags & os.O_CREAT:
+                raise PermissionError("simulated denial")
+            return original(path, flags, *rest)
+
+        with patch.object(os, "open", deny):
+            for _ in range(2):
+                with self.assertRaisesRegex(tool.author.Invalid, "retry with write access"):
+                    tool.bind(*args, token)
+                self.assertEqual(list(self.a.iterdir()), [])
+        with self.assertRaisesRegex(RuntimeError, "before commit"):
+            with tool.database(db, "import"):
+                raise RuntimeError("before commit")
+        self.assertEqual(list(self.a.iterdir()), [])
+        self.assertTrue(tool.bind(*args, token)["bound"])
+        self.assertTrue(tool.check(self.a, digest(RAW), self.file)["bound"])
+        self.assertFalse(tool.revoke(self.a, digest(RAW))["bound"])
+        self.assertEqual(self.file.read_bytes(), b"synthetic file, never run")
+
+    def test_unexpected_staging_entry_is_preserved(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        db = tool.location(self.a)
+        with self.assertRaises(tool.author.Invalid):
+            with tool.database(db, "import"):
+                stage, = self.a.iterdir()
+                other = stage / "unrelated"
+                other.write_bytes(b"keep")
+        self.assertFalse(db.parent.exists())
+        snapshot = {p: p.read_bytes() for p in stage.iterdir()}
+        self.assertEqual(snapshot[other], b"keep")
+        self.bind()
+        self.cli("revoke", "--confirm")
+        self.assertEqual({p: p.read_bytes() for p in stage.iterdir()}, snapshot)
+
+    def test_publish_preserves_concurrent_directory(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        for profile, populated in ((self.a, False), (self.b, True)):
+            db = tool.location(profile)
+            with self.assertRaises(tool.author.Invalid):
+                with tool.database(db, "import"):
+                    db.parent.mkdir()
+                    original = db.parent.stat().st_ino
+                    if populated:
+                        db.write_bytes(b"other database")
+            self.assertEqual(db.parent.stat().st_ino, original)
+            self.assertEqual(list(profile.iterdir()), [db.parent])
+            self.assertEqual(list(db.parent.iterdir()), [db] if populated else [])
+            if populated:
+                self.assertEqual(db.read_bytes(), b"other database")
+
+    def test_failed_first_transaction_allows_successor(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        db = tool.location(self.a)
+        args = (self.a, RAW, digest(RAW), self.file)
+        token = tool.plan(*args)["confirmation"]
+        with ThreadPoolExecutor(1) as pool:
+            with self.assertRaisesRegex(RuntimeError, "abort"):
+                with tool.database(db, "import"):
+                    successor = pool.submit(tool.bind, *args, token)
+                    raise RuntimeError("abort")
+            self.assertTrue(successor.result()["bound"])
+        self.intact()
+
     def test_concurrent_confirmation_and_rollback(self):
         token = self.cli("preview", self.file)["confirmation"]
         command = [sys.executable, "-IBS", str(HERE / "binding.py"), "import",
