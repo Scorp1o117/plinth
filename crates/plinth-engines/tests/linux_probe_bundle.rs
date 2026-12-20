@@ -453,3 +453,58 @@ fn linux_gpu_probe_reports_missing_bundled_library_without_false_plan() {
         stderr.lines().next().unwrap_or("")
     );
 }
+
+#[test]
+fn linux_gpu_probe_does_not_cache_failed_help_and_retry_recovers_both_cards() {
+    let inherited = std::env::var_os("LD_LIBRARY_PATH");
+    let dir = tempfile::tempdir().unwrap();
+    let f = fixture(&dir.path().join("retry fixture"), DEFAULT_DEVICE);
+    let lib_path = f.build_dir.join(LIB_NAME);
+    let lib_bytes = fs::read(&lib_path).unwrap();
+    fs::remove_file(&lib_path).unwrap();
+    let log = f.build_dir.join("probe-calls.log");
+    let help_path = f.build_dir.join("plinth-gpu-help-llama-server.json");
+    let devices_path = f.build_dir.join("plinth-devices-llama-server.json");
+
+    let engine = engine_for(&f);
+    let first = engine.device_set(&f.prepared, &f.hw);
+    assert_eq!(first.effective_cards(), None, "missing library must stay unknown");
+    assert!(first.why.is_some());
+    assert!(probe_calls(&log).is_empty(), "loader failed before the fixture program ran");
+    assert!(!help_path.exists(), "a non-zero --help exit must not be cached");
+    assert!(!devices_path.exists(), "a non-zero --list-devices exit must not be cached");
+    eprintln!("failed_probe_cached=false effective_cards=unknown");
+
+    fs::write(&lib_path, &lib_bytes).unwrap();
+    let retry = engine.device_set(&f.prepared, &f.hw);
+    assert_eq!(retry.effective_cards(), Some(&[0usize, 1][..]), "why={:?}", retry.why);
+    assert!(retry.why.is_none(), "{:?}", retry.why);
+    let spec = engine.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap();
+    assert_eq!(device_arg(&spec.args), Some("CUDA0,CUDA1"), "{:?}", spec.args);
+    let calls = probe_calls(&log);
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert!(calls[0].0.contains("--help"), "{calls:?}");
+    assert!(calls[1].0.contains("--list-devices"), "{calls:?}");
+    assert!(help_path.exists(), "successful --help answer should be cached");
+    assert!(devices_path.exists(), "successful --list-devices answer should be cached");
+    eprintln!("retry_after_restore effective_cards=Some([0,1]) device=CUDA0,CUDA1 calls=2");
+
+    let fresh = engine_for(&f);
+    assert_eq!(
+        fresh.device_set(&f.prepared, &f.hw).effective_cards(),
+        Some(&[0usize, 1][..])
+    );
+    assert_eq!(
+        device_arg(&fresh.launch(&f.prepared, &f.preset, &f.hw, 18080).unwrap().args),
+        Some("CUDA0,CUDA1")
+    );
+    assert_eq!(probe_calls(&log).len(), 2, "fresh engine reuses both caches");
+    assert_eq!(
+        std::env::var_os("LD_LIBRARY_PATH"),
+        inherited,
+        "parent loader environment changed"
+    );
+    eprintln!(
+        "warm_after_fix effective_cards=Some([0,1]) device=CUDA0,CUDA1 reused_fresh_process=true parent_loader_unchanged=true"
+    );
+}

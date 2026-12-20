@@ -264,7 +264,8 @@ impl LlamaCppEngine {
     }
 
     /// Ask the build's own `--help` and `--list-devices` through `runner`, then write the answers with
-    /// the existing helpers. A failed or empty answer is not written: an unknown stays an unknown.
+    /// the existing helpers. A failed, non-zero-exit or empty answer is not written: an unknown stays
+    /// an unknown, and a missing library restored later can be probed again on the next start.
     ///
     /// A build this process already asked and that answered nothing is not asked again: the probe
     /// timeout is paid once per build file, not once per start, which is the same rule the answer
@@ -279,27 +280,38 @@ impl LlamaCppEngine {
             return;
         }
         let mut wrote = false;
+        let mut failed_exit = false;
         if crate::multigpu::known_help_in(dir, exe).is_none() {
-            if let Some((text, _)) = self.probe_text(prepared, runner, &["--help"]) {
-                let flags = crate::multigpu::parse_help(&text);
-                crate::multigpu::remember_help_answer(dir, exe, flags);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--help"]) {
+                Some((text, true)) => {
+                    let flags = crate::multigpu::parse_help(&text);
+                    crate::multigpu::remember_help_answer(dir, exe, flags);
+                    wrote = true;
+                }
+                Some((_, false)) => failed_exit = true,
+                None => {}
             }
         }
         if crate::devices::known_devices_in(dir, exe).is_none() {
-            if let Some((text, true)) = self.probe_text(prepared, runner, &["--list-devices"]) {
-                let devices = crate::devices::parse_list_devices(&text);
-                crate::devices::remember_devices_answer(dir, exe, devices);
-                wrote = true;
+            match self.probe_text(prepared, runner, &["--list-devices"]) {
+                Some((text, true)) => {
+                    let devices = crate::devices::parse_list_devices(&text);
+                    crate::devices::remember_devices_answer(dir, exe, devices);
+                    wrote = true;
+                }
+                Some((_, false)) => failed_exit = true,
+                None => {}
             }
         }
         if !wrote
+            && !failed_exit
             && crate::multigpu::known_help_in(dir, exe).is_none()
             && crate::devices::known_devices_in(dir, exe).is_none()
         {
             // Nothing at all: this build cannot answer device questions. That fact is kept for this
             // process only (the build file may change), so a later start does not wait out the probe
-            // timeout again.
+            // timeout again. A non-zero exit is not remembered, so restoring a missing library and
+            // retrying can recover the real device answer.
             remember_asked_without_answer(exe);
         }
     }
