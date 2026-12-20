@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::contract::fake::FakeEngine;
+use crate::contract::fake::{FakeConfig, FakeEngine, FakeHealth};
 use crate::contract::{
     Capabilities, DeviceSet, Engine, EngineBuild, EngineKey, EngineManifest, Fut, Health,
     LaunchSpec, ModelFormat, ModelRef as ContractModelRef, Prepared, StopPlan,
@@ -48,14 +48,25 @@ fn helper() -> PathBuf {
 pub(super) struct LlamaFlagsEngine {
     inner: FakeEngine,
     manifest: EngineManifest,
+    threads: u32,
+    batch: u32,
 }
 
 impl LlamaFlagsEngine {
     pub(super) fn new(executable: PathBuf) -> Self {
-        let inner = FakeEngine::new(executable);
+        Self::with_launch(executable, FakeConfig::default(), 8, 512)
+    }
+
+    pub(super) fn with_launch(
+        executable: PathBuf,
+        config: FakeConfig,
+        threads: u32,
+        batch: u32,
+    ) -> Self {
+        let inner = FakeEngine::with_config(executable, config);
         let mut manifest = inner.manifest().clone();
         manifest.engine_id = EngineKey::new("llama_cpp").expect("valid engine key");
-        Self { inner, manifest }
+        Self { inner, manifest, threads, batch }
     }
 }
 
@@ -81,14 +92,15 @@ impl Engine for LlamaFlagsEngine {
     ) -> crate::contract::ContractResult<LaunchSpec> {
         let mut spec = self.inner.launch(prepared, preset, hw, port)?;
         spec.engine_id = self.manifest.engine_id.clone();
-        spec.args.extend(
-            [
-                "-t", "8", "-ngl", "0", "-b", "512", "-np", "1", "-fa", "on",
-                "--cache-type-k", "f16", "--cache-type-v", "f16",
-            ]
-            .into_iter()
-            .map(String::from),
-        );
+        spec.args.extend(vec![
+            "-t".to_string(), self.threads.to_string(),
+            "-ngl".to_string(), "0".to_string(),
+            "-b".to_string(), self.batch.to_string(),
+            "-np".to_string(), "1".to_string(),
+            "-fa".to_string(), "on".to_string(),
+            "--cache-type-k".to_string(), "f16".to_string(),
+            "--cache-type-v".to_string(), "f16".to_string(),
+        ]);
         Ok(spec)
     }
 
@@ -383,6 +395,140 @@ async fn stale_or_missing_started_metadata_is_not_borrowed() {
         host.bench_settings(&instance).await,
         serde_json::Value::Null,
         "a stale adopted instance never returns old settings"
+    );
+    let _ = reg.stop("alpha").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reusing_running_instance_with_different_request_keeps_original_settings() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = InstanceStore::new(&lib);
+    store.put(&definition("alpha", RestartPolicy::default())).unwrap();
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let engine: Arc<LlamaFlagsEngine> = Arc::new(LlamaFlagsEngine::new(helper()));
+    let engine_dyn: Arc<dyn Engine> = engine.clone();
+    let prepared = prepared_for(&engine, &dir, "alpha");
+    let runner = reg.runner_handle("alpha").await.unwrap();
+    let events = runner.subscribe();
+    let out = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port = out.port.expect("published port");
+    let token = runner.token();
+
+    let gw = Gateway::start(GatewayConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let metrics = MetricsService::start(MetricsConfig {
+        gpu: GpuMode::Off,
+        probe_engine: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let host = Arc::new(EngineHost::with_metrics(lib.clone(), gw, metrics));
+    host.set_adopted_registry(Some(reg.clone()));
+    host.adopt_runner_run(run_info("alpha", port), token.generation, runner.clone(), events)
+        .expect("adopted publication");
+    let instance = host.running().expect("adopted run").instance;
+    assert_eq!(host.bench_settings(&instance).await, expected_settings());
+
+    // A second start while the instance is published is an idempotent reuse: its new
+    // requested flags were never passed to the engine, so they must not replace the record.
+    let engine2: Arc<LlamaFlagsEngine> =
+        Arc::new(LlamaFlagsEngine::with_launch(helper(), FakeConfig::default(), 4, 256));
+    let engine2_dyn: Arc<dyn Engine> = engine2.clone();
+    let prepared2 = prepared_for(&engine2, &dir, "alpha");
+    let out2 = start_alias(&reg, &engine2_dyn, &prepared2, &dir, "alpha").await;
+    assert_eq!(out2.port, Some(port), "idempotent start returns the published port");
+    assert_eq!(runner.token(), token, "idempotent start does not spawn a new generation");
+    assert_eq!(
+        host.bench_settings(&instance).await,
+        expected_settings(),
+        "the reused launch keeps the settings it actually started with"
+    );
+    assert_eq!(
+        reg.started_bench_settings("alpha", token, port).await,
+        Some(expected_settings())
+    );
+    let _ = host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn joining_a_crash_relaunch_keeps_missing_started_metadata_missing() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
+    let lib = Library::new(dir.join("lib"));
+    let model = lib.root().join("models/owner/repo/rev/model.gguf");
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"GGUF").unwrap();
+    let store = InstanceStore::new(&lib);
+    let restart = RestartPolicy {
+        mode: crate::instances::RestartMode::OnFailure,
+        max_attempts: 1,
+        backoff_secs: vec![0],
+    };
+    store.put(&definition("alpha", restart)).unwrap();
+    let reg = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
+    let slow = FakeConfig { health: FakeHealth::Slow, ..Default::default() };
+    let engine: Arc<LlamaFlagsEngine> =
+        Arc::new(LlamaFlagsEngine::with_launch(helper(), slow.clone(), 8, 512));
+    let engine_dyn: Arc<dyn Engine> = engine.clone();
+    let prepared = prepared_for(&engine, &dir, "alpha");
+    let runner = reg.runner_handle("alpha").await.unwrap();
+    let out = start_alias(&reg, &engine_dyn, &prepared, &dir, "alpha").await;
+    let port = out.port.expect("published port");
+    let token = runner.token();
+    assert_eq!(
+        reg.started_bench_settings("alpha", token, port).await,
+        Some(expected_settings())
+    );
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .unwrap();
+    let _ = client
+        .post(format!("http://127.0.0.1:{port}/shutdown"))
+        .send()
+        .await;
+    let mut relaunch_starting = false;
+    for _ in 0..800 {
+        let view = runner.view();
+        if view.generation > token.generation
+            && view.state == crate::runner::RunnerState::Starting
+        {
+            relaunch_starting = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(relaunch_starting, "the crash relaunch entered its publish gate");
+
+    // A person starts the same alias while the crash relaunch is still in its publish gate.
+    // This start joins the existing relaunch; its different new request settings were never
+    // launched, and the relaunch's generation must still read as missing metadata.
+    let engine2: Arc<LlamaFlagsEngine> =
+        Arc::new(LlamaFlagsEngine::with_launch(helper(), slow, 4, 256));
+    let engine2_dyn: Arc<dyn Engine> = engine2.clone();
+    let prepared2 = prepared_for(&engine2, &dir, "alpha");
+    let joined = start_alias(&reg, &engine2_dyn, &prepared2, &dir, "alpha").await;
+    let (view, current) = runner.view_with_token();
+    assert!(joined.published);
+    assert!(current.generation > token.generation);
+    assert_eq!(joined.port, view.port);
+    assert_eq!(
+        reg.started_bench_settings("alpha", current, view.port.unwrap()).await,
+        None,
+        "a joined crash relaunch must not borrow the joining request's settings"
     );
     let _ = reg.stop("alpha").await;
 }

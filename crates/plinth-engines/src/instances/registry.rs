@@ -1301,31 +1301,37 @@ impl InstanceRegistry {
         let outcome = entry.runner.start(req).await;
         match (outcome.published, outcome.port) {
             (true, Some(port)) => {
-                // The spec this launch was started with, rebuilt on the port the runner
-                // allocated (the contract's launch is a pure function of prepared+port).
-                let spec = args
-                    .engine
-                    .launch(args.prepared, args.preset, args.hw, port)
-                    .map_err(|e| {
-                        let detail = match &e {
-                            crate::contract::ContractError::Blocked(b) => b.message.clone(),
-                            crate::contract::ContractError::Failed(f) => f.message.clone(),
-                        };
-                        mem_err(502, Code::EngineError, detail)
-                    })?;
-                let (started_view, started_token) = entry.runner.view_with_token();
-                let bench_settings = if started_view.is_published() && started_view.port == Some(port) {
-                    crate::bench::launch_settings_contract(&spec, &args.prepared.options)
-                } else {
-                    serde_json::Value::Null
-                };
-                *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
-                    context: args.prepared.options.context,
-                    engine: args.engine.clone(),
-                    spec,
-                    generation: started_token.generation,
-                    bench_settings,
-                });
+                // Only the request that actually spawned this launch may record its started spec
+                // and benchmark settings. An already-running reuse or a joined crash relaunch
+                // returns the existing launch; the new request's arguments were never used, and
+                // recording them would replace the real provenance or turn missing metadata valid.
+                if outcome.spawned {
+                    // The spec this launch was started with, rebuilt on the port the runner
+                    // allocated (the contract's launch is a pure function of prepared+port).
+                    let spec = args
+                        .engine
+                        .launch(args.prepared, args.preset, args.hw, port)
+                        .map_err(|e| {
+                            let detail = match &e {
+                                crate::contract::ContractError::Blocked(b) => b.message.clone(),
+                                crate::contract::ContractError::Failed(f) => f.message.clone(),
+                            };
+                            mem_err(502, Code::EngineError, detail)
+                        })?;
+                    let (started_view, started_token) = entry.runner.view_with_token();
+                    let bench_settings = if started_view.is_published() && started_view.port == Some(port) {
+                        crate::bench::launch_settings_contract(&spec, &args.prepared.options)
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
+                        context: args.prepared.options.context,
+                        engine: args.engine.clone(),
+                        spec,
+                        generation: started_token.generation,
+                        bench_settings,
+                    });
+                }
                 entry.queue.reset_for(entry.runner.view().generation);
                 self.write_back_diagnostics(&entry, &outcome);
                 Ok(outcome)
@@ -1370,6 +1376,7 @@ impl InstanceRegistry {
         RunnerOutcome {
             alias: v.alias,
             published: false,
+            spawned: false,
             port: None,
             pid: None,
             run_dir: v.run_dir,
@@ -1440,6 +1447,7 @@ impl InstanceRegistry {
                 RunnerOutcome {
                     alias: v.alias.clone(),
                     published: false,
+                    spawned: false,
                     port: None,
                     pid: None,
                     run_dir: v.run_dir.clone(),

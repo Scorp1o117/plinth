@@ -231,6 +231,9 @@ pub enum RunnerEvent {
 pub struct RunnerOutcome {
     pub alias: String,
     pub published: bool,
+    /// True only when this start call spawned and published the launch it returns. False for an
+    /// idempotent reuse of an already-running instance, a joined crash relaunch, stops and failures.
+    pub spawned: bool,
     pub port: Option<u16>,
     pub pid: Option<u32>,
     pub run_dir: Option<PathBuf>,
@@ -918,6 +921,7 @@ impl InstanceRunner {
         RunnerOutcome {
             alias: self.alias.clone(),
             published: true,
+            spawned: false,
             port: v.port,
             pid: v.pid,
             run_dir: v.run_dir,
@@ -1055,6 +1059,7 @@ impl InstanceRunner {
                     return RunnerOutcome {
                         alias: self.alias.clone(),
                         published: true,
+                        spawned: true,
                         port: Some(reservation.port()),
                         pid: spawned.pid,
                         run_dir: Some(spawned.run_dir.clone()),
@@ -1174,6 +1179,7 @@ impl InstanceRunner {
                 return RunnerOutcome {
                     alias: self.alias.clone(),
                     published: false,
+                    spawned: false,
                     port: None,
                     pid: None,
                     run_dir: view.run_dir,
@@ -1193,6 +1199,7 @@ impl InstanceRunner {
             return RunnerOutcome {
                 alias: self.alias.clone(),
                 published: false,
+                spawned: false,
                 port: None,
                 pid: None,
                 run_dir: view.run_dir,
@@ -1274,6 +1281,7 @@ impl InstanceRunner {
             RunnerOutcome {
                 alias: self.alias.clone(),
                 published: false,
+                spawned: false,
                 port: None,
                 pid: None,
                 run_dir: view2.run_dir,
@@ -1442,6 +1450,7 @@ impl InstanceRunner {
         RunnerOutcome {
             alias: self.alias.clone(),
             published: false,
+            spawned: false,
             port: None,
             pid: v.pid,
             run_dir: v.run_dir,
