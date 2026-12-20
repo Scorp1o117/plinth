@@ -5,6 +5,9 @@ use super::diag;
 use plinth_runtime::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 
+#[cfg(windows)]
+mod gate;
+
 const SLOT: &str = "byok_openai_v1";
 const STORE: &str = "byok_store";
 const INVALID: &str = "byok_invalid";
@@ -127,8 +130,6 @@ fn with_store<T>(_op: impl FnOnce(&dyn SecretStore) -> Result<T>) -> Result<T> {
 #[cfg(windows)]
 fn with_store<T>(op: impl FnOnce(&dyn SecretStore) -> Result<T>) -> Result<T> {
     use plinth_runtime::secrets::CredentialStore;
-    use std::sync::Mutex;
-    static GATE: Mutex<()> = Mutex::new(());
 
     // A disposable data directory must never silently pick up the signed-in user's prefix.
     if std::env::var_os("PLINTH_DATA_DIR").is_some()
@@ -136,8 +137,11 @@ fn with_store<T>(op: impl FnOnce(&dyn SecretStore) -> Result<T>) -> Result<T> {
     {
         return Err("byok_unavailable");
     }
-    let _guard = GATE.lock().map_err(|_| STORE)?;
-    op(&CredentialStore::for_user())
+    let store = CredentialStore::for_user();
+    let dir = plinth_runtime::filelock::credential_lock_directory().ok_or(STORE)?;
+    let gate = gate::Gate::new(&dir, &store.target(SLOT))?;
+    // Check the caller's reference only after acquiring the gate. Hold it through readback.
+    gate.run(|| op(&store))
 }
 
 pub fn current() -> Result<Option<Profile>> {

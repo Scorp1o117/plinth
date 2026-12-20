@@ -157,3 +157,6 @@ fn successful_write_without_matching_readback_does_not_publish_a_reference() {
     assert_eq!(save(&store, replacement, second()).err(), Some(STORE));
     assert_eq!(read(&store).unwrap().unwrap().key_ref, first());
 }
+
+#[cfg(windows)]
+mod process;

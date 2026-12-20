@@ -211,6 +211,13 @@ pub fn lock_directory() -> Option<PathBuf> {
     lock_dir()
 }
 
+/// The current Windows user's credential locks span all profiles and logon sessions.
+/// Keep them outside the model-lock sweep and independent of the model test directory.
+#[cfg(windows)]
+pub fn credential_lock_directory() -> Option<PathBuf> {
+    local_app_data().map(|local| local.join("Plinth").join("credential-locks"))
+}
+
 /// The folder the user's lock files live in when nothing overrides it: the platform's local app-data `Plinth/locks`.
 fn default_lock_dir() -> Option<PathBuf> {
     #[cfg(windows)]
