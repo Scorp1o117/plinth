@@ -134,6 +134,21 @@ impl GithubClient {
         })
     }
 
+    // Keep manifest fixtures on loopback even when the host has a system proxy.
+    #[cfg(test)]
+    pub(super) fn for_manifest_test(mut self, address: std::net::SocketAddr) -> Self {
+        assert!(address.ip().is_loopback());
+        let base = format!("http://{address}");
+        self.http = crate::download::http_client_builder()
+            .no_proxy()
+            .user_agent(concat!("plinth/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+        self.with_bases(&base, &base).with_token(None)
+    }
+
     /// Uses this token (or none) instead of the one in the environment. Sent to the official API
     /// address only.
     pub fn with_token(mut self, token: Option<String>) -> Self {

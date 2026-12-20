@@ -1177,6 +1177,9 @@ pub fn plain_error(e: &Error) -> String {
 }
 
 #[cfg(test)]
+mod manifest_access;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use github::{GhAsset, GhRelease};
