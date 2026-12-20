@@ -131,16 +131,21 @@ pub fn client_proof(token: &LocalToken, server_nonce: &[u8; 32], client_nonce: &
 // ------------------------------------------------------------------------------------------------ gateway side
 
 /// The challenges a gateway has handed out and not yet seen used.
+pub type Challenges = BoundChallenges<()>;
+
+/// Optional, process-local request state. It is consumed, evicted and expired with the
+/// challenge. It cannot be supplied over HTTP and never changes proof verification.
 #[derive(Debug)]
-pub struct Challenges {
+pub struct BoundChallenges<T> {
     ttl: Mutex<Duration>,
-    open: Mutex<HashMap<[u8; 32], Open>>,
+    open: Mutex<HashMap<[u8; 32], Open<T>>>,
 }
 
 #[derive(Debug)]
-struct Open {
+struct Open<T> {
     client_nonce: [u8; 32],
     at: Instant,
+    context: Option<T>,
 }
 
 /// The answer to a challenge request.
@@ -175,13 +180,13 @@ impl Reject {
     }
 }
 
-impl Default for Challenges {
+impl<T> Default for BoundChallenges<T> {
     fn default() -> Self {
-        Challenges { ttl: Mutex::new(NONCE_TTL), open: Mutex::new(HashMap::new()) }
+        Self { ttl: Mutex::new(NONCE_TTL), open: Mutex::new(HashMap::new()) }
     }
 }
 
-impl Challenges {
+impl<T> BoundChallenges<T> {
     /// Changes how long a challenge lives (tests use a short time).
     pub fn set_ttl(&self, ttl: Duration) {
         *self.ttl.lock().unwrap() = ttl;
@@ -203,12 +208,28 @@ impl Challenges {
                 open.remove(&oldest);
             }
         }
-        open.insert(sn, Open { client_nonce: cn, at: now });
+        open.insert(sn, Open { client_nonce: cn, at: now, context: None });
         Some(Issued { server_nonce: base64url(&sn), server_proof: base64url(&server_proof(token, &cn, &sn)), expires_in_secs: ttl.as_secs() })
     }
 
     /// Checks the proof header of one request and uses its challenge up, whatever the outcome (a wrong guess burns the nonce).
     pub fn check(&self, token: &LocalToken, header: Option<&str>, method: &str, target: &str, body: &[u8], now: Instant) -> Result<(), Reject> {
+        self.check_bound(token, header, method, target, body, now).map(|_| ())
+    }
+
+    /// Associate a restriction with an outstanding local request, once, before dispatch.
+    pub fn bind(&self, proof: &str, context: T) -> bool {
+        let Some(sn) = proof.split_once('.').and_then(|(n, _)| nonce32(n)) else { return false };
+        let mut open = self.open.lock().unwrap();
+        let Some(slot) = open.get_mut(&sn) else { return false };
+        if slot.context.is_some() {
+            return false;
+        }
+        slot.context = Some(context);
+        true
+    }
+
+    pub fn check_bound(&self, token: &LocalToken, header: Option<&str>, method: &str, target: &str, body: &[u8], now: Instant) -> Result<Option<T>, Reject> {
         let header = header.ok_or(Reject::Missing)?.trim();
         let (n, p) = header.split_once('.').ok_or(Reject::Malformed)?;
         let sn = nonce32(n).ok_or(Reject::Malformed)?;
@@ -219,7 +240,7 @@ impl Challenges {
         }
         let want = client_proof(token, &sn, &open.client_nonce, method, target, body);
         if ct_eq(&want, &presented) {
-            Ok(())
+            Ok(open.context)
         } else {
             Err(Reject::Mismatch)
         }
@@ -329,17 +350,27 @@ pub async fn send_signed(
     body: Option<&Value>,
     decorate: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 ) -> Result<reqwest::Response, PeerError> {
+    let (_, rb) = prepare_signed(client, origin, token, method, target, body).await?;
+    Ok(decorate(rb).send().await?)
+}
+
+/// Prepare exactly the request used by send_signed, allowing an in-process caller to bind
+/// its challenge to a local restriction before handing the request to the transport.
+pub async fn prepare_signed(
+    client: &reqwest::Client, origin: &str, token: &LocalToken, method: reqwest::Method,
+    target: &str, body: Option<&Value>,
+) -> Result<(String, reqwest::RequestBuilder), PeerError> {
     let bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| PeerError::Local(e.to_string()))?,
         None => Vec::new(),
     };
     let (url, wire) = wire_target(origin, target)?;
     let proof = prove(client, origin, token, method.as_str(), &wire, &bytes).await?;
-    let mut rb = client.request(method, url).header(PROOF_HEADER, proof);
+    let mut rb = client.request(method, url).header(PROOF_HEADER, &proof);
     if body.is_some() {
         rb = rb.header(reqwest::header::CONTENT_TYPE, "application/json").body(bytes);
     }
-    Ok(decorate(rb).send().await?)
+    Ok((proof, rb))
 }
 
 #[cfg(test)]
@@ -387,6 +418,22 @@ mod tests {
 
     fn header(sn: &[u8; 32], cn: &[u8; 32], method: &str, target: &str, body: &[u8]) -> String {
         format!("{}.{}", base64url(sn), base64url(&client_proof(&token(), sn, cn, method, target, body)))
+    }
+
+    #[test]
+    fn a_local_binding_is_single_use_and_never_admits_an_invalid_proof() {
+        let ch = BoundChallenges::default();
+        let now = Instant::now();
+        for (body, expected) in [("turn", Ok(Some(42))), ("different", Err(Reject::Mismatch))] {
+            let cn = random_nonce().unwrap();
+            let issued = ch.issue(&token(), &base64url(&cn), now).unwrap();
+            let proof = header(&nonce32(&issued.server_nonce).unwrap(), &cn, "POST", "/chat", b"turn");
+            assert!(ch.bind(&proof, 42));
+            assert!(!ch.bind(&proof, 43));
+            assert_eq!(ch.check_bound(&token(), Some(&proof), "POST", "/chat", body.as_bytes(), now), expected);
+            assert!(!ch.bind(&proof, 44));
+            assert_eq!(ch.open_count(), 0);
+        }
     }
 
     #[test]

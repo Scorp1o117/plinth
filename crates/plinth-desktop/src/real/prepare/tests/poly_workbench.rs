@@ -737,6 +737,59 @@ impl SplitRig {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_chat_bound_to_runner_after_peer_proof() {
+    let rig = SplitRig::new().await;
+    let (app, host, registry) = (&rig.app, &rig.host, &rig.layer.registry);
+    app.gateway_is_live(host.gateway.addr());
+    for name in ["alpha", "beta"] {
+        registry.remove(name).await.unwrap();
+    }
+    let bytes_seen = async || {
+        let port = host.running().unwrap().port;
+        let health = app.http.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap();
+        health.json::<Value>().await.unwrap()["chat_bytes"].as_u64().unwrap()
+    };
+    rig.start(None).await.unwrap();
+    let mut outcomes = Vec::new();
+    for same_alias in [true, false] {
+        let old = host.adopted_run().unwrap();
+        app.eng_update.lock().unwrap().staging_instance = Some(engine::adopted_page_token(&old));
+        let gate = app.test_gate("chat.after_proof");
+        let mut pending = Box::pin(desktop_turn(app, &rig.handle, "after-proof"));
+        tokio::select! {
+            result = &mut pending => panic!("turn finished before POST gate: {result}"),
+            reached = tokio::time::timeout(std::time::Duration::from_secs(30), gate.reached()) => reached.unwrap(),
+        }
+        engine::stop_instance_locked_inner(app, None).await.unwrap();
+        if same_alias {
+            rig.start(None).await.unwrap();
+        } else {
+            engine::start_instance_approved_checked(
+                app, &rig.handle, rig.repo, rig.file, "polystrata",
+                json!({"preset":"low_vram","extra_args":["--threads","4"]}),
+                None, Some(rig.approved.clone()), None, Some(&rig.id), None,
+            ).await.unwrap();
+        }
+        let new = host.adopted_run().unwrap();
+        assert_ne!(old.runner_token(), new.runner_token());
+        assert_eq!(old.alias == new.alias, same_alias);
+        assert_eq!(registry.snapshot().await.entries().len(), 1);
+        app.eng_update.lock().unwrap().staging_instance = None;
+        let before = bytes_seen().await;
+        gate.open();
+        let result = pending.await;
+        let delta = bytes_seen().await - before;
+        eprintln!("POST_GATE same_alias={same_alias} result={result} successor_chat_bytes={delta}");
+        outcomes.push((result, delta));
+        assert_eq!(desktop_turn(app, &rig.handle, "current").await, "ok");
+        assert!(bytes_seen().await > before + delta);
+        assert_eq!(v1_chat(host.gateway.addr().port(), &old.alias).await.0, 200, "ordinary compatibility routing still works");
+    }
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+    assert!(outcomes.iter().all(|(result, delta)| result != "ok" && *delta == 0), "{outcomes:?}");
+}
+
 fn shard_reads(log: &[(PathBuf, u64)], shard: &Path) -> (u64, u64) {
     log.iter()
         .filter(|(p, _)| p == shard || p.canonicalize().ok() == shard.canonicalize().ok())

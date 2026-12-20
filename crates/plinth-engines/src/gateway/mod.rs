@@ -274,6 +274,37 @@ impl BackendHandle {
     }
 }
 
+/// Process-local only. The signed request's one-use challenge carries this all the
+/// way through admission. No routing token is put into headers, JSON or request logs.
+struct DesktopChat {
+    run: crate::host::AdoptedRun,
+    model: String,
+    port: u16,
+    pid: u32,
+}
+
+impl DesktopChat {
+    async fn current(&self, st: &GwState) -> bool {
+        let Some(reg) = st.registry.read().unwrap().clone() else { return false };
+        let Some(runner) = reg.runner_handle(&self.run.alias).await else { return false };
+        // Compatibility fallback is appropriate for ordinary API clients, never for
+        // a desktop request prepared for a particular runner.
+        if !matches!(reg.snapshot().await.resolve(&self.model), IdResolution::Found(a) if a == self.run.alias) {
+            return false;
+        }
+        let (view, token) = runner.view_with_token();
+        let backend = st.backend.read().unwrap();
+        token == self.run.runner_token() && view.is_published()
+            && view.port == Some(self.port) && view.pid == Some(self.pid)
+            && *st.backend_generation.read().unwrap() == Some(self.run.generation)
+            && backend.as_ref().is_some_and(|b| b.alias == self.run.alias && b.port == self.port && b.engine == Some(EngineId::Polystrata))
+    }
+}
+
+fn changed_chat(g: &mut LogGuard) -> Response {
+    openai_error(503, Coded::new(Code::ChatNoModel), "The active model changed before dispatch.", "model_changed", g)
+}
+
 struct GwState {
     backend: RwLock<Option<ActiveBackend>>,
     /// Publication identity for a backend adopted from the desktop's instance registry. `None`
@@ -302,7 +333,8 @@ struct GwState {
     /// See [`GatewayConfig::api_thinking_off`]. Read once per inference request, so a settings change needs no restart.
     api_thinking_off: AtomicBool,
     /// The challenges handed out to programs on this PC that want to change something (see [`plinth_runtime::local_peer`]).
-    challenges: plinth_runtime::local_peer::Challenges,
+    challenges: plinth_runtime::local_peer::BoundChallenges<DesktopChat>,
+    desktop_http: reqwest::Client,
     /// Inference requests being served now, and when the last one started or ended (for the idle timer).
     in_flight: AtomicU64,
     last_activity: Mutex<Instant>,
@@ -520,7 +552,14 @@ impl Gateway {
             shutdown_hook: RwLock::new(None),
             local_token: RwLock::new(cfg.local_token.clone()),
             api_thinking_off: AtomicBool::new(cfg.api_thinking_off),
-            challenges: plinth_runtime::local_peer::Challenges::default(),
+            challenges: Default::default(),
+            // Each bound POST must use one fresh socket. Never redirect or replay it
+            // onto another connection after checking the owner of the connected port.
+            desktop_http: crate::download::http_client_builder()
+                .http1_only().no_proxy().pool_max_idle_per_host(0)
+                .connect_timeout(Duration::from_secs(5))
+                .redirect(reqwest::redirect::Policy::none()).retry(reqwest::retry::never())
+                .build().map_err(|e| Error::Gateway(e.to_string()))?,
             in_flight: AtomicU64::new(0),
             last_activity: Mutex::new(Instant::now()),
             clients: Mutex::new(HashMap::new()),
@@ -879,6 +918,15 @@ impl Gateway {
         *self.state.local_token.write().unwrap() = t;
     }
 
+    pub async fn desktop_chat_current(&self, run: &crate::host::AdoptedRun, model: &str, port: u16, pid: u32) -> bool {
+        DesktopChat { run: run.clone(), model: model.to_owned(), port, pid }.current(&self.state).await
+    }
+
+    /// Bind a desktop chat to this gateway's outstanding proof before sending it.
+    pub fn bind_desktop_chat(&self, proof: &str, run: crate::host::AdoptedRun, model: String, port: u16, pid: u32) -> bool {
+        self.state.challenges.bind(proof, DesktopChat { run, model, port, pid })
+    }
+
     /// How long a challenge for a state-changing request stays valid (30 s). Tests use a short time.
     #[doc(hidden)]
     pub fn set_challenge_ttl(&self, ttl: Duration) {
@@ -986,6 +1034,7 @@ struct LiveCell {
 /// the client abandons is still logged (with `client_aborted`).
 struct LogGuard {
     st: Arc<GwState>,
+    desktop_chat: Option<DesktopChat>,
     entry: Entry,
     started: Instant,
     ts_ms: i64,
@@ -997,6 +1046,7 @@ impl LogGuard {
         let peer = peer.to_canonical();
         Self {
             st: st.clone(),
+            desktop_chat: None,
             entry: Entry {
                 id: st.seq.fetch_add(1, Ordering::Relaxed),
                 method: method.to_string(),
@@ -1443,9 +1493,15 @@ async fn handle(State(st): State<Arc<GwState>>, ConnectInfo(peer): ConnectInfo<S
                 Ok(b) => b,
                 Err(_) => return openai_error(413, Coded::new(Code::RequestTooLarge), "the request is too large", "request_too_large", &mut g),
             };
-            if let Err(why) = st.challenges.check(&token, Some(proof), method.as_str(), &format!("{path}{query}"), &bytes, Instant::now()) {
-                g.entry.auth = Some("failed");
-                return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", why.reason()), "unauthorized", &mut g);
+            g.desktop_chat = match st.challenges.check_bound(&token, Some(proof), method.as_str(), &format!("{path}{query}"), &bytes, Instant::now()) {
+                Ok(ctx) => ctx,
+                Err(why) => {
+                    g.entry.auth = Some("failed");
+                    return openai_error(401, Coded::new(Code::LocalTokenRequired), &format!("this request needs proof that it comes from the Windows user who runs Plinth ({}); use the Plinth app or the plinth command of that user", why.reason()), "unauthorized", &mut g);
+                }
+            };
+            if g.desktop_chat.is_some() && (method != Method::POST || path != "/v1/chat/completions") {
+                return changed_chat(&mut g);
             }
             body = Body::from(bytes);
             g.entry.auth = Some(security::Auth::LocalProof.as_str());
@@ -1754,6 +1810,9 @@ async fn route(
     let registry = { st.registry.read().unwrap().clone() };
     if let Some(reg) = &registry {
         return route_instances(st, reg.clone(), g, method, path, query, headers, body, max_body, admitted).await;
+    }
+    if g.desktop_chat.is_some() {
+        return changed_chat(&mut g);
     }
     let mut backend = st.backend.read().unwrap().clone();
     g.entry.backend_port = backend.as_ref().map(|b| b.port);
@@ -2113,6 +2172,11 @@ async fn route_instances(
             }
         },
     };
+    if let Some(pin) = &g.desktop_chat {
+        if alias != pin.run.alias || g.entry.model.as_ref() != Some(&pin.model) || !pin.current(st).await {
+            return changed_chat(&mut g);
+        }
+    }
     g.entry.alias = Some(alias.clone());
     g.entry.route_kind = Some(route);
 
@@ -2134,6 +2198,9 @@ async fn route_instances(
     let mut pending: Option<QueuePermit> = None;
     let mut view = inst.view.clone();
     if !view.is_published() {
+        if g.desktop_chat.is_some() {
+            return changed_chat(&mut g);
+        }
         // State answers come from the runner's live view, never a stale port (section 3).
         match view.state {
             RunnerState::Stopping => return state_answer(&alias, &view).answer(&mut g, messages),
@@ -2581,12 +2648,26 @@ async fn proxy_instance(
     permit: QueuePermit,
 ) -> Response {
     let url = format!("http://127.0.0.1:{}{path_and_query}", target.port);
-    let mut rq = st.http.request(method.clone(), &url);
+    let mut rq = if let Some(pin) = g.desktop_chat.take() {
+        if pin.run.alias != target.alias || pin.port != target.port || !pin.current(st).await {
+            return changed_chat(&mut g);
+        }
+        let state = st.clone();
+        // HTTP/1 consumes the body only on the connected socket. If the port was
+        // recycled while connecting, fail before yielding a single application byte.
+        st.desktop_http.post(&url).header(header::CONTENT_LENGTH, body.len())
+            .body(reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+                if !pin.current(&state).await {
+                    return Err(std::io::Error::other("model changed during dispatch"));
+                }
+                Ok(body)
+            })))
+    } else {
+        let rq = st.http.request(method.clone(), &url);
+        if method == Method::POST { rq.body(body) } else { rq }
+    };
     if let Some(ct) = headers.get(header::CONTENT_TYPE) {
         rq = rq.header(header::CONTENT_TYPE, ct);
-    }
-    if method == Method::POST {
-        rq = rq.body(body);
     }
     match rq.send().await {
         Ok(up) => {

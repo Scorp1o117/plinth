@@ -50,6 +50,7 @@ struct FakeState {
     refuse_warmup: Option<String>,
     started: Instant,
     in_flight: AtomicU64,
+    chat_bytes: AtomicU64,
 }
 
 impl FakeState {
@@ -178,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         refuse_warmup,
         started: Instant::now(),
         in_flight: AtomicU64::new(0),
+        chat_bytes: AtomicU64::new(0),
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -214,7 +216,7 @@ fn json_response(status: StatusCode, body: &Value) -> Response {
 
 async fn health(State(st): State<Arc<FakeState>>) -> Response {
     if st.healthy_now() {
-        json_response(StatusCode::OK, &json!({"status": "ok", "engine": "fake"}))
+        json_response(StatusCode::OK, &json!({"status": "ok", "engine": "fake", "chat_bytes": st.chat_bytes.load(Ordering::SeqCst)}))
     } else if st.mode == Mode::Unhealthy {
         json_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -236,6 +238,7 @@ async fn models(State(st): State<Arc<FakeState>>) -> Response {
 }
 
 async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
+    st.chat_bytes.fetch_add(body.len() as u64, Ordering::SeqCst);
     if let Some(reason) = &st.refuse_warmup {
         return json_response(
             StatusCode::SERVICE_UNAVAILABLE,

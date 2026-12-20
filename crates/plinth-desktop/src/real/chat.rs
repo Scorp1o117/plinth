@@ -20,6 +20,7 @@ fn done_err(h: &AppHandle, id: &str, e: UiErr) {
 
 /// Why the chat request was not sent or not answered.
 enum SendError {
+    Changed,
     /// This Windows user has no local token, so the program at the address cannot be told from Plinth. Nothing was sent.
     NoToken,
     Peer(plinth_runtime::local_peer::PeerError),
@@ -223,38 +224,53 @@ fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
     (think, delta, usage)
 }
 
-/// During a deferred update the page stays running. Verify the actual gateway route and
-/// published runner without taking the host operation lock held by the updater.
-async fn chat_route_current(app: &Arc<App>, inst: &Instance, addr: &str) -> bool {
-    use plinth_engines::{instances::RouteOutcome, EngineId};
+struct ChatDispatch {
+    host: Arc<plinth_engines::host::EngineHost>,
+    run: plinth_engines::host::AdoptedRun,
+    port: u16,
+}
+
+/// A turn can begin before staging starts. Bind routed PolyStrata turns even when
+/// the update flag has not been set yet, without acquiring the host operation lock.
+async fn chat_dispatch(app: &Arc<App>, inst: &Instance, addr: &str) -> Result<Option<ChatDispatch>, ()> {
+    use plinth_engines::EngineId;
     let staging = app.eng_update.lock().unwrap().staging_instance.clone();
-    if let Some(id) = staging {
-        let Some(host) = super::engine::current_host(app).await else { return false };
-        let Some(ad) = host.adopted_run() else { return false };
-        if id != inst.instance_id || id != super::engine::adopted_page_token(&ad)
-            || addr != format!("127.0.0.1:{}", host.gateway.addr().port()) {
-            return false;
+    let routed = inst.engine == EngineId::Polystrata.as_str() && inst.instance_id.starts_with("adopted:")
+        && app.instances.lock().unwrap().as_ref().is_some_and(|layer| layer.routing);
+    let dispatch = if staging.is_some() || routed {
+        let host = super::engine::current_host(app).await.ok_or(())?;
+        let ad = host.adopted_run().ok_or(())?;
+        let run = host.running().ok_or(())?;
+        if staging.is_some_and(|id| id != inst.instance_id)
+            || inst.instance_id != super::engine::adopted_page_token(&ad)
+            || addr != format!("127.0.0.1:{}", host.gateway.addr().port())
+            || run.generation != ad.generation || run.instance != inst.instance_id
+            || run.engine != EngineId::Polystrata
+            || !host.gateway.desktop_chat_current(&ad, &inst.alias, run.port, inst.pid).await {
+            return Err(());
         }
-        // A user-supplied model alias can differ from the registry alias.
-        let Some(registry) = host.gateway.registry() else { return false };
-        let map = registry.snapshot().await;
-        if !matches!(map.route_model(Some(&inst.alias)), RouteOutcome::Instance { alias, .. } if alias == ad.alias) {
-            return false;
-        }
-        let Some(runner) = registry.runner_handle(&ad.alias).await else { return false };
-        let (view, token) = runner.view_with_token();
-        let Some(run) = host.running() else { return false };
-        if !view.is_published() || token != ad.runner_token() || view.pid != Some(inst.pid)
-            || view.port != Some(run.port) || run.generation != ad.generation || run.instance != id
-            || run.engine != EngineId::Polystrata || host.adopted_run().as_ref() != Some(&ad)
-            || host.gateway.backend_generation() != Some(ad.generation)
-            || !host.gateway.backend().is_some_and(|b| b.alias == ad.alias && b.port == run.port && b.engine == Some(run.engine)) {
-            return false;
-        }
-    }
-    // The asynchronous vision probe may have crossed a stop or a new publication.
+        Some(ChatDispatch { host, run: ad, port: run.port })
+    } else { None };
     let page = app.instance.lock().unwrap();
-    page.state == "running" && page.instance_id == inst.instance_id && page.alias == inst.alias && page.pid == inst.pid
+    if page.state != "running" || page.instance_id != inst.instance_id || page.alias != inst.alias || page.pid != inst.pid {
+        return Err(());
+    }
+    Ok(dispatch)
+}
+
+async fn send_bound(
+    app: &App, origin: &str, inst: &Instance, body: &Value, target: ChatDispatch,
+) -> Result<reqwest::Response, SendError> {
+    let token = super::hub::local_token().ok_or(SendError::NoToken)?;
+    let (proof, request) = plinth_runtime::local_peer::prepare_signed(
+        &app.http, origin, &token, reqwest::Method::POST, "/v1/chat/completions", Some(body),
+    ).await.map_err(SendError::Peer)?;
+    if !target.host.gateway.bind_desktop_chat(&proof, target.run, inst.alias.clone(), target.port, inst.pid) {
+        return Err(SendError::Changed);
+    }
+    #[cfg(test)]
+    app.cross_test_gate("chat.after_proof").await;
+    request.send().await.map_err(|e| SendError::Peer(e.into()))
 }
 
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>, summary_tokens: Option<u32>) {
@@ -286,9 +302,9 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
         }
     };
     let addr = app.gateway_addr.lock().unwrap().clone();
-    if !chat_route_current(&app, &inst, &addr).await {
+    let Ok(dispatch) = chat_dispatch(&app, &inst, &addr).await else {
         return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
-    }
+    };
     let mut body = chat_body(&inst.alias, &messages, &app.settings().chat);
     if let Some(n) = summary_tokens {
         body["max_tokens"] = json!(n.clamp(1, 512));
@@ -300,8 +316,12 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     // streamed as before. Without a token (Credential Manager gave none) nothing is sent: the conversation is the user's content
     // and Plinth cannot tell whether the program on that port is Plinth, so it says what is wrong instead (`send` below).
     let origin = format!("http://{addr}");
-    let sent = send(&app.http, &origin, super::hub::local_token().as_ref(), &body).await;
+    let sent = match dispatch {
+        Some(target) => send_bound(&app, &origin, &inst, &body, target).await,
+        None => send(&app.http, &origin, super::hub::local_token().as_ref(), &body).await,
+    };
     let resp = match sent {
+        Err(SendError::Changed) => return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH])),
         Ok(r) => r,
         Err(SendError::NoToken) => {
             app.log(&h, "error", "gateway", "The chat request was not sent: this Windows user has no local Plinth token, so the program at the gateway address cannot be told from Plinth".to_string());
