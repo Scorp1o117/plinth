@@ -162,6 +162,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/health", get(health))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
+        .route("/v1/embeddings", post(embeddings))
         .route("/v1/responses", post(responses))
         .route("/v1/audio/transcriptions", post(audio))
         .route("/shutdown", post(shutdown))
@@ -285,6 +286,52 @@ async fn chat(State(st): State<Arc<FakeState>>, body: Bytes) -> Response {
     };
     st.in_flight.fetch_sub(1, Ordering::SeqCst);
     response
+}
+
+// Fixed protocol probes, not a tokenizer. Echo only synthetic input and credential presence.
+async fn embeddings(
+    State(st): State<Arc<FakeState>>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let input = &request["input"];
+    if input.is_null() {
+        return json_response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!({"error":{"message":"fake engine requires input","type":"invalid_request_error",
+                "param":"input","code":"missing_input"}}),
+        );
+    }
+    let credential = ["authorization", "x-api-key", "cookie", "proxy-authorization"]
+        .iter()
+        .any(|name| headers.contains_key(*name));
+    let batch = input
+        .as_array()
+        .filter(|xs| !xs.first().is_some_and(Value::is_number));
+    let count = batch.map_or(1, Vec::len);
+    let data: Vec<_> = (0..count)
+        .map(|index| {
+            let embedding = if request["encoding_format"] == "base64" {
+                json!("AACAPwAAAL8=") // [1.0, -0.5] as little-endian f32
+            } else {
+                json!([index + 1, -0.5])
+            };
+            json!({"object":"embedding","index":index,"embedding":embedding})
+        })
+        .collect();
+    json_response(
+        StatusCode::OK,
+        &json!({
+            "object":"list","model":st.alias,"data":data,
+            "usage":{"prompt_tokens":7,"total_tokens":7},
+            "probe":{
+                "body":request,"query":uri.query(),
+                "credential":credential,
+            }
+        }),
+    )
 }
 
 fn responses_tool_output(request: &Value) -> Option<String> {
