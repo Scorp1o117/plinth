@@ -5,6 +5,8 @@
 //!   SSE chunk of a streaming one; both are used as they are.
 //! * Anthropic-style answers carry `usage.input_tokens` / `output_tokens` (streaming: in
 //!   `message_start` and `message_delta`).
+//! * OpenAI Responses streaming carries generated text in `response.output_text.delta` string
+//!   deltas and final usage nested under `response.completed.response.usage`.
 //! * When an engine reports nothing, the counts are estimated (about four characters per token) and
 //!   the record says so.
 //!
@@ -61,6 +63,10 @@ impl Usage {
         if let Some(u) = v.pointer("/message/usage").filter(|u| u.is_object()) {
             self.merge_usage(u);
         }
+        // OpenAI Responses streaming: response.completed { response: { usage } }
+        if let Some(u) = v.pointer("/response/usage").filter(|u| u.is_object()) {
+            self.merge_usage(u);
+        }
         if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
             self.merge_timings(t);
         }
@@ -79,7 +85,12 @@ impl Usage {
                 self.completion_tokens = Some(c);
             }
         }
-        if let Some(c) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).or_else(|| n("cache_read_input_tokens")) {
+        if let Some(c) = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64))
+            .or_else(|| n("cache_read_input_tokens"))
+        {
             self.cached_tokens = Some(c);
         }
     }
@@ -110,11 +121,15 @@ impl Usage {
 /// What the answer's JSON says about generated text, for the first-token time and for estimates.
 fn delta_text_len(v: &Value) -> usize {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map_or(0, str::len);
-    s("/choices/0/delta/content")
+    let mut n = s("/choices/0/delta/content")
         + s("/choices/0/delta/reasoning_content")
         + s("/choices/0/text")
         + s("/delta/text")
-        + s("/delta/thinking")
+        + s("/delta/thinking");
+    if v.get("type").and_then(Value::as_str) == Some("response.output_text.delta") {
+        n += v.get("delta").and_then(Value::as_str).map_or(0, str::len);
+    }
+    n
 }
 
 fn full_text_len(v: &Value) -> usize {
@@ -122,6 +137,13 @@ fn full_text_len(v: &Value) -> usize {
     let mut n = s("/choices/0/message/content") + s("/choices/0/message/reasoning_content") + s("/choices/0/text");
     if let Some(parts) = v.get("content").and_then(Value::as_array) {
         n += parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::len).sum::<usize>();
+    }
+    if let Some(items) = v.get("output").and_then(Value::as_array) {
+        for item in items {
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                n += parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::len).sum::<usize>();
+            }
+        }
     }
     n
 }
