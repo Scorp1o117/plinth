@@ -72,6 +72,28 @@ class LinkTest(unittest.TestCase):
         self.assertTrue(link.binding.check(self.a, SHA, self.engine)["bound"])
         self.assertEqual(self.engine.read_bytes(), b"never executed")
 
+    def test_digest_case_and_rejected_revocations(self):
+        mixed = SHA[:32].upper() + SHA[32:]
+        for route, raw, digest in (
+            (("-", SHA.upper()), self.raw, SHA.upper()),
+            (("-", mixed), self.raw, mixed),
+            ((SHARE,), b"", mixed),
+        ):
+            with self.subTest(route=route):
+                args = (self.b, self.engine, *route)
+                view = self.cli("preview", *args, raw=raw)
+                self.cli("import", *args, "--confirm", view["confirmation"], raw=raw)
+                for bad in ("f" * 64, digest[:-1], digest + "0", "G" + digest[1:],
+                            " " + digest, digest + "\n"):
+                    self.cli("revoke", self.b, bad, "--confirm", reject=True)
+                    self.assertTrue(link.binding.check(self.b, SHA, self.engine)["bound"])
+                result = self.cli("revoke", self.b, digest, "--confirm")
+                self.assertEqual(result, {"bound": False, "sha256": SHA})
+                with link.binding.database(link.binding.location(self.b), "check") as db:
+                    self.assertEqual(db.execute("SELECT raw, binding FROM packages").fetchone(),
+                                     (self.raw, None))
+                self.assertEqual(self.engine.read_bytes(), b"never executed")
+
     def test_unlisted_offline_digest_change_even_with_updated_checksum(self):
         market = Catalog([])
         original = link.plan(market, self.raw, self.b, self.engine, expected=SHA)

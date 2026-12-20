@@ -41,8 +41,8 @@ def confirm_import(market, source, profile, engine, *, confirmation, expected=No
 
 def revoke(profile, digest, *, confirmed=False):
     author.require(confirmed is True, "confirm removal of the local reference")
-    author.require(author.text(digest, "[0-9a-f]{64}"), "expected lowercase SHA-256")
-    return binding.revoke(profile, digest)
+    author.require(author.text(digest, "[0-9a-fA-F]{64}"), "expected 64 hexadecimal SHA-256 digits")
+    return binding.revoke(profile, digest.lower())
 
 
 def main(args):
