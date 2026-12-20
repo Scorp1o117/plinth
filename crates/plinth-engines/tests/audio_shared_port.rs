@@ -25,11 +25,15 @@ import os, socket, sys, time
 
 mode, d = sys.argv[1], sys.argv[2]
 port = int(sys.argv[3]) if len(sys.argv) > 3 else 0
-if mode in ('exact4', 'wild4'):
+if mode in ('exact4', 'wild4', 'offexact4'):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-    s.bind(('127.0.0.1' if mode == 'exact4' else '0.0.0.0', port))
+    s.bind(('0.0.0.0' if mode == 'wild4' else '127.0.0.1', port))
+    if mode == 'offexact4':
+        # SO_BINDTOIFINDEX sets the same socket field as SO_BINDTODEVICE.
+        # A non-loopback index works even in a namespace containing only lo.
+        s.setsockopt(socket.SOL_SOCKET, getattr(socket, 'SO_BINDTOIFINDEX', 62), 42)
 else:
     s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -738,6 +742,43 @@ async fn same_thread_dual_stack_listener_attaches_without_accept() {
     );
     gw.set_audio_hosts(None, None).unwrap();
     gw.shutdown().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn off_interface_exact_does_not_mask_the_loopback_wildcard_owner() {
+    use plinth_engines::port::{prove_port_ownership, PortOwnership};
+
+    let gw = setup().await;
+    let off = PyHelper::start("offexact4", None);
+    let port = off.port;
+    assert!(gw.set_audio_hosts(None, Some(port)).is_err());
+    let wild = PyHelper::start("wild4", Some(port));
+    assert_eq!(
+        prove_port_ownership(port, &[off.pid]),
+        PortOwnership::Foreign { pid: Some(wild.pid) }
+    );
+    assert!(prove_port_ownership(port, &[wild.pid]).is_owned());
+    gw.set_audio_hosts(None, Some(port)).unwrap();
+    let response = post(&gw, TTS, TTS_BODY).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), TTS_BODY);
+    assert_eq!(wild.received(), TTS_BODY);
+    assert_eq!(wait_file(&wild.dir.join("accepted"), WAIT), "1");
+    assert_eq!(off.accepted(), 0);
+    assert_eq!(off.bytes(), 0);
+
+    // An eligible exact listener now supersedes the wildcard. The old pin must
+    // reject the newly accepted connection before writing even HTTP headers.
+    let replacement = PyHelper::start("exact4", Some(port));
+    assert_eq!(post(&gw, TTS, TTS_BODY).await.status(), 502);
+    assert_eq!(wait_file(&replacement.dir.join("bytes"), WAIT), "0");
+    assert!(replacement.received().is_empty());
+    gw.set_audio_hosts(None, None).unwrap();
+    gw.shutdown().await;
+    replacement.stop();
+    wild.stop();
+    off.stop();
 }
 
 #[cfg(target_os = "linux")]

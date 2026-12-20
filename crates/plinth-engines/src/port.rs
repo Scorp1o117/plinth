@@ -656,12 +656,44 @@ fn prove_linux(port: u16, claimed_pids: &[u32]) -> PortOwnership {
             reason: format!("no process is listening on port {port} yet"),
         };
     }
-    // Only an IPv6 wildcard needs the per-socket V6ONLY diagnostic; an unrelated ::1 row does not.
-    let needs_diag = rows
-        .iter()
-        .any(|row| row.v6 && is_tcp6_wildcard(&row.ip));
-    let diag = if needs_diag { ipv6_only_by_inode() } else { None };
-    let candidates = select_linux_candidates(&rows, diag.as_ref());
+    // /proc omits sk_bound_dev_if. An exact bind on another device must not
+    // hide a wildcard that actually receives loopback traffic.
+    let mut diag = HashMap::new();
+    for v6 in [false, true] {
+        if rows.iter().any(|row| row.v6 == v6) {
+            if let Some(entries) = listener_diag(port, v6) {
+                diag.extend(entries);
+            }
+        }
+    }
+    // Keep the existing single-listener fallback when SOCK_DIAG is unavailable.
+    // With competing addresses, /proc alone cannot prove which tier wins.
+    rows.retain(|row| {
+        row.ip == proc_loopback(row.v6)
+            || if row.v6 {
+                is_tcp6_wildcard(&row.ip) || row.ip == mapped_wildcard()
+            } else {
+                row.ip == "00000000"
+            }
+    });
+    if rows.len() > 1 && rows.iter().any(|row| !diag.contains_key(&row.inode)) {
+        return PortOwnership::Unproven {
+            reason: format!("cannot verify the bound interfaces of shared listeners on port {port}"),
+        };
+    }
+    // Linux LOOPBACK_IFINDEX is 1 in each network namespace. Zero means unbound.
+    const LOOPBACK_IFINDEX: u32 = 1;
+    let mut v6only = HashMap::new();
+    rows.retain(|row| match diag.get(&row.inode) {
+        Some(info) => {
+            if let Some(value) = info.v6only {
+                v6only.insert(row.inode.clone(), value);
+            }
+            matches!(info.ifindex, 0 | LOOPBACK_IFINDEX)
+        }
+        None => true,
+    });
+    let candidates = select_linux_candidates(&rows, Some(&v6only));
     if candidates.known.is_empty() && candidates.unknown.is_empty() {
         return PortOwnership::Unproven {
             reason: format!(
@@ -741,11 +773,15 @@ fn is_tcp6_wildcard(ip: &str) -> bool {
     ip == "00000000000000000000000000000000"
 }
 
-/// Per-socket `IPV6_V6ONLY` map for listening IPv6 sockets, read from the kernel's
-/// `NETLINK_SOCK_DIAG` table (`INET_DIAG_SKV6ONLY`, attribute 11). None means the diagnostic
-/// socket could not be read; callers then refuse ambiguous shared ports rather than guessing.
 #[cfg(target_os = "linux")]
-fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
+struct ListenerDiag {
+    ifindex: u32,
+    v6only: Option<bool>,
+}
+
+/// Bound interface and optional IPV6_V6ONLY flag by LISTEN inode for this port.
+#[cfg(target_os = "linux")]
+fn listener_diag(port: u16, v6: bool) -> Option<HashMap<String, ListenerDiag>> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     #[repr(C)]
     struct SockAddrNl {
@@ -754,7 +790,14 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
         nl_pid: u32,
         nl_groups: u32,
     }
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
     unsafe extern "C" {
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
         fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
         fn bind(fd: i32, addr: *const SockAddrNl, len: u32) -> i32;
         fn sendto(
@@ -806,9 +849,10 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
         req[4..6].copy_from_slice(&SOCK_DIAG_BY_FAMILY.to_ne_bytes());
         req[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
         req[8..12].copy_from_slice(&1u32.to_ne_bytes());
-        req[16] = 10; // AF_INET6
+        req[16] = if v6 { 10 } else { 2 }; // AF_INET6 / AF_INET
         req[17] = 6; // IPPROTO_TCP
         req[20..24].copy_from_slice(&TCP_LISTEN_STATE.to_ne_bytes());
+        req[24..26].copy_from_slice(&port.to_be_bytes()); // idiag_sport
         let sent = sendto(
             fd.as_raw_fd(),
             req.as_ptr(),
@@ -823,7 +867,17 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
         let mut map = HashMap::new();
         let mut buf = vec![0u8; 65536];
         let mut done = false;
+        let deadline = Instant::now() + Duration::from_millis(100);
         while !done {
+            let mut pfd = PollFd {
+                fd: fd.as_raw_fd(),
+                events: 1, // POLLIN
+                revents: 0,
+            };
+            let remaining = deadline.checked_duration_since(Instant::now())?;
+            if poll(&mut pfd, 1, remaining.as_millis() as i32) != 1 || pfd.revents & 1 == 0 {
+                return None;
+            }
             let mut from = SockAddrNl {
                 nl_family: 0,
                 nl_pad: 0,
@@ -835,11 +889,11 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
                 fd.as_raw_fd(),
                 buf.as_mut_ptr(),
                 buf.len(),
-                0,
+                0x40, // MSG_DONTWAIT: never wait beyond the poll deadline
                 &mut from,
                 &mut from_len,
             );
-            if n <= 0 {
+            if n <= 0 || from.nl_pid != 0 || from_len != addr_len {
                 return None;
             }
             let n = n as usize;
@@ -853,7 +907,8 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
                 match typ {
                     NLMSG_DONE => done = true,
                     NLMSG_ERROR => {
-                        let err = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().ok()?);
+                        let error = buf[off + 16..off + len].get(..4)?;
+                        let err = i32::from_ne_bytes(error.try_into().ok()?);
                         if err != 0 {
                             return None;
                         }
@@ -861,7 +916,9 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
                     }
                     SOCK_DIAG_BY_FAMILY => {
                         let payload = &buf[off + 16..off + len];
-                        if payload.len() >= 72 {
+                        if payload.len() >= 72 && payload[4..6] == port.to_be_bytes() {
+                            // inet_diag_msg.id.idiag_if follows the two 16-byte addresses.
+                            let ifindex = u32::from_ne_bytes(payload[40..44].try_into().ok()?);
                             let inode =
                                 u32::from_ne_bytes(payload[68..72].try_into().ok()?);
                             if inode != 0 {
@@ -882,9 +939,7 @@ fn ipv6_only_by_inode() -> Option<HashMap<String, bool>> {
                                     }
                                     attr += (alen + 3) & !3;
                                 }
-                                if let Some(v) = v6only {
-                                    map.insert(inode.to_string(), v);
-                                }
+                                map.insert(inode.to_string(), ListenerDiag { ifindex, v6only });
                             }
                         }
                     }
