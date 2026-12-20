@@ -62,6 +62,19 @@ pub const ENGINE_VERSION: &str = "0.1.77";
 const GGUF_KIND: &str = "gguf";
 const TOKENIZER_KIND: &str = "native-tokenizer";
 
+/// A declared architecture other than the one the Qwen4-only splitter was built for. Missing or
+/// empty metadata is not a known mismatch and is still handed to the engine's own decision.
+fn incompatible_gguf_architecture(model: &ModelFiles) -> Option<&str> {
+    model.facts.architecture.as_deref().filter(|arch| !arch.is_empty() && *arch != qwen4::ARCH)
+}
+
+fn incompatible_gguf_architecture_error(arch: &str) -> Error {
+    Error::Unsupported(format!(
+        "Strata's GGUF conversion requires the {} architecture, but this model declares {arch}. No conversion was started.",
+        qwen4::ARCH
+    ))
+}
+
 /// Calls Strata's own tokenizer converter. Arguments: control folder, source folder, output folder.
 const TOKENIZER_SCRIPT: &str = "import pathlib,sys\nsys.dont_write_bytecode=True\nt,s,o=map(pathlib.Path,sys.argv[1:])\nsys.path.insert(0,str(t/'tools'))\nfrom strata_tokenizer import extract_hf\nextract_hf(s,o,pre='qwen35')\nprint(o/'tokenizer')\n";
 
@@ -251,11 +264,8 @@ impl StrataAdapter {
         // This job uses the Qwen4-only splitter. Reject a known mismatch before
         // estimating writes or constructing a job; cached conversions and the
         // independent PolyStrata route do not pass through this check.
-        if let Some(arch) = model.facts.architecture.as_deref().filter(|arch| !arch.is_empty() && *arch != qwen4::ARCH) {
-            return Err(Error::Unsupported(format!(
-                "Strata's GGUF conversion requires the {} architecture, but this model declares {arch}. No conversion was started.",
-                qwen4::ARCH
-            )));
+        if let Some(arch) = incompatible_gguf_architecture(model) {
+            return Err(incompatible_gguf_architecture_error(arch));
         }
         let env = PyEnv::from_build(build)?;
         let tool = |n: &str| env.tools_dir().join(n).to_string_lossy().into_owned();
@@ -2104,7 +2114,15 @@ impl EngineAdapter for StrataAdapter {
                         qwen4::PLE_TENSOR
                     )),
                 }
+                // A lookup error is a real read/build error, not a cache state: keep it instead of
+                // replacing it with the architecture sentence. A valid stamped conversion may still
+                // be reused; only a new conversion is refused for a known wrong architecture.
                 let (dir, st) = self.gguf_status_for(&build, model)?;
+                if !st.usable() {
+                    if let Some(arch) = incompatible_gguf_architecture(model) {
+                        return Err(incompatible_gguf_architecture_error(arch));
+                    }
+                }
                 if st.usable() {
                     steps.push(format!("Use the converted trunk, pack and expert profile in {} (stamp checked).", dir.display()));
                 } else {
@@ -2171,7 +2189,19 @@ impl EngineAdapter for StrataAdapter {
                 let inputs = Self::tokenizer_inputs_for(&plan.build, Some(&plan.model))?;
                 matches!(derived::lookup(&self.library, EngineId::Strata, TOKENIZER_KIND, &inputs)?.1, Status::Missing)
             }
-            Route::Gguf => matches!(self.gguf_status_for(&plan.build, &plan.model)?.1, Status::Missing),
+            Route::Gguf => {
+                let (_, st) = self.gguf_status_for(&plan.build, &plan.model)?;
+                if let Some(arch) = incompatible_gguf_architecture(&plan.model) {
+                    // A fresh stamped conversion (including one adopted for this model) is reused. A stale
+                    // or missing cache is not a conversion to reuse, so the known incompatibility is
+                    // reported instead of letting the old cache hide what a new conversion would refuse.
+                    // Lookup/read errors propagate above and are never swallowed.
+                    if !st.usable() {
+                        return Err(incompatible_gguf_architecture_error(arch));
+                    }
+                }
+                matches!(st, Status::Missing)
+            }
         };
         if missing {
             let job = match route {
