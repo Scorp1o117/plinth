@@ -1,7 +1,7 @@
 //! Library-backed managed audio host selection and read-only readiness status.
 //!
-//! The frontend only ever sends an audio kind plus opaque candidate ids that the backend itself
-//! produced from the active library. It cannot send a path, command, URL, port or credential.
+//! The frontend sends an audio kind, opaque library candidate ids and optional speech
+//! identifiers. It cannot supply a path, command, URL, port or credential.
 //! Every candidate is re-resolved under the canonical library root on each request, and the
 //! selected pair is launched through the gateway's existing `start_audio_host` ownership and
 //! readiness path. Nothing starts with the app or when the page opens.
@@ -73,6 +73,15 @@ pub struct AudioHostReq {
     kind: String,
     engine_id: String,
     model_id: String,
+    #[serde(default, deserialize_with = "provided")]
+    tts_voice: Option<String>,
+    #[serde(default, deserialize_with = "provided")]
+    tts_sid: Option<i32>,
+}
+
+// Only omission selects the default. Reject explicit null or the wrong type.
+fn provided<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -453,7 +462,7 @@ pub async fn audio_host_start(app: A<'_>, req: AudioHostReq) -> R<Value> {
         engine_choice.rel_executable.clone(),
         engine_choice.version.clone(),
         kind == AudioKind::Speech,
-    ));
+    ).with_speech_options(req.tts_voice, req.tts_sid)?);
     let build = engine
         .manifest()
         .resolve(&root)
@@ -625,6 +634,27 @@ mod tests {
         let json = candidates_json(&c);
         let text = json.to_string();
         assert!(!text.contains(&root.to_string_lossy().to_string()), "no absolute path reaches the page: {text}");
+    }
+
+    #[test]
+    fn speech_options_are_typed_and_omission_is_distinct_from_null() {
+        let base = json!({"kind":"speech", "engine_id":"engine", "model_id":"model"});
+        let omitted: AudioHostReq = serde_json::from_value(base.clone()).unwrap();
+        assert!(omitted.tts_voice.is_none() && omitted.tts_sid.is_none());
+        let mut selected = base.clone();
+        selected["tts_voice"] = json!(" Voice 甲 ");
+        selected["tts_sid"] = json!(0);
+        let req: AudioHostReq = serde_json::from_value(selected).unwrap();
+        assert_eq!(req.tts_voice.as_deref(), Some(" Voice 甲 "));
+        assert_eq!(req.tts_sid, Some(0));
+        for (key, value) in [
+            ("tts_voice", json!(null)), ("tts_sid", json!(null)), ("tts_sid", json!("0")),
+            ("tts_sid", json!(1.5)), ("tts_sid", json!(2147483648_u64)), ("args", json!([])),
+        ] {
+            let mut invalid = base.clone();
+            invalid[key] = value;
+            assert!(serde_json::from_value::<AudioHostReq>(invalid).is_err());
+        }
     }
 
     #[test]

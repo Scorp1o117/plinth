@@ -22,11 +22,13 @@ use crate::types::{Backend, Endpoint, Preset};
 pub struct AudioSidecarEngine {
     manifest: EngineManifest,
     speech: bool,
+    tts_voice: Option<String>,
+    tts_sid: Option<i32>,
 }
 
 impl AudioSidecarEngine {
     pub fn new(manifest: EngineManifest, speech: bool) -> Self {
-        Self { manifest, speech }
+        Self { manifest, speech, tts_voice: None, tts_sid: None }
     }
 
     /// Build the built-in description of one library engine record. `build_dir` is relative to the
@@ -53,7 +55,30 @@ impl AudioSidecarEngine {
             arch: std::env::consts::ARCH.into(),
             trust: ManifestTrust::BuiltIn,
         };
-        Self { manifest, speech }
+        Self::new(manifest, speech)
+    }
+
+    /// A name labels the selected speaker for exact request matching. Only
+    /// the engine knows the available IDs. Omission preserves its default.
+    pub fn with_speech_options(
+        mut self,
+        voice: Option<String>,
+        sid: Option<i32>,
+    ) -> Result<Self, String> {
+        if !self.speech && (voice.is_some() || sid.is_some()) {
+            return Err("Speaker settings require a speech host.".into());
+        }
+        if voice.as_ref().is_some_and(|v| {
+            v.trim().is_empty() || v.chars().count() > 256 || v.chars().any(char::is_control)
+        }) {
+            return Err("The voice name must contain 1–256 characters without controls.".into());
+        }
+        if sid.is_some_and(|id| id < 0) {
+            return Err("The speaker ID must be non-negative.".into());
+        }
+        self.tts_voice = voice;
+        self.tts_sid = sid;
+        Ok(self)
     }
 
     pub fn is_speech(&self) -> bool {
@@ -189,6 +214,12 @@ impl Engine for AudioSidecarEngine {
         }
         if self.speech {
             args.push("--speech".into());
+            if let Some(voice) = &self.tts_voice {
+                args.push(format!("--tts-voice={voice}"));
+            }
+            if let Some(sid) = self.tts_sid {
+                args.push(format!("--tts-sid={sid}"));
+            }
         }
         Ok(LaunchSpec {
             engine_id: EngineKey::new(EngineKey::AUDIO).expect("the audio engine key is valid"),
@@ -294,6 +325,38 @@ mod tests {
             fingerprint: "fixture".into(),
         };
         (engine, prepared)
+    }
+
+    #[test]
+    fn speech_options_are_explicit_independent_and_single_arguments() {
+        let tmp = tempfile::tempdir().unwrap();
+        let preset = Preset {
+            id: crate::types::PresetId::Balanced,
+            label: String::new(),
+            summary: String::new(),
+        };
+        for (voice, sid) in [
+            (None, None),
+            (Some(" Voice 甲 "), Some(2)),
+            (Some("--port=42"), None),
+            (None, Some(0)),
+        ] {
+            let (engine, plan) = prepared(tmp.path(), true);
+            let engine = engine.with_speech_options(voice.map(str::to_owned), sid).unwrap();
+            let spec = engine.launch(&plan, &preset, &HardwareFacts::default(), 43123).unwrap();
+            let actual: Vec<_> = spec.args.iter().filter(|s| s.starts_with("--tts-")).cloned().collect();
+            let expected: Vec<_> = voice.map(|v| format!("--tts-voice={v}")).into_iter()
+                .chain(sid.map(|id| format!("--tts-sid={id}"))).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(spec.endpoint.port, 43123);
+        }
+        for (speech, voice, sid) in [
+            (false, Some("v"), None), (false, None, Some(0)),
+            (true, Some("  "), None), (true, Some("a\nb"), None), (true, None, Some(-1)),
+        ] {
+            let (engine, _) = prepared(tmp.path(), speech);
+            assert!(engine.with_speech_options(voice.map(str::to_owned), sid).is_err());
+        }
     }
 
     #[test]

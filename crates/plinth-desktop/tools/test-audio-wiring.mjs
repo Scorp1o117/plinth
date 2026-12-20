@@ -68,3 +68,25 @@ test('audio host controls allow stop during readiness without holding the deskto
   assert.match(settings, /if \(ready \|\| starting\)[\s\S]*?data-action="audio-host-stop"/);
   assert.match(settings, /if \(active\?\.stopping\) return/);
 });
+
+test('speech host options keep explicit names and numeric IDs independent of defaults', async () => {
+  const { speechHostOptions } = await import('../ui/audio-workbench/host-options.js');
+  assert.deepEqual(speechHostOptions('', ''), {});
+  assert.deepEqual(speechHostOptions(' 甲 ', '0'), { tts_voice: ' 甲 ', tts_sid: 0 });
+  assert.deepEqual(speechHostOptions('2', ''), { tts_voice: '2' });
+  assert.deepEqual(speechHostOptions('', '2147483647'), { tts_sid: 2147483647 });
+  for (const sid of ['-1', '1.0', '1e3', ' ', '2147483648', '0x2']) {
+    assert.equal(speechHostOptions('voice', sid), null);
+  }
+  for (const name of ['  ', 'a\nb', 'x'.repeat(257)]) assert.equal(speechHostOptions(name, ''), null);
+  const settings = readFileSync(path.join(desktop, 'ui/js/screens/settings.js'), 'utf8');
+  assert.match(settings, /kind === 'speech' \? speechHostOptions\(/);
+  assert.match(settings, /api\.audioHostStart\(\{ kind, engine_id, model_id, \.\.\.options \}\)/);
+  for (const lang of ['en', 'zh-CN']) {
+    const copy = JSON.parse(readFileSync(path.join(desktop, 'ui/i18n', lang + '.json'), 'utf8'));
+    for (const key of ['voice', 'sid', 'voice_help', 'voice_invalid']) {
+      assert.ok(copy['audio.host_' + key]);
+      assert.ok(settings.includes("t('audio.host_" + key + "')"));
+    }
+  }
+});

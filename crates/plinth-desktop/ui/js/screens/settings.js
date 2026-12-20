@@ -13,6 +13,7 @@ import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, lin
 
 import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
+import { speechHostOptions } from '../../audio-workbench/host-options.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioHostError: null };
@@ -156,6 +157,9 @@ function audioHostRouteBlock(kind, status, candidates) {
   const chooser = engines.length && models.length
     ? `<div class="field"><label for="audio-host-engine-${esc(kind)}">${t('audio.host_engine')}</label><select class="input" id="audio-host-engine-${esc(kind)}" data-audio-host-engine="${esc(kind)}">${engines.map((e) => `<option value="${esc(e.id)}">${esc(e.label)}</option>`).join('')}</select></div>
       <div class="field"><label for="audio-host-model-${esc(kind)}">${t('audio.host_model')}</label><select class="input" id="audio-host-model-${esc(kind)}" data-audio-host-model="${esc(kind)}">${models.map((m) => `<option value="${esc(m.id)}">${esc(m.label)}</option>`).join('')}</select></div>
+      ${kind === 'speech' ? `<div class="field"><label for="audio-host-voice">${t('audio.host_voice')}</label><input class="input" id="audio-host-voice" type="text" autocomplete="off" spellcheck="false" aria-describedby="audio-host-voice-help"></div>
+      <div class="field"><label for="audio-host-sid">${t('audio.host_sid')}</label><input class="input" id="audio-host-sid" type="text" inputmode="numeric" autocomplete="off" aria-describedby="audio-host-voice-help"></div>
+      <p class="t-meta" id="audio-host-voice-help">${t('audio.host_voice_help')}</p>` : ''}
       <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-start" data-kind="${esc(kind)}" ${operation ? 'aria-disabled="true"' : ''}>${ico('start', true)}${t('audio.host_apply')}</button></div>`
     : `<p class="t-meta" data-audio-host-empty="${esc(kind)}">${t('audio.host_no_candidates')}</p>`;
   return `<div class="stack-sm" data-audio-host-row="${esc(kind)}" data-audio-host-state="unconfigured">
@@ -802,6 +806,10 @@ async function loadProject() {
 }
 
 export function render() {
+  // Keep a speech draft through unrelated status updates only while the
+  // same build and model are still available. Do not persist it on disk.
+  const speechFields = ['audio-host-engine-speech', 'audio-host-model-speech', 'audio-host-voice', 'audio-host-sid'];
+  const draftValues = speechFields.map(id => document.getElementById(id)?.value);
   const open = new Map([...el().querySelectorAll('details[id]')].map(d => [d.id, d.open]));
   const active = el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
   const existing = $('#project-body');
@@ -824,6 +832,11 @@ export function render() {
       <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
       ${body()}</details>`).join('')}</div>
   </div>`;
+  const fields = speechFields.map(id => document.getElementById(id));
+  if (fields.every(Boolean) && draftValues.every(v => v !== undefined)
+      && fields.slice(0, 2).every((field, i) => [...field.options].some(o => o.value === draftValues[i]))) {
+    fields.forEach((field, i) => { field.value = draftValues[i]; });
+  }
   const draft = document.getElementById(customInputId());
   if (draft) draft.value = T.customDraft;
   else { T.customRole = null; T.customShow = false; T.customDraft = ''; }
@@ -891,10 +904,15 @@ export const actions = {
     const engine_id = document.getElementById(`audio-host-engine-${kind}`)?.value || '';
     const model_id = document.getElementById(`audio-host-model-${kind}`)?.value || '';
     if (!engine_id || !model_id) { T.audioHostError = t('audio.host_no_candidates'); render(); return; }
+    const options = kind === 'speech' ? speechHostOptions(
+      document.getElementById('audio-host-voice')?.value ?? '',
+      document.getElementById('audio-host-sid')?.value ?? '',
+    ) : {};
+    if (!options) { toast(t('audio.host_voice_invalid'), 'error'); return; }
     const operation = { starting: true };
     T.audioHostOps.set(kind, operation); T.audioHostError = null; render();
     try {
-      await api.audioHostStart({ kind, engine_id, model_id });
+      await api.audioHostStart({ kind, engine_id, model_id, ...options });
       if (T.audioHostOps.get(kind) !== operation) return;
       toast(t('audio.host_started'), 'success');
     } catch (e) {
