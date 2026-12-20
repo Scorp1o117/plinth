@@ -165,14 +165,29 @@ fn safe_file_in(model: &Path, name: &str) -> bool {
 }
 
 fn model_files(model: &Path) -> (bool, bool) {
-    let tokens = safe_file_in(model, "tokens.txt") || safe_file_in(model, "tiny-tokens.txt");
-    let whisper = (safe_file_in(model, "encoder.onnx")
-        || safe_file_in(model, "encoder.int8.onnx"))
-        && (safe_file_in(model, "decoder.onnx") || safe_file_in(model, "decoder.int8.onnx"));
+    // Mirror the host's find_file: first by suffix priority, then lexical
+    // order in this directory. Validate the actual winner, never skip an
+    // escaping link and advertise a different file than the host will load.
+    let mut files: Vec<_> = std::fs::read_dir(model)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.ends_with(".onnx") || name.ends_with("tokens.txt"))
+        .filter(|name| model.join(name).is_file())
+        .collect();
+    files.sort_by(|a, b| Path::new(a).cmp(Path::new(b)));
+    let find = |suffix: &str| files.iter().find(|name| name.ends_with(suffix));
+    let tokens = find("tokens.txt").is_some_and(|name| safe_file_in(model, name));
+    let encoder = find("encoder.int8.onnx").or_else(|| find("encoder.onnx"));
+    let decoder = find("decoder.int8.onnx").or_else(|| find("decoder.onnx"));
     let lexicon = safe_file_in(model, "lexicon.txt");
-    let single = (safe_file_in(model, "model.onnx") || safe_file_in(model, "model.int8.onnx")) && !lexicon;
-    let asr = tokens && (whisper || single);
-    let speech = safe_file_in(model, "model.onnx") && tokens && lexicon;
+    let asr = tokens && match (encoder, decoder) {
+        (Some(e), Some(d)) => safe_file_in(model, e) && safe_file_in(model, d),
+        _ => !lexicon && find("model.int8.onnx").or_else(|| find("model.onnx"))
+            .is_some_and(|name| safe_file_in(model, name)),
+    };
+    let speech = safe_file_in(model, "model.onnx") && safe_file_in(model, "tokens.txt") && lexicon;
     (asr, speech)
 }
 
@@ -524,6 +539,38 @@ mod tests {
         drop(change);
         assert!(app.audio_library.try_read().is_ok());
         assert!(begin_audio_library_change(&app).await.is_some());
+    }
+
+    #[test]
+    fn whisper_suffixes_require_a_complete_in_folder_selection() {
+        for (encoder, decoder) in [
+            ("tiny.en-encoder.onnx", "tiny.en-decoder.onnx"),
+            ("small-encoder.int8.onnx", "small-decoder.int8.onnx"),
+            ("mini-encoder.int8.onnx", "mini-decoder.onnx"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            std::fs::write(root.join("tiny.en-tokens.txt"), b"tokens").unwrap();
+            std::fs::write(root.join(encoder), b"encoder").unwrap();
+            assert_eq!(model_files(&root), (false, false));
+            std::fs::write(root.join(decoder), b"decoder").unwrap();
+            assert_eq!(model_files(&root), (true, false));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn whisper_never_substitutes_a_safe_fallback_for_an_escaping_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("model");
+        std::fs::create_dir(&root).unwrap();
+        for name in ["tokens.txt", "encoder.onnx", "decoder.onnx", "model.onnx"] {
+            std::fs::write(root.join(name), b"fixture").unwrap();
+        }
+        let outside = dir.path().join("outside");
+        std::fs::write(&outside, b"outside").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("first-encoder.int8.onnx")).unwrap();
+        assert!(!model_files(&root).0);
     }
 
     fn fixture(root: &Path, engine_record: &str, exe_name: &str, repo: &str, files: &[&str]) -> PathBuf {
