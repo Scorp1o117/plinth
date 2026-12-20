@@ -28,22 +28,39 @@ def stamp(info):
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
+def selection_stamp(info):
+    # Windows path and handle APIs can report creation and change times
+    # respectively as ctime. Compare birth times when available across APIs.
+    if os.name == "nt":
+        return (*stamp(info)[:4], getattr(info, "st_birthtime_ns", None))
+    return stamp(info)
+
+
+def regular_file(info):
+    return (stat.S_ISREG(info.st_mode) and info.st_ino != 0
+            and not (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
 def reference(engine):
     # Only the user's explicit file choice can initiate a read. Neither a package
     # nor a stored record can redirect this tool to another file.
     path = Path(engine)
     first = path.lstat()
-    author.require(path.is_absolute() and stat.S_ISREG(first.st_mode),
+    author.require(path.is_absolute() and regular_file(first),
                    "choose an absolute regular file without a link")
     digest = sha256()
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
     with os.fdopen(os.open(path, flags | getattr(os, "O_NONBLOCK", 0)), "rb") as stream:
         before = os.fstat(stream.fileno())
-        author.require(stamp(first) == stamp(before), "engine changed during selection")
+        author.require(regular_file(before) and selection_stamp(first) == selection_stamp(before),
+                       "engine changed during selection")
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-        author.require(stamp(os.fstat(stream.fileno())) == stamp(before)
-                       == stamp(path.lstat()), "engine changed during hashing")
+        # Within each API keep the full stamp, including ctime.
+        last = path.lstat()
+        author.require(regular_file(last) and stamp(last) == stamp(first)
+                       and stamp(os.fstat(stream.fileno())) == stamp(before),
+                       "engine changed during hashing")
     return {"path": str(path), "identity": stamp(before), "sha256": digest.hexdigest()}
 
 

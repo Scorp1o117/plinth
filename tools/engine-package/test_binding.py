@@ -12,6 +12,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -269,6 +270,46 @@ os._exit(23)
             self.assertEqual(view["version"], json.loads(raw)["version"])
             self.assertEqual(view["sha256"], digest(raw))
             self.assertEqual((view["trust"], view["support"]), ("external", "unknown"))
+
+    def test_stable_rewrite_and_same_size_tampering(self):
+        self.file.write_bytes(b"stable")
+        original = self.file.stat()
+        self.bind()
+        self.assertTrue(self.cli("check", self.file)["bound"])
+        self.file.write_bytes(b"change")
+        os.utime(self.file, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(self.file.stat().st_size, original.st_size)
+        self.assertEqual(self.file.stat().st_mtime_ns, original.st_mtime_ns)
+        self.cli("check", self.file, reject=True)
+        self.cli("revoke", "--confirm")
+        self.assertEqual(self.file.read_bytes(), b"change")
+
+    def test_windows_selection_uses_common_fields_only_across_apis(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        fields = dict(st_dev=1, st_ino=2, st_size=3, st_mtime_ns=4, st_ctime_ns=5,
+                      st_birthtime_ns=6)
+        path = SimpleNamespace(**fields)
+        handle = SimpleNamespace(**dict(fields, st_ctime_ns=7))
+        with patch.object(tool, "os", SimpleNamespace(name="nt")):
+            self.assertEqual(tool.selection_stamp(path), tool.selection_stamp(handle))
+            for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_birthtime_ns"):
+                changed = SimpleNamespace(**dict(fields, **{key: 8}))
+                self.assertNotEqual(tool.selection_stamp(path), tool.selection_stamp(changed))
+        with patch.object(tool, "os", SimpleNamespace(name="posix")):
+            self.assertNotEqual(tool.selection_stamp(path), tool.selection_stamp(handle))
+
+    def test_handle_change_during_hashing_is_rejected(self):
+        with patch.object(sys, "path", [str(HERE.parent), *sys.path]):
+            tool = import_module(HERE.name + ".binding")
+        with self.file.open("rb") as stream:
+            first = os.fstat(stream.fileno())
+        changed = SimpleNamespace(st_dev=first.st_dev, st_ino=first.st_ino,
+                                  st_size=first.st_size, st_mtime_ns=first.st_mtime_ns,
+                                  st_ctime_ns=first.st_ctime_ns + 1)
+        with patch.object(tool.os, "fstat", side_effect=[first, changed]):
+            with self.assertRaisesRegex(tool.author.Invalid, "changed during hashing"):
+                tool.reference(self.file)
 
     def test_replacement_revocation_and_rebind(self):
         self.bind()
