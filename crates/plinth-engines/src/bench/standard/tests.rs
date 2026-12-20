@@ -196,6 +196,7 @@ fn automatic_devices_are_not_custom_but_explicit_devices_are() {
         commit: None,
         model_name: "hidden-name".into(),
         model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
         options: crate::types::LaunchOptions {
             tuning: crate::types::Tuning { devices, ..Default::default() },
             ..Default::default()
@@ -233,6 +234,129 @@ fn automatic_devices_are_not_custom_but_explicit_devices_are() {
     }
 }
 
+fn content_store_instance_fixture(
+    dir: &Path,
+    library_id: &str,
+    devices: &str,
+) -> (crate::library::Library, crate::instances::Instance) {
+    use crate::instances::{EngineRef, Instance, LaunchParams, ModelRef as InstanceModelRef};
+    use sha2::Digest;
+    let lib = crate::library::Library::new(dir.join("lib"));
+    let bytes = b"GGUF";
+    let sha = hex::encode(sha2::Sha256::digest(bytes));
+    let build_dir = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
+    std::fs::create_dir_all(&build_dir).unwrap();
+    std::fs::write(build_dir.join("llama-server.exe"), b"fixture only").unwrap();
+    std::fs::write(
+        build_dir.join("engine.json"),
+        json!({
+            "engine": "llama_cpp",
+            "version": "b100",
+            "backend": "cpu",
+            "commit": null,
+            "mode": "hardlinked",
+            "external_dir": null,
+            "imported_from": null,
+            "created_at": "2026-01-01T00:00:00.000Z"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+    let blob = cas.blob_path(&sha).unwrap();
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, bytes).unwrap();
+    let mut index = plinth_core::cas::Index::default();
+    index.blobs.insert(
+        sha.clone(),
+        plinth_core::cas::BlobEntry {
+            size: bytes.len() as u64,
+            storage: plinth_core::cas::Storage::Copy,
+            added_unix: 0,
+            manifests: Default::default(),
+        },
+    );
+    index
+        .save_atomic(&lib.root().join("store/index.json"))
+        .unwrap();
+    let def = Instance::new(
+        "alpha",
+        None,
+        EngineRef::new(EngineId::LlamaCpp, "b100", Backend::Cpu, None),
+        InstanceModelRef {
+            sha256: Some(sha),
+            library_id: library_id.into(),
+            name: "demo-Q4_K_M.gguf".into(),
+            size_bytes: bytes.len() as u64,
+            shards: 1,
+        },
+        LaunchParams { devices: devices.into(), ..Default::default() },
+    );
+    (lib, def)
+}
+
+#[test]
+fn content_store_public_model_identity_is_allowlisted_not_private() {
+    let props = json!({
+        "default_generation_settings": {"n_ctx": 16384},
+        "n_gpu_layers": 0, "n_threads": 8, "n_batch": 512, "flash_attn": true,
+        "cache_type_k": "f16", "cache_type_v": "f16", "total_slots": 1
+    });
+    let tmp = tempfile::tempdir().unwrap();
+    let (lib, def) = content_store_instance_fixture(
+        tmp.path(),
+        "Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf",
+        "auto",
+    );
+    let mut info = crate::manage::run_info_for_instance(&lib, &def, 12345).unwrap();
+    assert!(
+        !info.model_path.starts_with(lib.root().join("models")),
+        "the content-store blob is the resolved launch identity: {}",
+        info.model_path.display()
+    );
+    info.hardware = HardwareFacts {
+        ram_total_bytes: 32 << 30,
+        ram_free_bytes: None,
+        gpus: vec![],
+    };
+    let (report, issues) = metadata(
+        lib.root(),
+        &info,
+        &props,
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert_eq!(report["model"]["public_id"], "Qwen/Qwen3-8B-GGUF");
+    assert_eq!(report["model"]["revision"], "main");
+    assert_eq!(report["model"]["quantization"], "Q4_K_M");
+    assert!(!issues.contains(&"private_model"), "{issues:?}");
+    assert!(!issues.contains(&"missing_metadata"), "{issues:?}");
+    assert!(issues.is_empty(), "{issues:?}");
+
+    let private = tempfile::tempdir().unwrap();
+    let (lib, def) = content_store_instance_fixture(
+        private.path(),
+        "local/private/main/demo-Q4_K_M.gguf",
+        "auto",
+    );
+    let mut info = crate::manage::run_info_for_instance(&lib, &def, 12345).unwrap();
+    info.hardware = HardwareFacts {
+        ram_total_bytes: 32 << 30,
+        ram_free_bytes: None,
+        gpus: vec![],
+    };
+    let (report, issues) = metadata(
+        lib.root(),
+        &info,
+        &props,
+        Some("AMD Example 123".into()),
+        false,
+    );
+    assert!(report["model"]["public_id"].is_null(), "{report}");
+    assert!(issues.contains(&"private_model"), "{issues:?}");
+    assert!(issues.contains(&"missing_metadata"), "{issues:?}");
+}
+
 #[test]
 fn missing_runtime_settings_are_not_comparable() {
     let root = Path::new("fixture");
@@ -246,6 +370,7 @@ fn missing_runtime_settings_are_not_comparable() {
         commit: None,
         model_name: "hidden-name".into(),
         model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
         options: Default::default(),
         preset: PresetId::Balanced,
         hardware: HardwareFacts {
@@ -288,6 +413,7 @@ fn missing_or_unrecognized_cpu_metadata_is_rejected() {
         commit: None,
         model_name: "hidden-name".into(),
         model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
         options: Default::default(),
         preset: PresetId::Balanced,
         hardware: HardwareFacts {
@@ -332,6 +458,7 @@ fn synthetic_export() {
         commit: None,
         model_name: "hidden-name".into(),
         model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
         options: Default::default(),
         preset: PresetId::Balanced,
         hardware: HardwareFacts {
@@ -525,6 +652,7 @@ async fn loopback_rig() -> (tempfile::TempDir, std::sync::Arc<crate::manage::Inn
         commit: None,
         model_name: "loopback-name-never-exported".into(),
         model_path: root.join("models/Qwen/Qwen3-8B-GGUF/main/demo-Q4_K_M.gguf"),
+        model_library_id: None,
         options: crate::types::LaunchOptions { context: Some(16384), gpu_layers: Some(0), ..Default::default() },
         preset: PresetId::Balanced,
         hardware: HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(24 << 30), gpus: vec![] },

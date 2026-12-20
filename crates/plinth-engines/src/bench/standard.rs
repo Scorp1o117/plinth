@@ -267,23 +267,11 @@ fn case(target: u64, rounds: Vec<Value>, mut issues: Issues, synthetic: bool) ->
     json!({"target_prompt_tokens":target,"status":status,"issues":issues,"comparable":comparable,"rounds":rounds,"median":median})
 }
 
-fn model(root: &std::path::Path, path: &std::path::Path) -> Value {
+fn public_model(id: &str, rev: &str, file_name: &str) -> Value {
     // Only known public repositories. Never infer public visibility from
     // a syntactically valid owner/name, or copy a file name or local alias.
-    let mut parts = path
-        .strip_prefix(root.join("models"))
-        .ok()
-        .into_iter()
-        .flat_map(|p| p.iter())
-        .map(|s| s.to_str().unwrap_or(""));
-    let id = format!(
-        "{}/{}",
-        parts.next().unwrap_or(""),
-        parts.next().unwrap_or("")
-    );
-    let rev = parts.next().unwrap_or("");
     let public = matches!(
-        id.as_str(),
+        id,
         "Qwen/Qwen3-0.6B-GGUF"
             | "Qwen/Qwen3-4B-GGUF"
             | "Qwen/Qwen3-8B-GGUF"
@@ -298,10 +286,7 @@ fn model(root: &std::path::Path, path: &std::path::Path) -> Value {
     let revision = public
         .then_some(rev)
         .filter(|r| *r == "main" || (r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit())));
-    let q = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(plinth_hub::repo::quant_label)
+    let q = plinth_hub::repo::quant_label(file_name)
         .map(|q| q.to_ascii_uppercase())
         .filter(|q| {
             matches!(
@@ -328,6 +313,53 @@ fn model(root: &std::path::Path, path: &std::path::Path) -> Value {
             )
         });
     json!({"public_id":public.then_some(id),"revision":revision,"quantization":q})
+}
+fn model(root: &std::path::Path, path: &std::path::Path) -> Value {
+    let mut parts = path
+        .strip_prefix(root.join("models"))
+        .ok()
+        .into_iter()
+        .flat_map(|p| p.iter())
+        .map(|s| s.to_str().unwrap_or(""));
+    let id = format!(
+        "{}/{}",
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or("")
+    );
+    let rev = parts.next().unwrap_or("");
+    public_model(
+        &id,
+        rev,
+        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+    )
+}
+fn model_from_library_id(id: &str) -> Value {
+    let parts: Vec<&str> = id.split('/').collect();
+    if parts.len() < 4
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('\\'))
+    {
+        return public_model("", "", "");
+    }
+    public_model(
+        &format!("{}/{}", parts[0], parts[1]),
+        parts[2],
+        parts.last().copied().unwrap_or(""),
+    )
+}
+fn model_for_run(root: &std::path::Path, run: &RunInfo) -> Value {
+    let under_models = run.model_path.strip_prefix(root.join("models")).is_ok();
+    let from_path = model(root, &run.model_path);
+    if !under_models && from_path["public_id"].is_null() {
+        if let Some(id) = run.model_library_id.as_deref() {
+            let from_id = model_from_library_id(id);
+            if !from_id["public_id"].is_null() {
+                return from_id;
+            }
+        }
+    }
+    from_path
 }
 fn chip(s: &str) -> Option<String> {
     let s = s.replace("(R)", "").replace("(TM)", "").replace("(tm)", "");
@@ -444,7 +476,7 @@ fn metadata(
     }).collect::<Vec<_>>();
     let cpu = cpu.as_deref().and_then(chip);
     let ram = run.hardware.ram_total_bytes / 1048576;
-    let model = model(root, &run.model_path);
+    let model = model_for_run(root, run);
     if model["public_id"].is_null() {
         issues.push("private_model");
     }

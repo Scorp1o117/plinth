@@ -819,6 +819,7 @@ pub fn run_info_for_instance(
         commit: def.engine.commit.clone(),
         model_name: def.alias.clone(),
         model_path: ident.path,
+        model_library_id: Some(def.model.library_id.clone()),
         options,
         preset: def.launch.preset,
         hardware: HardwareFacts::probe_basic(),

@@ -301,6 +301,11 @@ pub struct RunInfo {
     pub model_name: String,
     /// The first (or only) GGUF file.
     pub model_path: std::path::PathBuf,
+    /// The library id (`owner/repo/revision/file.gguf`) this instance was resolved from, when
+    /// known. Used only to recover an allowlisted public benchmark identity when an adopted
+    /// runner loads its content-store copy; never serialized with RunInfo.
+    #[serde(skip)]
+    pub model_library_id: Option<String>,
     pub options: LaunchOptions,
     pub preset: PresetId,
     pub hardware: HardwareFacts,
@@ -1567,6 +1572,7 @@ impl EngineHost {
                         commit: plan.build.commit.clone(),
                         model_name: model.name.clone(),
                         model_path: model.shards.first().cloned().unwrap_or_default(),
+                        model_library_id: None,
                         options: opts.clone(),
                         preset: preset.id,
                         hardware: launch_hw.clone(),
