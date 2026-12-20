@@ -500,12 +500,14 @@ pub fn pack_caps_with(lib: &Library, build: &InstalledBuild, pack: &Path, mode: 
     }
     let Ok(meta) = std::fs::metadata(pack) else { return unknown("the pack cannot be read") };
     let (size, mtime) = (meta.len(), record::mtime_ns(&meta));
+    let file = probe::model_file_name(pack);
+    let backend = build.build.backend.as_str();
     let mut notes = Vec::new();
     if let Some(now) = record::Now::of(build, &mut notes) {
         if let Some(rec) = record::read_valid(build, &now, &mut notes) {
             // under the digest when Plinth knew it then, or under the file's size and time: the digest may have been found since
             let ids = [probe::model_id(lib, pack, size, mtime), format!("file:{size}:{mtime}")];
-            if let Some(m) = ids.iter().find_map(|id| rec.models.get(id)).filter(|m| m.size == size && m.mtime_ns == mtime) {
+            if let Some(m) = ids.iter().find_map(|id| rec.models.get(id)).filter(|m| probe::model_record_matches(m, &file, size, mtime, backend)) {
                 if let Some(o) = m.observations.iter().find(|o| o.cap == Cap::NativeVisionKeptByControl) {
                     return from_obs(o, &m.raw);
                 }

@@ -59,6 +59,7 @@
 //! allocated. The gateway reads that view; it never owns a port or a child.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -151,6 +152,13 @@ pub struct InstanceView {
     /// The `endpoint.alias` the engine was launched with (the model name clients send), from the
     /// launch spec.
     pub engine_alias: Option<String>,
+    /// The projector choice this exact launch generation prepared. `None` means automatic, never
+    /// a license to re-read a later saved Off/file setting during an already-running takeover.
+    pub mmproj: Option<crate::types::MmprojChoice>,
+    /// The engine build this exact launch generation prepared. This is a snapshot, not the
+    /// instance's possibly older persisted pin or a later saved engine selection.
+    #[serde(default)]
+    pub build: Option<crate::types::BuildRef>,
     /// The child pid of the current launch, while it runs.
     pub pid: Option<u32>,
     /// Every pid in this launch's job/process group right now.
@@ -171,6 +179,11 @@ pub struct InstanceView {
     /// True only after the publish gate passed (health → ownership → warmup) for the current
     /// launch. The gateway forwards only to a published instance.
     pub published: bool,
+    /// The runner's launch generation: bumped at every spawn and never repeated for this runner.
+    /// A lifecycle event is only about this launch when its generation matches; a late event of an
+    /// older launch cannot be taken for a newer one with the same alias.
+    #[serde(skip)]
+    pub generation: u64,
 }
 
 impl InstanceView {
@@ -178,6 +191,20 @@ impl InstanceView {
         self.published && self.state == RunnerState::Running
     }
 }
+
+/// The stable identity of one runner value and one of its launch generations. An alias can be
+/// removed and recreated (a fresh runner whose numeric generation restarts at 1) and a runner can
+/// restart (same runner, a newer generation), so a generation-scoped stop or event needs both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct RunnerToken {
+    /// Unique per `InstanceRunner` value for this process's lifetime; never reused.
+    pub runner_id: u64,
+    /// The runner's current launch generation.
+    pub generation: u64,
+}
+
+/// Every runner constructed gets a new id; an alias destroyed and recreated never reuses one.
+static NEXT_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// What happened to one instance. Pushed on the runner's own broadcast channel; a slow receiver
 /// misses the oldest events (the channel keeps 64), `view()` always has the current truth.
@@ -204,6 +231,9 @@ pub enum RunnerEvent {
 pub struct RunnerOutcome {
     pub alias: String,
     pub published: bool,
+    /// True only when this start call spawned and published the launch it returns. False for an
+    /// idempotent reuse of an already-running instance, a joined crash relaunch, stops and failures.
+    pub spawned: bool,
     pub port: Option<u16>,
     pub pid: Option<u32>,
     pub run_dir: Option<PathBuf>,
@@ -403,6 +433,8 @@ impl<'a> LaunchRequest<'a> {
 /// anywhere in this module: two runners constructed for two aliases of the same model are fully
 /// independent (own port reservation, own job, own stdin pipe, own logs, own operation lock).
 pub struct InstanceRunner {
+    /// Unique identity of this runner value (see [`RunnerToken`]).
+    id: u64,
     alias: String,
     library: Library,
     ports: Arc<PortRegistry>,
@@ -418,6 +450,11 @@ pub struct InstanceRunner {
     /// How long a `Loading` answer may last when the request does not say. Per runner for the
     /// same reason as the poll interval.
     ready_timeout: Arc<StdMutex<Option<Duration>>>,
+    /// For tests: the next spawned launch's job process query (and terminate) fail for this long
+    /// after cleanup starts, so stop can report `CleanupStuck` with a real child alive.
+    next_job_fault: Arc<StdMutex<Option<Duration>>>,
+    /// For tests: how long a stop waits for the tree to empty before reporting `CleanupStuck`.
+    stop_confirm_margin: Arc<StdMutex<Duration>>,
 }
 
 /// The runner's mutable present, behind one short-held std mutex (never held across an await that
@@ -430,8 +467,12 @@ struct Shared {
     engine_alias: Option<String>,
     pid: Option<u32>,
     run_dir: Option<PathBuf>,
+    /// Set by a manual spawn and inherited unchanged by its automatic restarts.
+    initial_run_dir: Option<PathBuf>,
     started_at: Option<String>,
     running_since: Option<Instant>,
+    mmproj: Option<crate::types::MmprojChoice>,
+    build: Option<crate::types::BuildRef>,
     restart_attempts: u32,
     /// The restart policy the current launch was started with; a crash relaunch inherits exactly
     /// this policy (same cap, same backoff) rather than the defaults.
@@ -767,6 +808,7 @@ impl InstanceRunner {
             .expect("reqwest client");
         let (events, _) = broadcast::channel(64);
         Ok(Self {
+            id: NEXT_RUNNER_ID.fetch_add(1, Ordering::Relaxed),
             alias,
             library,
             ports,
@@ -776,11 +818,24 @@ impl InstanceRunner {
             events,
             poll_interval: Arc::new(StdMutex::new(Duration::from_millis(250))),
             ready_timeout: Arc::new(StdMutex::new(None)),
+            next_job_fault: Arc::new(StdMutex::new(None)),
+            stop_confirm_margin: Arc::new(StdMutex::new(STOP_CONFIRM_MARGIN)),
         })
     }
 
     pub fn alias(&self) -> &str {
         &self.alias
+    }
+
+    /// This runner value's stable id (not reused when an alias is removed and recreated).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The runner identity and current launch generation, read together under the state lock.
+    pub fn token(&self) -> RunnerToken {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        RunnerToken { runner_id: self.id, generation: s.generation }
     }
 
     /// Receives every [`RunnerEvent`] from now on.
@@ -806,22 +861,16 @@ impl InstanceRunner {
     /// launch's own job.
     pub fn view(&self) -> InstanceView {
         let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        InstanceView {
-            alias: self.alias.clone(),
-            state: s.state,
-            port: s.port,
-            engine_alias: s.engine_alias.clone(),
-            pid: s.pid,
-            pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
-            run_dir: s.run_dir.clone(),
-            started_at: s.started_at.clone(),
-            restart_attempts: s.restart_attempts,
-            last_exit_line: s.last_exit_line.clone(),
-            last_exit_code: s.last_exit_code,
-            cleanup_stuck: s.cleanup_stuck,
-            cleanup_active: s.cleanup_active,
-            published: s.published,
-        }
+        view_from_shared(&self.alias, &s)
+    }
+
+    /// The view and the runner/generation identity, read atomically from the same state snapshot.
+    pub fn view_with_token(&self) -> (InstanceView, RunnerToken) {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            view_from_shared(&self.alias, &s),
+            RunnerToken { runner_id: self.id, generation: s.generation },
+        )
     }
 
     /// Whether the instance is published (the publish gate passed and it is `running`).
@@ -854,10 +903,24 @@ impl InstanceRunner {
         *self.ready_timeout.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready_timeout);
     }
 
+    /// For tests: make the next launched job's process count/terminate fail for `age` from its
+    /// creation, so a stop against a real child reports `CleanupStuck` deterministically.
+    #[doc(hidden)]
+    pub fn fail_next_job_query_for_tests(&self, age: Duration) {
+        *self.next_job_fault.lock().unwrap_or_else(|p| p.into_inner()) = Some(age);
+    }
+
+    /// For tests: shorten this runner's stop confirmation wait (default: 30 s).
+    #[doc(hidden)]
+    pub fn set_stop_confirm_margin_for_tests(&self, margin: Duration) {
+        *self.stop_confirm_margin.lock().unwrap_or_else(|p| p.into_inner()) = margin;
+    }
+
     fn published_outcome(&self, v: InstanceView) -> RunnerOutcome {
         RunnerOutcome {
             alias: self.alias.clone(),
             published: true,
+            spawned: false,
             port: v.port,
             pid: v.pid,
             run_dir: v.run_dir,
@@ -873,7 +936,60 @@ impl InstanceRunner {
     /// `engine.launch(.., port)`, and released on every failure path. A `launch` error starts no
     /// child: the reservation is released and the engine's text kept verbatim
     /// ([`RunnerFailure::LaunchRefused`]).
-    pub async fn start(&self, mut req: LaunchRequest<'_>) -> RunnerOutcome {
+    pub async fn start(&self, req: LaunchRequest<'_>) -> RunnerOutcome {
+        self.start_captured(req, &mut None).await
+    }
+
+    /// A different run folder belongs to the recorded launch only if the watcher
+    /// inherited it from that launch. A new manual start resets this association.
+    pub(crate) fn stopped_restart_time(&self, initial: &Path, stopped: &Path) -> Option<String> {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if s.state != RunnerState::Stopped
+            || s.pid.is_some()
+            || s.cleanup_stuck
+            || s.initial_run_dir.as_deref() != Some(initial)
+            || s.run_dir.as_deref() != Some(stopped)
+        {
+            return None;
+        }
+        s.started_at.clone()
+    }
+
+    /// Hold the state across the final receipt commit, never across staging or fsync.
+    pub(crate) fn publication_guard(&self, generation: u64) -> Option<impl Drop + '_> {
+        self.published_state(generation)
+    }
+
+    fn published_state(&self, generation: u64) -> Option<std::sync::MutexGuard<'_, Shared>> {
+        let s = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        (s.generation == generation && s.published && s.state == RunnerState::Running).then_some(s)
+    }
+
+    /// Check the actual endpoint and consume it without releasing the generation lock.
+    pub(crate) fn with_publication(
+        &self,
+        generation: u64,
+        pid: u32,
+        port: u16,
+        dir: &Path,
+        consume: impl FnOnce(),
+    ) -> Option<()> {
+        let s = self.published_state(generation)?;
+        if s.pid != Some(pid) || s.port != Some(port) || s.run_dir.as_deref() != Some(dir) {
+            return None;
+        }
+        consume();
+        Some(())
+    }
+
+    /// Only the spawn that passed this call's gate owns a new spec and generation.
+    /// An idempotent start or a joined crash restart must never claim another plan.
+    pub(crate) async fn start_captured(
+        &self,
+        mut req: LaunchRequest<'_>,
+        published: &mut Option<(u64, ContractLaunchSpec)>,
+    ) -> RunnerOutcome {
+        *published = None;
         let _op = self.op.lock().await;
         let current = self.view();
         if current.state == RunnerState::Running && current.is_published() {
@@ -995,9 +1111,11 @@ impl InstanceRunner {
             match outcome {
                 GateOutcome::Published => {
                     self.emit(RunnerEvent::Running { view: self.view() });
+                    *published = Some((spawned.generation, spec));
                     return RunnerOutcome {
                         alias: self.alias.clone(),
                         published: true,
+                        spawned: true,
                         port: Some(reservation.port()),
                         pid: spawned.pid,
                         run_dir: Some(spawned.run_dir.clone()),
@@ -1093,12 +1211,51 @@ impl InstanceRunner {
     /// the job is empty, and only then releases the port and lets the model's locks go. A deliberate
     /// stop never triggers a crash restart. Stopping a stopped instance is a no-op outcome.
     pub async fn stop(&self, engine: &dyn Engine, spec: &ContractLaunchSpec) -> RunnerOutcome {
+        self.stop_checked(engine, spec, None, |_| {}).await
+    }
+
+    /// Stops this instance only when its runner identity and launch generation are exactly
+    /// `expected`. The identity check happens under the runner's operation lock, before
+    /// `on_verified` runs: the registry uses that callback to wall the instance queue only after
+    /// the stop is accepted, so a stale request never changes the replacement's queue or process.
+    pub async fn stop_checked<F>(
+        &self,
+        engine: &dyn Engine,
+        spec: &ContractLaunchSpec,
+        expected: Option<RunnerToken>,
+        on_verified: F,
+    ) -> RunnerOutcome
+    where
+        F: FnOnce(u64),
+    {
         let _op = self.op.lock().await;
         let view = self.view();
+        if let Some(expected) = expected {
+            if expected.runner_id != self.id || view.generation != expected.generation {
+                return RunnerOutcome {
+                    alias: self.alias.clone(),
+                    published: false,
+                    spawned: false,
+                    port: None,
+                    pid: None,
+                    run_dir: view.run_dir,
+                    error: Some(RunnerFailure::Refused {
+                        detail: format!(
+                            "instance {:?} was replaced by another runner or launch before the stop reached it; the newer launch was left alone",
+                            self.alias
+                        ),
+                    }),
+                };
+            }
+        }
+        // The token check and queue change are atomic with respect to spawns/relaunches because
+        // the operation lock is held here until the stop finishes.
+        on_verified(view.generation);
         if view.state == RunnerState::Stopped && view.pid.is_none() && !view.cleanup_stuck {
             return RunnerOutcome {
                 alias: self.alias.clone(),
                 published: false,
+                spawned: false,
                 port: None,
                 pid: None,
                 run_dir: view.run_dir,
@@ -1153,7 +1310,8 @@ impl InstanceRunner {
             self.kill_tree();
         }
         // 3) Confirm the job is empty; only then release the port.
-        let confirmed = self.wait_tree_down(STOP_CONFIRM_MARGIN).await;
+        let confirm_margin = *self.stop_confirm_margin.lock().unwrap_or_else(|p| p.into_inner());
+        let confirmed = self.wait_tree_down(confirm_margin).await;
         let view2 = self.view();
         if confirmed {
             if let Some(run_dir) = view2.run_dir.as_deref() {
@@ -1179,6 +1337,7 @@ impl InstanceRunner {
             RunnerOutcome {
                 alias: self.alias.clone(),
                 published: false,
+                spawned: false,
                 port: None,
                 pid: None,
                 run_dir: view2.run_dir,
@@ -1348,6 +1507,7 @@ impl InstanceRunner {
         RunnerOutcome {
             alias: self.alias.clone(),
             published: false,
+            spawned: false,
             port: None,
             pid: v.pid,
             run_dir: v.run_dir,
@@ -1395,12 +1555,17 @@ impl InstanceRunner {
                 ),
             }
         })?;
-        let job = JobObject::new().map_err(|e| RunnerFailure::Failed {
+        let mut job = JobObject::new().map_err(|e| RunnerFailure::Failed {
             detail: format!(
                 "cannot create the job object for instance {:?}: {e}",
                 self.alias
             ),
         })?;
+        if let Some(age) = self.next_job_fault.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            job.fail_query_for_tests(age);
+            job.fail_terminate_for_tests(age);
+            job.start_failure_windows();
+        }
         let mut cmd = Command::new(&resolved.executable);
         plinth_runtime::dialogs::no_system_error_dialogs();
         cmd.args(&resolved.args)
@@ -1463,8 +1628,11 @@ impl InstanceRunner {
             s.reservation = Some(reservation.clone());
             s.port = Some(reservation.port());
             s.engine_alias = Some(spec.endpoint.alias.clone());
+            s.mmproj = req.prepared.options.mmproj.clone();
+            s.build = req.prepared.options.build.clone();
             s.pid = pid;
             s.run_dir = Some(run_dir.clone());
+            s.initial_run_dir = Some(run_dir.clone());
             s.started_at = Some(started_at.clone());
             s.running_since = None;
             s.published = false;
@@ -2200,12 +2368,11 @@ async fn run_relaunch_publish_gate(
         GateOutcome::Published => {
             let publish = {
                 let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
-                s.generation == spawned.generation && s.state == RunnerState::Running
+                (s.generation == spawned.generation && s.state == RunnerState::Running)
+                    .then(|| view_from_shared(&handle.alias, &s))
             };
-            if publish {
-                let _ = handle.events.send(RunnerEvent::Running {
-                    view: view_of(&handle),
-                });
+            if let Some(view) = publish {
+                let _ = handle.events.send(RunnerEvent::Running { view });
             }
         }
         GateOutcome::Unowned(failure) | GateOutcome::Failed(failure) => {
@@ -2261,7 +2428,7 @@ async fn teardown_failed_relaunch(
     let mut rx = spawned.cleanup_rx.clone();
     let _ = await_cleanup(&mut rx, CLEANUP_WAIT_MARGIN + Duration::from_secs(30)).await;
     handle.ports.release(&spawned.reservation);
-    {
+    let terminal = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == spawned.generation {
             s.state = RunnerState::Failed;
@@ -2274,11 +2441,14 @@ async fn teardown_failed_relaunch(
             }
             s.port = None;
             s.reservation = None;
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
+    };
+    if let Some(view) = terminal {
+        let _ = handle.events.send(RunnerEvent::Crashed { view });
     }
-    let _ = handle.events.send(RunnerEvent::Crashed {
-        view: view_of(handle),
-    });
 }
 
 struct WatcherArgs {
@@ -2423,7 +2593,14 @@ async fn run_watcher(mut args: WatcherArgs) {
             }
         }
     }
-    finalize(&handle, &mut args, requested).await;
+    if requested {
+        finalize(&handle, &mut args, true).await;
+    } else {
+        // The child exited unasked with no restart policy: record the final crashed state
+        // and emit RunnerEvent::Crashed so subscribers (including adopted publication watchers)
+        // learn about the exit.
+        finalize_crash(&handle, &mut args, true).await;
+    }
 }
 
 /// After a crash with `on_failure`: waits for the crashed launch's tree to empty, then relaunches
@@ -2626,15 +2803,30 @@ async fn finalize_inner(
             None
         }
     };
-    // The tree is empty: record the final state for this generation only.
-    {
+    // Read the fallback log line outside the state lock: `run_dir_of` takes the same mutex.
+    let fallback_tail = if crashed {
+        let dir = {
+            let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if s.generation == args.generation { s.run_dir.clone() } else { None }
+        };
+        dir.as_deref().and_then(|d| {
+            let tail = log_tail(d, 40);
+            crate::error::last_engine_error_line(&tail).or_else(|| tail_lines_last_opt(&tail))
+        })
+    } else {
+        None
+    };
+    // The tree is empty: record the final state for this generation only, and snapshot the
+    // terminal view under the same lock before `CleanupPhase::Done` lets a new launch advance the
+    // shared generation. A late watcher event must carry its own generation, never the successor's.
+    let terminal_view = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == args.generation {
             if crashed {
                 s.state = RunnerState::Failed;
                 s.published = false;
                 if s.last_exit_line.is_none() {
-                    s.last_exit_line = run_dir_tail_line(handle, args.generation);
+                    s.last_exit_line = fallback_tail.clone();
                 }
             } else if requested {
                 s.state = RunnerState::Stopped;
@@ -2647,8 +2839,11 @@ async fn finalize_inner(
             s.job = None;
             s.stdin = None;
             s.running_since = None;
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
-    }
+    };
     if let Some(reservation) = my_reservation {
         handle.ports.release(&reservation);
     }
@@ -2657,11 +2852,12 @@ async fn finalize_inner(
     // already moved one share forward, so the invariant has no gap.
     drop(std::mem::take(&mut args.locks));
     let _ = args.cleanup_tx.send(CleanupPhase::Done);
-    let view = view_of(handle);
-    if crashed {
-        let _ = handle.events.send(RunnerEvent::Crashed { view });
-    } else if requested {
-        let _ = handle.events.send(RunnerEvent::Stopped { view });
+    if let Some(view) = terminal_view {
+        if crashed {
+            let _ = handle.events.send(RunnerEvent::Crashed { view });
+        } else if requested {
+            let _ = handle.events.send(RunnerEvent::Stopped { view });
+        }
     }
 }
 
@@ -2679,13 +2875,14 @@ fn take_reservation(handle: &RunnerHandle, generation: u64) -> Option<Reservatio
     }
 }
 
-fn view_of(handle: &RunnerHandle) -> InstanceView {
-    let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+fn view_from_shared(alias: &str, s: &Shared) -> InstanceView {
     InstanceView {
-        alias: handle.alias.clone(),
+        alias: alias.to_string(),
         state: s.state,
         port: s.port,
         engine_alias: s.engine_alias.clone(),
+        mmproj: s.mmproj.clone(),
+        build: s.build.clone(),
         pid: s.pid,
         pids: s.job.as_ref().map(|j| j.pids()).unwrap_or_default(),
         run_dir: s.run_dir.clone(),
@@ -2696,7 +2893,13 @@ fn view_of(handle: &RunnerHandle) -> InstanceView {
         cleanup_stuck: s.cleanup_stuck,
         cleanup_active: s.cleanup_active,
         published: s.published,
+        generation: s.generation,
     }
+}
+
+fn view_of(handle: &RunnerHandle) -> InstanceView {
+    let s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
+    view_from_shared(&handle.alias, &s)
 }
 
 fn record_crash(
@@ -2716,7 +2919,7 @@ fn record_crash(
 }
 
 fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
-    {
+    let view = {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == generation {
             s.state = RunnerState::Failed;
@@ -2726,29 +2929,30 @@ fn record_exhausted(handle: &RunnerHandle, generation: u64, line: &str) {
             if s.last_exit_line.is_none() {
                 s.last_exit_line = Some(line.to_string());
             }
+            Some(view_from_shared(&handle.alias, &s))
+        } else {
+            None
         }
+    };
+    if let Some(view) = view {
+        let _ = handle.events.send(RunnerEvent::Crashed { view });
     }
-    // The lock is released before `view_of` re-locks it (a std mutex is not re-entrant).
-    let view = view_of(handle);
-    let _ = handle.events.send(RunnerEvent::Crashed { view });
 }
 
 fn mark_stuck(handle: &RunnerHandle, generation: u64, active: Option<u32>) {
-    let mut announce = false;
+    let mut announce = None;
     {
         let mut s = handle.inner.lock().unwrap_or_else(|p| p.into_inner());
         if s.generation == generation && !s.cleanup_stuck {
             s.cleanup_stuck = true;
             s.cleanup_active = active;
-            announce = true;
+            announce = Some(view_from_shared(&handle.alias, &s));
         } else if s.generation == generation {
             s.cleanup_active = active;
         }
     }
-    if announce {
-        let _ = handle.events.send(RunnerEvent::CleanupStuck {
-            view: view_of(handle),
-        });
+    if let Some(view) = announce {
+        let _ = handle.events.send(RunnerEvent::CleanupStuck { view });
     }
 }
 

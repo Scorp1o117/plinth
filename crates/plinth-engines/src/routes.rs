@@ -137,7 +137,11 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
         ("GET", "/autoload") => Ok((200, json!(me.auto_cfg.read().unwrap().clone()))),
         ("POST", "/autoload") => set_autoload(me, body),
         ("GET", "/bench") => Ok((200, me.bench.status())),
-        ("POST", "/bench") => bench::start(me).await.map(|v| (202, v)),
+        ("POST", "/bench") => match body.as_ref().and_then(|v| v.get("protocol")) {
+            None => bench::start(me, false).await.map(|v| (202, v)),
+            Some(v) if v == "plinth-bench/v1" => bench::start(me, true).await.map(|v| (202, v)),
+            _ => Err(bad("unsupported benchmark protocol")),
+        },
         ("POST", "/bench/cancel") => {
             if me.bench.cancel() {
                 Ok((200, json!({"cancelling": true})))

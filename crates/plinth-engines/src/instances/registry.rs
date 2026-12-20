@@ -58,12 +58,13 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::contract::{Engine, LaunchSpec, Prepared};
 use crate::hardware::HardwareFacts;
+use crate::instances::identity::{store::PublishedLaunch, Definition};
 use crate::instances::{EngineRef, Instance, InstanceStore, QueueParams};
 use crate::library::Library;
 use crate::manage::ManageError;
 use crate::port::PortRegistry;
 use crate::runner::{
-    InstanceRunner, InstanceView, LaunchRequest, RunnerEvent, RunnerOutcome, RunnerState,
+    InstanceRunner, InstanceView, LaunchRequest, RunnerEvent, RunnerOutcome, RunnerState, RunnerToken,
 };
 use crate::types::Preset;
 
@@ -422,6 +423,9 @@ struct QueueInner {
     /// Set when the instance stops/fails: every waiter is answered at once and new arrivals
     /// fail fast until [`InstanceQueue::reset`] (the instance is `running` again).
     wall: Option<QueueRefusal>,
+    /// Highest launch generation this queue has observed. A late event or refused stop of an
+    /// older generation must not wall or reset a newer launch's queue.
+    generation: u64,
 }
 
 /// One instance's queue: one execution slot, at most `waiters` FIFO waiters behind it
@@ -589,7 +593,23 @@ impl InstanceQueue {
     /// state-change answer (section 5.2), never a timeout the client waits out. A request
     /// holding the slot is never touched — it runs to completion.
     pub fn fail_all(&self, refusal: QueueRefusal) {
+        self.fail_all_with(None, refusal);
+    }
+
+    /// Generation-scoped wall: a state event of an older launch must not wall the queue of a
+    /// newer one. Returns whether the wall was applied.
+    pub fn fail_all_for(&self, generation: u64, refusal: QueueRefusal) -> bool {
+        self.fail_all_with(Some(generation), refusal)
+    }
+
+    fn fail_all_with(&self, generation: Option<u64>, refusal: QueueRefusal) -> bool {
         let mut g = self.lock();
+        if let Some(generation) = generation {
+            if generation < g.generation {
+                return false;
+            }
+            g.generation = generation;
+        }
         g.wall = Some(refusal.clone());
         // A granted-but-unclaimed ticket is woken through the wall check on its claim; free
         // its would-be slot here so the counters tell the truth while it unwinds.
@@ -609,11 +629,26 @@ impl InstanceQueue {
             };
             let _ = w.tx.send(wake);
         }
+        true
     }
 
     /// Lifts the wall (the instance is `running` again): new arrivals queue normally.
     pub fn reset(&self) {
         self.lock().wall = None;
+    }
+
+    /// Lifts the wall for a newer launch generation. A late `Running`/`Starting` event of an
+    /// older generation cannot lift a newer launch's wall or rewind its generation, and a late
+    /// same-generation `Running` event cannot lift the `Stopping` wall of a stop whose cleanup is
+    /// still in progress.
+    pub fn reset_for(&self, generation: u64) {
+        let mut g = self.lock();
+        if generation > g.generation {
+            g.generation = generation;
+            g.wall = None;
+        } else if generation == g.generation && !matches!(g.wall, Some(QueueRefusal::Stopping)) {
+            g.wall = None;
+        }
     }
 
     /// The wall's refusal, if the queue is currently failing fast.
@@ -702,6 +737,22 @@ impl Drop for QueuePermit {
 // The registry
 // ---------------------------------------------------------------------------------------------
 
+/// Whether two snapshots name the same launch configuration: every semantic field that decides
+/// what a start runs, while diagnostics (`port`, `last_run`, `last_exit`) and timestamps written
+/// by this instance's own stop/exit are ignored.
+pub fn same_launch_definition(a: &Instance, b: &Instance) -> bool {
+    a.schema == b.schema
+        && a.alias == b.alias
+        && a.model_alias == b.model_alias
+        && a.engine == b.engine
+        && a.model == b.model
+        && a.launch == b.launch
+        && a.auto_load == b.auto_load
+        && a.keep_warm == b.keep_warm
+        && a.restart == b.restart
+        && a.queue == b.queue
+}
+
 /// What a start needs from the caller (see the module doc): the concrete engine value and the
 /// port-free prepared plan for this launch. `locks` are the model's occupancy locks, taken by
 /// the caller before the start as the runner requires.
@@ -718,6 +769,9 @@ pub struct InstanceStart<'a> {
 /// One alias's live state: its definition, its one runner, its queue, and the engine value +
 /// spec of the launch it is running (kept so `stop` performs the engine's graceful plan).
 struct Entry {
+    // A workbench launch has no schema-one file. It can only be launched with its
+    // approved plan, by the host that registered it. Never write through this alias.
+    session: Option<std::sync::Weak<()>>,
     definition: std::sync::RwLock<Instance>,
     runner: Arc<InstanceRunner>,
     queue: InstanceQueue,
@@ -733,6 +787,12 @@ struct Started {
     context: Option<u32>,
     engine: Arc<dyn Engine>,
     spec: LaunchSpec,
+    /// The runner launch generation this spec actually started. A crash relaunch advances the
+    /// runner generation without a new `start_checked`; the older spec then reads as stale and
+    /// is never presented as the new launch's configuration.
+    generation: u64,
+    /// Typed settings projected once from this spec and the started launch options.
+    bench_settings: serde_json::Value,
 }
 
 impl Entry {
@@ -754,20 +814,29 @@ impl Entry {
                 match events.recv().await {
                     Ok(RunnerEvent::Crashed { view }) => {
                         let line = view.last_exit_line.clone().unwrap_or_default();
-                        q.fail_all(QueueRefusal::Failed(line));
+                        q.fail_all_for(view.generation, QueueRefusal::Failed(line));
                     }
                     Ok(RunnerEvent::CleanupStuck { view }) => {
-                        let line = view.last_exit_line.clone().unwrap_or_else(|| {
-                            "the previous launch's processes have not exited yet".to_string()
-                        });
-                        q.fail_all(QueueRefusal::Failed(line));
+                        if view.state == RunnerState::Stopping {
+                            // A requested stop whose cleanup is stuck stays `Stopping`: the
+                            // exact loader/stopping wall must not be overwritten by a failed wall.
+                            q.fail_all_for(view.generation, QueueRefusal::Stopping);
+                        } else {
+                            let line = view.last_exit_line.clone().unwrap_or_else(|| {
+                                "the previous launch's processes have not exited yet".to_string()
+                            });
+                            q.fail_all_for(view.generation, QueueRefusal::Failed(line));
+                        }
                     }
                     // A start lifts the wall a previous stop put up: requests that arrive while the
                     // instance is `starting` queue behind that start (section 4.4), they are not
-                    // answered with the state of the launch that ended before it.
-                    Ok(RunnerEvent::Starting { .. }) => q.reset(),
-                    Ok(RunnerEvent::Running { .. }) => q.reset(),
-                    Ok(RunnerEvent::Stopped { .. }) => q.fail_all(QueueRefusal::Stopping),
+                    // answered with the state of the launch that ended before it. The event's own
+                    // generation keeps a late old start/stop from changing the newer launch's queue.
+                    Ok(RunnerEvent::Starting { view }) => q.reset_for(view.generation),
+                    Ok(RunnerEvent::Running { view }) => q.reset_for(view.generation),
+                    Ok(RunnerEvent::Stopped { view }) => {
+                        q.fail_all_for(view.generation, QueueRefusal::Stopping);
+                    }
                     Ok(_) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -775,6 +844,7 @@ impl Entry {
             }
         });
         Ok(Self {
+            session: None,
             definition: std::sync::RwLock::new(definition),
             runner,
             queue,
@@ -813,6 +883,8 @@ impl Entry {
                 context: s.context,
                 engine: s.engine.clone(),
                 spec: s.spec.clone(),
+                generation: s.generation,
+                bench_settings: s.bench_settings.clone(),
             })
     }
 }
@@ -875,6 +947,10 @@ impl InstanceRegistry {
         Self { inner }
     }
 
+    pub(crate) fn same_registry(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn library(&self) -> &Library {
         &self.inner.library
     }
@@ -899,12 +975,133 @@ impl InstanceRegistry {
         self.inner.entries.lock().await.get(&key).cloned()
     }
 
+    /// Only the current workbench generation may release its own explicit model id.
+    /// Check every other claim before the caller stops it. Registration checks again.
+    pub async fn replaces_workbench(
+        &self, owner: &super::GatewayLock, old: &crate::host::AdoptedRun, next: &Instance,
+    ) -> bool {
+        let Some(id) = next.model_alias.as_deref() else { return false };
+        let entries = self.inner.entries.lock().await;
+        let Some(entry) = entries.get(&old.alias) else { return false };
+        let current = entry.definition();
+        if !entry.session.as_ref().is_some_and(|s| s.ptr_eq(&Arc::downgrade(&owner.epoch)))
+            || old.runner_token() != entry.runner.token() || !entry.runner.is_published()
+            || current.model.library_id != next.model.library_id
+            || current.model_alias.as_deref().map(id_key) != Some(id_key(id))
+            || self.store().exists(&next.alias) || next.validate().is_err()
+        {
+            return false;
+        }
+        let claimed = super::claimed_ids(next);
+        !self.snapshot().await.entries().iter().filter(|e| e.alias != old.alias)
+            .flat_map(MapEntry::ids).any(|id| claimed.iter().any(|want| id_key(id) == id_key(want)))
+    }
+
+    /// Register a temporary route without creating, modifying or removing a preset.
+    /// The caller supplies a fully resolved local llama.cpp plan, never a disk receipt.
+    pub async fn register_workbench(
+        &self, owner: &super::GatewayLock, def: Instance,
+    ) -> Result<RunnerToken, ManageError> {
+        def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
+        if owner.path() != super::gateway_lock::path(self.library())
+            || def.engine.id != crate::EngineId::LlamaCpp || !def.engine.has_build_selected()
+            || def.model.sha256.is_none()
+            || !def.alias.starts_with("workbench-")
+            || def.auto_load != super::AutoLoad::Deny || def.restart != Default::default()
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "invalid workbench launch"));
+        }
+        let mut entries = self.inner.entries.lock().await;
+        let key = def.alias.clone();
+        let claimed = super::claimed_ids(&def);
+        if entries.contains_key(&key) || self.store().exists(&key)
+            || self.snapshot().await.entries().iter().flat_map(MapEntry::ids)
+                .any(|id| claimed.iter().any(|wanted| id_key(id) == id_key(wanted)))
+        {
+            return Err(mem_err(409, Code::InstanceAliasConflict, "workbench alias is taken"));
+        }
+        let mut entry = Entry::new(def, self.inner.library.clone(), self.inner.ports.clone())?;
+        entry.session = Some(std::sync::Arc::downgrade(&owner.epoch));
+        let token = entry.runner.token();
+        entries.insert(key, Arc::new(entry));
+        self.rebuild_map_locked(&entries).await;
+        Ok(token)
+    }
+
+    pub async fn is_workbench(&self, alias: &str) -> bool {
+        self.entry(alias).await.is_some_and(|e| e.session.is_some())
+    }
+
+    /// Retire only our idle slot. A successor or failed stop keeps its route.
+    pub async fn retire_workbench(&self, alias: &str, token: RunnerToken) {
+        let mut entries = self.inner.entries.lock().await;
+        let key = alias.trim().to_ascii_lowercase();
+        let Some(entry) = entries.get(&key).cloned() else { return };
+        let Ok(_guard) = entry.lifecycle.try_lock() else { return };
+        if entry.session.is_none() || entry.runner.token() != token || entry.busy() {
+            return;
+        }
+        entry.queue.fail_all(QueueRefusal::Stopping);
+        self.store().publications.retire(&entry.runner);
+        entries.remove(&key);
+        self.rebuild_map_locked(&entries).await;
+    }
+
+    /// The actual command captured when this runner published, for desktop diagnostics.
+    pub async fn published_spec(&self, alias: &str, token: RunnerToken) -> Option<LaunchSpec> {
+        let entry = self.entry(alias).await?;
+        let _guard = entry.lifecycle.lock().await;
+        let (view, current) = entry.runner.view_with_token();
+        (current == token && view.is_published()).then(|| entry.started().map(|s| s.spec))?
+    }
+
+    /// A busy or detached entry cannot confirm a plan. Avoid holding the map over disk I/O.
+    pub(super) fn with_current_plan(
+        &self,
+        expected: &Instance,
+        spec: &LaunchSpec,
+        consume: impl FnOnce(&Arc<InstanceRunner>) -> Option<()>,
+    ) -> Option<()> {
+        let entries = self.inner.entries.try_lock().ok()?;
+        let entry = entries.get(&expected.alias.to_ascii_lowercase())?.clone();
+        let _lifecycle = entry.lifecycle.try_lock().ok()?;
+        drop(entries);
+        if entry.definition() != *expected || entry.started()?.spec != *spec {
+            return None;
+        }
+        consume(&entry.runner)
+    }
+
     /// Use the published launch, never an edited definition for the next launch.
     pub(crate) async fn launch_context(&self, alias: &str, port: u16) -> Option<u32> {
         let entry = self.entry(alias).await?;
         let started = entry.started.lock().unwrap_or_else(|p| p.into_inner());
         let run = started.as_ref()?;
         run.context.filter(|n| *n > 0 && run.spec.endpoint.port == port)
+    }
+
+    /// Typed standard-benchmark settings for the exact runner identity and launch generation
+    /// that is published now. The value was projected from `Entry.started.spec` (and the options
+    /// that started it) when that generation was recorded. A newer/relaunched generation, a
+    /// stopped or replaced runner, a different port or a non-llama/custom launch returns `None`
+    /// so the caller reports missing metadata instead of borrowing a stale preset.
+    pub async fn started_bench_settings(
+        &self,
+        alias: &str,
+        expected: RunnerToken,
+        port: u16,
+    ) -> Option<serde_json::Value> {
+        let entry = self.entry(alias).await?;
+        let (view, token) = entry.runner.view_with_token();
+        if token != expected || !view.is_published() || view.port != Some(port) {
+            return None;
+        }
+        let started = entry.started.lock().unwrap_or_else(|p| p.into_inner());
+        let run = started.as_ref()?;
+        if run.generation != expected.generation || run.spec.endpoint.port != port {
+            return None;
+        }
+        (!run.bench_settings.is_null()).then(|| run.bench_settings.clone())
     }
 
     /// The runner handle for `alias` (case-insensitive), to forward to and to read state from.
@@ -969,6 +1166,11 @@ impl InstanceRegistry {
             .with("alias", definition.alias.clone())
             .with("other", other));
         }
+        if entries.values().any(|e| e.session.is_some() &&
+            super::claimed_ids(&e.definition()).iter().any(|id|
+                super::claimed_ids(&definition).iter().any(|wanted| id_key(id) == id_key(wanted)))) {
+            return Err(mem_err(409, Code::InstanceAliasConflict, "a workbench launch already uses this id"));
+        }
         // The store's write lock makes the conflict check and the write one act across
         // processes; the registry lock above makes it one act inside this process.
         self.inner.store.put(&definition)?;
@@ -1031,6 +1233,9 @@ impl InstanceRegistry {
             )
             .with("alias", entry.definition().alias)
             .with("state", view.state.as_str().to_string()));
+        }
+        if entry.session.is_some() {
+            return Err(mem_err(409, Code::InstanceInvalid, "workbench launches have no saved pin"));
         }
         let mut def = self.inner.store.get(&entry.definition().alias)?;
         if def.engine.id != engine.id {
@@ -1115,7 +1320,9 @@ impl InstanceRegistry {
                 .with("state", state.as_str().to_string()));
         }
         entry.queue.fail_all(QueueRefusal::Stopping);
-        self.inner.store.remove(&entry.definition().alias)?;
+        if entry.session.is_none() {
+            self.inner.store.remove(&entry.definition().alias)?;
+        }
         entries.remove(&key);
         self.rebuild_map_locked(&entries).await;
         self.refresh_fingerprints().await;
@@ -1149,6 +1356,19 @@ impl InstanceRegistry {
         args: InstanceStart<'_>,
         expected: Option<&Instance>,
     ) -> Result<RunnerOutcome, ManageError> {
+        self.start_with_plan(alias, args, expected, None, None)
+            .await
+            .map(|(outcome, _)| outcome)
+    }
+
+    pub(super) async fn start_with_plan(
+        &self,
+        alias: &str,
+        args: InstanceStart<'_>,
+        expected: Option<&Instance>,
+        plan: Option<Definition>,
+        session: Option<RunnerToken>,
+    ) -> Result<(RunnerOutcome, Option<PublishedLaunch>), ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1173,13 +1393,29 @@ impl InstanceRegistry {
             )
             .with("alias", alias.to_string()));
         }
+        if entry.session.is_some() != session.is_some()
+            || session.is_some_and(|t| t != entry.runner.token())
+            || entry.session.as_ref().is_some_and(|s| s.upgrade().is_none() || plan.is_none())
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "workbench launch changed"));
+        }
         let mut definition = entry.definition();
         // Preparation happens outside the lifecycle lock. Never launch stale prepared
-        // arguments after another request has edited the definition in the meantime.
-        if expected.is_some_and(|snapshot| snapshot != &definition) {
+        // arguments after another request has edited the definition in the meantime. Its own
+        // stop/exit diagnostics (`port`, `last_run`, `last_exit`, timestamps) are not edits of
+        // the launch definition and must not fail a restart after the old run was stopped.
+        if expected.is_some_and(|snapshot| !same_launch_definition(snapshot, &definition)) {
             return Err(mem_err(409, Code::InstanceInvalid,
                 format!("instance {alias:?} changed during preparation; retry the start"))
                 .with("alias", alias.to_string()));
+        }
+        // Even a host that tolerates diagnostic changes while preparing
+        // must not transfer the approved plan to a recreated alias.
+        if plan
+            .as_ref()
+            .is_some_and(|p| p.instance().created_at != definition.created_at)
+        {
+            return Err(mem_err(409, Code::InstanceInvalid, "instance was replaced"));
         }
         // Section 1.3 before anything else: which file may this instance run, and is its content
         // the recorded hash? A mismatch is answered here, with both digests, and nothing starts.
@@ -1188,11 +1424,10 @@ impl InstanceRegistry {
             // The one exception of section 1.3: a `--no-hash` record gets the hash of the file it
             // resolved, written into the record under the store's write lock. From then on a
             // replaced file is a mismatch, not a new model.
-            definition.model.sha256 = Some(identity.sha256.clone());
-            self.inner.store.put(&definition)?;
-            let stored = self.inner.store.get(&definition.alias)?;
-            entry.set_definition(stored.clone());
-            definition = stored;
+            definition = self.inner.store.update_current(&definition, |disk| {
+                disk.model.sha256 = Some(identity.sha256.clone());
+            })?;
+            entry.set_definition(definition.clone());
         }
         let mut req = LaunchRequest::new(
             args.engine.clone(),
@@ -1205,29 +1440,42 @@ impl InstanceRegistry {
         req.ready_timeout = args.ready_timeout;
         req.poll_interval = args.poll_interval;
         req.restart = definition.restart.clone();
-        let outcome = entry.runner.start(req).await;
+        let mut spawned = None;
+        let outcome = entry.runner.start_captured(req, &mut spawned).await;
+        let store = &self.inner.store;
         match (outcome.published, outcome.port) {
             (true, Some(port)) => {
-                // The spec this launch was started with, rebuilt on the port the runner
-                // allocated (the contract's launch is a pure function of prepared+port).
-                let spec = args
-                    .engine
-                    .launch(args.prepared, args.preset, args.hw, port)
-                    .map_err(|e| {
-                        let detail = match &e {
-                            crate::contract::ContractError::Blocked(b) => b.message.clone(),
-                            crate::contract::ContractError::Failed(f) => f.message.clone(),
-                        };
-                        mem_err(502, Code::EngineError, detail)
-                    })?;
+                let Some((generation, spec)) = spawned else {
+                    // Idempotent return or joined restart. Keep the real stop
+                    // spec, context, queue and on-disk diagnostics untouched.
+                    let receipt = plan
+                        .map(|p| PublishedLaunch::reuse(store, &entry.runner, &outcome, p))
+                        .transpose()?;
+                    return Ok((outcome, receipt));
+                };
+                // Bind settings to the captured launch, even if a restart raced publication.
+                let view = entry.runner.view();
+                let bench_settings = if view.generation == generation
+                    && view.is_published()
+                    && view.port == Some(port)
+                {
+                    crate::bench::launch_settings_contract(&spec, &args.prepared.options)
+                } else {
+                    serde_json::Value::Null
+                };
                 *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = Some(Started {
                     context: args.prepared.options.context,
                     engine: args.engine.clone(),
                     spec,
+                    generation,
+                    bench_settings,
                 });
-                entry.queue.reset();
-                self.write_back_diagnostics(&entry, &outcome);
-                Ok(outcome)
+                entry.queue.reset_for(entry.runner.view().generation);
+                let recorded = self.write_back_diagnostics(&entry, &definition, &outcome);
+                let receipt = plan.map(|p| {
+                    PublishedLaunch::bind(store, &entry.runner, &outcome, generation, p, recorded, entry.session.clone(), args.hw)
+                });
+                Ok((outcome, receipt))
             }
             _ => {
                 let line = outcome
@@ -1239,10 +1487,18 @@ impl InstanceRegistry {
                 // A failed start leaves its own diagnostics on the record, exactly as a crash
                 // leaves its last line: `instance show`/`list` can say why even when the run
                 // folder is gone, instead of an empty `last_exit`.
-                self.write_back_failure(&entry, &outcome);
+                self.write_back_failure(&entry, &definition, &outcome);
+                if session.is_some() {
+                    // A failed launch can already have advanced beyond the registration
+                    // token. Capture its own generation before releasing lifecycle. An
+                    // unconfirmed cleanup remains busy and keeps the alias reserved.
+                    let failed = entry.runner.token();
+                    drop(_lifecycle);
+                    self.retire_workbench(alias, failed).await;
+                }
                 match outcome.error.clone() {
                     Some(f) => Err(f.manage_error()),
-                    None => Ok(outcome),
+                    None => Ok((outcome, None)),
                 }
             }
         }
@@ -1253,6 +1509,37 @@ impl InstanceRegistry {
     /// goes through the runner (the engine's graceful plan, then the tree down, then the port
     /// released); another alias is untouched in every way.
     pub async fn stop(&self, alias: &str) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, None, false).await
+    }
+
+    /// Stops `alias` only when its runner identity and launch generation are exactly `expected`.
+    /// A newer same-alias launch, or a runner removed and recreated with the same numeric
+    /// generation, is left running and reported as a refusal. The queue is changed only after
+    /// that atomic check accepted the stop.
+    pub async fn stop_generation(&self, alias: &str, expected: RunnerToken) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, Some(expected), false).await
+    }
+
+    fn refused_stop(entry: &Entry, detail: String) -> RunnerOutcome {
+        let v = entry.runner.view();
+        RunnerOutcome {
+            alias: v.alias,
+            published: false,
+            spawned: false,
+            port: None,
+            pid: None,
+            run_dir: v.run_dir,
+            error: Some(crate::runner::RunnerFailure::Refused { detail }),
+        }
+    }
+
+    /// Restart needs a persistent definition. Check the very entry we would stop,
+    /// under its lifecycle lock, so a recreated alias cannot lose a live session.
+    pub(crate) async fn stop_for_restart(&self, alias: &str) -> Result<RunnerOutcome, ManageError> {
+        self.stop_inner(alias, None, true).await
+    }
+
+    async fn stop_inner(&self, alias: &str, expected: Option<RunnerToken>, restarting: bool) -> Result<RunnerOutcome, ManageError> {
         let Some(entry) = self.entry(alias).await else {
             return Err(mem_err(
                 404,
@@ -1267,7 +1554,21 @@ impl InstanceRegistry {
         // simply outlived. The runner serializes the stop behind the start as well; taking the
         // same lifecycle here makes that ordering explicit instead of pretending nothing ran.
         let _lifecycle = entry.lifecycle.lock().await;
-        entry.queue.fail_all(QueueRefusal::Stopping);
+        if restarting && entry.session.is_some() {
+            let detail = "this temporary route has no saved launch; reload it from the workbench";
+            return Err(mem_err(409, Code::InstanceInvalid, detail).with("detail", detail));
+        }
+        if let Some(expected) = expected {
+            if entry.runner.id() != expected.runner_id {
+                return Ok(Self::refused_stop(
+                    &entry,
+                    format!(
+                        "instance {:?} was replaced by another runner before the stop reached it; the newer runner was left alone",
+                        entry.definition().alias
+                    ),
+                ));
+            }
+        }
         let outcome = match entry.started() {
             Some(started) => {
                 // A crash restart may have relaunched on a fresh port: the graceful HTTP
@@ -1276,14 +1577,36 @@ impl InstanceRegistry {
                 if let Some(port) = entry.runner.view().port {
                     spec.endpoint.port = port;
                 }
-                entry.runner.stop(&*started.engine, &spec).await
+                let queue = entry.queue.clone();
+                entry
+                    .runner
+                    .stop_checked(&*started.engine, &spec, expected, move |generation| {
+                        queue.fail_all_for(generation, QueueRefusal::Stopping);
+                    })
+                    .await
             }
             None => {
                 // Never launched through this process (or already stopped): nothing to stop.
+                if let Some(expected) = expected {
+                    let now = entry.runner.token();
+                    if now != expected {
+                        return Ok(Self::refused_stop(
+                            &entry,
+                            format!(
+                                "instance {:?} was replaced by another runner or launch before the stop reached it; the newer launch was left alone",
+                                entry.definition().alias
+                            ),
+                        ));
+                    }
+                    entry.queue.fail_all_for(now.generation, QueueRefusal::Stopping);
+                } else {
+                    entry.queue.fail_all(QueueRefusal::Stopping);
+                }
                 let v = entry.runner.view();
                 RunnerOutcome {
                     alias: v.alias.clone(),
                     published: false,
+                    spawned: false,
                     port: None,
                     pid: None,
                     run_dir: v.run_dir.clone(),
@@ -1294,6 +1617,11 @@ impl InstanceRegistry {
         if outcome.error.is_none() {
             *entry.started.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.write_back_exit(&entry, &outcome);
+            if entry.session.is_some() {
+                let token = entry.runner.token();
+                drop(_lifecycle);
+                self.retire_workbench(alias, token).await;
+            }
         }
         Ok(outcome)
     }
@@ -1357,7 +1685,7 @@ impl InstanceRegistry {
                 }
                 Some(existing) => {
                     let cur = existing.definition();
-                    if cur != *def
+                    if existing.session.is_none() && cur != *def
                         && !existing.busy()
                         && existing.queue.snapshot().queued == 0
                         && existing.queue.snapshot().in_flight == 0
@@ -1379,7 +1707,7 @@ impl InstanceRegistry {
             .keys()
             .filter(|k| {
                 !live_aliases.iter().any(|a| a.to_ascii_lowercase() == **k)
-                    && !unusable.contains(*k)
+                    && entries[*k].session.is_none() && !unusable.contains(*k)
                     && !entries[*k].busy()
             })
             .cloned()
@@ -1478,8 +1806,13 @@ impl InstanceRegistry {
 
     /// Best-effort diagnostics write-back after a publish (section 1.2): the port and the run
     /// folder, so `last_run` names the launch a person can open. Never fails the start.
-    fn write_back_diagnostics(&self, entry: &Entry, outcome: &RunnerOutcome) {
-        let mut def = entry.definition();
+    fn write_back_diagnostics(
+        &self,
+        entry: &Entry,
+        expected: &Instance,
+        outcome: &RunnerOutcome,
+    ) -> Option<Instance> {
+        let mut def = expected.clone();
         if let Some(port) = outcome.port {
             def.port = Some(port);
         }
@@ -1495,21 +1828,79 @@ impl InstanceRegistry {
                 state: "running".to_string(),
             });
         }
-        if self.inner.store.put(&def).is_ok() {
-            if let Ok(stored) = self.inner.store.get(&def.alias) {
-                entry.set_definition(stored);
+        self.record_diagnostics(entry, expected, def)
+    }
+
+    fn record_diagnostics(
+        &self,
+        entry: &Entry,
+        expected: &Instance,
+        def: Instance,
+    ) -> Option<Instance> {
+        if entry.session.is_some() {
+            entry.set_definition(def.clone());
+            return Some(def);
+        }
+        let store = &self.inner.store;
+        match store.update_current(expected, |disk| {
+            disk.port = def.port;
+            disk.last_run = def.last_run;
+            disk.last_exit = def.last_exit;
+        }) {
+            Ok(stored) => {
+                entry.set_definition(stored.clone());
+                Some(stored)
+            }
+            Err(_) => {
+                store.publications.invalidate(store, expected);
+                None
             }
         }
     }
 
     fn write_back_exit(&self, entry: &Entry, outcome: &RunnerOutcome) {
-        let mut def = entry.definition();
-        def.port = None;
-        if let Some(lr) = &mut def.last_run {
-            lr.state = "stopped".to_string();
-            let _ = outcome;
+        let expected = entry.definition();
+        let Some(run) = &expected.last_run else {
+            return;
+        };
+        if run.state != "running" {
+            return;
         }
-        let _ = self.inner.store.put(&def);
+        let Some(stopped) = outcome.run_dir.as_deref() else {
+            return;
+        };
+        let root = self.inner.library.root();
+        let initial = root.join(&run.run_dir);
+        let mut last = run.clone();
+        if stopped != initial {
+            // The watcher can relaunch in a fresh folder without publishing new
+            // diagnostics. Never certify the crashed process's receipt as stopped.
+            let Some(started_at) = entry.runner.stopped_restart_time(&initial, stopped) else {
+                return;
+            };
+            let Ok(relative) = stopped.strip_prefix(root) else {
+                return;
+            };
+            last.run_dir = relative.to_string_lossy().replace('\\', "/");
+            last.pid = None;
+            last.started_at = Some(started_at);
+        }
+        last.state = "stopped".to_string();
+        if entry.session.is_some() {
+            let mut stopped = expected;
+            stopped.port = None;
+            stopped.last_run = Some(last);
+            entry.set_definition(stopped);
+            self.inner.store.publications.retire(&entry.runner);
+            return;
+        }
+        if let Ok(stored) = self.inner.store.update_current(&expected, |disk| {
+            disk.port = None;
+            disk.last_run = Some(last);
+        }) {
+            entry.set_definition(stored);
+            self.inner.store.publications.retire(&entry.runner);
+        }
     }
 
     /// A failed start's diagnostics (sections 1.2 and 2.5), written the way a crash leaves its own:
@@ -1519,7 +1910,7 @@ impl InstanceRegistry {
     /// why the start failed even after the run folder is gone. `last_run` names this attempt's
     /// folder, which is where the whole log still is. Best effort: a failed start's outcome never
     /// depends on this write, and a start that never reached a run folder writes nothing.
-    fn write_back_failure(&self, entry: &Entry, outcome: &RunnerOutcome) {
+    fn write_back_failure(&self, entry: &Entry, expected: &Instance, outcome: &RunnerOutcome) {
         if outcome.error.is_none() {
             return;
         }
@@ -1527,7 +1918,7 @@ impl InstanceRegistry {
             return;
         };
         let view = entry.runner.view();
-        let mut def = entry.definition();
+        let mut def = expected.clone();
         def.port = None;
         let rel = run_dir
             .strip_prefix(self.inner.library.root())
@@ -1548,11 +1939,7 @@ impl InstanceRegistry {
                 .as_deref()
                 .map(crate::runner::capped_exit_line),
         });
-        if self.inner.store.put(&def).is_ok() {
-            if let Ok(stored) = self.inner.store.get(&def.alias) {
-                entry.set_definition(stored);
-            }
-        }
+        self.record_diagnostics(entry, expected, def);
     }
 }
 
@@ -1784,5 +2171,40 @@ mod tests {
         drop(held3);
         q3.reset();
         let _p = q3.acquire().await.expect("admitted again after reset");
+    }
+
+    /// Late lifecycle events of an older launch are generation-scoped: they must not wall, reset
+    /// or clear the queue of the newer launch, while events of the current generation still do.
+    #[tokio::test]
+    async fn older_generation_queue_events_never_wall_or_reset_a_newer_launch() {
+        let q = InstanceQueue::new(QueueParams::default());
+        q.reset_for(2);
+        assert!(!q.fail_all_for(1, QueueRefusal::Stopping), "an old Stopped event is ignored");
+        assert!(q.wall().is_none());
+        let permit = q.acquire().await.expect("the newer launch queue stays open");
+        drop(permit);
+        q.fail_all_for(2, QueueRefusal::Failed("new failure".into()));
+        assert_eq!(q.wall(), Some(QueueRefusal::Failed("new failure".into())));
+        q.reset_for(1);
+        assert!(q.wall().is_some(), "an old reset event must not lift the newer launch's wall");
+        assert_eq!(q.acquire().await.err(), Some(QueueRefusal::Failed("new failure".into())));
+        q.reset_for(2);
+        assert!(q.wall().is_none());
+        assert!(q.acquire().await.is_ok());
+    }
+
+    /// A late `Running` event of the same launch generation must not lift the wall a stop put
+    /// up: a stuck cleanup is still stopping, and the next launch generation is what reopens it.
+    #[tokio::test]
+    async fn late_same_generation_running_event_does_not_lift_stopping_wall() {
+        let q = InstanceQueue::new(QueueParams::default());
+        q.reset_for(1);
+        assert!(q.fail_all_for(1, QueueRefusal::Stopping));
+        q.reset_for(1);
+        assert_eq!(q.wall(), Some(QueueRefusal::Stopping));
+        assert_eq!(q.acquire().await.err(), Some(QueueRefusal::Stopping));
+        q.reset_for(2);
+        assert!(q.wall().is_none(), "a newer launch generation may reopen the queue");
+        assert!(q.acquire().await.is_ok());
     }
 }

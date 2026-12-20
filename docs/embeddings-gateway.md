@@ -1,0 +1,34 @@
+# Embeddings client compatibility matrix
+
+These are HTTP contract cases for the Plinth gateway. Each column names a test in
+`crates/plinth-engines/tests/embeddings_gateway.rs`. The test client uses reqwest
+with proxies disabled. The upstream is the Cargo-built Plinth fake engine on loopback.
+No client SDK or inference engine is certified by this matrix.
+
+| Client request or condition | `single_backend_embeddings` | `published_embeddings` |
+| --- | --- | --- |
+| Text input, including Unicode, with explicit float format | One indexed vector | Same |
+| Two texts or two token arrays | Two distinct vectors in input order | Same |
+| Flat token array with base64 format | One unchanged base64 string | Same |
+| Dimensions, user, unknown extension and encoded query | Preserve JSON values and query | Same |
+| Access key in Bearer or x-api-key | Accept, strip credentials before forwarding | Same |
+| Cookie and proxy authorization alongside Bearer | Absent upstream | Same |
+| Missing key, wrong key or management key | 401 with key_required | Same |
+| Fake upstream rejects omitted input | 422 with complete upstream error object | Same |
+| Alias and model_alias | Active backend only | Select alpha or beta and preserve body model |
+| Path selects alpha while body names beta | Outside this case | Route to alpha, preserve beta in body |
+| Unknown model or path alias | Outside this case | Distinct 404 codes |
+| Alpha stopped | Outside this case | 503 for alpha, beta still answers |
+
+The success checks include list and item object types, model, usage, index and
+vector values. The fake engine adds a test-only probe for the received JSON,
+query and presence of credential headers. Its token counts, dimensions and error
+policy are synthetic. Real vector quality, client-side decoding, LAN access,
+automatic loading and SDK version compatibility are outside these tests.
+
+Run in a disposable loopback-only environment with a populated offline cache
+and an empty user profile.
+
+```sh
+cargo test --locked --offline -j1 -p plinth-engines --test embeddings_gateway -- --test-threads=1
+```

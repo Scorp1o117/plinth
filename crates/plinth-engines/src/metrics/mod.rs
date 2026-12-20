@@ -347,6 +347,115 @@ impl MetricsService {
 
     // ----- model state (called by the host)
 
+    /// A registry runner publication was adopted by the host already ready (the runner's own
+    /// publish gate passed before the desktop adopted it). Names the exact publication instance
+    /// id so the monitor and the senders of late events speak about the same run.
+    pub fn engine_adopted_ready(&self, engine: EngineId, alias: &str, instance: &str, pid: Option<u32>, port: u16) {
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            t.epoch += 1;
+            t.base = ModelState::Ready;
+            t.since_ms = now_ms();
+            t.engine = Some(engine);
+            t.alias = Some(alias.to_string());
+            t.pid = pid;
+            t.instance = Some(instance.to_string());
+            t.port = Some(port);
+            t.run_dir = None;
+            t.started = Some(Instant::now());
+            t.requests_at_start = self.inner.requests_total.load(Ordering::SeqCst);
+            t.error = None;
+            t.progress = None;
+            t.stage = probe::LoadStage::Starting;
+            t.expected_load_ms = 0;
+            t.hint = None;
+            t.probe = Default::default();
+        }
+        self.notify();
+    }
+
+    /// Ends an adopted model state only when the tracker still names that exact publication
+    /// instance: a late old stop/clear must not wipe the successor's monitoring state.
+    pub fn engine_adopted_stopped(&self, instance: &str) {
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            if t.instance.as_deref() != Some(instance) {
+                return;
+            }
+            let epoch = t.epoch + 1;
+            let instance = t.instance.clone();
+            *t = Tracker { since_ms: now_ms(), epoch, instance, ..Default::default() };
+        }
+        self.notify();
+    }
+
+    /// Like [`engine_adopted_stopped`](Self::engine_adopted_stopped) for a crashed adopted run.
+    pub fn engine_adopted_error(&self, instance: &str, message: impl Into<String>) {
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            if t.instance.as_deref() != Some(instance) {
+                return;
+            }
+            t.base = ModelState::Error;
+            t.error = Some(message.into());
+            t.probe = Default::default();
+        }
+        self.notify();
+    }
+
+    /// A supervisor `Ready` event only applies while the tracker still names that exact supervisor
+    /// instance: a late Ready from an old run can never move an adopted or newer run's state.
+    pub fn engine_supervisor_ready(&self, instance: &str) {
+        let mut done = None;
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            if t.instance.as_deref() != Some(instance) {
+                return;
+            }
+            if t.base == ModelState::Loading {
+                t.base = ModelState::Ready;
+                t.progress = None;
+                if let (Some(h), Some(engine), Some(since)) = (t.hint.take(), t.engine, t.started) {
+                    done = Some(LoadRecord { ts_ms: now_ms(), engine: engine.as_str().to_string(), file: h.file, bytes: h.bytes, ms: since.elapsed().as_millis() as u64 });
+                }
+            }
+        }
+        if let (Some(r), Some(s)) = (done, &self.inner.store) {
+            let _ = s.append_load(&r);
+        }
+        self.notify();
+    }
+
+    /// A supervisor error only applies while the tracker still names that exact supervisor
+    /// instance; late crash/stop events after an adopted takeover are ignored.
+    pub fn engine_supervisor_error(&self, instance: &str, message: impl Into<String>) {
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            if t.instance.as_deref() != Some(instance) {
+                return;
+            }
+            t.base = ModelState::Error;
+            t.error = Some(message.into());
+            t.probe = Default::default();
+        }
+        self.notify();
+    }
+
+    /// A supervisor stop only applies while the tracker still names that exact supervisor
+    /// instance: a late old Stopped event cannot turn an adopted or newer run Idle.
+    pub fn engine_supervisor_stopped(&self, instance: &str) {
+        {
+            let mut t = self.inner.tracker.lock().unwrap();
+            if t.instance.as_deref() != Some(instance) {
+                return;
+            }
+            let epoch = t.epoch + 1;
+            let instance = t.instance.clone();
+            *t = Tracker { since_ms: now_ms(), epoch, instance, ..Default::default() };
+        }
+        self.notify();
+    }
+
     /// The engine process was launched and loads the model.
     pub fn engine_started(&self, status: &InstanceStatus) {
         {
