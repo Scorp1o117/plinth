@@ -625,7 +625,7 @@ async fn restart_gateway(app: &Arc<App>, handle: &AppHandle, s: &plinth_runtime:
         return Err(err(Code::RemoteModelBusy, &[]));
     }
     if st == "running" || st == "error" {
-        engine::stop_instance(app, handle).await;
+        let _ = engine::stop_instance(app, handle).await;
     }
     let want = gateway_config(s)?;
     {

@@ -416,6 +416,35 @@ fn cached_exact_row_projector(app: &Arc<App>, repo: &str, folder: &str, requeste
     best.map(|(_, _, projector)| projector)
 }
 
+/// Snapshot the actual files `ModelFiles::from_gguf` pairs for a local/exact plan: their row-relative
+/// file name, absolute path, size and content digest. This is the content the plan approves and the
+/// start rechecks; a later substitution (renamed first shard beside a changed canonical copy, a changed
+/// later shard, or a changed extension-case selection) is refused before any healthy backend is stopped.
+fn resolved_shard_rows(root: &Path, repo: &str, revision: &str, first_path: &Path) -> Option<Vec<Value>> {
+    let shards = match plinth_engines::ModelFiles::from_gguf(first_path) {
+        Ok(m) if !m.shards.is_empty() => m.shards,
+        _ => vec![first_path.to_path_buf()],
+    };
+    let row_root = root.join("models").join(repo).join(revision);
+    let mut out = Vec::with_capacity(shards.len());
+    for path in shards {
+        let file = path
+            .strip_prefix(&row_root)
+            .ok()
+            .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/"))
+            .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))?;
+        let size = std::fs::metadata(&path).ok()?.len();
+        let sha256 = super::instance_adopt::digest_for_path(root, &path)?;
+        out.push(json!({
+            "file": file,
+            "path": path.to_string_lossy(),
+            "size": size,
+            "sha256": sha256,
+        }));
+    }
+    Some(out)
+}
+
 /// Build a llama.cpp plan for an explicit existing library row without probing or substituting Hub `main`.
 /// The selected row's own revision, file path, launch identity, metadata, hardware judgment and saved
 /// configuration are carried by the plan.
@@ -454,6 +483,10 @@ async fn plan_exact_llama_cpp(
     };
     let size = std::fs::metadata(&choice.path).map_err(|e| e.to_string())?.len();
     let revision = choice.revision.clone();
+    let resolved_shards = {
+        let (r, repo, rev, path) = (root.to_path_buf(), req.repo.clone(), revision.clone(), choice.path.clone());
+        tokio::task::spawn_blocking(move || resolved_shard_rows(&r, &repo, &rev, &path)).await.ok().flatten()
+    };
     let verdict = {
         let (p, h) = (choice.path.clone(), hw.clone());
         tokio::task::spawn_blocking(move || exact_row_compat(&p, &h)).await.map_err(|e| e.to_string())??
@@ -532,6 +565,13 @@ async fn plan_exact_llama_cpp(
         "engine": "llama_cpp", "engine_name": "llama.cpp", "revision": revision,
         "library_root": root.to_string_lossy(), "source_exact_row": true, "library_id": selected_id,
     });
+    if let Some(shards) = &resolved_shards {
+        if let Some(first) = shards.first() {
+            pj["resolved_path"] = first["path"].clone();
+            pj["resolved_sha256"] = first["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     pj["source_order"] = source["source_order"].clone();
     pj["source_plan"] = source["source_plan"].clone();
     pj["source_authority"] = json!(plan_source.as_str());
@@ -616,11 +656,66 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     if exact_row && !req.repo.starts_with("local/") && req.revision.is_none() && req.engine.as_deref() == Some("llama_cpp") {
         return plan_exact_llama_cpp(app, &req, &root, &facts, &hw).await;
     }
+    let mut local_selected_id: Option<String> = None;
+    let mut local_resolved_shards: Option<Vec<Value>> = None;
     let (name, quant, files, verdict, revision, card, source_info) = if req.repo.starts_with("local/") {
         let card = super::library::local_card(app, &req.repo).await?;
-        let f = card["files"][0].clone();
-        let size = (f["size_gb"].as_f64().unwrap_or(0.0) * 1e9) as u64;
-        (card["name"].as_str().unwrap_or("").to_string(), f["quant"].as_str().unwrap_or("").to_string(), vec![(f["name"].as_str().unwrap_or("").to_string(), size, None::<String>)], f["verdict"].clone(), "imported".to_string(), card, None)
+        let card_first = card["files"][0]["name"].as_str().unwrap_or("").to_string();
+        // Resolve the selected local row through the #364 listed-row resolver (nested/mixed shards,
+        // exact ids and explicit file choices), preferring the card's real model when no file was
+        // named instead of mistaking a companion (e.g. a PLE table) listed first for the model.
+        let explicit_file = req.file.clone().filter(|f| !f.trim().is_empty());
+        let explicit_id = req.library_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let requested = explicit_file
+            .clone()
+            .or_else(|| explicit_id.as_deref().and_then(super::instance_adopt::parse_row_id).map(|(_, _, file, _)| file));
+        let requested_engine = req.engine.as_deref().filter(|e| !e.is_empty()).map(str::to_string)
+            .or_else(|| card["engine_default"].as_str().map(str::to_string));
+        let allow_missing_last = requested_engine.as_deref().and_then(qeng::engine_id) == Some(plinth_engines::EngineId::Strata);
+        let explicit_file_named = explicit_file.is_some();
+        let (r2, repo2, req_file, req_id) = (root.clone(), req.repo.clone(), requested.clone(), explicit_id.clone());
+        let choice = tokio::task::spawn_blocking(move || match req_id {
+            Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), &id, super::library::ShardCheck::CachedOrFresh),
+            Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), &id, super::library::ShardCheck::CachedOrFresh),
+            None if explicit_file_named => super::library::resolve_named_local_file(&r2, &repo2, req_file.as_deref().unwrap_or("")),
+            None => super::library::resolve_model_file(&r2, &repo2, None, req_file.as_deref().unwrap_or(""), false),
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+        let Some(choice) = choice else {
+            return Err(err(Code::PlanNeedsFiles, &[("engine", json!("local"))]));
+        };
+        let file_name = match choice.launch_target(&req.repo) {
+            Some((file, _)) => file.to_string(),
+            None => choice.file.clone(),
+        };
+        if explicit_file.is_some() || explicit_id.is_some() {
+            req.file = Some(file_name.clone());
+        }
+        let (r3, p3) = (root.clone(), choice.path.clone());
+        let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r3, &p3))
+            .await
+            .ok()
+            .flatten();
+        // Keep the exact resolved library row id and the actual engine-paired shard paths/digests
+        // in the approval record, so Start/pre-stop can refuse any post-plan substitution (including
+        // a changed canonical copy beside the selected renamed first shard).
+        local_selected_id = choice.launch_target(&req.repo).map(|(_, id)| id).or_else(|| explicit_id.clone());
+        if let Some(id) = local_selected_id.clone() {
+            let (r4, repo4, rev4, p4) = (root.clone(), req.repo.clone(), choice.revision.clone(), choice.path.clone());
+            local_resolved_shards = tokio::task::spawn_blocking(move || resolved_shard_rows(&r4, &repo4, &rev4, &p4))
+                .await
+                .ok()
+                .flatten();
+            let _ = id;
+        }
+        let size = std::fs::metadata(&choice.path).map(|m| m.len()).unwrap_or(0);
+        let quant = if file_name == card_first {
+            card["files"][0]["quant"].as_str().unwrap_or("").to_string()
+        } else {
+            plinth_runtime::library::guess_quant(&file_name, &[choice.path.clone()]).unwrap_or_default()
+        };
+        (card["name"].as_str().unwrap_or("").to_string(), quant, vec![(file_name, size, sha)], card["verdict"].clone(), "imported".to_string(), card, None)
     } else {
         // The plan preview is made from the quick read (the CLI's `--quick`): the file list, sizes and
         // LFS hashes come from the repository listing either way, so the plan is exact where it matters
@@ -707,6 +802,47 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     if verdict["level"] == "unsupported" {
         return Err(err(Code::PlanUnsupported, &[]));
     }
+    // An instance may be adopted only for the exact live library row file of the selected model:
+    // its id (repository, revision folder and file name with its extension), size and basename
+    // must agree. Unpinned Hub selections not in the library, other revisions, other repositories
+    // and other formats are never adopted.
+    {
+        let first_file = files.first().map(|f| f.0.clone()).unwrap_or_default();
+        let sel_rev = if req.repo.starts_with("local/") { None } else { Some(revision.as_str()) };
+        if let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, &req.repo, sel_rev, &first_file, req.library_id.as_deref()) {
+            let selected_size = if req.repo.starts_with("local/") {
+                // A local split row is identified by its total shard bytes, like its saved record.
+                Some(super::instance_adopt::row_total_bytes(&sel).unwrap_or(sel.size_bytes))
+            } else if files.len() == 1 {
+                files.first().map(|f| f.1)
+            } else {
+                Some(files.iter().map(|f| f.1).sum())
+            };
+            // Content identity of the selected bytes, when known: a Hub listing's SHA-256 or the
+            // resolved local file's digest. A record whose hash disagrees falls through to the
+            // ordinary plan rather than launching another file or an older content-store blob.
+            let selected_sha = if files.len() == 1 { files.first().and_then(|f| f.2.clone()) } else { None };
+            let adopted = if req.repo.starts_with("local/") {
+                super::instance_adopt::find_for_row(&root, &sel.library_id, selected_size, selected_sha.as_deref())
+            } else {
+                // A Hub listing's size/digest must also match the live local row before adoption:
+                // otherwise the plan would select a record that its own start recheck rejects.
+                adopt_live_hub_match(&root, &sel, selected_size, selected_sha.as_deref()).await
+            };
+            if let Some(adopted) = adopted {
+                // Explicit engine choices win: do not replace a different requested engine with an instance's.
+                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine) {
+                    // Bind the adoption approval to every live shard of the selected row. An
+                    // incomplete split (for example a missing PLE-last part the Strata explicit
+                    // table can pair, #356) is not adopted: it falls through to the ordinary plan
+                    // which applies the engine's own explicit-PLE rules.
+                    if let Some(shards) = snapshot_adopt_shards(&root, &sel).await {
+                        return Ok(plan_adopt(app, &req, &root, &card, &files, name.clone(), quant.clone(), &adopted, &sel, selected_size, selected_sha.as_deref(), &shards));
+                    }
+                }
+            }
+        }
+    }
     // The engine: the one asked for, else the card's recommended default ([`plinth_engines::recommend`]: the card class and the
     // model family decide, and llama.cpp is the last entry). A choice already made for this model is passed in by the screen and
     // wins here.
@@ -751,7 +887,7 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
     let problems: Vec<Value> = problems.iter().map(|c| c.to_json()).collect();
     let id = app.next_id("plan");
     let first = files.first().map(|f| f.0.clone()).unwrap_or_default();
-    let pj = json!({
+    let mut pj = json!({
         "id": id, "repo": req.repo, "name": name, "file": first, "quant": quant, "engine": "llama_cpp", "engine_name": "llama.cpp",
         "revision": req.revision,
         // The sources this download will try, in order (issue #80) — the prepare page shows the first
@@ -790,6 +926,17 @@ pub async fn plan(app: &Arc<App>, h: &AppHandle, mut req: PlanReq) -> Result<Val
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ],
     });
+    if let Some(id) = &local_selected_id {
+        pj["source_exact_row"] = json!(true);
+        pj["library_id"] = json!(id);
+    }
+    if let Some(shards) = &local_resolved_shards {
+        if let Some(first_shard) = shards.first() {
+            pj["resolved_path"] = first_shard["path"].clone();
+            pj["resolved_sha256"] = first_shard["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     app.plans.lock().unwrap().insert(id.clone(), PlanRec { id, repo: req.repo, revision, file_label: first, engine: "llama_cpp".into(), library_root: root, files, json: pj.clone() });
     Ok(pj)
 }
@@ -951,6 +1098,7 @@ fn check_plan_root(root: &Path) -> Result<(), String> {
 pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, confirmed: bool) -> Result<String, String> {
     let mut plan = app.plans.lock().unwrap().get(plan_id).cloned().ok_or_else(|| err(Code::PlanExpired, &[]))?;
     let native_download = !plan.json["native_download"].is_null();
+    let adopt = plan.json["adopt_instance"].as_bool() == Some(true);
     if native_download && mode == "prepare_and_start" {
         plan.json["confirm"] = plan.json["native_download"]["start_confirm"].clone();
         plan.json["problems"] = plan.json["native_download"]["start_problems"].clone();
@@ -972,7 +1120,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
         return Err(err(Code::PlanEngineChanged, &[("engine", json!(plan.engine))]));
     }
     // A plan is approved by the identity of its model files, by content: a plan without one is not approved, whatever it shows.
-    if qeng::is_q4(&plan.engine) && !native_download {
+    if !adopt && qeng::is_q4(&plan.engine) && !native_download {
         let stem = std::path::Path::new(&plan.file_label).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         qeng::check_approvable(&plan.json, &stem).map_err(|u| u.plain())?;
     }
@@ -1015,7 +1163,7 @@ pub fn spawn_run(app: &Arc<App>, handle: AppHandle, plan_id: &str, mode: &str, c
     tauri::async_runtime::spawn(async move {
         // `done` is set however the future ends (return, early error, panic), so the task never stays "busy".
         let _done = DoneOnDrop(ctl.clone());
-        if qeng::is_q4(&plan.engine) && !native_download {
+        if !adopt && qeng::is_q4(&plan.engine) && !native_download {
             qeng::run(app2, handle, t, plan, mode, ctl).await
         } else {
             run(app2, handle, t, plan, mode, ctl).await
@@ -1102,13 +1250,53 @@ fn download_phase(p: &TaskProgress) -> (&'static str, Option<Value>) {
     (phase, retry)
 }
 
+/// Snapshot every shard of the selected live row by exact path, size and content digest: this
+/// is the whole-file identity the adopt plan is approved for and rechecked against before start.
+async fn snapshot_adopt_shards(root: &Path, sel: &super::instance_adopt::RowSelection) -> Option<Vec<Value>> {
+    let paths = super::instance_adopt::row_shard_paths(sel)?;
+    let mut out = Vec::with_capacity(paths.len());
+    for (file, path) in paths {
+        let size = std::fs::metadata(&path).ok()?.len();
+        let (r2, p2) = (root.to_path_buf(), path);
+        let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten()?;
+        out.push(json!({ "file": file, "size": size, "sha256": sha }));
+    }
+    Some(out)
+}
+
 async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode: String, ctl: Arc<TaskCtl>) {
+    // An adopt plan starts the recorded instance verbatim: no download, no conversion, no re-planning.
+    // The plan carries the exact row id it was made for and is re-checked here before any start.
+    if plan.json["adopt_instance"].as_bool() == Some(true) {
+        let alias = plan.json["adopt_alias"].as_str().unwrap_or_default().to_string();
+        ev(&h, &task, "check", "done", json!({ "message": m(Code::PrepCheckDone) }));
+        ev(&h, &task, "download", "done", json!({ "pct": 1.0, "message": m(Code::PrepAllReused) }));
+        ev(&h, &task, "convert", "skipped", json!({ "message": m(Code::PrepNoConvert) }));
+        if mode == "prepare_and_start" {
+            ev(&h, &task, "launch", "running", json!({ "message": mp(Code::PrepStarting, &[("name", json!(alias))]) }));
+            match verify_adopt_plan(&app, &plan).await {
+                Ok((matched, shards)) => match start_adopted_inner(&app, Some(&h), &matched, Some(&shards)).await {
+                    Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
+                    Err(u) => ev_err(&h, &task, "launch", &u),
+                },
+                Err(u) => ev_err(&h, &task, "launch", &u),
+            }
+        } else {
+            ev(&h, &task, "launch", "ready", json!({ "message": m(Code::PrepReadyAnytime), "finished": true }));
+        }
+        return;
+    }
     let name = plan.repo.rsplit('/').next().unwrap_or(&plan.repo).to_string();
     app.log(&h, "info", "prepare", format!("Preparing {} · {} · task {task}", plan.repo, plan.engine));
     let local = plan.repo.starts_with("local/");
     let native_download = !plan.json["native_download"].is_null();
-    let exact_row_plan = !local && !plinth_hub::probe::is_commit(&plan.revision) && plan.json["source_exact_row"].as_bool() == Some(true);
-    let exact_library_id = plan.json["library_id"].as_str().map(str::to_owned);
+    let exact_library_id = plan.json["library_id"].as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
+    let exact_row_plan = !plinth_hub::probe::is_commit(&plan.revision)
+        && plan.json["source_exact_row"].as_bool() == Some(true)
+        && exact_library_id.is_some();
     let _watch = qeng::spawn_watchdog(plan.library_root.clone(), ctl.clone()).await;
 
     // 1. check: space again (it changes), and remember the library choice.
@@ -1423,8 +1611,22 @@ async fn run(app: Arc<App>, h: AppHandle, task: String, mut plan: PlanRec, mode:
             let library_id = revision.is_none().then(|| model_path.as_deref().and_then(|p| row_id_of(&lib, p))).flatten();
             (file, library_id)
         };
+        // Hold the start (and any healthy current backend) to the plan's recorded row id and
+        // actual shard paths/digests. A plan made before the files changed needs re-confirmation;
+        // this runs before start_instance_approved so nothing is stopped on refusal.
+        if let Err(u) = verify_resolved_plan_shards(&plan.library_root, &plan.repo, &plan).await {
+            ev_err(&h, &task, "launch", &u);
+            return;
+        }
+        let approved_shards = plan.json.get("resolved_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+        if let Some(shards) = &approved_shards {
+            let loads = shards.iter().filter_map(|s| {
+                Some(format!("{} sha256={}", s["path"].as_str()?, s["sha256"].as_str()?))
+            }).collect::<Vec<_>>().join("; ");
+            app.log(&h, "info", "prepare", format!("Approved {} shards for {}: {loads}", shards.len(), plan.repo));
+        }
         let preset = super::settings::saved_preset(&app, &plan.repo, &file);
-        match engine::start_instance_approved(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref()).await {
+        match engine::start_instance_approved_checked(&app, &h, &plan.repo, &file, "llama_cpp", preset, None, None, revision, library_id.as_deref(), approved_shards.as_deref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -1536,15 +1738,573 @@ pub fn plan_read_event(e: &plinth_engines::adapter::ProgressEvent, shards: &[Pat
 
 /// The plan for Strata, PolyStrata or Basalt. The model files must already be in the library (imported or downloaded):
 /// the conversion reads them in place and writes only into `derived/` of the library.
+///
+/// A model that has a recorded instance at its exact live library row starts that instance instead
+/// of re-planning: nothing is downloaded or converted. The plan carries the exact row id and alias;
+/// the run re-checks both before starting. The instance's own strict model identity is still enforced
+/// by the registry (`instances::model::resolve`).
+#[allow(clippy::too_many_arguments)]
+fn plan_adopt(
+    app: &Arc<App>,
+    req: &PlanReq,
+    root: &Path,
+    card: &Value,
+    files: &[(String, u64, Option<String>)],
+    name: String,
+    quant: String,
+    adopted: &super::instance_adopt::AdoptMatch,
+    sel: &super::instance_adopt::RowSelection,
+    selected_size: Option<u64>,
+    selected_sha256: Option<&str>,
+    approved_shards: &[Value],
+) -> Value {
+    let id = app.next_id("plan");
+    let engine = adopted.engine.clone();
+    let label = engine.parse::<plinth_engines::EngineId>().map(|i| i.label().to_string()).unwrap_or_else(|_| engine.clone());
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let downloads: Vec<Value> = files.iter().map(|(p, s, _)| json!({ "name": p, "size_gb": gb(*s), "reuse": true })).collect();
+    let pj = json!({
+        "id": id, "repo": req.repo, "name": name, "file": sel.file, "quant": quant,
+        "engine": engine, "engine_name": label.clone(),
+        "engine_install": { "needed": false, "label": label, "size_mb": 0 },
+        "adopt_instance": true, "adopt_alias": adopted.alias, "adopt_library_id": sel.library_id,
+        "adopt_folder": sel.folder, "adopt_revision": sel.revision,
+        "adopt_size_bytes": selected_size.unwrap_or(sel.size_bytes), "adopt_row_bytes": sel.size_bytes,
+        "adopt_sha256": selected_sha256, "adopt_shards": approved_shards,
+        "adopt_config": adopted.config,
+        "ok": true, "library_root": root.to_string_lossy(), "downloads": downloads,
+        "download_gb": 0.0, "reuse_gb": gb(total), "disk_needed_gb": 0.0, "free_gb": 0.0, "problems": [],
+        "engine_order": json!([{ "engine": engine, "name": label, "tier": "native", "fallback": false,
+            "reason": { "code": "engine_choice_instance", "params": { "alias": adopted.alias } } }]),
+        "engine_default": engine,
+        "confirm": { "download_bytes": 0, "write_bytes": 0, "target": root.to_string_lossy(), "ledger_root": root.to_string_lossy(), "free_bytes": 0 },
+        "steps": [], "warnings": [], "notices": [], "derived": Value::Null, "verdict": card["verdict"].clone(),
+    });
+    app.plans.lock().unwrap().insert(id.clone(), PlanRec { id: id.clone(), repo: req.repo.clone(), revision: sel.folder.clone(), file_label: sel.file.clone(), engine: engine.clone(), library_root: root.to_path_buf(), files: files.to_vec(), json: pj.clone() });
+    pj
+}
+
+fn same_library_root(a: &Path, b: &Path) -> bool {
+    a == b || plinth_runtime::library::resolved_display(a) == plinth_runtime::library::resolved_display(b)
+}
+
+/// Re-check an adopt plan against the active library and its approved definition/row/shards before
+/// any layer or process is touched. The plan is bound to `plan.library_root`: if the active library
+/// differs (explicitly, or because the library was switched after approval) it is refused with no
+/// start side effects and the active library is left unchanged. A changed launch/engine/model
+/// configuration, row content, or shard set is refused the same way.
+async fn verify_adopt_plan(app: &Arc<App>, plan: &PlanRec) -> Result<(super::instance_adopt::AdoptMatch, Vec<Value>), UiErr> {
+    let alias = plan.json["adopt_alias"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!("the adopt plan has no approved instance alias"))], &[]))?;
+    let expected_id = plan.json["adopt_library_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!("the adopt plan has no approved library row"))], &[]))?;
+    let expected_size = plan.json["adopt_size_bytes"].as_u64();
+    let expected_row_size = plan.json["adopt_row_bytes"].as_u64().or(expected_size);
+    let expected_sha = plan.json["adopt_sha256"].as_str();
+    let expected_config = plan.json.get("adopt_config").filter(|v| !v.is_null()).cloned().ok_or_else(|| errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the adopt plan for {alias:?} has no approved definition configuration")))], &[]))?;
+    let active = app.library_root().await;
+    if !same_library_root(&active, &plan.library_root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved plan belongs to library {} but the active library is {}; nothing was started and the active library was not changed", plan.library_root.display(), active.display())))], &[]));
+    }
+    let matched = super::instance_adopt::verify_alias_checked(
+        &plan.library_root,
+        alias,
+        expected_id,
+        expected_size,
+        expected_sha,
+    )
+    .filter(|m| m.engine == plan.engine && m.config == expected_config);
+    let Some(matched) = matched else {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer names the approved row {expected_id:?}, its content, engine or configuration")))], &[]));
+    };
+    if !verify_plan_row(&plan.library_root, expected_id, expected_row_size, expected_sha).await {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer matches the approved row {expected_id:?} and its content")))], &[]));
+    }
+    let Some(shards) = plan.json.get("adopt_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned() else {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the adopt plan for {alias:?} has no approved shard set")))], &[]));
+    };
+    if !verify_plan_shards(&plan.library_root, expected_id, &shards).await {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {alias:?} no longer matches the approved shards of {expected_id:?}")))], &[]));
+    }
+    Ok((matched, shards))
+}
+
+/// Start a recorded instance and publish it as the desktop's single `/v1` backend, keeping the
+/// record's exact library identity in the app state. Shared by Studio `instance_start` and the
+/// Prepare adopt plan; both verify the library/config/row while holding the one switch gate.
+pub(crate) async fn start_adopted(app: &Arc<App>, h: &AppHandle, matched: &super::instance_adopt::AdoptMatch) -> Result<(), UiErr> {
+    start_adopted_inner(app, Some(h), matched, None).await
+}
+
+/// The shared direct adopted start. It is the only path that starts/publishes a saved instance
+/// from Studio or Prepare: under `switch_gate` it re-verifies the active library and approved
+/// definition/row/shards, binds acquisition and launch to the approved library/definition snapshot,
+/// stops the host's current adopted publication by its exact runner identity (a failure keeps
+/// ownership/route/locks and returns before any successor starts), then starts and publishes the
+/// instance while holding the host operation lock so a gateway switch cannot interleave.
+pub(super) async fn start_adopted_inner(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+) -> Result<(), UiErr> {
+    start_adopted_inner_with_follow_active(app, h, matched, approved_shards, false).await
+}
+
+/// An update restart follows the active build only when the update really switched builds;
+/// otherwise the exact original pin is kept. The approved definition itself is never rewritten.
+pub(super) async fn start_adopted_inner_with_follow_active(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
+) -> Result<(), UiErr> {
+    start_adopted_inner_for_update(app, h, matched, approved_shards, follow_active, false, None).await
+}
+
+/// Restart an adopted definition after an update. `previous_build` is the build that was
+/// actually running before this update, which can differ from the saved pin after an earlier
+/// successful update. It affects only this launch; the persisted definition is never rewritten.
+pub(super) async fn start_adopted_inner_for_update(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
+    require_empty: bool,
+    previous_build: Option<plinth_engines::BuildRef>,
+) -> Result<(), UiErr> {
+    let failed_token = app.instance.lock().unwrap().instance_id.clone();
+    let result = start_adopted_inner_for_update_impl(app, h, matched, approved_shards, follow_active, require_empty, previous_build.clone()).await;
+    if (follow_active || previous_build.is_some() || require_empty) && result.is_err() {
+        // Preparation can fail before the ordinary start body marks the page `starting`. The
+        // update has already stopped the old adopted publication, so its old PID/token must not
+        // survive as a fictional running page. A real successor is never cleared here.
+        let host = {
+            let slot = app.slot.lock().await;
+            match &*slot {
+                crate::real::state::Slot::Host(host) if same_library_root(host.library.root(), &matched.library_root) => Some(host.clone()),
+                _ => None,
+            }
+        };
+        // Check again under the host operation and page locks. A successor that won during the
+        // gap is preserved; after these locks are held, no later replacement can interleave.
+        let preliminary_successor = host.as_ref().is_some_and(|host| host.running().is_some());
+        #[cfg(test)]
+        app.cross_test_gate("adopted.update_cleanup").await;
+        #[cfg(test)]
+        app.cross_test_gate("engupd.failed_cleanup.after_successor_check").await;
+        let _operation = match &host {
+            Some(host) => Some(host.operation().await),
+            None => None,
+        };
+        let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
+        let successor = preliminary_successor || host.as_ref().is_some_and(|host| host.running().is_some());
+        if !successor {
+            let belongs_to_failed_restart = {
+                let page = app.instance.lock().unwrap();
+                page.instance_id == failed_token || (page.instance_id.is_empty() && page.state != "running")
+            };
+            if belongs_to_failed_restart {
+                let coded = result.as_ref().err().map(|err| err.coded.clone());
+                *app.run_dir.lock().unwrap() = None;
+                *app.launch_spec.lock().unwrap() = None;
+                super::engine::set_instance_opt(app, h, move |page| {
+                    page.state = "error";
+                    page.pid = 0;
+                    page.port = 0;
+                    page.started_ms = 0;
+                    page.instance_id.clear();
+                    page.message = coded.clone();
+                    page.owner = super::state::Owner::Ui;
+                });
+            }
+        }
+    }
+    result
+}
+
+async fn start_adopted_inner_for_update_impl(
+    app: &Arc<App>,
+    h: Option<&AppHandle>,
+    matched: &super::instance_adopt::AdoptMatch,
+    approved_shards: Option<&[Value]>,
+    follow_active: bool,
+    require_empty: bool,
+    previous_build: Option<plinth_engines::BuildRef>,
+) -> Result<(), UiErr> {
+    let _gate = app.switch_gate.lock().await;
+    let root = matched.library_root.clone();
+    let active = app.library_root().await;
+    if !same_library_root(&active, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the approved instance belongs to library {} but the active library is {}; nothing was started and the active library was not changed", root.display(), active.display())))], &[]));
+    }
+    let current = super::instance_adopt::verify_alias_checked(&root, &matched.alias, &matched.library_id, Some(matched.size_bytes), matched.sha256.as_deref())
+        .filter(|m| m.engine == matched.engine && m.config == matched.config);
+    if current.is_none() {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} changed after approval; nothing was started", matched.alias)))], &[]));
+    }
+    if let Some(shards) = approved_shards {
+        #[cfg(test)]
+        app.cross_test_gate("adopted.shards").await;
+        if shards.is_empty() || !verify_plan_shards(&root, &matched.library_id, shards).await {
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} no longer matches its approved shards; nothing was started", matched.alias)))], &[]));
+        }
+    }
+    // The async shard verification is a real await: settings can switch the active library A -> B
+    // while it runs. Refuse such a change before acquiring any layer/host or stopping/starting
+    // anything; never let the later lookup follow the new active library to B's same-named alias.
+    let active_after_verify = app.library_root().await;
+    if !same_library_root(&active_after_verify, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being verified; nothing was started and the active library was not changed", active_after_verify.display(), root.display())))], &[]));
+    }
+    // Acquire the layer for the approved root explicitly, never by re-reading the active setting.
+    let layer = super::instances::ensure_for_root(app, h, &root).await?;
+    let definition = super::instances::definition_snapshot(&layer, &matched.alias)?;
+    // Compare the raw persisted definition (the same normalized config snapshot the approval
+    // bound) so older records with omitted optional fields normalize exactly as the approval did.
+    let unchanged = super::instance_adopt::verify_alias_checked(&root, &matched.alias, &matched.library_id, Some(matched.size_bytes), matched.sha256.as_deref())
+        .filter(|m| m.engine == matched.engine && m.config == matched.config);
+    if unchanged.is_none() {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} changed after approval; nothing was started", matched.alias)))], &[]));
+    }
+    // Validate and prepare the successor before stopping the model that works now. A missing
+    // model/build/config refusal leaves the current adopted/supervisor publication untouched.
+    // Only this in-memory launch follows a successful update's new active build. The instance
+    // definition and its original approval remain unchanged on disk and for all safety checks.
+    let launch_definition = if follow_active {
+        let mut d = definition.clone();
+        d.engine.follow_active = true;
+        d
+    } else if let Some(build) = previous_build.as_ref() {
+        let mut d = definition.clone();
+        d.engine = plinth_engines::instances::EngineRef::new(build.engine, build.version.clone(), build.backend, None);
+        d
+    } else {
+        definition.clone()
+    };
+    let mut launch = super::instances::prepare_definition_launch(&layer, &launch_definition).await?;
+    #[cfg(test)]
+    app.cross_test_gate("adopted.before.operation").await;
+    let host = super::engine::host_for_root(app, &root).await?;
+    let _op = host.operation().await;
+    if require_empty && host.running().is_some() {
+        return Err(UiErr::of(Coded::new(Code::SwitchBusy)));
+    }
+    let library_guard = app.library_switch.lock().await;
+    let active_before_start = app.library_root().await;
+    if !same_library_root(&active_before_start, &root) {
+        return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while the approved instance for {} was being prepared; nothing was started", active_before_start.display(), root.display())))], &[]));
+    }
+    super::instances::verify_prepared_launch_before_stop(&layer, &definition, &launch).await?;
+    // The approved shard set must still match the live row right before any healthy backend is
+    // stopped: a later shard replaced/re-cased after preparation is refused here as well.
+    if let Some(shards) = approved_shards {
+        if shards.is_empty() || !verify_plan_shards(&root, &matched.library_id, shards).await {
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("instance {:?} no longer matches its approved shards; nothing was stopped", matched.alias)))], &[]));
+        }
+    }
+    let outcome = super::engine::stop_current_adopted_for_start(app, h, &matched.alias, false).await?;
+    if outcome == super::engine::StartStopOutcome::KeptCurrent {
+        return Ok(());
+    }
+    if outcome == super::engine::StartStopOutcome::Stopped {
+        super::instances::refresh_launch_hardware(&host, &mut launch).await;
+    }
+    drop(library_guard);
+    let identity = super::instance_adopt::identity_of_library_id(&matched.library_id);
+    let repo = identity.as_ref().map(|i| i.repo.clone()).unwrap_or_default();
+    let revision = identity.as_ref().and_then(|i| i.revision.clone());
+    let file = identity.as_ref().map(|i| i.file.clone()).unwrap_or_else(|| matched.file.clone());
+    let name = matched.alias.clone();
+    let engine_id = matched.engine.clone();
+    let library_id = matched.library_id.clone();
+    super::engine::set_instance_opt(app, h, move |i| {
+        *i = super::state::Instance {
+            state: "starting",
+            repo,
+            revision,
+            library_id: Some(library_id),
+            name: name.clone(),
+            file,
+            engine: engine_id,
+            message: Some(Coded::new(Code::InstPreparing)),
+            ..super::state::Instance::stopped()
+        };
+    });
+    let result: Result<(), UiErr> = async {
+        let watch = super::instances::subscribe_adoption(&layer, &matched.alias).await;
+        let effective_mmproj = Some(launch.prepared.options.mmproj.clone());
+        let effective_build = if follow_active || previous_build.is_some() {
+            let build = launch_definition.resolve_engine(&layer.library).map_err(|e| UiErr::of(e.coded()))?.build;
+            // The prepared launch and the reconstructed host publication must describe the same
+            // actual build; the saved pin remains only in `definition` on disk.
+            launch.prepared.options.build = Some(build.clone());
+            Some(build)
+        } else {
+            None
+        };
+        let prepared = super::instances::PreparedStart { definition, launch };
+        let row = super::instances::start_prepared(&layer, prepared).await?;
+        #[cfg(test)]
+        app.cross_test_gate("adopted.after.start").await;
+        // If the active library changed while the engine was starting, do not publish a run for
+        // a library that is no longer active: stop the exact runner just started and refuse.
+        let active_after_start = app.library_root().await;
+        if !same_library_root(&active_after_start, &root) {
+            // Do not publish an unapproved instance. Stop its exact runner generation and report
+            // a failed cleanup (for example CleanupStuck) truthfully as stop_failed; ownership,
+            // the queue wall and retryable control stay with that exact runner in the registry.
+            if let Some(token) = super::instances::runner_token(&layer, &matched.alias).await {
+                super::instances::stop_generation_reported(&layer, &matched.alias, token).await?;
+            }
+            return Err(errors::ui(Code::InstanceInvalid, &[("detail", json!(format!("the active library changed to {} while instance {:?} was starting; it was stopped and not published", active_after_start.display(), matched.alias)))], &[]));
+        }
+        super::cmds::publish_instance_inner(app, h, &layer, &matched.alias, row["port"].as_u64(), watch, effective_mmproj, effective_build).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(u) = &result {
+        let coded = u.coded.clone();
+        super::engine::set_instance_opt(app, h, move |i| {
+            if i.state == "starting" {
+                i.state = "error";
+                i.message = Some(coded.clone());
+                i.owner = super::state::Owner::Ui;
+            }
+        });
+    }
+    result
+}
+
+/// Whether the live local row still matches the selection's expected total bytes and content
+/// digest. Used before a Hub selection may reuse a saved instance, so the plan and the start's
+/// own row recheck can never disagree about the bytes on disk.
+async fn live_row_matches_selection(root: &Path, sel: &super::instance_adopt::RowSelection, expected_size: Option<u64>, expected_sha: Option<&str>) -> bool {
+    let Some(live_size) = super::instance_adopt::row_total_bytes(sel) else { return false };
+    if let Some(expected_size) = expected_size {
+        if live_size != expected_size {
+            return false;
+        }
+    }
+    let Some(expected_sha) = expected_sha.map(str::trim).filter(|s| !s.is_empty()) else { return true };
+    let (root2, path) = (root.to_path_buf(), sel.path.clone());
+    let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&root2, &path))
+        .await
+        .ok()
+        .flatten();
+    current.is_some_and(|sha| sha.eq_ignore_ascii_case(expected_sha))
+}
+
+/// A saved instance for a Hub selection, only when the live retained local row still has the
+/// Hub selection's total size and digest and the recorded instance matches that same identity.
+async fn adopt_live_hub_match(
+    root: &Path,
+    sel: &super::instance_adopt::RowSelection,
+    selected_size: Option<u64>,
+    selected_sha: Option<&str>,
+) -> Option<super::instance_adopt::AdoptMatch> {
+    if !live_row_matches_selection(root, sel, selected_size, selected_sha).await {
+        return None;
+    }
+    super::instance_adopt::find_for_row(root, &sel.library_id, selected_size.or_else(|| super::instance_adopt::row_total_bytes(sel)), selected_sha)
+}
+
+/// The recorded instance whose model is exactly the selected live library row, when the workbench
+/// starts a model. Matching is by the exact row id (repository, revision folder, file with its
+/// extension) and basename, never by a stripped stem or a repository prefix.
+pub(crate) async fn match_instance_for(
+    root: &Path,
+    repo: &str,
+    file: &str,
+    revision: Option<&str>,
+    library_id: Option<&str>,
+) -> Option<super::instance_adopt::AdoptMatch> {
+    let sel = super::instance_adopt::resolve_selection_row_with_id(root, repo, revision, file, library_id)?;
+    let (root2, path) = (root.to_path_buf(), sel.path.clone());
+    let sha = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&root2, &path))
+        .await
+        .ok()
+        .flatten();
+    // Saved split-model records store the total shard bytes, not the selected first shard's size.
+    let total_bytes = super::instance_adopt::row_total_bytes(&sel)?;
+    let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(total_bytes), sha.as_deref())?;
+    // A migrated record with no build selected (or not following the active build) cannot be
+    // adopted by the workbench; letting the ordinary start path handle it avoids a dead end.
+    let text = std::fs::read_to_string(root.join("instances").join(format!("{}.json", adopted.alias))).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    let has_pin = v["engine"]["version"].as_str().is_some_and(|s| !s.is_empty())
+        && v["engine"]["backend"].as_str().is_some_and(|s| !s.is_empty());
+    let follows = v["engine"]["follow_active"].as_bool().unwrap_or(false);
+    if !has_pin && !follows {
+        return None;
+    }
+    Some(adopted)
+}
+
+/// Recheck the row the adopt plan was made for against the live library and its current content
+/// digest before starting: a file replaced after the plan is refused, never silently swapped.
+async fn verify_plan_row(root: &Path, expected_id: &str, expected_size: Option<u64>, expected_sha: Option<&str>) -> bool {
+    let Some((repo, folder, file, _)) = super::instance_adopt::parse_row_id(expected_id) else { return false };
+    let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
+    let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(root, &repo, revision.as_deref(), &file, Some(expected_id)) else {
+        return false;
+    };
+    if sel.library_id != expected_id {
+        return false;
+    }
+    // Every shard of a split row must still be present (and unambiguous) at recheck time.
+    if super::instance_adopt::row_shard_paths(&sel).is_none() {
+        return false;
+    }
+    if let Some(size) = expected_size {
+        if sel.size_bytes != size {
+            return false;
+        }
+    }
+    if let Some(expected) = expected_sha.filter(|s| !s.is_empty()) {
+        let (r2, p2) = (root.to_path_buf(), sel.path.clone());
+        let current = tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+            .await
+            .ok()
+            .flatten();
+        if !current.is_some_and(|s| s.eq_ignore_ascii_case(expected)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Recheck the adopt plan's approved set of all shards against the live row: exact file names,
+/// order, sizes and content digests. A later shard replaced with equal-length bytes or missing
+/// makes the old approval fail instead of launching changed weights.
+async fn verify_plan_shards(root: &Path, expected_id: &str, expected: &[Value]) -> bool {
+    let Some((repo, folder, file, _)) = super::instance_adopt::parse_row_id(expected_id) else { return false };
+    let revision = plinth_hub::probe::is_commit(&folder).then(|| folder.clone());
+    let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(root, &repo, revision.as_deref(), &file, Some(expected_id)) else {
+        return false;
+    };
+    if sel.library_id != expected_id {
+        return false;
+    }
+    let Some(paths) = super::instance_adopt::row_shard_paths(&sel) else { return false };
+    if paths.len() != expected.len() {
+        return false;
+    }
+    for ((file, path), want) in paths.iter().zip(expected) {
+        let Some(want_file) = want["file"].as_str() else { return false };
+        let Some(want_size) = want["size"].as_u64() else { return false };
+        let Some(want_sha) = want["sha256"].as_str().filter(|s| !s.is_empty()) else { return false };
+        if want_file != file {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(path) else { return false };
+        if meta.len() != want_size {
+            return false;
+        }
+        let p2 = path.clone();
+        let current = tokio::task::spawn_blocking(move || {
+            let before = plinth_runtime::digests::stat(&p2);
+            let (sha, n) = plinth_core::hash::sha256_file(&p2).ok()?;
+            (before.is_some()
+                && before == plinth_runtime::digests::stat(&p2)
+                && before.is_some_and(|(size, _)| size == n)
+                && n == want_size)
+                .then_some(sha)
+        })
+        .await
+        .ok()
+        .flatten();
+        if !current.is_some_and(|s| s.eq_ignore_ascii_case(want_sha)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn approved_input_changed(repo: &str, _detail: &str) -> UiErr {
+    errors::ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])
+}
+
+/// Resolve the exact listed row again and reopen the actual engine-selected shard set, without
+/// streaming model bytes when the digest record already answers (falling back to a fresh check
+/// only when it does not). The host then verifies these shards against the approved SHA-256
+/// digests under its operation lock before anything is stopped.
+pub(super) fn resolve_confirmed_engine_model(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: &str) -> Option<plinth_engines::ModelFiles> {
+    let choice = super::library::resolve_listed_model_file(root, repo, revision, file, library_id, super::library::ShardCheck::CachedOnly)
+        .or_else(|| super::library::resolve_listed_model_file(root, repo, revision, file, library_id, super::library::ShardCheck::Fresh))?;
+    let model = plinth_engines::ModelFiles::from_gguf(&choice.path).ok()?;
+    (!model.shards.is_empty()).then_some(model)
+}
+
+/// Recheck the exact approved row id and every actual engine-paired shard recorded by the plan:
+/// each path must still be the one `ModelFiles::from_gguf` selects (unified case/plain/rename
+/// resolver), with the same size and freshly hashed content. Any change refuses with
+/// `plan_input_changed` before a healthy backend is stopped, so the person re-confirms a new plan.
+async fn verify_resolved_plan_shards(root: &Path, repo: &str, plan: &PlanRec) -> Result<(), UiErr> {
+    let Some(approved) = plan.json.get("resolved_shards").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned() else {
+        return Ok(());
+    };
+    let Some(id) = plan.json["library_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned) else {
+        return Err(approved_input_changed(repo, "the plan has no exact library row id for its resolved shards"));
+    };
+    let (r, repo2, file, id2) = (root.to_path_buf(), repo.to_string(), plan.file_label.clone(), id);
+    tokio::task::spawn_blocking(move || -> Result<(), UiErr> {
+        let choice = super::library::resolve_listed_model_file(&r, &repo2, None, &file, &id2, super::library::ShardCheck::Fresh)
+            .ok_or_else(|| approved_input_changed(&repo2, "the selected library row is missing or no longer resolves") )?;
+        let actual: Vec<PathBuf> = match plinth_engines::ModelFiles::from_gguf(&choice.path) {
+            Ok(m) if !m.shards.is_empty() => m.shards,
+            _ => vec![choice.path.clone()],
+        };
+        if actual.len() != approved.len() {
+            return Err(approved_input_changed(&repo2, "the engine resolves a different number of shards now"));
+        }
+        for (path, want) in actual.iter().zip(approved.iter()) {
+            let Some(want_path) = want["path"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no path"));
+            };
+            let want_path = Path::new(want_path);
+            let same = path == want_path
+                || path.canonicalize().ok().zip(want_path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
+            if !same {
+                return Err(approved_input_changed(&repo2, "the engine now selects a different shard path"));
+            }
+            let Some(want_size) = want["size"].as_u64() else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no size"));
+            };
+            let Some(want_sha) = want["sha256"].as_str().filter(|s| !s.is_empty()) else {
+                return Err(approved_input_changed(&repo2, "the approved shard record has no digest"));
+            };
+            let before = plinth_runtime::digests::stat(path);
+            let Ok((sha, n)) = plinth_core::hash::sha256_file(path) else {
+                return Err(approved_input_changed(&repo2, "a shard could not be read for verification"));
+            };
+            let ok = before.is_some()
+                && before == plinth_runtime::digests::stat(path)
+                && before.is_some_and(|(size, _)| size == n)
+                && n == want_size
+                && sha.eq_ignore_ascii_case(want_sha);
+            if !ok {
+                return Err(approved_input_changed(&repo2, "an approved shard's size or content changed after the plan"));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| UiErr::of(Coded::new(Code::InternalError).with("detail", e.to_string())))??;
+    Ok(())
+}
+
 async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engines::EngineId, hw: &Arc<plinth_runtime::HardwareProfile>, root: &Path, name: String, quant: String, verdict: Value) -> Result<Value, String> {
     let file = req.file.clone().unwrap_or_default();
     let listed_id = req.library_id.as_deref().map(str::trim).filter(|id| !id.is_empty()).map(str::to_string);
     let selection = if req.revision.is_none() {
         let (r2, repo2, file2, id2) = (root.to_path_buf(), req.repo.clone(), file.clone(), listed_id.clone());
         let allow_missing_last = id == plinth_engines::EngineId::Strata;
+        let local_repo = req.repo.starts_with("local/");
         tokio::task::spawn_blocking(move || match id2 {
             Some(id) if allow_missing_last => super::library::resolve_listed_model_file_allowing_missing_last(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
             Some(id) => super::library::resolve_listed_model_file(&r2, &repo2, None, &file2, &id, super::library::ShardCheck::CachedOrFresh),
+            None if local_repo && !file2.trim().is_empty() => super::library::resolve_named_local_file(&r2, &repo2, &file2),
             None => super::library::resolve_model_file(&r2, &repo2, None, &file2, false),
         })
         .await
@@ -1693,6 +2453,17 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
             { "key": "launch", "label_key": "prepare.step.launch", "detail": m(Code::PlanStepLaunch) },
         ],
     });
+    let resolved_shards = {
+        let (r3, repo3, rev3, p3) = (root.to_path_buf(), req.repo.clone(), local_revision.clone(), model_path.clone());
+        tokio::task::spawn_blocking(move || resolved_shard_rows(&r3, &repo3, &rev3, &p3)).await.ok().flatten()
+    };
+    if let Some(shards) = &resolved_shards {
+        if let Some(first_shard) = shards.first() {
+            pj["resolved_path"] = first_shard["path"].clone();
+            pj["resolved_sha256"] = first_shard["sha256"].clone();
+        }
+        pj["resolved_shards"] = json!(shards);
+    }
     app.plans.lock().unwrap().insert(
         id_s.clone(),
         PlanRec { id: id_s, repo: req.repo.clone(), revision: local_revision, file_label: file_name, engine: id.as_str().into(), library_root: root.to_path_buf(), files: vec![], json: pj.clone() },
@@ -1703,6 +2474,15 @@ async fn plan_q4(app: &Arc<App>, h: &AppHandle, req: &PlanReq, id: plinth_engine
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::real::{instances, settings};
+    use plinth_core::msg::HasCode as _;
+    use plinth_engines::adapter::{EngineAdapter, NoProgress, Progress};
+    use plinth_engines::contract::Engine as _;
+    use plinth_engines::hardware::{Devices, HardwareFacts};
+    use plinth_engines::host::LoadOrigin;
+    use plinth_engines::runner::RunnerState;
+    use plinth_engines::types::{Backend, BuildRef, Endpoint, FoundBuild, InstallMode, InstalledBuild, LaunchOptions, LaunchSpec, ModelFiles, PrepPlan, Prepared, Preset, Support, SupportLevel, Tuning};
+    use plinth_engines::types::PresetId;
 
     #[test]
     fn each_shard_keeps_its_latest_source_through_verification() {
@@ -1911,6 +2691,102 @@ mod tests {
         check_plan_root(&recovered.library_root).expect("the new location's start passes");
     }
 
+    /// Adoption persists the selected row's content identity in the plan and rechecks the live
+    /// row before starting: a same-path, same-size replacement after the plan is refused.
+    #[tokio::test]
+    async fn an_adopt_plan_rechecks_the_selected_rows_current_content_before_start() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let dir = root.join("models/local/LocalModel/imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF-version-A").unwrap();
+        let id = "local/LocalModel/imported/model.gguf";
+        let size = b"GGUF-version-A".len() as u64;
+        let sha_a = plinth_core::hash::sha256_file(&file).unwrap().0;
+        assert!(verify_plan_row(&root, id, Some(size), Some(&sha_a)).await, "the planned row and digest verify");
+        std::fs::write(&file, b"GGUF-version-B").unwrap();
+        let sha_b = plinth_core::hash::sha256_file(&file).unwrap().0;
+        assert_eq!(sha_a.len(), sha_b.len());
+        assert!(!verify_plan_row(&root, id, Some(size), Some(&sha_a)).await, "replaced bytes are refused before start");
+        assert!(verify_plan_row(&root, id, Some(size), Some(&sha_b)).await, "a new plan for the new bytes verifies");
+    }
+
+    fn put_saved_instance_for_test(root: &Path, alias: &str, library_id: &str, name: &str, size: u64, sha: Option<&str>) {
+        let lib = plinth_engines::Library::new(root);
+        let def = plinth_engines::instances::Instance::new(
+            alias,
+            None,
+            plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "0.1.66", plinth_engines::types::Backend::Cuda13, None),
+            plinth_engines::instances::ModelRef {
+                sha256: sha.map(str::to_string),
+                library_id: library_id.to_string(),
+                name: name.to_string(),
+                size_bytes: size,
+                shards: 1,
+            },
+            plinth_engines::instances::LaunchParams { preset: plinth_engines::types::PresetId::Balanced, ..Default::default() },
+        );
+        plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+    }
+
+    /// Studio adoption of a saved split GGUF instance uses the row's total shard bytes, which is
+    /// what the instance record stores; the first shard's own size alone must not skip the match.
+    #[tokio::test]
+    async fn studio_adopts_a_saved_split_instance_by_total_row_bytes() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/split/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("model-00001-of-00002.gguf");
+        let second = dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&first, b"AAAA").unwrap();
+        std::fs::write(&second, b"BBBB").unwrap();
+        let id = "acme/split/main/model-00001-of-00002.gguf";
+        let sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        put_saved_instance_for_test(&root, "split-instance", id, "model-00001-of-00002.gguf", 8, Some(&sha));
+        let matched = match_instance_for(&root, "acme/split", "model-00001-of-00002.gguf", None, Some(id)).await;
+        assert_eq!(matched.expect("the exact split row adopts its saved instance by total row bytes").alias, "split-instance");
+    }
+
+    /// Regression for the Hub reuse contradiction: a Hub listing digest matching the saved record
+    /// must not make the plan adopt that record while the live local row's bytes fail the same
+    /// plan's `verify_plan_row` recheck before start.
+    #[tokio::test]
+    async fn hub_reuse_plan_does_not_adopt_a_record_the_start_recheck_rejects() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/hub/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF-live-B").unwrap();
+        let size = 11u64;
+        let id = "acme/hub/main/model.gguf";
+        let live_sha = plinth_core::hash::sha256_file(&file).unwrap().0;
+        let hub_sha = "a".repeat(64);
+        assert_ne!(live_sha, hub_sha);
+        put_saved_instance_for_test(&root, "hub-instance", id, "model.gguf", size, Some(&hub_sha));
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/hub", None, "model.gguf").unwrap();
+        let adopted = adopt_live_hub_match(&root, &sel, Some(size), Some(&hub_sha)).await;
+        let recheck = verify_plan_row(&root, id, Some(size), Some(&hub_sha)).await;
+        assert!(adopted.is_none(), "the Hub reuse path must not adopt {:?} while the live row fails its own start recheck", adopted.map(|a| a.alias));
+        assert!(!recheck, "the replaced live bytes are refused by the start recheck");
+        assert!(!live_row_matches_selection(&root, &sel, Some(size), Some(&hub_sha)).await);
+        // The same flow still adopts when the Hub listing identity is exactly what is on disk.
+        let root2 = t.path().join("lib2");
+        let dir2 = root2.join("models/acme/hub/main");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(dir2.join("model.gguf"), b"GGUF-live-B").unwrap();
+        put_saved_instance_for_test(&root2, "hub-instance", id, "model.gguf", size, Some(&live_sha));
+        let sel2 = crate::real::instance_adopt::resolve_selection_row(&root2, "acme/hub", None, "model.gguf").unwrap();
+        let good = adopt_live_hub_match(&root2, &sel2, Some(size), Some(&live_sha)).await;
+        assert_eq!(good.expect("a matching live Hub row still adopts its recorded instance").alias, "hub-instance");
+        assert!(verify_plan_row(&root2, id, Some(size), Some(&live_sha)).await);
+    }
+
     /// A prepare start must read the row the run just wrote, even when the plan's revision is a folder name and not a
     /// commit: the old unpinned lookup answers `main` first, so both start call sites now carry the listing's file id.
     #[test]
@@ -1935,6 +2811,2061 @@ mod tests {
         assert_eq!(crate::real::library::find_model_path_at(&root, "acme/versions", Some("v2"), "model-Q8_0.gguf").unwrap(), v2);
     }
 
+    #[tokio::test]
+    async fn split_adopt_plan_binds_later_shards() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/split/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("model-00001-of-00002.gguf");
+        let second = dir.join("model-00002-of-00002.gguf");
+        std::fs::write(&first, b"AAAA").unwrap();
+        std::fs::write(&second, b"BBBB").unwrap();
+        let id = "acme/split/main/model-00001-of-00002.gguf";
+        let first_sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        put_saved_instance_for_test(&root, "split-instance", id, "model-00001-of-00002.gguf", 8, Some(&first_sha));
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/split", None, "model-00001-of-00002.gguf").unwrap();
+        let adopted = crate::real::instance_adopt::find_for_row(&root, id, Some(8), Some(&first_sha)).expect("split record matches total bytes and first digest");
+        let app = Arc::new(App::for_test(t.path()));
+        let req = PlanReq {
+            repo: "local/split".into(),
+            file: None,
+            engine: None,
+            library_root: Some(root.display().to_string()),
+            revision: None,
+            smart_source_commit: None,
+            source: None,
+            library_id: Some(id.into()),
+            download_projector: false,
+        };
+        let files = vec![("model-00001-of-00002.gguf".to_string(), 4u64, Some(first_sha.clone()))];
+        let shards = snapshot_adopt_shards(&root, &sel).await.expect("all shards snapshot");
+        assert_eq!(shards.len(), 2, "the approval binds every shard: {shards:?}");
+        let plan = plan_adopt(&app, &req, &root, &json!({}), &files, "split".into(), "Q4".into(), &adopted, &sel, Some(8), Some(&first_sha), &shards);
+        let expected_shards = plan["adopt_shards"].as_array().cloned().expect("adopt_shards persisted");
+        let expected_row = plan["adopt_row_bytes"].as_u64().or_else(|| plan["adopt_size_bytes"].as_u64());
+        let expected_sha = plan["adopt_sha256"].as_str().map(str::to_string);
+        assert!(verify_plan_shards(&root, id, &expected_shards).await, "unchanged shards verify");
+        // Equal-length replacement of the later shard: the old approval must not verify.
+        std::fs::write(&second, b"CCCC").unwrap();
+        assert!(!verify_plan_shards(&root, id, &expected_shards).await, "replaced later shard must not reuse the old approval");
+        // A fresh plan for the new bytes does verify.
+        let fresh = snapshot_adopt_shards(&root, &sel).await.expect("fresh snapshot");
+        assert!(verify_plan_shards(&root, id, &fresh).await, "a new plan for the new bytes verifies");
+        // Missing later shard: neither the old approval nor a fresh snapshot is usable.
+        std::fs::remove_file(&second).unwrap();
+        assert!(!verify_plan_shards(&root, id, &expected_shards).await, "missing later shard must not reuse the old approval");
+        assert!(!verify_plan_shards(&root, id, &fresh).await, "missing later shard cannot form a new approval");
+        assert!(snapshot_adopt_shards(&root, &sel).await.is_none(), "incomplete split is not adoptable");
+        assert!(!verify_plan_row(&root, id, expected_row, expected_sha.as_deref()).await, "missing later shard fails the row recheck too");
+    }
+    /// Red for r4966929559: the adopt plan must persist the approved definition/config
+    /// snapshot, not only the row id and shard bytes, so a config change after approval is refused.
+    #[tokio::test]
+    async fn adopt_plan_records_the_approved_definition_config_snapshot() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let dir = root.join("models/acme/config/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("model.gguf");
+        std::fs::write(&file, b"GGUF").unwrap();
+        let id = "acme/config/main/model.gguf";
+        put_saved_instance_for_test(&root, "alpha", id, "model.gguf", 4, None);
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root, "acme/config", None, "model.gguf").unwrap();
+        let adopted = crate::real::instance_adopt::find_for_row(&root, id, Some(4), None).expect("saved instance matches row");
+        let app = Arc::new(App::for_test(t.path()));
+        let req = PlanReq {
+            repo: "local/config".into(), file: None, engine: None,
+            library_root: Some(root.display().to_string()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.into()),
+            download_projector: false,
+        };
+        let files = vec![("model.gguf".to_string(), 4u64, None)];
+        let shards = snapshot_adopt_shards(&root, &sel).await.expect("shards snapshot");
+        let plan = plan_adopt(&app, &req, &root, &json!({}), &files, "config".into(), "Q4".into(), &adopted, &sel, Some(4), None, &shards);
+        let config = plan.get("adopt_config").expect("the approved definition config must be persisted in the adopt plan");
+        assert_eq!(config["launch"]["preset"], "balanced", "the plan binds the instance launch config: {config}");
+        assert_eq!(config["model"]["library_id"], id, "the plan binds the instance row identity: {config}");
+    }
+
+    async fn make_adopt_plan_for(root: &Path, repo: &str, file: &str, id: &str, app: &Arc<App>) -> Value {
+        let path = root.join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let size = std::fs::metadata(&path).unwrap().len();
+        let sha = plinth_core::hash::sha256_file(&path).unwrap().0;
+        let sel = crate::real::instance_adopt::resolve_selection_row(root, repo, None, file).expect("row resolves");
+        let adopted = crate::real::instance_adopt::find_for_row(root, id, Some(size), Some(&sha)).expect("saved instance matches the row");
+        let req = PlanReq {
+            repo: repo.to_string(), file: Some(file.to_string()), engine: None,
+            library_root: Some(root.display().to_string()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.to_string()),
+            download_projector: false,
+        };
+        let files = vec![(file.to_string(), size, Some(sha.clone()))];
+        let shards = snapshot_adopt_shards(root, &sel).await.expect("all shards snapshot");
+        plan_adopt(app, &req, root, &json!({}), &files, repo.into(), "Q4".into(), &adopted, &sel, Some(size), Some(&sha), &shards)
+    }
+
+    /// r4966929559: two roots with the same alias and different models, plan.library_root differs
+    /// from the active library, and a library/config/row change after approval is refused with no
+    /// start side effects; the active library is never changed by the refusal.
+    #[tokio::test]
+    async fn adopt_plan_refuses_cross_root_and_post_approval_config_or_library_changes() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root_a = t.path().join("lib-a");
+        let root_b = t.path().join("lib-b");
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/other/main/other.gguf";
+        let file_a = root_a.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let file_b = root_b.join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        std::fs::write(&file_b, b"BBBB").unwrap();
+        let sha_a = plinth_core::hash::sha256_file(&file_a).unwrap().0;
+        let sha_b = plinth_core::hash::sha256_file(&file_b).unwrap().0;
+        put_saved_instance_for_test(&root_a, "alpha", id_a, "alpha.gguf", 4, Some(&sha_a));
+        put_saved_instance_for_test(&root_b, "alpha", id_b, "other.gguf", 4, Some(&sha_b));
+        let app = Arc::new(App::for_test(t.path()));
+        let plan_a = make_adopt_plan_for(&root_a, "local/alpha", "alpha.gguf", id_a, &app).await;
+        let plan_b = make_adopt_plan_for(&root_b, "local/other", "other.gguf", id_b, &app).await;
+        assert_eq!(plan_a["adopt_config"]["model"]["library_id"], id_a);
+        assert_eq!(plan_b["adopt_config"]["model"]["library_id"], id_b);
+
+        // Active B, plan explicitly for A: refused, active stays B, no host/layer/process created.
+        app.settings.lock().unwrap().active_library = Some(root_b.clone());
+        let err = verify_adopt_plan(&app, &PlanRec {
+            id: plan_a["id"].as_str().unwrap().into(), repo: "local/alpha".into(), revision: "imported".into(),
+            file_label: "alpha.gguf".into(), engine: "llama_cpp".into(), library_root: root_a.clone(), files: vec![], json: plan_a.clone(),
+        }).await.expect_err("plan.library_root A must not run against active library B");
+        assert_eq!(err.coded.code, Code::InstanceInvalid);
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()), "refusal must not change the active library");
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "refusal must not create a host/start side effect");
+        assert!(app.instances.lock().unwrap().is_none(), "refusal must not build an instance layer");
+
+        // Active A: the plan verifies; changing its launch config or row content after approval refuses.
+        app.settings.lock().unwrap().active_library = Some(root_a.clone());
+        let plan_rec_a = PlanRec {
+            id: plan_a["id"].as_str().unwrap().into(), repo: "local/alpha".into(), revision: "imported".into(),
+            file_label: "alpha.gguf".into(), engine: "llama_cpp".into(), library_root: root_a.clone(), files: vec![], json: plan_a.clone(),
+        };
+        let (matched, shards) = verify_adopt_plan(&app, &plan_rec_a).await.expect("active A matches plan.library_root A");
+        assert_eq!((matched.library_id.as_str(), matched.library_root.as_path()), (id_a, root_a.as_path()));
+        assert_eq!(matched.config, plan_a["adopt_config"]);
+        assert!(!shards.is_empty());
+        let inst_file = root_a.join("instances/alpha.json");
+        let original = std::fs::read_to_string(&inst_file).unwrap();
+        let mut changed: Value = serde_json::from_str(&original).unwrap();
+        changed["launch"]["preset"] = json!("long_context");
+        std::fs::write(&inst_file, serde_json::to_vec_pretty(&changed).unwrap()).unwrap();
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "changed launch config after approval must refuse");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_a.as_path()));
+        std::fs::write(&inst_file, &original).unwrap();
+        verify_adopt_plan(&app, &plan_rec_a).await.expect("restored config verifies");
+        std::fs::write(&file_a, b"ZZZZ").unwrap();
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "same-length replaced row must refuse");
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        verify_adopt_plan(&app, &plan_rec_a).await.expect("restored row verifies");
+
+        // Library switched after approval (A -> B): refused, active stays B.
+        app.settings.lock().unwrap().active_library = Some(root_b.clone());
+        assert!(verify_adopt_plan(&app, &plan_rec_a).await.is_err(), "post-approval library switch must refuse the A plan");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()));
+        let plan_rec_b = PlanRec {
+            id: plan_b["id"].as_str().unwrap().into(), repo: "local/other".into(), revision: "imported".into(),
+            file_label: "other.gguf".into(), engine: "llama_cpp".into(), library_root: root_b.clone(), files: vec![], json: plan_b.clone(),
+        };
+        let (matched_b, _) = verify_adopt_plan(&app, &plan_rec_b).await.expect("active B matches plan.library_root B");
+        assert_eq!(matched_b.library_id, id_b, "same alias in the active root uses B's approved model only");
+    }
+
+    struct RealChildLauncher {
+        lib: plinth_engines::Library,
+    }
+
+    impl plinth_engines::instances::InstanceLauncher for RealChildLauncher {
+        fn prepare<'a>(&'a self, definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            let alias = definition.alias.clone();
+            let lib = self.lib.clone();
+            let lib_root = lib.root().to_path_buf();
+            let model_path = lib_root.join("models").join(definition.model.library_id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            let size = definition.model.size_bytes;
+            Box::pin(async move {
+                if !model_path.is_file() {
+                    return Err(plinth_engines::manage::ManageError::new(404, Code::ModelFilesMissing, format!("the model file is gone: {}", model_path.display())));
+                }
+                let helper = plinth_engines::contract::fake::helper_executable();
+                assert!(helper.is_file(), "run the fake helper build first (looked for {})", helper.display());
+                let engine = plinth_engines::contract::fake::FakeEngine::with_config(
+                    helper,
+                    plinth_engines::contract::fake::FakeConfig { graceful_stop: false, chat_text: format!("answer from {alias}"), ..Default::default() },
+                );
+                let build = engine.manifest().resolve(&lib_root).map_err(|e| plinth_engines::manage::ManageError::new(500, Code::Internal, e.to_string()))?;
+                let prepared = plinth_engines::contract::Prepared {
+                    build,
+                    model: plinth_engines::contract::ModelRef {
+                        name: "contract-model".into(),
+                        format: plinth_engines::contract::ModelFormat::Gguf,
+                        files: vec![model_path.clone()],
+                        companions: Vec::new(),
+                        total_bytes: size,
+                    },
+                    options: plinth_engines::types::LaunchOptions {
+                        alias: Some(alias.clone()),
+                        mmproj: plinth_engines::modelmeta::vision_choice(&lib, &definition.model.library_id)?,
+                        context: Some(512),
+                        tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() },
+                        ..Default::default()
+                    },
+                    artifacts: std::collections::BTreeMap::new(),
+                    fingerprint: "0".repeat(64),
+                };
+                let locks = plinth_engines::mtp::lock_paths(&[model_path]).map_err(|e| plinth_engines::manage::ManageError::new(500, Code::Internal, e.to_string()))?;
+                Ok(plinth_engines::instances::InstanceLaunch {
+                    engine: Arc::new(engine) as Arc<dyn plinth_engines::contract::Engine>,
+                    prepared,
+                    preset: plinth_engines::types::Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() },
+                    hw: HardwareFacts { gpus: Vec::new(), ram_total_bytes: 16 << 30, ram_free_bytes: Some(8 << 30) },
+                    locks,
+                    ready_timeout: Some(Duration::from_secs(20)),
+                    poll_interval: Some(Duration::from_millis(25)),
+                })
+            })
+        }
+    }
+
+    async fn desktop_start_rig(t: &tempfile::TempDir) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        // The gateway carries the test process's local proof so the real chat attachment path
+        // can exercise signed loopback requests without touching the user's credential store.
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        // A fake llama.cpp b100 CPU build record in this test library so run_info_for_instance resolves it.
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, None, Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            local_token: crate::real::hub::local_token(),
+            ..Default::default()
+        }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    /// The direct adopted page and host publication carry the exact explicit projector the
+    /// prepared launch used, even when automatic pairing could not find that file beside the model.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopted_start_publishes_the_effective_explicit_projector() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, _inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let projector = lib.root().join("models/local/vision/main/explicit.gguf");
+        std::fs::create_dir_all(projector.parent().unwrap()).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "explicit adopted projector")).unwrap();
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts with its prepared projector");
+
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the adopted page records the prepared explicit choice");
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the host publication carries the same choice");
+        let vision = crate::real::chat::vision_state(app.clone(), &page).await.expect("adopted explicit projector vision state");
+        assert_eq!(vision.projector.as_deref(), Some(projector.as_path()));
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images remain enabled for the actual adopted launch: {vision:?}");
+        *app.gateway_addr.lock().unwrap() = host.gateway.addr().to_string();
+        let facts = crate::real::chat::run_facts(&app, &page).await;
+        assert!(facts.images, "the live adopted gateway accepts image attachments: {:?} {:?}", facts.state, facts.run);
+
+        // Send a real data-URL attachment through the adopted loopback chat. A monitor takeover
+        // reads the same host RunInfo checked above, so it cannot repair the page to automatic/Off.
+        use tauri::Listener;
+        let handle = tauri::Builder::default().any_thread().manage(app.clone())
+            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let events2 = events.clone();
+        handle.listen("chat://delta", move |event| {
+            events2.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
+        });
+        let messages = || vec![json!({
+            "role": "user", "content": "inspect this pixel",
+            "attachments": [{"kind": "image", "name": "pixel.png", "size": 1, "mime": "image/png", "url": "data:image/png;base64,iVBORw0KGgo="}]
+        })];
+        crate::real::chat::run_chat(app.clone(), handle.clone(), "adopted-image".into(), messages(), None).await;
+        let sent = events.lock().unwrap().clone();
+        let done = sent.iter().rev().find(|e| e["id"] == "adopted-image" && e["done"] == true).expect("image chat completes");
+        let chat_logs = app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect::<Vec<_>>();
+        assert!(done.get("error").is_none(), "the actual image attachment was accepted, not refused: {sent:?}; logs={chat_logs:?}");
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops after the image check");
+        }
+
+        // Explicit Off is equally part of the launch truth: the next adopted start publishes Off
+        // and the same real attachment is refused before any engine request is made.
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha restarts with explicit Off");
+        let off_page = app.instance.lock().unwrap().clone();
+        assert_eq!(off_page.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "Off disables image attachments for this exact run");
+        crate::real::chat::run_chat(app.clone(), handle, "adopted-image-off".into(), messages(), None).await;
+        let refused = events.lock().unwrap().clone();
+        let off_done = refused.iter().rev().find(|e| e["id"] == "adopted-image-off" && e["done"] == true).expect("Off refusal completes");
+        assert!(off_done.get("error").is_some(), "explicit Off really refuses the image attachment: {refused:?}");
+
+        let _gate = app.switch_gate.lock().await;
+        crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("Off alpha stops after the check");
+    }
+
+    /// A prepared automatic mmproj=None is part of the launch snapshot too. Changing the saved
+    /// setting to Off after the runner starts must not rewrite that live launch to Off.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn adopted_automatic_projector_is_not_replaced_by_a_later_saved_off() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, _inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let automatic_file = lib.root().join("models/local/alpha/main/mmproj-F16.gguf");
+        std::fs::write(&automatic_file, arch_gguf_bytes("clip", "automatic file removed before publication")).unwrap();
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        if tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.is_err() {
+            let outcome = task.await;
+            panic!("automatic launch did not reach publication: {outcome:?}");
+        }
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        std::fs::remove_file(&automatic_file).unwrap();
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(20), task).await.expect("automatic adopted start finishes").expect("join").expect("automatic adopted start succeeds");
+
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.mmproj, None, "prepared automatic remains automatic, not the later saved Off");
+        assert_eq!(host.running().unwrap().options.mmproj, None, "host and monitor RunInfo keep the prepared automatic choice even after Off and fixture removal");
+        let _gate = app.switch_gate.lock().await;
+        crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("automatic alpha stops");
+    }
+
+    /// An already-running takeover recovers the projector from the exact runner generation, not
+    /// from settings edited after that launch. A later restart records a fresh choice instead.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn already_running_takeover_uses_the_runners_projector_snapshot() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let projector = lib.root().join("models/local/vision/main/explicit.gguf");
+        std::fs::create_dir_all(projector.parent().unwrap()).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "already-running explicit projector")).unwrap();
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts with explicit projector");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let original_token = runner_a.token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes the unified publication while alpha stays routed");
+        assert!(runner_a.view().is_published(), "alpha remains live beside beta");
+
+        // This saved edit belongs to the next launch. AlreadyRunning republishes alpha without a
+        // prepared-start snapshot, so it must read the original launch from the runner token.
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        let out = crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("AlreadyRunning takes alpha back without restarting it");
+        assert_eq!(out["state"], "running");
+        assert_eq!(runner_a.token(), original_token, "AlreadyRunning did not restart alpha");
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "host retains alpha's actual projector");
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "page retains alpha's actual projector");
+        assert_eq!(runner_a.view().mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "runner view is the snapshot authority");
+        *app.gateway_addr.lock().unwrap() = host.gateway.addr().to_string();
+        let running_page = app.instance.lock().unwrap().clone();
+        assert!(crate::real::chat::run_facts(&app, &running_page).await.images, "the original explicit launch keeps PNG enabled even after saving Off");
+
+        // A real new launch gets a new token and the new Off choice; no stale snapshot is reused.
+        let stopped = inst.registry.stop_generation("alpha", original_token).await.unwrap();
+        assert!(stopped.error.is_none(), "alpha stops before its new launch");
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha restarts with the new Off setting");
+        assert_ne!(runner_a.token(), original_token, "the restart is a new launch generation");
+        assert_eq!(runner_a.view().mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::Off));
+
+        // Off is itself a recorded choice: a later manual file cannot reopen images when the
+        // already-running Off generation is taken over again.
+        let off_token = runner_a.token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes over after Off restart");
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/vision/main/explicit.gguf".into() }).unwrap();
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("Off AlreadyRunning takes alpha back");
+        assert_eq!(runner_a.token(), off_token);
+        assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
+        assert_eq!(app.instance.lock().unwrap().mmproj, Some(plinth_engines::MmprojChoice::Off));
+        let off_page = app.instance.lock().unwrap().clone();
+        assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "the original Off launch keeps PNG disabled even after saving a manual projector");
+
+        let current = runner_a.token();
+        let _ = inst.registry.stop_generation("alpha", current).await;
+        let beta = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", beta).await;
+    }
+
+    /// Prepared automatic is also stable across an AlreadyRunning takeover: the runner's None
+    /// is not replaced by the next-start Off setting.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn already_running_takeover_preserves_automatic_projector() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts automatically");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta takes over");
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("automatic AlreadyRunning takes alpha back");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        assert_eq!(runner.token(), token);
+        assert_eq!(runner.view().mmproj, None);
+        assert_eq!(host.running().unwrap().options.mmproj, None);
+        assert_eq!(app.instance.lock().unwrap().mmproj, None);
+        let _ = inst.registry.stop_generation("alpha", token).await;
+        let beta = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", beta).await;
+    }
+
+    /// A successful update restart follows the new active build in memory only; the original
+    /// pinned definition is untouched, and a later ordinary start uses that pin again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_restart_follows_active_without_rewriting_the_pinned_definition() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b101-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake-new").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b101", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows active");
+        assert_eq!(host.running().unwrap().build.version, "b101", "the update restart uses the new active build");
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted pin is not rewritten");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("ordinary start uses the original pin");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// An update restart must not stop a successor that won the host after the update returned.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_restart_refuses_to_replace_a_new_successor() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts as the successor");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        let token = runner.token();
+        let err = start_adopted_inner_for_update(&app, None, &matched_a, None, true, true, None).await.expect_err("a new successor blocks the stale update restart");
+        assert_eq!(err.coded.code, Code::SwitchBusy);
+        assert_eq!(host.running().unwrap().alias, "alpha", "the successor stays published");
+        assert!(plinth_engines::job::process_alive(runner.view().pid.unwrap()), "the successor was not stopped");
+        assert_eq!(runner.token(), token);
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// r4966929547: the Studio direct adopted start (`start_adopted`, shared by Prepare's adopt plan)
+    /// handles a CleanupStuck stop: ownership/route/process/port/lock/page stay on alpha, beta does not
+    /// start, and after the exact old runner releases, the retry switches to beta normally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_cleanup_stuck_keeps_ownership_and_route_then_retries() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        runner_a.fail_next_job_query_for_tests(Duration::from_secs(8));
+        runner_a.set_stop_confirm_margin_for_tests(Duration::from_millis(250));
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted with no window");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let alpha_view = runner_a.view();
+        let alpha_port = alpha_view.port.expect("alpha port");
+        let alpha_pid = alpha_view.pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha holds its model lock");
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+
+        // beta direct start must retry the adopted stop; CleanupStuck keeps alpha's ownership and route.
+        let err = start_adopted_inner(&app, None, &matched_b, None).await.expect_err("CleanupStuck refuses the successor");
+        assert_eq!(err.coded.code, Code::StopFailed, "{}", err.english());
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption generation unchanged");
+        assert_eq!(host.running().unwrap().instance, engine::adopted_page_token(&ad1), "host instance identity unchanged");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway route still alpha");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child preserved");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port preserved");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock preserved");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Stopping);
+        let beta_view = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta_view.view.state, plinth_engines::runner::RunnerState::Stopped, "no beta process started");
+        assert!(!beta_view.view.is_published());
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()), "page keeps its truthful current ownership");
+        }
+
+        // Let alpha exit and the watcher finish cleanup once the fault window expires.
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let _ = c.post(format!("http://127.0.0.1:{alpha_port}/shutdown")).send().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if !plinth_engines::job::process_alive(alpha_pid)
+                && runner_a.view().state == plinth_engines::runner::RunnerState::Stopped
+                && std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok()
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "old cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // Retry: now the exact old runner is gone and beta starts normally.
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("beta starts after cleanup release");
+        let ad_b = host.adopted_run().expect("beta adopted");
+        let beta_view = inst.registry.get("beta").await.unwrap();
+        let beta_pid = beta_view.view.pid.expect("beta pid");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert!(plinth_engines::job::process_alive(beta_pid));
+        assert_eq!(host.gateway.backend().map(|b| b.port), beta_view.view.port);
+        assert_eq!(app.instance.lock().unwrap().instance_id, engine::adopted_page_token(&ad_b));
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_ok(), "beta releases its model lock");
+    }
+
+    /// A stale adopted publication for an older generation of an alias must not stop or hurt a
+    /// newer same-alias runner: the shared pre-start ownership check clears only the stale host
+    /// publication and leaves the new process running, published and locked.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_start_ownership_check_does_not_hurt_a_newer_same_alias_process() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let current = runner_a.token();
+        let view = runner_a.view();
+        let pid = view.pid.unwrap();
+        let port = view.port.unwrap();
+        // Overwrite the host publication with a stale adoption identity (as if an old generation had
+        // somehow been published) while the registry's current runner is the new same-alias process.
+        let stale = plinth_engines::host::RunInfo {
+            engine: plinth_engines::types::EngineId::LlamaCpp,
+            build: plinth_engines::types::BuildRef { engine: plinth_engines::types::EngineId::LlamaCpp, version: "old".into(), backend: plinth_engines::types::Backend::Cpu },
+            commit: None, model_name: "alpha".into(), model_path: PathBuf::from("model.gguf"), options: plinth_engines::types::LaunchOptions::default(),
+            preset: PresetId::Balanced, hardware: HardwareFacts::default(), origin: plinth_engines::host::LoadOrigin::Manual,
+            port: 1, alias: "alpha".into(), instance: "old".into(), ready_ms: 0, generation: 0,
+        };
+        host.adopt_run(stale);
+        let outcome = engine::stop_current_adopted_for_start(&app, None, "beta", false).await.expect("stale token handled without stopping the new runner");
+        assert_eq!(outcome, engine::StartStopOutcome::Stopped);
+        assert!(host.adopted_run().is_none(), "stale host publication cleared");
+        assert_eq!(runner_a.token(), current);
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "new same-alias runner stays running");
+        assert!(runner_a.view().is_published());
+        assert!(plinth_engines::job::process_alive(pid), "new same-alias process stays alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_err(), "new same-alias port stays bound");
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "new same-alias model lock stays held");
+        // Cleanup only the fixture's own new runner.
+        let _ = inst.registry.stop_generation("alpha", current).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "fixture cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A launcher that records which definition it was asked to prepare and refuses before any
+    /// child exists, so a misbound start is visible without leaking a process in a red run.
+    struct RecordingLauncher {
+        attempts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl plinth_engines::instances::InstanceLauncher for RecordingLauncher {
+        fn prepare<'a>(
+            &'a self,
+            definition: &'a plinth_engines::instances::Instance,
+        ) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            let id = definition.model.library_id.clone();
+            let attempts = self.attempts.clone();
+            Box::pin(async move {
+                attempts.lock().unwrap().push(id);
+                Err(plinth_engines::manage::ManageError::new(404, Code::ModelFilesMissing, "recording launcher: nothing may be started for the wrong library"))
+            })
+        }
+    }
+
+    /// Codex r4968207066: with no engine host yet and two libraries holding the same alias,
+    /// switching settings from A to B during the async shard verification must safely refuse
+    /// before acquiring/starting B's definition (and must never launch A's approval against B).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_refuses_library_switch_during_shard_verification() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root_a = t.path().join("lib-a");
+        let root_b = t.path().join("lib-b");
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        let file_a = root_a.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let file_b = root_b.join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::create_dir_all(file_a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(file_b.parent().unwrap()).unwrap();
+        std::fs::write(&file_a, b"AAAA").unwrap();
+        std::fs::write(&file_b, b"BBBB").unwrap();
+        let sha_a = plinth_core::hash::sha256_file(&file_a).unwrap().0;
+        let sha_b = plinth_core::hash::sha256_file(&file_b).unwrap().0;
+        put_saved_instance_for_test(&root_a, "alpha", id_a, "alpha.gguf", 4, Some(&sha_a));
+        put_saved_instance_for_test(&root_b, "alpha", id_b, "beta.gguf", 4, Some(&sha_b));
+
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let attempts = Arc::new(Mutex::new(Vec::<String>::new()));
+        let layer_b = Arc::new(
+            crate::real::instances::Instances::build(
+                &plinth_engines::Library::new(&root_b),
+                None,
+                Arc::new(RecordingLauncher { attempts: attempts.clone() }),
+                &data,
+                true,
+            )
+            .expect("layer B builds without a gateway"),
+        );
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(root_a.clone());
+        // No engine host exists yet; the only built layer in memory belongs to B (the exact
+        // acquisition a stale active-root lookup would pick once settings move to B).
+        *app.instances.lock().unwrap() = Some(layer_b.clone());
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "no host is built before the start");
+
+        let matched_a = match_instance_for(&root_a, "local/alpha", "alpha.gguf", None, Some(id_a)).await.expect("alpha A matches");
+        let sel = crate::real::instance_adopt::resolve_selection_row(&root_a, "local/alpha", None, "alpha.gguf").unwrap();
+        let shards = snapshot_adopt_shards(&root_a, &sel).await.expect("shards snapshot");
+        let gate = app.test_gate("adopted.shards");
+        let task = tokio::spawn({
+            let (app, matched, shards) = (app.clone(), matched_a.clone(), shards.clone());
+            async move { start_adopted_inner(&app, None, &matched, Some(&shards)).await }
+        });
+        gate.reached().await;
+        crate::real::settings::set(&app, json!({ "library_root": root_b.to_string_lossy() }))
+            .await
+            .expect("settings switch A to B succeeds");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()));
+        gate.open();
+        let err = tokio::time::timeout(Duration::from_secs(15), task)
+            .await
+            .expect("start_adopted must not deadlock")
+            .expect("join")
+            .expect_err("an active library change during shard verification must be refused");
+        assert_eq!(err.coded.code, Code::InstanceInvalid, "{}", err.english());
+        assert!(attempts.lock().unwrap().is_empty(), "the B definition of the same alias must never be prepared or started: {:?}", attempts.lock().unwrap());
+        assert!(!layer_b.registry.get("alpha").await.unwrap().view.is_published(), "B's alpha must not start");
+        assert!(matches!(*app.slot.lock().await, crate::real::state::Slot::Empty), "the refusal creates no host for the wrong library");
+        assert_eq!(app.settings.lock().unwrap().active_library.as_deref(), Some(root_b.as_path()), "the refusal leaves the chosen active library untouched");
+        let _ = sha_b;
+        let _ = id_b;
+    }
+    /// Devin 0002: `instances_start` for a successor whose model file is gone must refuse
+    /// before stopping the adopted alpha. Alpha keeps its process, port, model lock, adoption,
+    /// gateway route and page state; beta never starts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_start_missing_successor_keeps_adopted_alpha_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        assert!(queue.wall().is_none(), "alpha queue is open before the failed start");
+
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::remove_file(&beta_model).unwrap();
+        let err = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect_err("missing beta model must refuse the start");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing, "{}", err.english());
+
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child stays alive on failed successor validation");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption ownership unchanged");
+        assert_eq!(host.running().unwrap().instance, alpha_token, "host running identity unchanged");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway backend stays on alpha");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "alpha runner stays Running");
+        assert!(queue.wall().is_none(), "alpha queue stays open/routable");
+        drop(queue.acquire().await.expect("alpha queue can still be acquired"));
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+        let beta = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta.view.state, plinth_engines::runner::RunnerState::Stopped, "no beta process started");
+        assert!(!beta.view.is_published());
+        let _ = beta_model;
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(alpha_pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Codex r4968207048 desktop side: a direct adopted start (Studio/Prepare) must wait for the
+    /// host's operation lock while another switch owns it, then replace the old model exactly.
+    /// No alpha2/port/model-lock orphan, and no lock-order deadlock.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_adopted_waits_for_host_operation_and_has_no_orphan() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let holder_host = host.clone();
+        let holder = tokio::spawn(async move {
+            let _op = holder_host.operation().await;
+            let _ = locked_tx.send(());
+            let _ = release_rx.await;
+        });
+        locked_rx.await.expect("holder acquired the host operation");
+        let gate = app.test_gate("adopted.before.operation");
+        let mut beta_task = tokio::spawn({
+            let (app, matched_b) = (app.clone(), matched_b.clone());
+            async move { start_adopted_inner(&app, None, &matched_b, None).await }
+        });
+        gate.reached().await;
+        gate.open();
+        let early = tokio::time::timeout(Duration::from_millis(400), &mut beta_task).await;
+        assert!(early.is_err(), "the start must wait while the host operation lock is held");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha stays alive while the start waits");
+        assert_eq!(host.running().unwrap().alias, "alpha", "alpha remains the published owner while waiting");
+        assert_eq!(inst.registry.get("beta").await.unwrap().view.state, plinth_engines::runner::RunnerState::Stopped, "beta has not started while waiting");
+        release_tx.send(()).unwrap();
+        holder.await.expect("holder task joins");
+        let beta_result = tokio::time::timeout(Duration::from_secs(25), beta_task)
+            .await
+            .expect("start must not deadlock after the operation releases")
+            .expect("join");
+        beta_result.expect("beta starts after the host operation releases");
+        let beta = inst.registry.get("beta").await.unwrap();
+        let beta_port = beta.view.port.expect("beta port");
+        let beta_pid = beta.view.pid.expect("beta pid");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        assert!(!plinth_engines::job::process_alive(alpha_pid), "alpha was stopped by the serialized start");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok(), "alpha port released");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok(), "alpha model lock released");
+        assert!(host.gateway.backend().map(|b| b.port) == Some(beta_port), "gateway route is beta");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(beta_pid) || plinth_engines::mtp::maintenance_lock(&beta_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "beta cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    async fn desktop_routing_rig(t: &tempfile::TempDir) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, Some(&gw), Arc::new(RealChildLauncher { lib: lib.clone() }), &data, true).unwrap());
+        assert!(inst.routing, "the gateway is attached for multi-instance routing");
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    /// Devin 0001: with multi-instance routing on, starting beta must not stop the unrelated
+    /// adopted alpha. Alpha's process, listener, model lock and per-alias queue/HTTP route stay
+    /// usable while beta runs, and both aliases are reachable through the gateway.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_mode_start_keeps_unrelated_alpha_routed_and_listening() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let queue_a = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+        drop(queue_a.acquire().await.expect("alpha queue open before beta start"));
+
+        let out = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts in routing mode");
+        assert_eq!(out["state"], "running");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_model = lib.root().join("models").join("local/beta/main/beta.gguf".replace('/', std::path::MAIN_SEPARATOR_STR));
+
+        assert!(plinth_engines::job::process_alive(alpha_pid), "unrelated alpha child must stay alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "unrelated alpha port stays bound/listening");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "unrelated alpha model lock stays held");
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Running, "alpha runner stays Running");
+        assert!(runner_a.view().is_published(), "alpha stays published in the registry");
+        assert_eq!(runner_b.view().state, plinth_engines::runner::RunnerState::Running, "beta runner is Running");
+        assert!(plinth_engines::job::process_alive(beta_pid), "beta child is alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err(), "beta port is bound/listening");
+        assert!(queue_a.wall().is_none(), "alpha queue stays open (not walled by beta start)");
+        drop(queue_a.acquire().await.expect("alpha queue still acquires after beta start"));
+        let queue_b = inst.registry.queue_handle("beta").await.expect("beta queue");
+        drop(queue_b.acquire().await.expect("beta queue acquires"));
+
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let health = c.get(format!("http://127.0.0.1:{gw_port}/i/alpha/health")).send().await.expect("gateway alpha health answers");
+        assert_eq!(health.status().as_u16(), 200, "alpha health route is reachable while beta runs");
+        let health_v: Value = health.json().await.unwrap();
+        assert_eq!(health_v["alias"], "alpha");
+        assert_eq!(health_v["state"], "running");
+        assert_eq!(health_v["port"], json!(alpha_port));
+        let chat = c
+            .post(format!("http://127.0.0.1:{gw_port}/i/alpha/v1/chat/completions"))
+            .json(&json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("alpha chat route answers");
+        assert_eq!(chat.status().as_u16(), 200, "alpha is routed and its listener works");
+        let chat_text = chat.text().await.unwrap();
+        assert!(chat_text.contains("answer from alpha"), "the routed answer came from alpha: {chat_text}");
+        let beta_health = c.get(format!("http://127.0.0.1:{gw_port}/i/beta/health")).send().await.expect("gateway beta health answers");
+        assert_eq!(beta_health.status().as_u16(), 200);
+        assert_eq!(beta_health.json::<Value>().await.unwrap()["alias"], "beta");
+
+        let _ = betaless_cleanup(&app, &inst, &host, alpha_pid, beta_pid, &alpha_model, &beta_model).await;
+    }
+
+    async fn betaless_cleanup(
+        app: &Arc<App>,
+        inst: &Arc<crate::real::instances::Instances>,
+        host: &Arc<plinth_engines::host::EngineHost>,
+        alpha_pid: u32,
+        beta_pid: u32,
+        alpha_model: &Path,
+        beta_model: &Path,
+    ) -> Result<(), UiErr> {
+        crate::real::instances::stop(inst, "alpha").await?;
+        crate::real::cmds::instances_stop_inner(app, None, "beta").await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while plinth_engines::job::process_alive(alpha_pid)
+            || plinth_engines::job::process_alive(beta_pid)
+            || plinth_engines::mtp::maintenance_lock(alpha_model).is_err()
+            || plinth_engines::mtp::maintenance_lock(beta_model).is_err()
+        {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = host.stop().await;
+        Ok(())
+    }
+
+    /// The instances-screen command path on a CleanupStuck stop keeps alpha's ownership and
+    /// returns 409 StopFailed without starting beta or leaking beta's prepared model lock; after
+    /// alpha exits cleanly a retry starts beta and publishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_start_cleanup_stuck_preserves_owner_then_retry_succeeds() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        runner_a.fail_next_job_query_for_tests(Duration::from_secs(4));
+        runner_a.set_stop_confirm_margin_for_tests(Duration::from_millis(250));
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let alpha_port = runner_a.view().port.expect("alpha port");
+        let alpha_pid = runner_a.view().pid.expect("alpha pid");
+        let alpha_token = engine::adopted_page_token(&ad1);
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue = inst.registry.queue_handle("alpha").await.expect("alpha queue");
+
+        let err = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect_err("CleanupStuck must refuse beta start");
+        assert_eq!(err.coded.code, Code::StopFailed, "{}", err.english());
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha child preserved");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port preserved");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock preserved");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation), "adoption ownership preserved");
+        assert_eq!(host.running().unwrap().instance, alpha_token, "host identity preserved");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port), "gateway route preserved");
+        assert_eq!(queue.wall(), Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "alpha queue walled Stopping");
+        assert_eq!(queue.acquire().await.err(), Some(plinth_engines::instances::registry::QueueRefusal::Stopping));
+        assert_eq!(runner_a.view().state, plinth_engines::runner::RunnerState::Stopping);
+        {
+            let page = app.instance.lock().unwrap();
+            assert_eq!((page.state, page.alias.as_str(), page.instance_id.as_str()), ("running", "alpha", alpha_token.as_str()));
+        }
+        let beta = inst.registry.get("beta").await.unwrap();
+        assert_eq!(beta.view.state, plinth_engines::runner::RunnerState::Stopped, "beta did not start");
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_ok(), "refused beta preparation released its model lock");
+
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(3)).build().unwrap();
+        let _ = c.post(format!("http://127.0.0.1:{alpha_port}/shutdown")).send().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            if !plinth_engines::job::process_alive(alpha_pid)
+                && runner_a.view().state == plinth_engines::runner::RunnerState::Stopped
+                && std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_ok()
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && host.adopted_run().is_none()
+                && host.running().is_none()
+                && host.gateway.backend().is_none()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "alpha cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let out = crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts after cleanup completes");
+        assert_eq!(out["state"], "running");
+        let beta = inst.registry.get("beta").await.unwrap();
+        let beta_pid = beta.view.pid.expect("beta pid");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(host.gateway.backend().map(|b| b.port), beta.view.port);
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(beta_pid) || plinth_engines::mtp::maintenance_lock(&beta_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "beta cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    /// `instances_restart` validates the successor before stopping anything: a missing model on
+    /// the restart target refuses without stopping the adopted alpha or taking the gateway offline.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn instances_restart_missing_model_keeps_adopted_alpha_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let ad1 = host.adopted_run().expect("alpha adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        std::fs::remove_file(&beta_model).unwrap();
+        let err = crate::real::cmds::instances_restart_inner(&app, None, "beta").await.expect_err("missing beta model must refuse the restart");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing, "{}", err.english());
+        assert!(plinth_engines::job::process_alive(alpha_pid), "alpha stays alive");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        assert_eq!(host.adopted_run().map(|a| a.generation), Some(ad1.generation));
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(alpha_port));
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("alpha stops cleanly");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while plinth_engines::job::process_alive(alpha_pid) || plinth_engines::mtp::maintenance_lock(&alpha_model).is_err() {
+            assert!(std::time::Instant::now() < deadline, "cleanup did not finish");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// In multi-instance routing mode restarting beta leaves unrelated alpha running, listening
+    /// and routed; the restart still stops/replaces beta with a fresh generation and publishes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn routing_mode_restart_replaces_only_target_and_keeps_alpha_routed() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let alpha_port = runner_a.view().port.unwrap();
+        let alpha_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let old_beta_gen = runner_b.view().generation;
+        let old_beta_pid = runner_b.view().pid.unwrap();
+        let gw_port = host.gateway.addr().port();
+
+        let out = crate::real::cmds::instances_restart_inner(&app, None, "beta").await.expect("beta restarts");
+        assert_eq!(out["state"], "running", "{out}");
+        assert_eq!(out["stop"]["state"], "stopped", "{out}");
+        assert_eq!(out["start"]["state"], "running", "{out}");
+        let runner_b_after = inst.registry.runner_handle("beta").await.unwrap();
+        assert!(runner_b_after.view().generation > old_beta_gen, "restart created a fresh beta generation");
+        let new_beta_pid = runner_b_after.view().pid.unwrap();
+        assert!(!plinth_engines::job::process_alive(old_beta_pid) || old_beta_pid == new_beta_pid, "old beta runner stopped");
+        assert!(plinth_engines::job::process_alive(alpha_pid), "unrelated alpha stays alive through beta's restart");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", alpha_port)).is_err(), "alpha port stays bound");
+        assert!(plinth_engines::mtp::maintenance_lock(&alpha_model).is_err(), "alpha model lock stays held");
+        let queue_a = inst.registry.queue_handle("alpha").await.unwrap();
+        assert!(queue_a.wall().is_none(), "alpha queue stays open");
+        drop(queue_a.acquire().await.expect("alpha queue works after beta restart"));
+        let c = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let chat = c
+            .post(format!("http://127.0.0.1:{gw_port}/i/alpha/v1/chat/completions"))
+            .json(&json!({"model": "alpha", "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("alpha route answers after beta restart");
+        assert_eq!(chat.status().as_u16(), 200);
+        assert!(chat.text().await.unwrap().contains("answer from alpha"));
+        assert!(plinth_engines::job::process_alive(new_beta_pid), "new beta process is alive");
+
+        let beta_model = lib.root().join("models").join("local/beta/main/beta.gguf".replace('/', std::path::MAIN_SEPARATOR_STR));
+        let _ = betaless_cleanup(&app, &inst, &host, alpha_pid, new_beta_pid, &alpha_model, &beta_model).await;
+    }
+
+    fn port_free(port: u16) -> bool {
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    }
+
+    async fn wait_until(mut check: impl FnMut() -> bool, within: Duration, what: &str) {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            if check() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    fn http_client() -> reqwest::Client {
+        reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(6)).build().unwrap()
+    }
+
+    async fn v1_chat(port: u16, model: &str) -> (u16, String) {
+        let r = http_client()
+            .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+            .json(&json!({"model": model, "messages": [{"role": "user", "content": "hi"}]}))
+            .send()
+            .await
+            .expect("loopback chat answers");
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    /// Minimal real-process adapter for beta on the single-backend host: launches the real
+    /// Windows fake-engine binary and speaks the real loopback HTTP health/chat protocol.
+    struct TestBetaAdapter {
+        lib: plinth_engines::Library,
+        exe: PathBuf,
+        alias: String,
+    }
+
+    impl EngineAdapter for TestBetaAdapter {
+        fn id(&self) -> plinth_engines::types::EngineId {
+            plinth_engines::types::EngineId::LlamaCpp
+        }
+        fn probe_support(&self, _hw: &HardwareFacts) -> Support {
+            Support { level: SupportLevel::Works, reasons: vec![], warnings: vec![] }
+        }
+        fn gpu_plan(&self, _build: &InstalledBuild, _model: &ModelFiles, _hw: &HardwareFacts, opts: &LaunchOptions) -> plinth_engines::GpuPlan {
+            plinth_engines::GpuPlan::cpu(opts.tuning.devices.clone().unwrap_or(Devices::Auto), plinth_engines::Supported::Unknown)
+        }
+        fn discover_existing(&self) -> Vec<FoundBuild> {
+            vec![]
+        }
+        fn discover_existing_readonly(&self) -> Vec<FoundBuild> {
+            vec![]
+        }
+        fn recommend_build(&self, _hw: &HardwareFacts) -> Option<BuildRef> {
+            None
+        }
+        fn install(&self, _version: &BuildRef, _sink: &dyn Progress) -> plinth_engines::Result<InstalledBuild> {
+            Err(plinth_engines::Error::Unsupported("fake".into()))
+        }
+        fn import(&self, _found: &FoundBuild, _sink: &dyn Progress) -> plinth_engines::Result<InstalledBuild> {
+            Err(plinth_engines::Error::Unsupported("fake".into()))
+        }
+        fn installed(&self) -> Vec<InstalledBuild> {
+            vec![]
+        }
+        fn presets(&self) -> Vec<Preset> {
+            vec![Preset { id: PresetId::Balanced, label: "Balanced".into(), summary: String::new() }]
+        }
+        fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> plinth_engines::Result<PrepPlan> {
+            let dir = self.lib.root().to_path_buf();
+            Ok(PrepPlan {
+                engine: self.id(),
+                model: model.clone(),
+                options: opts.clone(),
+                build: InstalledBuild {
+                    build: BuildRef { engine: self.id(), version: "fake".into(), backend: Backend::Cpu },
+                    root: dir.clone(),
+                    bin_dir: dir,
+                    server_exe: self.exe.clone(),
+                    mode: InstallMode::Referenced,
+                    commit: None,
+                    components: Default::default(),
+                },
+                steps: vec![],
+                extra_disk_bytes: 0,
+                warnings: vec![],
+                derived: None,
+                write_cap: None,
+                input_identity: None,
+                native_pack: None,
+            })
+        }
+        fn prepare(&self, plan: &PrepPlan, _sink: &dyn Progress) -> plinth_engines::Result<Prepared> {
+            Ok(Prepared {
+                engine: plan.engine,
+                model: plan.model.clone(),
+                options: plan.options.clone(),
+                build: plan.build.clone(),
+                port: plinth_engines::supervisor::free_port().map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?,
+                fingerprint: "fake".into(),
+                artifacts: Default::default(),
+            })
+        }
+        fn prepared_readonly(&self, plan: &PrepPlan) -> plinth_engines::Result<Prepared> {
+            self.prepare(plan, &NoProgress)
+        }
+        fn launch_spec(&self, prepared: &Prepared, _preset: &Preset, _hw: &HardwareFacts) -> LaunchSpec {
+            LaunchSpec {
+                engine: self.id(),
+                command: self.exe.clone(),
+                args: vec!["--port".into(), prepared.port.to_string(), "--alias".into(), self.alias.clone(), "--chat-text".into(), format!("answer from {}", self.alias)],
+                env: Default::default(),
+                cwd: self.lib.root().to_path_buf(),
+                endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: self.alias.clone() },
+                files: vec![],
+            }
+        }
+    }
+
+    fn beta_switch_parts(lib: &plinth_engines::Library, id_b: &str) -> (Arc<TestBetaAdapter>, ModelFiles, LaunchOptions, HardwareFacts, plinth_engines::supervisor::StartOptions) {
+        let path = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let model = ModelFiles { name: "beta".into(), shards: vec![path.clone()], total_bytes: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(1), facts: Default::default(), companions: vec![] };
+        let opts = LaunchOptions { alias: Some("beta".into()), context: Some(512), tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() };
+        let hw = HardwareFacts { gpus: Vec::new(), ram_total_bytes: 16 << 30, ram_free_bytes: Some(8 << 30) };
+        let start = plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) };
+        let adapter = Arc::new(TestBetaAdapter { lib: lib.clone(), exe: plinth_engines::contract::fake::helper_executable(), alias: "beta".into() });
+        (adapter, model, opts, hw, start)
+    }
+
+    fn equivalent_library_root(root: &Path) -> PathBuf {
+        let parent = root.parent().expect("library root has a parent");
+        #[cfg(windows)]
+        {
+            let name = root.file_name().expect("root name").to_string_lossy();
+            let alt = if name.chars().any(|c| c.is_ascii_lowercase()) { name.to_ascii_uppercase() } else { name.to_ascii_lowercase() };
+            parent.join(alt)
+        }
+        #[cfg(unix)]
+        {
+            let link = parent.join("lib-alias");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(root, &link).expect("symlink alias to the same library");
+            link
+        }
+    }
+
+    struct RevalidatePrepareGate {
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Semaphore,
+    }
+    impl RevalidatePrepareGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { armed: std::sync::atomic::AtomicBool::new(false), entered: tokio::sync::Notify::new(), release: tokio::sync::Semaphore::new(0) })
+        }
+        fn arm(&self) { self.armed.store(true, Ordering::SeqCst); }
+        async fn wait_if_armed(&self) {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.entered.notify_one();
+                let _ = self.release.acquire().await;
+            }
+        }
+    }
+
+    struct GatedRealChildLauncher {
+        inner: RealChildLauncher,
+        gate: Arc<RevalidatePrepareGate>,
+    }
+    impl plinth_engines::instances::InstanceLauncher for GatedRealChildLauncher {
+        fn prepare<'a>(&'a self, definition: &'a plinth_engines::instances::Instance) -> plinth_engines::instances::LaunchFut<'a, Result<plinth_engines::instances::InstanceLaunch, plinth_engines::manage::ManageError>> {
+            Box::pin(async move {
+                self.gate.wait_if_armed().await;
+                self.inner.prepare(definition).await
+            })
+        }
+    }
+
+    async fn gated_desktop_start_rig(t: &tempfile::TempDir, gate: Arc<RevalidatePrepareGate>) -> (Arc<App>, plinth_engines::Library, Arc<crate::real::instances::Instances>, Arc<plinth_engines::host::EngineHost>, String, String) {
+        let lib = plinth_engines::Library::new(t.path().join("lib"));
+        let id_a = "local/alpha/main/alpha.gguf";
+        let id_b = "local/beta/main/beta.gguf";
+        for (id, bytes) in [(id_a, &b"GGUF-ALPHA"[..]), (id_b, &b"GGUF-BETA!"[..])] {
+            let p = lib.root().join("models").join(id.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            let sha = plinth_core::hash::sha256_file(&p).unwrap().0;
+            let alias = if id == id_a { "alpha" } else { "beta" };
+            let def = plinth_engines::instances::Instance::new(
+                alias,
+                None,
+                plinth_engines::instances::EngineRef::new(plinth_engines::types::EngineId::LlamaCpp, "b100", plinth_engines::types::Backend::Cpu, None),
+                plinth_engines::instances::ModelRef { sha256: Some(sha), library_id: id.into(), name: id.rsplit('/').next().unwrap().into(), size_bytes: bytes.len() as u64, shards: 1 },
+                plinth_engines::instances::LaunchParams::default(),
+            );
+            plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        }
+        let build_dir = lib.root().join("engines/llama_cpp/b100-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        std::fs::write(build_dir.join("llama-server.exe"), b"fake").unwrap();
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b100", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let data = t.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        let launcher: Arc<dyn plinth_engines::instances::InstanceLauncher> = Arc::new(GatedRealChildLauncher { inner: RealChildLauncher { lib: lib.clone() }, gate });
+        let inst = Arc::new(crate::real::instances::Instances::build(&lib, None, launcher, &data, true).unwrap());
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), ..Default::default() }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(App::for_test(t.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+        (app, lib, inst, host, id_a.into(), id_b.into())
+    }
+
+    async fn cleanup_stale_refusal_rig(
+        app: &Arc<App>,
+        inst: &Arc<crate::real::instances::Instances>,
+        host: &Arc<plinth_engines::host::EngineHost>,
+        lib: &plinth_engines::Library,
+        beta_pid: Option<u32>,
+        beta_port: Option<u16>,
+        old_pid: u32,
+        alpha_model: &Path,
+        beta_model: &Path,
+    ) {
+        let _ = settings::set(app, json!({"library_root": lib.root().to_string_lossy()})).await;
+        let _ = crate::real::cmds::instances_stop_inner(app, None, "alpha").await;
+        let _ = crate::real::cmds::instances_stop_inner(app, None, "beta").await;
+        let _ = host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(25);
+        loop {
+            let ok = !plinth_engines::job::process_alive(old_pid)
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && ( !alpha_model.exists() || plinth_engines::mtp::maintenance_lock(alpha_model).is_ok() )
+                && plinth_engines::mtp::maintenance_lock(beta_model).is_ok();
+            if ok { break; }
+            if std::time::Instant::now() >= deadline {
+                eprintln!("CLEANUP_TIMEOUT old_alive={} beta_alive={:?} beta_free={:?} alpha_lock_ok={} beta_lock_ok={}",
+                    plinth_engines::job::process_alive(old_pid),
+                    beta_pid.map(plinth_engines::job::process_alive),
+                    beta_port.map(port_free),
+                    plinth_engines::mtp::maintenance_lock(alpha_model).is_ok(),
+                    plinth_engines::mtp::maintenance_lock(beta_model).is_ok());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = inst;
+    }
+
+    fn assert_beta_preserved_after_refusal(
+        beta_alive: bool, beta_bound: bool, beta_lock_held: bool, host_running: &Option<(String, u16)>, backend: Option<u16>,
+        beta_port: Option<u16>, http: &(u16, String), summary: &str,
+    ) {
+        assert!(beta_alive, "healthy beta process stayed alive: {summary}");
+        assert!(beta_bound, "healthy beta port stayed bound: {summary}");
+        assert!(beta_lock_held, "healthy beta kept its model lock: {summary}");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"), "host still publishes the healthy beta: {summary}");
+        assert_eq!(backend, beta_port, "gateway backend/route still points at healthy beta: {summary}");
+        assert_eq!(http.0, 200, "loopback HTTP still serves healthy beta: {summary} body={}", http.1);
+        assert!(http.1.contains("answer from beta"), "healthy beta answered over loopback HTTP: {summary} body={}", http.1);
+    }
+
+    /// Devin new 0001: a desktop `instances_start(alpha)` that cached `AlreadyRunning` while a
+    /// host switch paused later re-prepares alpha under `host.operation`. If the active library
+    /// switches while that revalidated preparation awaits, the stale start must refuse BEFORE
+    /// stopping the healthy beta backend that the switch published.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_library_switch_during_stale_revalidation_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let prepare_gate = RevalidatePrepareGate::new();
+        let (app, lib, inst, host, id_a, id_b) = gated_desktop_start_rig(&t, prepare_gate.clone()).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        prepare_gate.arm();
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_alive_at_entry = plinth_engines::job::process_alive(old_pid);
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(10), prepare_gate.entered.notified()).await.expect("start reaches revalidation preparation");
+        let beta_healthy_before = beta_pid.is_some_and(plinth_engines::job::process_alive)
+            && beta_port.is_some_and(|p| !port_free(p))
+            && host.gateway.backend().map(|b| b.port) == beta_port;
+        let beta_before_detail = format!(
+            "alive={} bound={} route={:?} beta_port={:?}",
+            beta_pid.is_some_and(plinth_engines::job::process_alive),
+            beta_port.is_some_and(|p| !port_free(p)),
+            host.gateway.backend().map(|b| b.port),
+            beta_port,
+        );
+        let root_b = t.path().join("lib-b");
+        std::fs::create_dir_all(&root_b).unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("active library switches during revalidation preparation");
+        prepare_gate.release.add_permits(1);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let alpha_gen_after = runner_a.view().generation;
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} alpha_gen={} alpha_pid={:?} before=[{}] http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, alpha_gen_after, runner_a.view().pid, beta_before_detail, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert!(alpha_alive_at_entry, "alpha was healthy while the desktop start waited on host.operation: {summary}");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "concurrent switch published beta: {summary}");
+        assert!(beta_healthy_before, "healthy beta was serving before the library switch: {summary}");
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::InstanceInvalid), "changed library must refuse the stale start: {summary}");
+        assert_eq!(alpha_gen_after, old_gen, "no replacement alpha was started: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
+    }
+
+    /// Devin new 0001 (definition identity): changing the instance definition while the stale
+    /// start re-prepares must refuse before the healthy beta backend is stopped; the new
+    /// definition is never started after beta has gone offline.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_definition_change_during_stale_revalidation_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let prepare_gate = RevalidatePrepareGate::new();
+        let (app, lib, inst, host, id_a, id_b) = gated_desktop_start_rig(&t, prepare_gate.clone()).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        prepare_gate.arm();
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(10), prepare_gate.entered.notified()).await.expect("start reaches revalidation preparation");
+        let store = plinth_engines::instances::InstanceStore::new(&lib);
+        let mut changed = store.get("alpha").expect("alpha definition");
+        changed.launch.context = Some(4096);
+        store.put(&changed).expect("definition edited while revalidation awaits");
+        prepare_gate.release.add_permits(1);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::InstanceInvalid), "definition edited during preparation must refuse: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
+    }
+
+    /// Devin new 0001 / no check-then-switch window: pause the desktop start after `AlreadyRunning`
+    /// revalidation and before any healthy backend may be stopped, delete the actual prepared
+    /// target, then let it continue. The start must re-verify the real target under the library
+    /// switch guard and refuse before stopping healthy beta.
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_new_0001_changed_target_before_stop_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let switch_gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), switch_gate.reached()).await.expect("switch paused at switch.locked");
+        let stop_gate = app.test_gate("instances.before.stop");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        switch_gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        tokio::time::timeout(Duration::from_secs(15), stop_gate.reached()).await.expect("start reaches pre-stop validation");
+        std::fs::remove_file(&alpha_model).expect("actual alpha2 target is removed before stop");
+        stop_gate.open();
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("join task");
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let beta_lock_held = plinth_engines::mtp::maintenance_lock(&beta_model).is_err();
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let http = v1_chat(gw_port, "beta").await;
+        let summary = format!(
+            "start_err={:?} beta_pid={:?} beta_port={:?} host_running={:?} backend={:?} http={} body={}",
+            start_res.as_ref().err().map(|e| e.coded.code), beta_pid, beta_port,
+            host_running, backend, http.0, http.1,
+        );
+        cleanup_stale_refusal_rig(&app, &inst, &host, &lib, beta_pid, beta_port, old_pid, &alpha_model, &beta_model).await;
+        assert!(start_res.is_err(), "a vanished actual target must refuse the stale start: {summary}");
+        assert_beta_preserved_after_refusal(beta_alive, beta_bound, beta_lock_held, &host_running, backend, beta_port, &http, &summary);
+    }
+
+    /// r4969346007: a desktop `instances_start` that cached `AlreadyRunning` before waiting on
+    /// `host.operation` must revalidate that identity/generation under the lock. After a concurrent
+    /// gateway/host switch to beta, the stale alpha row is discarded and alpha is freshly prepared,
+    /// started and published; the gateway is never left with no backend.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346007_stale_already_running_revalidates_and_starts_fresh_alpha() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_port = runner_a.view().port.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.locked");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_still_at_entry = plinth_engines::job::process_alive(old_pid);
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("start task");
+        let alpha_now = inst.registry.get("alpha").await.unwrap();
+        let new_gen = alpha_now.view.generation;
+        let new_port = alpha_now.view.port;
+        let new_pid = alpha_now.view.pid;
+        let new_alive = new_pid.is_some_and(plinth_engines::job::process_alive);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let queue = inst.registry.queue_handle("alpha").await.unwrap();
+        let queue_open = queue.wall().is_none();
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && port_free(old_port)
+                && new_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && new_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "r4969346007 cleanup").await;
+
+        assert!(alpha_still_at_entry, "alpha stays healthy while desktop start waits on host.operation");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "concurrent host switch to beta succeeds: {:?}", switch_res.as_ref().err().map(|e| e.to_string()));
+        let out = match start_res {
+            Ok(out) => out,
+            Err(e) => panic!("stale AlreadyRunning must be revalidated and alpha restarted: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(new_gen > old_gen, "fresh alpha generation");
+        assert!(new_alive, "alpha2 alive");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("alpha"), "host publishes alpha2");
+        assert_eq!(backend, new_port, "gateway backend is alpha2");
+        assert_eq!(adopted, Some(new_gen), "adopted identity is alpha2");
+        assert!(queue_open, "alpha queue is open");
+        assert_eq!(http_status, 200, "HTTP serves alpha2: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "alpha2 answered: {http_body}");
+    }
+
+    /// r4969346007: when the stale `AlreadyRunning` row is invalid and the fresh successor cannot
+    /// be prepared, the healthy beta published by the concurrent switch must not be stopped first.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346007_stale_successor_failure_keeps_healthy_beta_online() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+
+        let gate = host.gate("switch.locked");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.locked");
+        let start_task = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_start_inner(&app, None, "alpha").await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let alpha_still_at_entry = plinth_engines::job::process_alive(old_pid);
+        std::fs::remove_file(&alpha_model).unwrap();
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let start_res = tokio::time::timeout(Duration::from_secs(30), start_task).await.expect("start joins").expect("start task");
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let beta_alive = beta_pid.is_some_and(plinth_engines::job::process_alive);
+        let beta_bound = beta_port.is_some_and(|p| !port_free(p));
+        let (http_status, http_body) = v1_chat(gw_port, "beta").await;
+
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "stale failure cleanup").await;
+
+        assert!(alpha_still_at_entry, "alpha healthy when desktop start waits");
+        assert!(switch_res.as_ref().is_ok_and(|r| r.spec.endpoint.alias == "beta"), "switch beta succeeds");
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::ModelFilesMissing), "stale already-running must be re-prepared under the lock: {:?}", start_res.as_ref().err().map(|e| e.english()));
+        assert!(beta_alive, "healthy beta process was not stopped first");
+        assert!(beta_bound, "healthy beta port stayed bound");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"), "host still publishes beta");
+        assert_eq!(backend, beta_port, "gateway backend still beta");
+        assert_eq!(http_status, 200, "HTTP still serves beta: {http_body}");
+        assert!(http_body.contains("answer from beta"), "beta answered: {http_body}");
+    }
+
+    /// r4969346023: active library changes while the approved start is running and cleanup returns
+    /// CleanupStuck. The command must report `stop_failed` truthfully, keep the exact runner token
+    /// and its process/port/model lock under control (retryable stop), keep the queue walled, and
+    /// never publish the unapproved instance. After the fault window the exact retry releases it
+    /// and the successor beta starts and serves HTTP.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_library_change_cleanup_stuck_is_truthful_and_retryable() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(4));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let view_at = runner.view();
+        let pid = view_at.pid.expect("alpha pid");
+        let port = view_at.port.expect("alpha port");
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let result = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        let after = runner.view();
+        let token_after = runner.token();
+        let queue = inst.registry.queue_handle("alpha").await.unwrap();
+        let queue_wall = queue.wall();
+        let acquire_after = queue.acquire().await.err();
+        let host_clean = host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none();
+        let page_state = app.instance.lock().unwrap().state;
+        let alive_after = plinth_engines::job::process_alive(pid);
+        let bound_after = !port_free(port);
+        let lock_held = plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let err_code = result.as_ref().err().map(|e| e.coded.code);
+        let err_detail = result.as_ref().err().map(|e| e.coded.params.get("detail").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| e.english())).unwrap_or_default();
+        let retry_while = tokio::time::timeout(Duration::from_secs(5), crate::real::cmds::instances_stop_inner(&app, None, "alpha")).await.expect("retry returns");
+        let retry_while_code = retry_while.as_ref().err().map(|e| e.coded.code);
+        let retry_while_err = retry_while.as_ref().err().map(|e| e.coded.params.get("detail").and_then(Value::as_str).unwrap_or("").to_string());
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "cleanup stuck release").await;
+        let token_same = runner.token() == token;
+        let retry_after = tokio::time::timeout(Duration::from_secs(10), instances::stop_generation(&inst, "alpha", token)).await.expect("retry after returns");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch_res = tokio::time::timeout(Duration::from_secs(25), host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None)).await.expect("beta switch returns");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let gw_port = host.gateway.addr().port();
+        let (http_status, http_body) = v1_chat(gw_port, "beta").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "beta cleanup").await;
+
+        assert_eq!(err_code, Some(Code::StopFailed), "CleanupStuck must be reported truthfully: {err_detail}");
+        assert!(err_detail.contains("still running") || err_detail.contains("cleanup"), "detail names the stuck cleanup: {err_detail}");
+        assert_eq!(after.state, RunnerState::Stopping, "runner stays truthfully stopping");
+        assert!(!after.is_published(), "unapproved instance was never published");
+        assert_eq!(token_after, token, "exact runner identity/generation kept");
+        assert_eq!(queue_wall, Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "queue stays walled Stopping after the late Running event");
+        assert_eq!(acquire_after, Some(plinth_engines::instances::registry::QueueRefusal::Stopping), "queue refuses while cleanup is stuck");
+        assert!(host_clean, "host route/publication stays empty for the unapproved instance");
+        assert_ne!(page_state, "running", "page does not claim the unapproved instance is running");
+        assert!(alive_after && bound_after && lock_held, "process, port and model lock stay owned by the exact runner");
+        assert_eq!(retry_while_code, Some(Code::StopFailed), "desktop stop while the library is switched still reports CleanupStuck truthfully: {:?}", retry_while_err);
+        assert!(retry_while_err.as_deref().is_some_and(|d| !d.is_empty()), "retry while still stuck keeps the cleanup detail");
+        assert!(token_same, "cleanup retains the exact runner token");
+        assert!(retry_after.is_ok(), "the exact stop retry succeeds once cleanup completes: {:?}", retry_after.err().map(|e| e.english()));
+        assert!(switch_res.is_ok(), "beta switch succeeds after alpha cleanup: {:?}", switch_res.err().map(|e| e.to_string()));
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("beta"));
+        assert_eq!(backend, beta_port);
+        assert_eq!(http_status, 200, "HTTP serves beta after cleanup: {http_body}");
+        assert!(http_body.contains("answer from beta"));
+    }
+
+    /// r4969346023: while the unapproved runner's cleanup is still stuck, a host/auto-load
+    /// switch to beta must refuse with `stop_failed` instead of starting beta alongside the orphan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_pending_cleanup_blocks_host_switch_alongside_orphan() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(3));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let pid = runner.view().pid.unwrap();
+        let port = runner.view().port.unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let result = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        let alpha_alive = plinth_engines::job::process_alive(pid);
+        let alpha_bound = !port_free(port);
+        let alpha_lock = plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch_res = tokio::time::timeout(Duration::from_secs(20), host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None)).await.expect("beta switch returns");
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let alpha_still = plinth_engines::job::process_alive(pid) && !port_free(port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        let _ = host.stop().await;
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "pending cleanup switch cleanup").await;
+        let _ = instances::stop_generation(&inst, "alpha", token).await;
+
+        assert_eq!(result.as_ref().err().map(|e| e.coded.code), Some(Code::StopFailed), "initial refusal is truthfully StopFailed: {:?}", result.as_ref().err().map(|e| e.english()));
+        assert_eq!(switch_res.as_ref().err().map(|e| e.coded().code), Some(Code::StopFailed), "switch must not start alongside an unapproved cleanup-stuck runner: {:?}", switch_res.as_ref().err().map(|e| e.to_string()));
+        assert!(beta_pid.is_none(), "no beta process started while alpha cleanup was stuck");
+        assert!(host_running.is_none() && backend.is_none(), "no beta publication/backend while alpha is stuck");
+        assert!(alpha_alive && alpha_bound && alpha_lock && alpha_still, "alpha process, port and model lock preserved under the blocker");
+    }
+
+    /// r4969346023: the full desktop `instances_start` path also refuses a single-backend successor
+    /// while an unadopted cleanup-stuck runner exists; it never starts beta alongside the orphan.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4969346023_desktop_start_refuses_while_unadopted_cleanup_stuck() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root_b = t.path().join("lib-b");
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        runner.fail_next_job_query_for_tests(Duration::from_secs(3));
+        runner.set_stop_confirm_margin_for_tests(Duration::from_millis(150));
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gate = app.test_gate("adopted.after.start");
+        let task = tokio::spawn({
+            let (app, matched) = (app.clone(), matched_a.clone());
+            async move { start_adopted_inner(&app, None, &matched, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("start reaches adopted.after.start");
+        let token = runner.token();
+        let pid = runner.view().pid.unwrap();
+        let port = runner.view().port.unwrap();
+        settings::set(&app, json!({"library_root": root_b.to_string_lossy()})).await.expect("switch active library during start");
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(20), task).await.expect("start returns").expect("join");
+        settings::set(&app, json!({"library_root": lib.root().to_string_lossy()})).await.expect("switch active library back for desktop start");
+        let start_res = tokio::time::timeout(Duration::from_secs(20), crate::real::cmds::instances_start_inner(&app, None, "beta")).await.expect("desktop start returns");
+        let beta_view = inst.registry.get("beta").await.unwrap().view;
+        let beta_pid = beta_view.pid;
+        let beta_port = beta_view.port;
+        let host_clean = host.adopted_run().is_none() && host.running().is_none() && host.gateway.backend().is_none();
+        let beta_lock_free = plinth_engines::mtp::maintenance_lock(&beta_model).is_ok();
+        let alpha_stuck = plinth_engines::job::process_alive(pid) && !port_free(port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_err();
+        if beta_pid.is_some() {
+            let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        }
+        let _ = host.stop().await;
+        let _ = http_client().post(format!("http://127.0.0.1:{port}/shutdown")).send().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(pid)
+                && port_free(port)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+                && runner.view().state == RunnerState::Stopped
+        }, Duration::from_secs(25), "desktop start guard cleanup").await;
+        let _ = instances::stop_generation(&inst, "alpha", token).await;
+
+        assert_eq!(start_res.as_ref().err().map(|e| e.coded.code), Some(Code::StopFailed), "desktop start refuses truthfully: {:?}", start_res.as_ref().err().map(|e| e.english()));
+        assert_eq!(beta_view.state, RunnerState::Stopped, "beta never started beside the stuck alpha");
+        assert!(!beta_view.is_published());
+        assert!(host_clean, "nothing was published for the refused successor");
+        assert!(beta_lock_free, "refused beta preparation released its model lock");
+        assert!(alpha_stuck, "stuck alpha keeps process, port and model lock");
+    }
+
+    /// r4968207048 desktop side: a real desktop restart waiting on the host operation while a gateway
+    /// switch pauses at `switch.probing` must serialize after the switch and finish with a fresh alpha
+    /// owning process/port/model lock/queue/route. Previously the restart stopped beta and failed
+    /// `instance_invalid` on stale diagnostics, leaving the gateway with no backend and HTTP 503.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r4968207048_switch_probing_concurrent_desktop_restart_keeps_route() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let alpha1_port = runner_a.view().port.unwrap();
+        let alpha1_pid = runner_a.view().pid.unwrap();
+        let alpha_model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let queue_a = inst.registry.queue_handle("alpha").await.unwrap();
+        let gw_port = host.gateway.addr().port();
+        assert!(queue_a.wall().is_none());
+
+        let gate = host.gate("switch.probing");
+        let (adapter, model, opts, hw, start) = beta_switch_parts(&lib, &id_b);
+        let switch = tokio::spawn({
+            let host = host.clone();
+            async move { host.switch_to_ready(adapter, &model, &opts, PresetId::Balanced, &hw, &start, &NoProgress, LoadOrigin::Manual, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(10), gate.reached()).await.expect("switch reaches switch.probing");
+        let old_stopped_at_probe = !plinth_engines::job::process_alive(alpha1_pid) && port_free(alpha1_port) && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok();
+        let mut restart = tokio::spawn({
+            let app = app.clone();
+            async move { crate::real::cmds::instances_restart_inner(&app, None, "alpha").await }
+        });
+        let early = tokio::time::timeout(Duration::from_millis(500), &mut restart).await;
+        let mid = inst.registry.get("alpha").await.unwrap();
+        let alpha_not_started_at_probe = !mid.view.is_published() && mid.view.generation == old_gen && host.running().is_none();
+        gate.open();
+        let switch_res = tokio::time::timeout(Duration::from_secs(30), switch).await.expect("switch joins").expect("switch task");
+        let beta_port = switch_res.as_ref().ok().map(|r| r.spec.endpoint.port);
+        let beta_pid = switch_res.as_ref().ok().and_then(|r| r.status.pid);
+        let restart_res = tokio::time::timeout(Duration::from_secs(30), restart).await.expect("restart joins").expect("restart task");
+        let alpha_after = inst.registry.get("alpha").await.unwrap();
+        let alpha2_published = alpha_after.view.is_published();
+        let alpha2_gen = alpha_after.view.generation;
+        let alpha2_port = alpha_after.view.port;
+        let alpha2_pid = alpha_after.view.pid;
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let queue_open = queue_a.wall().is_none();
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(alpha1_pid)
+                && alpha2_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && alpha2_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+                && beta_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && beta_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&beta_model).is_ok()
+        }, Duration::from_secs(20), "r4968207048 desktop cleanup").await;
+
+        assert!(old_stopped_at_probe, "old alpha released process/port/lock before probing");
+        assert!(early.is_err(), "desktop restart waits for the host operation held by the switch");
+        assert!(alpha_not_started_at_probe, "no alpha2 starts while the switch holds the operation");
+        let out = match restart_res {
+            Ok(out) => out,
+            Err(e) => panic!("desktop restart after concurrent switch must succeed and keep a live owner: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(alpha2_published, "alpha2 is published");
+        assert!(alpha2_gen > old_gen, "alpha2 is a fresh generation");
+        assert_eq!(adopted, Some(alpha2_gen), "alpha2 owns adoption");
+        assert!(host_running.as_ref().is_some_and(|(a, _)| a == "alpha"), "alpha2 owns host publication: {host_running:?}");
+        assert_eq!(backend, alpha2_port, "gateway route owns alpha2");
+        assert!(queue_open, "alpha2 queue is open");
+        assert_eq!(http_status, 200, "HTTP serves alpha2: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "alpha2 answered: {http_body}");
+    }
+
+    /// Devin 0001: saving the same library with an equivalent spelling (Windows case / Unix symlink)
+    /// must keep `ensure_host_inner` resolved-path aware. A desktop restart publishes and routes the
+    /// replacement instead of starting it and then refusing the host as a busy swap (no backend/503).
+    #[tokio::test(flavor = "current_thread")]
+    async fn devin_0001_restart_with_equivalent_library_path_keeps_gateway_routed() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let root = lib.root().to_path_buf();
+        let equivalent = equivalent_library_root(&root);
+        assert_ne!(format!("{}", equivalent.display()), format!("{}", root.display()), "the stored spelling differs from the host's raw root");
+        assert_eq!(plinth_runtime::library::resolved_display(&equivalent), plinth_runtime::library::resolved_display(&root), "both spellings name the same library");
+        let matched_a = match_instance_for(&root, "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let old_gen = runner_a.view().generation;
+        let old_port = runner_a.view().port.unwrap();
+        let old_pid = runner_a.view().pid.unwrap();
+        let alpha_model = root.join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let _ = (id_b, alpha_model.as_path());
+
+        settings::set(&app, json!({"library_root": equivalent.to_string_lossy()})).await.expect("equivalent library path saved");
+        assert_eq!(app.settings().active_library.as_deref(), Some(equivalent.as_path()));
+        assert_eq!(host.library.root(), root.as_path(), "existing host still serves the same library");
+        let restart_res = tokio::time::timeout(Duration::from_secs(30), crate::real::cmds::instances_restart_inner(&app, None, "alpha")).await.expect("restart joins");
+        let alpha_now = inst.registry.get("alpha").await.unwrap();
+        let new_gen = alpha_now.view.generation;
+        let new_port = alpha_now.view.port;
+        let new_pid = alpha_now.view.pid;
+        let new_alive = new_pid.is_some_and(plinth_engines::job::process_alive);
+        let host_running = host.running().map(|r| (r.alias.clone(), r.port));
+        let backend = host.gateway.backend().map(|b| b.port);
+        let adopted = host.adopted_run().map(|a| a.runner_generation);
+        let (http_status, http_body) = v1_chat(gw_port, "alpha").await;
+
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "alpha").await;
+        let _ = host.stop().await;
+        wait_until(|| {
+            !plinth_engines::job::process_alive(old_pid)
+                && port_free(old_port)
+                && new_pid.is_none_or(|p| !plinth_engines::job::process_alive(p))
+                && new_port.is_none_or(port_free)
+                && plinth_engines::mtp::maintenance_lock(&alpha_model).is_ok()
+        }, Duration::from_secs(20), "devin 0001 cleanup").await;
+
+        let out = match restart_res {
+            Ok(out) => out,
+            Err(e) => panic!("restart with an equivalent library path must publish and route: {}", e.english()),
+        };
+        assert_eq!(out["state"], "running", "{out}");
+        assert!(new_gen > old_gen, "restart produced a fresh generation");
+        assert!(new_alive, "replacement process alive");
+        assert_eq!(host_running.as_ref().map(|(a, _)| a.as_str()), Some("alpha"), "host publishes replacement");
+        assert_eq!(backend, new_port, "gateway backend is replacement port");
+        assert_eq!(adopted, Some(new_gen), "adoption is replacement generation");
+        assert_eq!(http_status, 200, "HTTP serves replacement after restart: {http_body}");
+        assert!(http_body.contains("answer from alpha"), "replacement answered: {http_body}");
+    }
     /// #360/#316 persistent regression: a downloaded unpinned GGUF row is planned as `main` with its
     /// relative file label and exact-row marker, and `qeng::run` reopens that same approved file
     /// (a changed input is refused as `plan_input_changed`, not `qeng_model_missing` for `imported`).
@@ -3288,4 +6219,1993 @@ mod tests {
         assert_eq!(stored.files[1].2.as_deref(), Some(expected_v2_sha.as_str()), "queued digest is the selected v2 branch projector: {pj}");
     }
 
+    /// Devin new 0002: Prepare for a local repository with an explicit file name but no row id
+    /// must resolve that exact listed file only. A missing name is refused, never substring-matched
+    /// to a near quantisation, another path, or a backup model; case-insensitive exact hits and
+    /// path-qualified hits still work, duplicate basenames are ambiguous, an unspecified file keeps
+    /// the normal recommendation, and exact split shard hits stay supported (#364).
+    #[tokio::test]
+    async fn devin_new_0002_local_plan_requires_exact_filename_without_row_id() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let write = |repo: &str, rel: &str, fill: u8| {
+            let path = root.join("models").join(repo.replace('/', std::path::MAIN_SEPARATOR_STR)).join("imported").join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut bytes = plan_model_bytes();
+            if let Some(last) = bytes.last_mut() { *last ^= fill; }
+            std::fs::write(path, bytes).unwrap();
+        };
+        let req = |repo: &str, file: Option<&str>| PlanReq {
+            repo: repo.into(), file: file.map(str::to_string), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: None, download_projector: false,
+        };
+
+        // A valid exact hit plans that file; once it is missing, neither backup nor near quant is a substitute.
+        write("local/demo", "model-Q4.gguf", 1);
+        write("local/demo", "model-Q4-backup.gguf", 2);
+        let before = plan(&state, &handle, req("local/demo", Some("model-Q4.gguf"))).await.expect("exact local file plans");
+        assert_eq!(before["file"], json!("model-Q4.gguf"), "the named file is planned: {before}");
+        assert_eq!(before["repo"], json!("local/demo"), "{before}");
+        std::fs::remove_file(root.join("models/local/demo/imported/model-Q4.gguf")).unwrap();
+        let missing = plan(&state, &handle, req("local/demo", Some("model-Q4.gguf"))).await;
+        assert!(missing.as_ref().is_err_and(|e| e.contains("plan_needs_files")),
+            "a missing named local file must refuse, never plan the backup: {:?}", missing.as_ref().map(|v| v["file"].clone()));
+
+        // Similar quantisation: deleting the exact file never falls through to model-Q4_K_M.gguf via substring.
+        write("local/quant", "model-Q4.gguf", 3);
+        write("local/quant", "model-Q4_K_M.gguf", 4);
+        let quant_exact = plan(&state, &handle, req("local/quant", Some("model-Q4.gguf"))).await.expect("exact quant plans");
+        assert_eq!(quant_exact["file"], json!("model-Q4.gguf"), "{quant_exact}");
+        std::fs::remove_file(root.join("models/local/quant/imported/model-Q4.gguf")).unwrap();
+        let quant_missing = plan(&state, &handle, req("local/quant", Some("model-Q4.gguf"))).await;
+        assert!(quant_missing.is_err(), "a missing Q4 name must not become Q4_K_M: {:?}", quant_missing.as_ref().map(|v| v["file"].clone()));
+        write("local/prefix", "only-Q4_K_M.gguf", 5);
+        let prefix_missing = plan(&state, &handle, req("local/prefix", Some("only-Q4.gguf"))).await;
+        assert!(prefix_missing.is_err(), "a missing filename is not a prefix match: {:?}", prefix_missing.as_ref().map(|v| v["file"].clone()));
+
+        // Paths and case: exact path/basename in another case resolves; another path never borrows a sibling basename.
+        write("local/nested", "nested/Model-Q4.GGUF", 6);
+        let case_hit = plan(&state, &handle, req("local/nested", Some("nested/model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("case-insensitive exact path hit plans: {e}"));
+        assert_eq!(case_hit["file"], json!("nested/Model-Q4.GGUF"), "{case_hit}");
+        let base_hit = plan(&state, &handle, req("local/nested", Some("model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("unique basename exact hit plans: {e}"));
+        assert_eq!(base_hit["file"], json!("nested/Model-Q4.GGUF"), "{base_hit}");
+        let wrong_path = plan(&state, &handle, req("local/nested", Some("other/model-q4.gguf"))).await;
+        assert!(wrong_path.is_err(), "a missing path must not borrow the nested basename: {:?}", wrong_path.as_ref().map(|v| v["file"].clone()));
+        // Duplicate basename in another folder is ambiguous without a path; the path-qualified hit still resolves.
+        write("local/nested", "other/Model-Q4.GGUF", 7);
+        let ambiguous = plan(&state, &handle, req("local/nested", Some("model-q4.gguf"))).await;
+        assert!(ambiguous.is_err(), "two exact basenames without a path must be ambiguous: {:?}", ambiguous.as_ref().map(|v| v["file"].clone()));
+        let path_qualified = plan(&state, &handle, req("local/nested", Some("nested/model-q4.gguf"))).await
+            .unwrap_or_else(|e| panic!("path-qualified exact hit resolves despite duplicate basename: {e}"));
+        assert_eq!(path_qualified["file"], json!("nested/Model-Q4.GGUF"), "{path_qualified}");
+
+        // No file named keeps the ordinary recommendation (and explicit exact hit still chooses its own file).
+        write("local/recommend", "a-Q4_K_M.gguf", 8);
+        write("local/recommend", "b-Q8_0.gguf", 9);
+        let recommended = plan(&state, &handle, req("local/recommend", None)).await.expect("unspecified file keeps normal recommendation");
+        assert_eq!(recommended["file"], json!("a-Q4_K_M.gguf"), "{recommended}");
+        let explicit_b = plan(&state, &handle, req("local/recommend", Some("b-Q8_0.gguf"))).await.expect("explicit file still plans");
+        assert_eq!(explicit_b["file"], json!("b-Q8_0.gguf"), "{explicit_b}");
+
+        // #364 exact split shard hit without a row id keeps resolving the listed first shard.
+        let split_dir = root.join("models/local/split/imported");
+        std::fs::create_dir_all(&split_dir).unwrap();
+        std::fs::write(split_dir.join("set-00001-of-00002.gguf"), plan_split_part(0, 2, 1)).unwrap();
+        std::fs::write(split_dir.join("set-00002-of-00002.gguf"), plan_split_part(1, 2, 2)).unwrap();
+        let split = plan(&state, &handle, req("local/split", Some("set-00001-of-00002.gguf"))).await.expect("exact split shard plans");
+        assert_eq!(split["file"], json!("set-00001-of-00002.gguf"), "{split}");
+    }
+
+    /// A local Prepare selection whose exact row names a downloader-renamed first shard must plan
+    /// through the plain-name-first split mapping when the canonical copy is present and identical.
+    /// The selected row id survives; a missing later shard refuses; an adopted plan binds every live
+    /// shard by name, size and SHA-256 and refuses a later-shard replacement before start.
+    #[tokio::test]
+    async fn local_prepare_renamed_first_shard_with_identical_canonical_copy_plans_and_binds_all_shards() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/SplitRenamedFirst";
+        let dir = root.join("models").join(repo).join("imported");
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let req = || PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+
+        // Exact local row + id resolves the canonical first shard the engine pairs, keeping the selected row.
+        let exact = resolve_exact_plan_row(&root, repo, renamed_rel, &id).expect("the exact local renamed first shard plans");
+        assert_eq!(exact, (renamed_rel.to_string(), id.clone()));
+        let pj = plan(&state, &handle, req()).await
+            .unwrap_or_else(|e| panic!("local Prepare accepts the renamed first shard with an identical canonical copy: {e}"));
+        assert_eq!(pj["file"], json!(renamed_rel), "{pj}");
+        assert_eq!(pj["repo"], json!(repo), "{pj}");
+        assert!(pj["ok"].as_bool().unwrap_or(false), "{pj}");
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().expect("plan id")).cloned().expect("stored plan");
+        assert_eq!(stored.file_label, renamed_rel);
+        assert_eq!(stored.json["file"], json!(renamed_rel));
+
+        // Missing later shard and differing canonical bytes are refused, never mapped to a near/other file.
+        std::fs::remove_file(&second).unwrap();
+        assert!(plan(&state, &handle, req()).await.is_err(), "an incomplete split must refuse");
+        std::fs::write(&second, &second_bytes).unwrap();
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&canonical, &changed).unwrap();
+        assert!(plan(&state, &handle, req()).await.is_err(), "differing canonical bytes must refuse, never substitute");
+        std::fs::write(&canonical, &first_bytes).unwrap();
+
+        // A saved split instance for the renamed row adopts only after the row and all shards are bound.
+        let total = (first_bytes.len() + second_bytes.len()) as u64;
+        let sha = plinth_core::hash::sha256_file(&renamed).unwrap().0;
+        put_saved_instance_for_test(&root, "renamed-split", &id, renamed_rel, total, Some(&sha));
+        assert!(super::super::instance_adopt::find_for_row(&root, &id, Some(total), Some(&sha)).is_some(), "the saved instance matches its exact renamed row");
+        let adopt = plan(&state, &handle, req()).await.expect("local Prepare adopts the saved renamed split instance");
+        assert_eq!(adopt["adopt_instance"], json!(true), "{adopt}");
+        assert_eq!(adopt["adopt_library_id"], json!(id), "{adopt}");
+        let approved = adopt["adopt_shards"].as_array().cloned().expect("all shards are approved");
+        assert_eq!(approved.len(), 2, "both split shards are bound: {approved:?}");
+        assert_eq!(approved[0]["file"], json!("m-00001-of-00002.gguf"));
+        assert_eq!(approved[1]["file"], json!("m-00002-of-00002.gguf"));
+        assert_eq!(approved[1]["sha256"], json!(plinth_core::hash::sha256_file(&second).unwrap().0));
+        assert!(verify_plan_shards(&root, &id, &approved).await, "the unchanged split verifies");
+
+        // Replacing the later shard with equal-length bytes invalidates the stored approval.
+        let mut replaced = second_bytes.clone();
+        *replaced.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&second, &replaced).unwrap();
+        assert!(!verify_plan_shards(&root, &id, &approved).await, "replaced later shard must not reuse the approval");
+        let fresh_sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, renamed_rel, Some(&id)).expect("the exact renamed row still resolves for a fresh snapshot");
+        let fresh = snapshot_adopt_shards(&root, &fresh_sel).await.expect("a fresh plan binds current shard bytes");
+        assert!(verify_plan_shards(&root, &id, &fresh).await, "the old approval stays refused while a fresh one matches new bytes");
+        assert!(super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, renamed_rel, Some(&id)).is_some(), "the exact selected row id is preserved");
+    }
+
+    /// Finding 1: a local llama.cpp Prepare plan must retain the exact selected row id and the
+    /// actual engine-paired shard paths/digests. Replacing the canonical copy beside a selected
+    /// renamed first shard after the plan must not let the old approval load different bytes:
+    /// the exact row id refuses, and reopening the selected row fresh refuses too.
+    #[tokio::test]
+    async fn local_prepare_plan_binds_exact_row_and_actual_shard_identity_against_post_plan_change() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let state = Arc::new(App::for_test(&d.path().join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/LocalBinding";
+        let dir = root.join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&state, &handle, req).await.expect("local Prepare plans the exact renamed row");
+        assert_eq!(pj["file"], json!(renamed_rel), "{pj}");
+        assert_eq!(pj["library_id"], json!(id), "the exact selected row id must survive in the plan: {pj}");
+        assert_eq!(pj["source_exact_row"], json!(true), "{pj}");
+        let first_sha = plinth_core::hash::sha256_file(&canonical).unwrap().0;
+        let second_sha = plinth_core::hash::sha256_file(&second).unwrap().0;
+        assert_eq!(pj["resolved_sha256"], json!(first_sha), "the plan records the actual loaded first-shard digest: {pj}");
+        assert_eq!(path_of(&pj["resolved_path"]).canonicalize().unwrap(), canonical.canonicalize().unwrap(), "the plan records the actual canonical path the engine pairs");
+        let resolved = pj["resolved_shards"].as_array().cloned().expect("actual paired shard identity is recorded");
+        assert_eq!(resolved.len(), 2, "{resolved:?}");
+        assert_eq!(resolved[0]["file"], json!("m-00001-of-00002.gguf"));
+        assert_eq!(resolved[0]["sha256"], json!(first_sha));
+        assert_eq!(resolved[1]["file"], json!("m-00002-of-00002.gguf"));
+        assert_eq!(resolved[1]["sha256"], json!(second_sha));
+        let stored = state.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        assert_eq!(stored.json["library_id"], json!(id));
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("the unchanged plan binding verifies");
+
+        // Replace the canonical copy with different valid same-size bytes after the plan.
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), first_bytes.len());
+        std::fs::write(&canonical, &changed).unwrap();
+        let changed_sha = plinth_core::hash::sha256_file(&canonical).unwrap().0;
+        assert_ne!(changed_sha, first_sha);
+        assert!(resolve_exact_plan_row(&root, repo, renamed_rel, &id).is_none(), "Fresh exact-row resolution refuses changed canonical bytes");
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect_err("the old approval refuses changed canonical bytes before start");
+        // The old no-id path would load the changed canonical file: that is the substitution fixed here.
+        let (_, old_path) = super::super::library::resolve_choice(&root, repo, None, renamed_rel, None);
+        let old_loaded = plinth_engines::ModelFiles::from_gguf(&old_path.expect("old no-id lookup resolves the renamed filename")).unwrap();
+        assert_eq!(old_loaded.shards[0].canonicalize().unwrap(), canonical.canonicalize().unwrap());
+        assert_eq!(plinth_core::hash::sha256_file(&old_loaded.shards[0]).unwrap().0, changed_sha, "the dropped-id path would load the changed canonical bytes");
+
+        // Restore bytes: the same approval verifies again. A changed later shard is also refused.
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("restored approved bytes verify");
+        let mut replaced_second = second_bytes.clone();
+        *replaced_second.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&second, &replaced_second).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect_err("a changed later shard refuses the old approval");
+        std::fs::write(&second, &second_bytes).unwrap();
+        verify_resolved_plan_shards(&root, repo, &stored).await.expect("restored shards verify again");
+    }
+
+    fn path_of(v: &Value) -> PathBuf {
+        PathBuf::from(v.as_str().unwrap_or_else(|| panic!("expected a path string: {v}")))
+    }
+
+    /// Finding 1 end to end: with a healthy adopted beta serving over real loopback HTTP, a local
+    /// Prepare plan whose canonical copy changes after approval must refuse at launch with
+    /// `plan_input_changed` before calling start; beta keeps its process, port, lock, route and answer.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn local_prepare_post_plan_canonical_change_keeps_healthy_beta_serving() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        assert!(plinth_engines::job::process_alive(beta_pid));
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err());
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_err());
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the changed plan");
+        assert!(before.1.contains("answer from beta"));
+
+        let repo = "local/LocalPrepareChange";
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        // Change the canonical copy after the plan was approved, then let Prepare run.
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        std::fs::write(&canonical, &changed).unwrap();
+        verify_resolved_plan_shards(&lib.root(), repo, &stored).await.expect_err("the changed plan needs re-confirmation");
+        run(app.clone(), handle.clone(), "local-plan-change".into(), stored, "prepare_and_start".into(), Arc::new(TaskCtl::default())).await;
+
+        let after = v1_chat(gw_port, "beta").await;
+        let summary = format!("beta_pid={beta_pid} beta_port={beta_port} running={:?} backend={:?} http={} body={}", host.running().map(|r| r.alias.clone()), host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert!(plinth_engines::job::process_alive(beta_pid), "healthy beta child stayed alive: {summary}");
+        assert!(std::net::TcpListener::bind(("127.0.0.1", beta_port)).is_err(), "healthy beta port stayed bound: {summary}");
+        assert!(plinth_engines::mtp::maintenance_lock(&beta_model).is_err(), "healthy beta kept its model lock: {summary}");
+        assert_eq!(host.running().map(|r| r.alias.clone()), Some("beta".to_string()), "host still publishes beta: {summary}");
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(beta_port), "gateway route still beta: {summary}");
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+
+        {
+            let _gate = app.switch_gate.lock().await;
+            engine::stop_instance_locked_inner(&app, None).await.expect("beta stops cleanly");
+        }
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = super::super::instances::stop(&inst, "beta").await;
+        let _ = host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while plinth_engines::job::process_alive(beta_pid)
+            || plinth_engines::mtp::maintenance_lock(&beta_model).is_err()
+            || !port_free(beta_port)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "beta cleanup did not finish: alive={} lock_held={} port_free={}",
+                plinth_engines::job::process_alive(beta_pid),
+                plinth_engines::mtp::maintenance_lock(&beta_model).is_err(),
+                port_free(beta_port),
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    struct CaseProbe {
+        path: PathBuf,
+        _temp: Option<tempfile::TempDir>,
+    }
+    impl Drop for CaseProbe {
+        fn drop(&mut self) {
+            if self._temp.is_none() {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+    fn case_sensitive_probe(tag: &str) -> Option<CaseProbe> {
+        if let Some(base) = std::env::var_os("PLINTH_TEST_CASE_DIR") {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+            let path = PathBuf::from(base).join(format!("plinth-368-fix6-{tag}-{}-{nanos}", std::process::id()));
+            std::fs::create_dir_all(&path).ok()?;
+            return Some(CaseProbe { path, _temp: None });
+        }
+        if cfg!(windows) {
+            return None;
+        }
+        let temp = tempfile::tempdir().ok()?;
+        let path = temp.path().join("probe");
+        std::fs::create_dir_all(&path).ok()?;
+        Some(CaseProbe { path, _temp: Some(temp) })
+    }
+
+    /// Finding 2 (WSL Linux ext4 / PLINTH_TEST_CASE_DIR): when a later shard has `.gguf`/`.GGUF`/
+    /// renamed candidates in the same directory with different bytes on a case-sensitive volume,
+    /// Prepare's approved shard snapshot must select slice-by-slice exactly what ModelFiles::from_gguf
+    /// selects. Covers plain-lowercase precedence, extension-case before renamed, uppercase-only legal,
+    /// ambiguity refusal, tampering after approval, selected-row cross-case refusal and #356 AllowMissingLast.
+    #[tokio::test]
+    async fn case_sensitive_later_shard_approval_and_engine_select_the_same_files_per_slice() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let Some(probe) = case_sensitive_probe("slices") else { return };
+        let root = probe.path.join("lib");
+        let state = Arc::new(App::for_test(&probe.path.join("profile")));
+        state.settings.lock().unwrap().active_library = Some(root.clone());
+        let handle = exact_llama_handle(&state);
+        let repo = "local/CaseSlice";
+        let dir = root.join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Win32 paths (for example WSL UNC shares) can fold case on write even when the ext4 volume
+        // beneath is case-sensitive. This test needs a real case-sensitive filesystem (native Linux
+        // ext4 in WSL), so skip only where the filesystem itself folds the two probe writes.
+        let probe_lower = dir.join("probe-case.gguf");
+        let probe_upper = dir.join("probe-case.GGUF");
+        std::fs::write(&probe_lower, b"lower").unwrap();
+        std::fs::write(&probe_upper, b"upper").unwrap();
+        let case_sensitive = std::fs::read(&probe_lower).ok().as_deref() == Some(b"lower".as_slice())
+            && std::fs::read(&probe_upper).ok().as_deref() == Some(b"upper".as_slice());
+        let _ = std::fs::remove_file(&probe_lower);
+        let _ = std::fs::remove_file(&probe_upper);
+        if !case_sensitive {
+            eprintln!("skipping case-sensitive slice test: this filesystem/path folds case on write");
+            return;
+        }
+        let first_rel = "m-00001-of-00002.gguf";
+        let first = dir.join(first_rel);
+        let lower_rel = "m-00002-of-00002.gguf";
+        let upper_rel = "m-00002-of-00002.GGUF";
+        let renamed_rel = "m-00002-of-00002-2.gguf";
+        let first_bytes = plan_split_part(0, 2, 1);
+        let lower_bytes = plan_split_part(1, 2, 2);
+        let upper_bytes = plan_split_part(1, 2, 3);
+        let renamed_bytes = plan_split_part(1, 2, 4);
+        assert_ne!(lower_bytes, upper_bytes);
+        assert_ne!(upper_bytes, renamed_bytes);
+        std::fs::write(&first, &first_bytes).unwrap();
+        std::fs::write(dir.join(lower_rel), &lower_bytes).unwrap();
+        std::fs::write(dir.join(upper_rel), &upper_bytes).unwrap();
+        let id = format!("{repo}/imported/{first_rel}");
+        let first_sha = plinth_core::hash::sha256_file(&first).unwrap().0;
+        let lower_sha = plinth_core::hash::sha256_file(&dir.join(lower_rel)).unwrap().0;
+        let upper_sha = plinth_core::hash::sha256_file(&dir.join(upper_rel)).unwrap().0;
+
+        // A: plain lowercase `.gguf` wins over `.GGUF` with different bytes for both engine and approval.
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(lower_rel)], "engine prefers the plain lowercase slice");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("row resolves");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("approval resolves shards");
+        let engine_names: Vec<String> = opened.shards.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(paths.iter().map(|(f, _)| f.clone()).collect::<Vec<_>>(), engine_names, "approval matches engine slice-by-slice (plain lowercase)");
+        assert_eq!(paths[1].1, dir.join(lower_rel));
+        let snapshot = snapshot_adopt_shards(&root, &sel).await.expect("snapshot binds all shards");
+        assert_eq!(snapshot.len(), 2);
+        assert_eq!(snapshot[1]["file"], json!(lower_rel));
+        assert_eq!(snapshot[1]["sha256"], json!(lower_sha), "approval hashes the engine-selected lowercase slice, not .GGUF");
+        assert_ne!(snapshot[1]["sha256"], json!(upper_sha));
+        assert_eq!(super::super::instance_adopt::row_total_bytes(&sel), Some((first_bytes.len() + lower_bytes.len()) as u64));
+
+        // B: with no lowercase plain, the unrenamed `.GGUF` variant wins before a renamed `-2.gguf`
+        // copy with different bytes. Prepare must approve `.GGUF`, exactly like the engine.
+        std::fs::remove_file(dir.join(lower_rel)).unwrap();
+        std::fs::write(dir.join(renamed_rel), &renamed_bytes).unwrap();
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(upper_rel)], "engine prefers unrenamed .GGUF over renamed .gguf");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("row resolves with a renamed later shard beside .GGUF");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("approval resolves the same .GGUF slice");
+        assert_eq!(paths[1].0, upper_rel, "approval must not pick the renamed copy while the engine selects .GGUF");
+        assert_eq!(paths[1].1, dir.join(upper_rel));
+        let snapshot = snapshot_adopt_shards(&root, &sel).await.expect("snapshot binds all shards");
+        assert_eq!(snapshot[1]["sha256"], json!(upper_sha));
+        put_saved_instance_for_test(&root, "case-slice", &id, first_rel, (first_bytes.len() + upper_bytes.len()) as u64, Some(&first_sha));
+        let req = || PlanReq {
+            repo: repo.into(), file: Some(first_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let adopt = plan(&state, &handle, req()).await.expect("local Prepare plans adoption on the case-sensitive volume");
+        assert_eq!(adopt["adopt_instance"], json!(true), "{adopt}");
+        let approved = adopt["adopt_shards"].as_array().cloned().expect("all shards approved");
+        assert_eq!(approved.len(), 2);
+        assert_eq!(approved[1]["file"], json!(upper_rel));
+        assert_eq!(approved[1]["sha256"], json!(upper_sha));
+        assert_eq!(approved[1]["sha256"], json!(plinth_core::hash::sha256_file(&opened.shards[1]).unwrap().0));
+        assert!(verify_plan_shards(&root, &id, &approved).await, "the approved set matches the engine-selected files");
+
+        // Tamper the approved `.GGUF` slice with equal-length bytes: the old approval must refuse;
+        // the renamed `-2.gguf` decoy stays untouched and is never substituted.
+        let mut tampered = upper_bytes.clone();
+        *tampered.last_mut().unwrap() ^= 0x55;
+        std::fs::write(dir.join(upper_rel), &tampered).unwrap();
+        assert!(!verify_plan_shards(&root, &id, &approved).await, "tampered approved slice refuses before start");
+        std::fs::write(dir.join(upper_rel), &upper_bytes).unwrap();
+        assert!(verify_plan_shards(&root, &id, &approved).await, "restored slice verifies");
+
+        // C: uppercase-only later shard is legal; approval and engine both pick `.GGUF`.
+        std::fs::remove_file(dir.join(renamed_rel)).unwrap();
+        let opened = plinth_engines::ModelFiles::from_gguf(&first).unwrap();
+        assert_eq!(opened.shards, vec![first.clone(), dir.join(upper_rel)]);
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id)).expect("uppercase-only row resolves");
+        let paths = super::super::instance_adopt::row_shard_paths(&sel).expect("uppercase-only approval resolves");
+        assert_eq!(paths[1], (upper_rel.to_string(), dir.join(upper_rel)));
+        let adopt = plan(&state, &handle, req()).await.expect("uppercase-only adoption plans");
+        assert_eq!(adopt["adopt_shards"][1]["file"], json!(upper_rel), "{adopt}");
+        assert_eq!(adopt["adopt_shards"][1]["sha256"], json!(upper_sha));
+
+        // D: two extension-case variants with no plain lowercase are ambiguous: engine refuses,
+        // approval has no shard set, and the exact row does not plan an adoption.
+        std::fs::write(dir.join("m-00002-of-00002.Gguf"), &renamed_bytes).unwrap();
+        assert!(matches!(plinth_engines::ModelFiles::from_gguf(&first), Err(plinth_engines::Error::ShardMissing { .. })), "ambiguous variants refuse in the engine");
+        let sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, first_rel, Some(&id));
+        assert!(sel.is_none() || super::super::instance_adopt::row_shard_paths(&sel.unwrap()).is_none(), "ambiguous variants refuse in approval");
+        assert!(plan(&state, &handle, req()).await.is_err(), "Prepare refuses the ambiguous split instead of approving one variant");
+        std::fs::remove_file(dir.join("m-00002-of-00002.Gguf")).unwrap();
+
+        // E: selected row id naming the uppercase `first` while a lowercase first exists must be
+        // refused by the exact-row resolver, never silently cross-case to the lowercase bytes.
+        let other = "local/CaseFirst";
+        let odir = root.join("models").join(other).join("imported");
+        std::fs::create_dir_all(&odir).unwrap();
+        std::fs::write(odir.join("m-00001-of-00002.gguf"), &first_bytes).unwrap();
+        std::fs::write(odir.join("m-00001-of-00002.GGUF"), &plan_split_part(0, 2, 7)).unwrap();
+        std::fs::write(odir.join("m-00002-of-00002.gguf"), &lower_bytes).unwrap();
+        let upper_first_id = format!("{other}/imported/m-00001-of-00002.GGUF");
+        let upper_sel = super::super::instance_adopt::resolve_selection_row_with_id(&root, other, None, "m-00001-of-00002.GGUF", Some(&upper_first_id));
+        assert!(upper_sel.is_none() || super::super::instance_adopt::row_shard_paths(&upper_sel.unwrap()).is_none(), "selected uppercase first is not silently mapped to lowercase bytes");
+
+        // F: #356 explicit-PLE AllowMissingLast still resolves the present parts (including a unique
+        // uppercase `.GGUF` later slice), and a physical uppercase last slice blocks the missing-last route.
+        let ple_repo = "local/CasePle";
+        let pdir = root.join("models").join(ple_repo).join("imported");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(pdir.join("set-00001-of-00003.gguf"), &plan_split_part(0, 3, 1)).unwrap();
+        std::fs::write(pdir.join("set-00002-of-00003.GGUF"), &plan_split_part(1, 3, 2)).unwrap();
+        let ple_id = format!("{ple_repo}/imported/set-00001-of-00003.gguf");
+        assert!(super::super::library::resolve_listed_model_file(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh).is_none(), "strict keeps refusing the missing last piece");
+        let allow = super::super::library::resolve_listed_model_file_allowing_missing_last(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh)
+            .expect("uppercase second slice resolves on the explicit-PLE missing-last route");
+        assert_eq!(allow.file, "set-00001-of-00003.gguf");
+        std::fs::write(pdir.join("set-00003-of-00003.GGUF"), &plan_split_part(2, 3, 3)).unwrap();
+        assert!(super::super::library::split_part_exists(&pdir, "set", 3, 3), "a physical uppercase last slice is present and is not treated as absent");
+        let complete = super::super::library::resolve_listed_model_file_allowing_missing_last(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh)
+            .expect("a physical uppercase last slice resolves as the complete split, never as a missing PLE piece");
+        assert_eq!(complete.path, pdir.join("set-00001-of-00003.gguf"));
+        assert!(super::super::library::resolve_listed_model_file(&root, ple_repo, None, "set-00001-of-00003.gguf", &ple_id, super::super::library::ShardCheck::CachedOrFresh).is_some(), "strict also resolves the completed uppercase split");
+    }
+
+    /// Independent regression for Codex thread r4973770282 (P1): a healthy adopted beta serves over
+    /// real loopback HTTP; a local Prepare plan approved canonical first-shard bytes. Pause while
+    /// the desktop start waits for the host operation lock (switch.requested), replace the
+    /// canonical first shard with valid same-length bytes AND restore its old modification time,
+    /// then let it proceed. The exact shard approval must be checked under the host operation lock
+    /// before beta is stopped; the changed content (not only size/mtime) must refuse and beta must
+    /// keep its process, port, model lock, route and loopback answer.
+    struct LocalP1Rig {
+        app: Arc<App>,
+        lib: plinth_engines::Library,
+        inst: Arc<crate::real::instances::Instances>,
+        host: Arc<plinth_engines::host::EngineHost>,
+        handle: tauri::AppHandle,
+        id: String,
+        stored: PlanRec,
+        canonical: PathBuf,
+        renamed: PathBuf,
+        second: PathBuf,
+        beta_pid: u32,
+        beta_port: u16,
+        beta_model: PathBuf,
+        gw_port: u16,
+    }
+
+    async fn local_p1_rig(t: &tempfile::TempDir, repo: &str) -> LocalP1Rig {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b12971-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let helper = plinth_engines::contract::fake::helper_executable();
+        let server_name = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(&helper, build_dir.join(server_name)).expect("copy fake llama server");
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the race");
+        assert!(before.1.contains("answer from beta"));
+
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = plan_split_part(0, 2, 1);
+        let second_bytes = plan_split_part(1, 2, 2);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        LocalP1Rig { app, lib, inst, host, handle, id, stored, canonical, renamed, second, beta_pid, beta_port, beta_model, gw_port }
+    }
+
+    fn padded_split_part(no: u32, count: u32, fill: u8, len: usize) -> Vec<u8> {
+        let mut b = plan_split_part(no, count, fill);
+        assert!(b.len() <= len, "GGUF header {} bytes fits in {}", b.len(), len);
+        b.resize(len, 0);
+        b
+    }
+
+    async fn large_local_p1_rig(t: &tempfile::TempDir, repo: &str, part_len: usize) -> LocalP1Rig {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let (app, lib, inst, host, _id_a, id_b) = desktop_start_rig(t).await;
+        let build_dir = lib.root().join("engines/llama_cpp/b12971-cpu");
+        std::fs::create_dir_all(&build_dir).unwrap();
+        let helper = plinth_engines::contract::fake::helper_executable();
+        let server_name = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(&helper, build_dir.join(server_name)).expect("copy fake llama server");
+        std::fs::write(build_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b12971", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta starts adopted");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let beta_pid = runner_b.view().pid.expect("beta pid");
+        let beta_port = runner_b.view().port.expect("beta port");
+        let beta_model = lib.root().join("models").join(id_b.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let gw_port = host.gateway.addr().port();
+        let before = v1_chat(gw_port, "beta").await;
+        assert_eq!(before.0, 200, "healthy beta answers before the race");
+        assert!(before.1.contains("answer from beta"));
+
+        let dir = lib.root().join("models").join(repo).join("imported");
+        std::fs::create_dir_all(&dir).unwrap();
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed_rel = "m-00001-of-00002-2.gguf";
+        let renamed = dir.join(renamed_rel);
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = padded_split_part(0, 2, 1, part_len);
+        let second_bytes = padded_split_part(1, 2, 2, part_len);
+        std::fs::write(&canonical, &first_bytes).unwrap();
+        std::fs::write(&renamed, &first_bytes).unwrap();
+        std::fs::write(&second, &second_bytes).unwrap();
+        let id = format!("{repo}/imported/{renamed_rel}");
+        let handle = exact_llama_handle(&app);
+        let req = PlanReq {
+            repo: repo.into(), file: Some(renamed_rel.into()), engine: Some("llama_cpp".into()),
+            library_root: Some(lib.root().to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: Some(id.clone()), download_projector: false,
+        };
+        let pj = plan(&app, &handle, req).await.expect("local exact row plans against healthy beta");
+        assert_eq!(pj["library_id"], json!(id));
+        assert_eq!(pj["resolved_shards"].as_array().map(Vec::len), Some(2));
+        let stored = app.plans.lock().unwrap().get(pj["id"].as_str().unwrap()).cloned().expect("stored plan");
+        LocalP1Rig { app, lib, inst, host, handle, id, stored, canonical, renamed, second, beta_pid, beta_port, beta_model, gw_port }
+    }
+
+    fn spawn_prepare(rig: &LocalP1Rig, name: &str) -> tokio::task::JoinHandle<()> {
+        let (app, handle, stored, name) = (rig.app.clone(), rig.handle.clone(), rig.stored.clone(), name.to_string());
+        tokio::spawn(async move {
+            run(app, handle, name, stored, "prepare_and_start".into(), Arc::new(TaskCtl::default())).await;
+        })
+    }
+
+    fn assert_local_p1_beta_still_serves(rig: &LocalP1Rig, summary: &str) {
+        let running = rig.host.running();
+        let backend = rig.host.gateway.backend().map(|b| b.port);
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "healthy beta process stayed alive: {summary}");
+        assert!(!port_free(rig.beta_port), "healthy beta port stayed bound: {summary}");
+        assert!(plinth_engines::mtp::maintenance_lock(&rig.beta_model).is_err(), "healthy beta kept its model lock: {summary}");
+        assert_eq!(running.as_ref().map(|r| r.alias.clone()), Some("beta".to_string()), "host still publishes beta: {summary}");
+        assert_eq!(backend, Some(rig.beta_port), "gateway still routes beta: {summary}");
+    }
+
+    async fn cleanup_local_p1(rig: &LocalP1Rig) {
+        let _ = crate::real::cmds::instances_stop_inner(&rig.app, None, "beta").await;
+        let _ = rig.host.stop().await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while (plinth_engines::job::process_alive(rig.beta_pid)
+            || !port_free(rig.beta_port)
+            || plinth_engines::mtp::maintenance_lock(&rig.beta_model).is_err())
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_first_shard_same_size_same_mtime_change_while_waiting_for_host_lock_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1First").await;
+        let gate = rig.host.gate("switch.requested");
+        let task = spawn_prepare(&rig, "p1-first");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare waits at the host operation lock (switch.requested)");
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "beta is still alive while the start waits for the host lock");
+        let before_modified = std::fs::metadata(&rig.canonical).unwrap().modified().unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.canonical).unwrap().0;
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.canonical).unwrap().len() as usize);
+        std::fs::write(&rig.canonical, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.canonical).unwrap().set_modified(before_modified).unwrap();
+        let after_sha = plinth_core::hash::sha256_file(&rig.canonical).unwrap().0;
+        assert_ne!(after_sha, before_sha, "same-size same-mtime replacement still has different content");
+        assert_eq!(plinth_runtime::digests::stat(&rig.canonical).map(|(n, _)| n), Some(changed.len() as u64));
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        let _ = &rig.renamed;
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_later_shard_change_after_host_lock_before_stop_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1Later").await;
+        let gate = rig.host.gate("switch.locked");
+        let task = spawn_prepare(&rig, "p1-later");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare holds the host operation lock at switch.locked");
+        assert!(plinth_engines::job::process_alive(rig.beta_pid), "beta is still alive after the host lock is taken");
+        let before_modified = std::fs::metadata(&rig.second).unwrap().modified().unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        let changed = plan_split_part(1, 2, 7);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.second).unwrap().len() as usize);
+        std::fs::write(&rig.second, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.second).unwrap().set_modified(before_modified).unwrap();
+        assert_ne!(plinth_core::hash::sha256_file(&rig.second).unwrap().0, before_sha);
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn codex_p1_library_switch_while_waiting_after_host_lock_keeps_beta_serving() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/P1Library").await;
+        let gate = rig.host.gate("switch.locked");
+        let task = spawn_prepare(&rig, "p1-library");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare holds the host operation lock at switch.locked");
+        let root_b = t.path().join("lib-b");
+        std::fs::create_dir_all(&root_b).unwrap();
+        let switched = tokio::time::timeout(Duration::from_secs(10), crate::real::settings::set(&rig.app, json!({"library_root": root_b.to_string_lossy()}))).await;
+        assert!(switched.as_ref().is_ok_and(|r| r.is_ok()), "a library switch while the start waits after the host lock must not deadlock: {switched:?}");
+        gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the gate opens");
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("running={:?} backend={:?} http={} body={}", rig.host.running().map(|r| r.alias), rig.host.gateway.backend().map(|b| b.port), after.0, after.1);
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Devin severe (full-model hashing during switch downtime): full SHA-256 of every approved
+    /// shard happens under the host operation lock BEFORE the healthy resident is stopped. After
+    /// the stop (switch.stopped gate) the launch only rechecks cheap identity/stat pairs; replacing
+    /// a later shard there refuses without another full hash read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn devin_severe_full_hash_completes_before_stop_and_no_full_hash_after_stop() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/DevinHash").await;
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.canonical);
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.second);
+        let stop_gate = rig.host.gate("switch.stopped");
+        let task = spawn_prepare(&rig, "devin-hash");
+        tokio::time::timeout(Duration::from_secs(25), stop_gate.reached()).await.expect("Prepare verifies shards and stops the old resident, then reaches switch.stopped");
+        let canonical_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        assert!(canonical_at_stop >= 1, "the approved first shard was fully hashed before the old resident stopped");
+        assert!(second_at_stop >= 1, "the approved later shard was fully hashed before the old resident stopped");
+        assert!(rig.host.running().is_none() && rig.host.adopted_run().is_none(), "the host cleared the healthy beta publication at switch.stopped");
+        // Replace the later shard with equal-length bytes while the old resident is already stopped:
+        // the post-stop cheap watch must refuse it, and no full SHA-256 may run after the stop.
+        let changed = plan_split_part(1, 2, 11);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.second).unwrap().len() as usize);
+        std::fs::write(&rig.second, &changed).unwrap();
+        stop_gate.open();
+        let _ = tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare run finishes after the stop gate opens");
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&rig.canonical), canonical_at_stop, "no full hash of the approved first shard after the stop");
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&rig.second), second_at_stop, "no full hash of the approved later shard after the stop");
+        assert!(rig.host.running().is_none(), "the changed post-stop shard was not launched or published");
+        assert!(rig.host.gateway.backend().is_none(), "the gateway has no backend for the refused changed shard");
+        cleanup_local_p1(&rig).await;
+        let _ = &rig.id;
+        let _ = &rig.renamed;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_library_switch_commits_complete_successor_page_row_and_vision_identity() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/SuccessorPage").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let projector = rig.renamed.parent().unwrap().join("mmproj-F16.gguf");
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        let old_page = rig.app.instance.lock().unwrap().clone();
+        let old_token = old_page.instance_id.clone();
+        assert!(old_token.starts_with("adopted:"), "beta page carries its adopted publication token: {old_token}");
+        assert_eq!((old_page.repo.as_str(), old_page.file.as_str()), ("local/beta", "beta.gguf"));
+        let old_vision = crate::real::chat::vision_state(rig.app.clone(), &old_page).await.expect("old plain beta has a vision state");
+        assert!(!old_vision.projector_present, "old beta has no projector");
+
+        // Let the host's real publication pump/watcher race the UI completion.
+        crate::real::monitor::spawn_pump(rig.app.clone(), rig.handle.clone(), rig.host.metrics.subscribe(), rig.host.running_watch());
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "successor-page");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("host publishes the successor and waits at switch.started");
+        let running = rig.host.running().expect("successor is published on the host");
+
+        // Let the host's real monitor pump observe the stop/publish transition, and simulate the old
+        // adopted page exit callback landing in the same window before the UI completion records
+        // the successor row.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let page = rig.app.instance.lock().unwrap().clone();
+            if page.instance_id == running.instance || std::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let monitor_page = rig.app.instance.lock().unwrap().clone();
+        assert_eq!(monitor_page.instance_id, running.instance, "the monitor pump observed the published successor");
+        eprintln!("successor mid-switch page before old exit: state={} inst={} owner={:?}", monitor_page.state, monitor_page.instance_id, monitor_page.owner);
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Stopped);
+        started_gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare completes after switch.started").expect("join");
+
+        let page = rig.app.instance.lock().unwrap().clone();
+        let expected_repo = "local/SuccessorPage";
+        let expected_file = "m-00001-of-00002-2.gguf";
+        let summary = format!("page=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} owner={:?}) running=(alias={} inst={} path={:?})",
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.name, page.alias, page.pid, page.port, page.instance_id, page.owner,
+            running.alias, running.instance, running.model_path);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.repo, expected_repo, "{summary}");
+        assert_eq!(page.file, expected_file, "{summary}");
+        assert_eq!(page.revision, None, "{summary}");
+        assert_eq!(page.engine, "llama_cpp", "{summary}");
+        assert_eq!(page.name, "SuccessorPage", "{summary}");
+        assert_eq!(page.library_id.as_deref(), Some(rig.id.as_str()), "{summary}");
+        assert_eq!(page.alias, running.alias, "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_ne!(page.instance_id, old_token, "{summary}");
+        assert!(matches!(page.owner, crate::real::state::Owner::Ui), "the successful UI switch owns the page: {summary}");
+        assert!(page.pid != 0, "{summary}");
+        assert_eq!(page.port, rig.app.settings.lock().unwrap().gateway_port, "{summary}");
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the page records the resolved automatic projector: {summary}");
+
+        let vision = crate::real::chat::vision_state(rig.app.clone(), &page).await.expect("successor vision state");
+        assert!(vision.projector_present && vision.understands_images, "the successor row sees its projector: {vision:?} {summary}");
+        assert_eq!(vision.projector.as_ref().and_then(|p| p.parent()), Some(projector.parent().unwrap()), "projector belongs to the successor row: {vision:?} {summary}");
+
+        // A late exit callback of the old adopted runner must not clear or rewrite the successor page.
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Stopped);
+        crate::real::engine::adopted_page_exit(&rig.app, &rig.handle, &old_token, &plinth_engines::host::Ended::Crashed { exit_code: Some(3), detail: None, run_dir: None });
+        let after_exit = rig.app.instance.lock().unwrap().clone();
+        assert_eq!(after_exit.state, "running", "late old exit leaves the successor running");
+        assert_eq!(after_exit.repo, expected_repo, "late old exit leaves the successor row");
+        assert_eq!(after_exit.file, expected_file, "late old exit leaves the successor file");
+        assert_eq!(after_exit.library_id.as_deref(), Some(rig.id.as_str()), "late old exit leaves the successor library id");
+        assert_eq!(after_exit.instance_id, running.instance, "late old exit leaves the successor instance id");
+        assert_eq!(rig.app.launch_spec.lock().unwrap().as_deref().is_some(), true, "launch spec stays recorded");
+        assert!(rig.app.run_dir.lock().unwrap().is_some(), "run dir stays recorded");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn same_library_switch_refusal_keeps_the_old_page_identity_and_vision() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/RefusedPage").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_page = rig.app.instance.lock().unwrap().clone();
+        let old_vision_path = find_model_path(&rig.lib.root(), &old_page.repo, &old_page.file);
+        let gate = rig.host.gate("switch.requested");
+        let task = spawn_prepare(&rig, "refused-page");
+        tokio::time::timeout(Duration::from_secs(25), gate.reached()).await.expect("Prepare waits at switch.requested");
+        let before_modified = std::fs::metadata(&rig.canonical).unwrap().modified().unwrap();
+        let changed = plan_split_part(0, 2, 9);
+        assert_eq!(changed.len(), std::fs::metadata(&rig.canonical).unwrap().len() as usize);
+        std::fs::write(&rig.canonical, &changed).unwrap();
+        std::fs::File::options().write(true).open(&rig.canonical).unwrap().set_modified(before_modified).unwrap();
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        let page = rig.app.instance.lock().unwrap().clone();
+        let after = v1_chat(rig.gw_port, "beta").await;
+        let summary = format!("old=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} mmproj={:?}) page=(state={} repo={} file={} engine={} rev={:?} lib={:?} name={} alias={} pid={} port={} inst={} mmproj={:?})",
+            old_page.state, old_page.repo, old_page.file, old_page.engine, old_page.revision, old_page.library_id, old_page.name, old_page.alias, old_page.pid, old_page.port, old_page.instance_id, old_page.mmproj,
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.name, page.alias, page.pid, page.port, page.instance_id, page.mmproj);
+        assert_eq!(page.state, old_page.state, "{summary}");
+        assert_eq!(page.repo, old_page.repo, "{summary}");
+        assert_eq!(page.file, old_page.file, "{summary}");
+        assert_eq!(page.engine, old_page.engine, "{summary}");
+        assert_eq!(page.revision, old_page.revision, "{summary}");
+        assert_eq!(page.library_id, old_page.library_id, "{summary}");
+        assert_eq!(page.name, old_page.name, "{summary}");
+        assert_eq!(page.alias, old_page.alias, "{summary}");
+        assert_eq!(page.pid, old_page.pid, "{summary}");
+        assert_eq!(page.port, old_page.port, "{summary}");
+        assert_eq!(page.instance_id, old_page.instance_id, "{summary}");
+        assert_eq!(page.mmproj, old_page.mmproj, "{summary}");
+        assert!(matches!(page.owner, crate::real::state::Owner::Ui), "{summary}");
+        assert_eq!(find_model_path(&rig.lib.root(), &page.repo, &page.file), old_vision_path, "old page vision path preserved: {summary}");
+        assert_local_p1_beta_still_serves(&rig, &summary);
+        assert_eq!(after.0, 200, "loopback HTTP still serves beta: {summary}");
+        assert!(after.1.contains("answer from beta"), "loopback answer came from beta: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn post_stop_unsampled_edit_with_restored_mtime_is_refused_without_post_stop_full_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = large_local_p1_rig(&t, "local/UnsampledEdit", 1 << 20).await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.canonical);
+        plinth_core::hash::test_hooks::reset_file_hashes(&rig.second);
+        let stop_gate = rig.host.gate("switch.stopped");
+        let task = spawn_prepare(&rig, "unsampled-post-stop");
+        tokio::time::timeout(Duration::from_secs(25), stop_gate.reached()).await.expect("Prepare reaches switch.stopped after full pre-stop hashing");
+        let canonical_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_at_stop = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        assert!(canonical_at_stop >= 1 && second_at_stop >= 1, "both approved shards were fully hashed under the lock before stop: {canonical_at_stop}/{second_at_stop}");
+        assert!(rig.host.running().is_none() && rig.host.adopted_run().is_none(), "old resident stopped at switch.stopped");
+
+        let before_modified = std::fs::metadata(&rig.second).unwrap().modified().unwrap();
+        let before_stat = plinth_runtime::digests::stat(&rig.second).unwrap();
+        let before_identity = plinth_runtime::filelock::identity_of(&rig.second).unwrap().token();
+        let before_witness = plinth_runtime::digests::witness(&rig.second).unwrap();
+        let before_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        let off: u64 = 128 * 1024;
+        let len = std::fs::metadata(&rig.second).unwrap().len();
+        assert!(off + 1 < len / 2 - 64 * 1024, "the chosen byte lies outside the sampled first/middle/last windows");
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            let mut f = std::fs::File::options().read(true).write(true).open(&rig.second).unwrap();
+            let mut one = [0u8; 1];
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.read_exact(&mut one).unwrap();
+            f.seek(SeekFrom::Start(off)).unwrap();
+            f.write_all(&[one[0] ^ 0x01]).unwrap();
+            f.flush().unwrap();
+            f.set_modified(before_modified).unwrap();
+        }
+        let after_stat = plinth_runtime::digests::stat(&rig.second).unwrap();
+        let after_identity = plinth_runtime::filelock::identity_of(&rig.second).unwrap().token();
+        let after_witness = plinth_runtime::digests::witness(&rig.second).unwrap();
+        let after_sha = plinth_core::hash::sha256_file(&rig.second).unwrap().0;
+        assert_eq!(before_identity, after_identity, "in-place one-byte edit keeps the file identity");
+        assert_eq!(before_stat, after_stat, "in-place edit with restored mtime keeps size and stat pair");
+        assert_eq!(before_witness, after_witness, "the unsampled byte leaves the sample witness unchanged");
+        assert_ne!(before_sha, after_sha, "the full digest changed");
+        let canonical_before_gate = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_before_gate = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        stop_gate.open();
+        tokio::time::timeout(Duration::from_secs(45), task).await.expect("Prepare finishes after switch.stopped").expect("join");
+        let running = rig.host.running().map(|r| r.alias);
+        let backend = rig.host.gateway.backend().map(|b| b.port);
+        let canonical_after = plinth_core::hash::test_hooks::file_hashes(&rig.canonical);
+        let second_after = plinth_core::hash::test_hooks::file_hashes(&rig.second);
+        let summary = format!("running={running:?} backend={backend:?} hashes_at_stop={canonical_at_stop}/{second_at_stop} hashes_before_gate={canonical_before_gate}/{second_before_gate} hashes_after={canonical_after}/{second_after} offset={off} before_sha={before_sha} after_sha={after_sha}");
+        cleanup_local_p1(&rig).await;
+        assert_eq!(canonical_after, canonical_before_gate, "no full hash of the first shard after stop: {summary}");
+        assert_eq!(second_after, second_before_gate, "no full hash of the later shard after stop: {summary}");
+        assert!(running.is_none(), "the unsampled post-stop edit must be refused, not launched: {summary}");
+        assert!(backend.is_none(), "the refused successor is not routed: {summary}");
+    }
+
+
+    /// Devin non-severe (head 3b2924c): a successful switch to a pinned revision with its own
+    /// automatic projector must publish the successor's exact row identity and the resolved
+    /// projector on the page, and the chat attachment capability must read that pinned row's
+    /// projector instead of resolving the unpinned `main` row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_revision_auto_projector_after_switch_keeps_successor_identity_and_images() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/PinnedBase").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let commit = "a".repeat(40);
+        let repo_dir = rig.lib.root().join("models").join("acme").join("Pinned");
+        let rev_dir = repo_dir.join(&commit);
+        let main_dir = repo_dir.join("main");
+        std::fs::create_dir_all(&rev_dir).unwrap();
+        std::fs::create_dir_all(&main_dir).unwrap();
+        let model = rev_dir.join("model.gguf");
+        let main_model = main_dir.join("model.gguf");
+        let projector = rev_dir.join("mmproj-F16.gguf");
+        std::fs::write(&model, arch_gguf_bytes("llama", "Pinned vision")).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        std::fs::write(&main_model, arch_gguf_bytes("llama", "Main text")).unwrap();
+        let id = format!("acme/Pinned/{commit}/model.gguf");
+        let res = crate::real::engine::start_instance_approved_checked(
+            &rig.app, &rig.handle, "acme/Pinned", "model.gguf", "llama_cpp",
+            json!({"preset": "balanced", "devices": "cpu"}), None, None,
+            Some(&commit), Some(&id), None,
+        ).await;
+        res.unwrap_or_else(|e| panic!("pinned revision switch: {}", e.english()));
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor published on the host");
+        let summary = format!("page=(state={} repo={} file={} engine={} rev={:?} lib={:?} alias={} inst={} mmproj={:?}) running=(alias={} inst={} path={:?})",
+            page.state, page.repo, page.file, page.engine, page.revision, page.library_id, page.alias, page.instance_id, page.mmproj,
+            running.alias, running.instance, running.model_path);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.repo, "acme/Pinned", "{summary}");
+        assert_eq!(page.file, "model.gguf", "{summary}");
+        assert_eq!(page.revision.as_deref(), Some(commit.as_str()), "{summary}");
+        assert_eq!(page.library_id.as_deref(), Some(id.as_str()), "{summary}");
+        assert_eq!(page.engine, "llama_cpp", "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.alias, running.alias, "{summary}");
+        assert_eq!(running.model_path, model, "the successor loaded the pinned revision file, not main: {summary}");
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(projector.clone())), "the page records the resolved automatic projector: {summary}");
+        let vision = crate::real::chat::vision_state(rig.app.clone(), &page).await.expect("pinned vision state");
+        assert_eq!(vision.projector.as_deref(), Some(projector.as_path()), "vision resolves the pinned row's projector: {vision:?} {summary}");
+        assert!(vision.projector_present && vision.understands_images, "the pinned row sees its projector: {vision:?} {summary}");
+        assert!(plinth_engines::attachments::accepts_images(&vision), "image attachments stay enabled: {vision:?} {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Codex r4976538821: a stopped adopted-exit callback that already passed its token check must
+    /// not clear a successor's run_dir/launch_spec after the successor is published. The callback's
+    /// token check/cleanup and the successor page+metadata commit are serialized.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_adopted_stop_callback_cannot_clear_successor_metadata() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/ExitStopRace").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_token = rig.app.instance.lock().unwrap().instance_id.clone();
+        assert!(old_token.starts_with("adopted:"), "beta page is adopted: {old_token}");
+        let gate = rig.app.sync_test_gate("adopted.page_exit.checked");
+        let wait_gate = gate.clone();
+        let waited = tokio::task::spawn_blocking(move || wait_gate.wait_reached());
+        let (app, handle, token) = (rig.app.clone(), rig.handle.clone(), old_token.clone());
+        let callback = std::thread::spawn(move || {
+            crate::real::engine::adopted_page_exit(&app, &handle, &token, &plinth_engines::host::Ended::Stopped);
+        });
+        tokio::time::timeout(Duration::from_secs(10), waited).await.expect("callback paused after token check").unwrap();
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "exit-stop-race");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("successor published on the host");
+        started_gate.open();
+        // With serialized publication the successor's UI commit waits for the old callback; let
+        // the old code, which has no such serialization, finish its page+metadata publication here.
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        callback.join().unwrap();
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor still running");
+        let launch_spec = rig.app.launch_spec.lock().unwrap().clone();
+        let run_dir = rig.app.run_dir.lock().unwrap().clone();
+        let summary = format!("page=(state={} repo={} file={} inst={}) running={} launch_spec={} run_dir={:?}",
+            page.state, page.repo, page.file, page.instance_id, running.instance, launch_spec.is_some(), run_dir);
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.repo, "local/ExitStopRace", "{summary}");
+        assert!(launch_spec.is_some(), "successor launch spec stays recorded: {summary}");
+        assert!(run_dir.is_some(), "successor run dir stays recorded: {summary}");
+        cleanup_local_p1(&rig).await;
+    }
+
+    /// Codex r4976538821: a stale crashed adopted-exit callback must not write its old crash error
+    /// (or send its old model_stopped notification) after a successor is ready and published. The
+    /// callback's check, page update, log and notification are serialized with successor publication.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_adopted_crash_callback_cannot_log_error_after_successor_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let rig = local_p1_rig(&t, "local/ExitCrashRace").await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let old_token = rig.app.instance.lock().unwrap().instance_id.clone();
+        let gate = rig.app.sync_test_gate("adopted.page_exit.checked");
+        let wait_gate = gate.clone();
+        let waited = tokio::task::spawn_blocking(move || wait_gate.wait_reached());
+        let (app, handle, token) = (rig.app.clone(), rig.handle.clone(), old_token.clone());
+        let callback = std::thread::spawn(move || {
+            crate::real::engine::adopted_page_exit(&app, &handle, &token, &plinth_engines::host::Ended::Crashed {
+                exit_code: Some(37),
+                detail: Some("OLD_ADOPTED_CRASH_DIAGNOSTIC".into()),
+                run_dir: Some(std::path::PathBuf::from("old-run-dir")),
+            });
+        });
+        tokio::time::timeout(Duration::from_secs(10), waited).await.expect("crash callback paused after token check").unwrap();
+        let started_gate = rig.host.gate("switch.started");
+        let task = spawn_prepare(&rig, "exit-crash-race");
+        tokio::time::timeout(Duration::from_secs(25), started_gate.reached()).await.expect("successor published on the host");
+        started_gate.open();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        gate.open();
+        tokio::time::timeout(Duration::from_secs(35), task).await.expect("Prepare finishes after the gate").expect("join");
+        callback.join().unwrap();
+        let page = rig.app.instance.lock().unwrap().clone();
+        let running = rig.host.running().expect("successor still running");
+        let logs: Vec<String> = rig.app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect();
+        let crash_idx = logs.iter().position(|l| l.contains("OLD_ADOPTED_CRASH_DIAGNOSTIC") && l.starts_with("error"));
+        let ready_idx = logs.iter().position(|l| l.contains("is ready"));
+        let summary = format!("page=(state={} repo={} inst={}) running={} crash_idx={crash_idx:?} ready_idx={ready_idx:?} launch_spec={} run_dir={}",
+            page.state, page.repo, page.instance_id, running.instance, rig.app.launch_spec.lock().unwrap().is_some(), rig.app.run_dir.lock().unwrap().is_some());
+        assert_eq!(page.state, "running", "successor page stays running: {summary}");
+        assert_eq!(page.instance_id, running.instance, "{summary}");
+        assert_eq!(page.repo, "local/ExitCrashRace", "{summary}");
+        assert!(rig.app.launch_spec.lock().unwrap().is_some() && rig.app.run_dir.lock().unwrap().is_some(), "successor metadata stays recorded: {summary}");
+        assert!(crash_idx.is_none() || ready_idx.is_some_and(|r| crash_idx.unwrap() < r),
+            "the stale crash error must not be logged after the successor is ready: {summary} logs={logs:?}");
+        cleanup_local_p1(&rig).await;
+    }
+
+
+    struct CompanionVisionRig {
+        rig: LocalP1Rig,
+        repo: String,
+        main: PathBuf,
+        projector: PathBuf,
+        companion: PathBuf,
+        main_id: String,
+        companion_id: String,
+    }
+
+    async fn companion_vision_rig(t: &tempfile::TempDir, folder: &str) -> CompanionVisionRig {
+        let repo = format!("local/{folder}");
+        let rig = local_p1_rig(t, &repo).await;
+        *rig.app.ui.lock().unwrap() = json!({"notifications": false});
+        rig.host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let dir = rig.lib.root().join("models").join("local").join(folder).join("imported");
+        let main = dir.join("Model.gguf");
+        let projector = dir.join("mmproj-F16.gguf");
+        let companion = dir.join("Model-MTP-Q8_0.gguf");
+        std::fs::write(&main, arch_gguf_bytes("llama", "Companion vision main")).unwrap();
+        std::fs::write(&projector, arch_gguf_bytes("clip", "mmproj")).unwrap();
+        std::fs::write(&companion, arch_gguf_bytes("llama", "draft companion layer")).unwrap();
+        assert!(companion.is_file());
+        let main_id = format!("{repo}/imported/Model.gguf");
+        let companion_id = format!("{repo}/imported/Model-MTP-Q8_0.gguf");
+        CompanionVisionRig { rig, repo, main, projector, companion, main_id, companion_id }
+    }
+
+    async fn start_companion_vision(case: &CompanionVisionRig) -> crate::real::state::Instance {
+        let res = crate::real::engine::start_instance_approved_checked(
+            &case.rig.app, &case.rig.handle, &case.repo, "Model-MTP-Q8_0.gguf", "llama_cpp",
+            json!({"preset": "balanced", "devices": "cpu"}), None, None, None, Some(&case.companion_id), None,
+        ).await;
+        res.unwrap_or_else(|e| panic!("saved companion selection starts: {}", e.english()));
+        let page = case.rig.app.instance.lock().unwrap().clone();
+        let running = case.rig.host.running().expect("the companion selection runs the redirected main weights");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.repo, case.repo);
+        assert_eq!(page.file, "Model-MTP-Q8_0.gguf", "the page keeps the saved companion filename");
+        assert_eq!(page.library_id.as_deref(), Some(case.main_id.as_str()), "the page records the redirected main weights id");
+        assert_eq!(running.model_path, case.main, "the engine runs the redirected main weights");
+        let path = crate::real::library::vision_model_path(
+            &case.rig.lib.root(), &case.repo, page.revision.as_deref(), &page.file, page.library_id.as_deref(),
+        ).expect("vision lookup follows the companion redirect inside the recorded row");
+        assert_eq!(path, case.main);
+        page
+    }
+
+    /// Devin non-severe (head 2eb6fc9): a saved unpinned companion selection redirects to the
+    /// main weights and the page records that main row id; the chat must still read the main
+    /// model's automatic projector instead of disabling images because the companion name and
+    /// row id differ.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_keeps_automatic_projector_and_chat_images() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionAuto").await;
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(case.projector.clone())), "the page records the resolved automatic projector");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("companion selection vision state");
+        assert_eq!(vision.projector.as_deref(), Some(case.projector.as_path()));
+        assert!(vision.projector_present && vision.understands_images);
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images stay enabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
+
+    /// An explicit projector saved for the redirected main model overrides the automatic one
+    /// even when the page was started from a saved companion selection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_explicit_projector_overrides_auto_and_keeps_chat_images() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionExplicit").await;
+        let explicit = case.rig.lib.root().join("models").join("local").join("CompanionExplicit").join("imported").join("mmproj-explicit.gguf");
+        std::fs::write(&explicit, arch_gguf_bytes("clip", "explicit mmproj")).unwrap();
+        assert_ne!(explicit, case.projector);
+        let eng_lib = plinth_engines::Library::new(&case.rig.lib.root());
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        store.set_mmproj(&case.main_id, plinth_engines::modelmeta::MmprojSetting::File {
+            file: format!("{}/imported/mmproj-explicit.gguf", case.repo),
+        }).unwrap();
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(explicit.clone())), "the page records the explicit projector");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("explicit projector vision state");
+        assert_eq!(vision.projector.as_deref(), Some(explicit.as_path()));
+        assert!(vision.projector_present && vision.understands_images);
+        assert!(plinth_engines::attachments::accepts_images(&vision), "chat images stay enabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
+
+    /// An explicit Off saved for the redirected main model is what the page records and what
+    /// keeps chat images disabled, while the vision facts still come from the resolved model.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn saved_companion_selection_explicit_off_keeps_chat_images_off() {
+        let t = tempfile::tempdir().unwrap();
+        let case = companion_vision_rig(&t, "CompanionOff").await;
+        let eng_lib = plinth_engines::Library::new(&case.rig.lib.root());
+        let store = plinth_engines::modelmeta::ModelStore::new(&eng_lib);
+        store.set_mmproj(&case.main_id, plinth_engines::modelmeta::MmprojSetting::Off).unwrap();
+        let page = start_companion_vision(&case).await;
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::Off), "the page records the explicit Off");
+        let vision = crate::real::chat::vision_state(case.rig.app.clone(), &page).await.expect("vision state still resolves the model row with Off");
+        assert!(vision.turned_off && !vision.projector_present && !vision.understands_images, "vision is off: {vision:?}");
+        assert!(!plinth_engines::attachments::accepts_images(&vision), "chat images are disabled: {vision:?}");
+        cleanup_local_p1(&case.rig).await;
+    }
+
+    struct RvUpdateFeed {
+        base: String,
+        state: Arc<std::sync::Mutex<(u32, String)>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl RvUpdateFeed {
+        fn set(&self, build: u32, mode: &str) {
+            *self.state.lock().unwrap() = (build, mode.to_string());
+        }
+    }
+
+    impl Drop for RvUpdateFeed {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn rv_fake_llama_server() -> std::path::PathBuf {
+        let me = std::env::current_exe().unwrap();
+        for ancestor in me.ancestors().skip(1) {
+            let candidate = ancestor.join("examples").join(format!("fake_llama_server{}", std::env::consts::EXE_SUFFIX));
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!("fake_llama_server was not found above {}; build the plinth-engines example first", me.display());
+    }
+
+    fn rv_update_zip(build: u32, mode: &str) -> Vec<u8> {
+        use std::io::{Cursor, Write};
+        let mut out = Cursor::new(Vec::new());
+        let mut zip = zip::ZipWriter::new(&mut out);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("llama-server.exe", options).unwrap();
+        zip.write_all(&std::fs::read(rv_fake_llama_server()).unwrap()).unwrap();
+        zip.start_file("fake.txt", options).unwrap();
+        zip.write_all(format!("build={build}\nmode={mode}\n").as_bytes()).unwrap();
+        zip.finish().unwrap();
+        out.into_inner()
+    }
+
+    fn rv_update_feed() -> RvUpdateFeed {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let base2 = base.clone();
+        let state = Arc::new(std::sync::Mutex::new((200, "ok".to_string())));
+        let state2 = state.clone();
+        let join = std::thread::spawn(move || {
+            while !stop2.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                let _ = reader.read_line(&mut first);
+                let mut rest = String::new();
+                let _ = reader.read_to_string(&mut rest);
+                let path = first.split_whitespace().nth(1).unwrap_or("/");
+                let (build, mode) = state2.lock().unwrap().clone();
+                let zip = rv_update_zip(build, &mode);
+                let tag = format!("b{build}");
+                if path.starts_with("/dl/") {
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", zip.len());
+                    let _ = stream.write_all(&zip);
+                    continue;
+                }
+                let digest = plinth_core::hash::sha256_bytes(&zip);
+                let body = if path.ends_with("/releases/latest") {
+                    json!({
+                        "tag_name": "v9.9.9", "name": "v9.9.9", "html_url": "https://github.com/x/y/releases/tag/v9.9.9",
+                        "published_at": "2026-12-04T08:21:49Z", "prerelease": false,
+                        "body": format!("Big release.\n\n**Nightly build:** [{tag}](https://github.com/x/y/releases/tag/{tag})\n"),
+                        "assets": []
+                    })
+                } else {
+                    json!({
+                        "tag_name": tag.clone(), "name": tag.clone(), "html_url": format!("https://github.com/x/y/releases/tag/{tag}"),
+                        "published_at": "2026-12-05T00:00:00Z", "prerelease": true, "body": "",
+                        "assets": [{"name": format!("llama-{tag}-bin-win-cpu-x64.zip"), "size": zip.len(), "digest": format!("sha256:{digest}"), "browser_download_url": format!("{base2}/dl/llama-{tag}-bin-win-cpu-x64.zip")}]
+                    })
+                };
+                let body = serde_json::to_vec(&body).unwrap();
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        RvUpdateFeed { base, state, stop, join: Some(join) }
+    }
+
+    struct RvGithubEnv(Option<std::ffi::OsString>);
+    impl Drop for RvGithubEnv {
+        fn drop(&mut self) {
+            if let Some(old) = self.0.take() {
+                std::env::set_var("PLINTH_TEST_GITHUB", old);
+            } else {
+                std::env::remove_var("PLINTH_TEST_GITHUB");
+            }
+            std::env::remove_var("PLINTH_NO_MIRROR");
+        }
+    }
+
+    fn rv_github(feed: &RvUpdateFeed) -> RvGithubEnv {
+        let old = std::env::var_os("PLINTH_TEST_GITHUB");
+        std::env::set_var("PLINTH_TEST_GITHUB", &feed.base);
+        std::env::set_var("PLINTH_NO_MIRROR", "1");
+        RvGithubEnv(old)
+    }
+
+    fn rv_active_version(lib: &plinth_engines::Library) -> String {
+        plinth_engines::active::read(lib, plinth_engines::EngineId::LlamaCpp).map(|p| p.active).unwrap_or_default()
+    }
+
+    /// r4986974424: the update smoke test passes, but the model start fails. The old pointer,
+    /// instance and route must be restored; a failed restore must be reported, not hidden.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974424_smoke_success_load_failure_restores_old_build_and_route() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        // The first new-build start sees the missing row and fails. Restore the bytes only after
+        // the recovery code has put the old pointer back, so its real old-build start can succeed.
+        let gate = app.test_gate("engupd.recovery.before_start");
+        let update = tokio::spawn({
+            let app = app.clone();
+            async move {
+                crate::real::engupd::rv_accept_run_update(
+                    &app, &exact_llama_handle(&app), "r498697-load-fail", plinth_engines::EngineId::LlamaCpp,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+                    plinth_engines::host::IfRunning::StopUpdateRestart, None,
+                ).await
+            }
+        });
+        gate.reached().await;
+        assert_eq!(rv_active_version(&lib), "b100-cpu", "the old installed folder is restored before its process starts");
+        std::fs::write(&model, &bytes).unwrap();
+        gate.open();
+        let value = update.await.unwrap().expect("the update report is returned");
+        let page = app.instance.lock().unwrap().clone();
+        let running = host.running();
+        let backend = host.gateway.backend().map(|b| b.port);
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        eprintln!("R498697_LOAD_FAIL value={} active={} page_state={} running={running:?} backend={backend:?}", value, rv_active_version(&lib), page.state);
+        assert_eq!(value["outcome"], "failed", "a recovered update is not reported as kept");
+        assert_eq!(value["active_version"], "b100");
+        assert_eq!(value["model"]["restart_error"], true, "the first new-build start failed");
+        assert_eq!(value["model"]["rolled_back"], true);
+        assert_eq!(value["model"]["old_build_restarted"], true);
+        assert_eq!(running.as_ref().map(|r| r.build.version.as_str()), Some("b100"));
+        assert_eq!(page.state, "running", "the old instance/page is really restored");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.as_ref().unwrap().instance);
+        assert_eq!(page.port, running.as_ref().unwrap().port);
+        assert!(running.is_some() && backend.is_some(), "the old instance route is restored");
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "the persisted pin never changed");
+        let token = runner.token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// If the old build cannot be started either, the report keeps the failure visible and never
+    /// invents a running route. The restored old pointer still allows a later ordinary start.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn adopted_update_reports_old_build_recovery_failure() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-recovery-fail", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("both start failures are returned as a report");
+        assert_eq!(value["outcome"], "failed");
+        assert_eq!(value["active_version"], "b100");
+        assert_eq!(value["model"]["restart_error"], true);
+        assert_eq!(value["model"]["rolled_back"], false);
+        assert_eq!(value["model"]["rollback_failed"], true);
+        assert_eq!(value["model"]["old_build_restarted"], false);
+        assert_eq!(rv_active_version(&lib), "b100-cpu");
+        assert!(host.running().is_none() && host.gateway.backend().is_none());
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "stopped");
+        assert_eq!(page.pid, 0);
+        assert_eq!(page.port, 0);
+        assert!(page.instance_id.is_empty());
+        std::fs::write(&model, &bytes).unwrap();
+        start_adopted_inner(&app, None, &matched, None).await.expect("the original pin can be started later");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    /// r4986974423: two named instances of one row still have an exact adopted alias to restart.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974423_two_named_aliases_restart_the_actual_adopted_alias() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let _both_named = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta is another named definition of the same library");
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-two-named", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the update report is returned");
+        let running = host.running();
+        let page = app.instance.lock().unwrap().clone();
+        eprintln!("R498697_TWO_NAMED value={} running={running:?} page_state={} page_alias={} backend={:?}", value, page.state, page.alias, host.gateway.backend().map(|b| b.port));
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert_eq!(value["outcome"], "updated");
+        assert_eq!(running.as_ref().map(|r| r.alias.as_str()), Some("alpha"), "the actual adopted alias, not an ambiguous/named guess, restarts");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.alias, "alpha");
+    }
+
+    /// r4986974423: default plus one named match restarts the named alias and leaves default stopped.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974423_default_and_named_restart_the_named_alias_only() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let mut default_def = inst.store.get("alpha").unwrap();
+        default_def.alias = "default".into();
+        inst.store.put(&default_def).unwrap();
+        inst.registry.refresh().await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let value = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-default-named", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the update report is returned");
+        let running = host.running();
+        let page = app.instance.lock().unwrap().clone();
+        let default_state = inst.registry.get("default").await.unwrap().view.state;
+        eprintln!("R498697_DEFAULT_NAMED value={} running={running:?} page_state={} page_alias={} default_state={default_state:?}", value, page.state, page.alias);
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert_eq!(running.as_ref().map(|r| r.alias.as_str()), Some("alpha"));
+        assert_eq!(page.alias, "alpha");
+        assert_eq!(default_state, plinth_engines::runner::RunnerState::Stopped);
+    }
+
+    /// r4986974419: a supervisor successor published after the host operation must not be stopped
+    /// by the desktop's adopted restart or by a later refusal.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974419_supervisor_successor_is_not_stopped_by_adopted_restart() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        host.set_hardware_refresh_override(Some(HardwareFacts::default()));
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts adopted");
+        let switch_gate = app.switch_gate.lock().await;
+        let update = tokio::spawn({
+            let (app, lib) = (app.clone(), lib.clone());
+            async move {
+                crate::real::engupd::rv_accept_run_update(
+                    &app, &exact_llama_handle(&app), "r498697-supervisor-race", plinth_engines::EngineId::LlamaCpp,
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+                    plinth_engines::host::IfRunning::StopUpdateRestart, None,
+                ).await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let supervisor_model_path = lib.root().join("models/local/supervisor/main/supervisor.gguf");
+        std::fs::create_dir_all(supervisor_model_path.parent().unwrap()).unwrap();
+        std::fs::write(&supervisor_model_path, arch_gguf_bytes("llama", "supervisor successor")).unwrap();
+        let model = plinth_engines::ModelFiles::from_gguf(&supervisor_model_path).unwrap();
+        let adapter = crate::real::engine::adapter(&app, lib.root());
+        host.switch_to(
+            Arc::new(adapter), &model, &plinth_engines::LaunchOptions::default(), plinth_engines::types::PresetId::Balanced,
+            &HardwareFacts::default(), &plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) },
+            &plinth_engines::adapter::NoProgress,
+        ).await.expect("supervisor successor publishes after the update operation");
+        let successor = host.running().unwrap();
+        let successor_pid = successor.instance.clone();
+        let successor_port = successor.port;
+        drop(switch_gate);
+        let value = tokio::time::timeout(Duration::from_secs(30), update).await.expect("update joins").expect("join").expect("update report");
+        let supervisor_alive = host.running().is_some_and(|r| r.instance == successor_pid);
+        let backend = host.gateway.backend().map(|b| b.port);
+        let page = app.instance.lock().unwrap().clone();
+        let supervisor_status = host.supervisor.status().await.expect("the supervisor successor is live");
+        eprintln!("R498697_SUPERVISOR value={} successor={successor_pid} successor_port={successor_port} supervisor_alive={supervisor_alive} backend={backend:?} page=({}/{}/{}/{}) running={:?}", value, page.state, page.pid, page.port, page.instance_id, host.running());
+        assert_eq!(page.state, "running");
+        assert_eq!(page.instance_id, successor_pid);
+        assert_eq!(page.pid, supervisor_status.pid.unwrap());
+        assert_eq!(page.port, successor_port);
+        let _ = host.stop().await;
+        if host.adopted_run().is_some() {
+            let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+            let _ = inst.registry.stop_generation("alpha", token).await;
+        }
+        assert!(supervisor_alive, "the newer supervisor successor must not be stopped by the old adopted restart");
+        assert_eq!(backend, Some(successor_port));
+    }
+
+    /// A later failed update restarts the build that was actually running, not the older pin
+    /// that an earlier successful update deliberately left untouched on disk.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4986974424_later_failed_update_does_not_downgrade_running_build() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, _id_b) = desktop_start_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched, None).await.expect("alpha starts pinned b100");
+        let first = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-first-b200", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the first update reports");
+        assert_eq!(first["outcome"], "updated");
+        assert_eq!(host.running().unwrap().build.version, "b200");
+        assert_eq!(host.running().unwrap().options.build.unwrap().version, "b200");
+
+        // Force the second independent update check to see the newer broken feed rather than
+        // the first check's 24-hour saved answer.
+        let _ = std::fs::remove_dir_all(lib.root().join("cache/updates"));
+        feed.set(201, "noversion");
+        let second = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r498697-second-b201-fails", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("the failed later update reports");
+        let running = host.running().expect("the pre-update b200 process is restarted");
+        let page = app.instance.lock().unwrap().clone();
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        eprintln!("R498697_DOWNGRADE second={second} running_build={:?} options_build={:?} active={} page=({}/{}/{}) backend={:?}", running.build.version, running.options.build.as_ref().map(|b| b.version.as_str()), rv_active_version(&lib), page.state, page.pid, page.instance_id, host.gateway.backend().map(|b| b.port));
+        assert_eq!(second["outcome"], "failed");
+        assert_eq!(running.build.version, "b200", "the failed later update must not downgrade to the old saved pin");
+        assert_eq!(running.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"));
+        assert_eq!(rv_active_version(&lib), "b200-cpu");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.instance);
+        assert_eq!(host.gateway.backend().map(|b| b.port), Some(running.port));
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "the saved pin is still unchanged");
+        let token = runner.token();
+        let _ = inst.registry.stop_generation("alpha", token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r498_a553_update_restart_success_build_route_page_and_original_pin() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let store = plinth_engines::modelmeta::ModelStore::new(&lib);
+        let manual = lib.root().join("models/local/alpha/main/mmproj-manual.gguf");
+        std::fs::write(&manual, arch_gguf_bytes("clip", "update restart projector")).unwrap();
+        store.set_mmproj(&id_a, plinth_engines::modelmeta::MmprojSetting::File { file: "local/alpha/main/mmproj-manual.gguf".into() }).unwrap();
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let new_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), new_dir.join("llama-server.exe")).unwrap();
+        std::fs::write(new_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("update restart follows b200");
+        let running = host.running().unwrap();
+        let runner = inst.registry.runner_handle("alpha").await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        let backend = host.gateway.backend().map(|b| b.port);
+        let facts = crate::real::chat::run_facts(&app, &page).await;
+        eprintln!("R498_A553_UPDATE_SUCCESS build={} page_state={} page_pid={} page_token={} backend={backend:?} mmproj={:?} images={} persisted_follow_active={}",
+            running.build.version, page.state, page.pid, page.instance_id, page.mmproj, facts.images, inst.store.get("alpha").unwrap().engine.follow_active);
+        assert_eq!(running.build.version, "b200");
+        assert_eq!(page.state, "running");
+        assert_eq!(page.pid, runner.view().pid.unwrap());
+        assert_eq!(page.instance_id, running.instance);
+        assert_eq!(backend, Some(running.port));
+        assert_eq!(page.mmproj, Some(plinth_engines::MmprojChoice::File(manual)));
+        assert!(facts.images, "the real prepared projector still accepts PNG input");
+        assert_eq!(running.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"), "benchmark metadata must not mix the old pin with the new running build");
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "the persisted original pin is not rewritten");
+        let token = runner.token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("ordinary start uses the original pin again");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("successor beta starts after the update restart");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        let token = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", token).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r498_a553_update_restart_failure_keeps_pin_and_allows_successor() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        // The updated active record is unusable: its executable is absent. Restart must fail
+        // truthfully instead of claiming running or deleting the original pin.
+        let bad_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        let model = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes = std::fs::read(&model).unwrap();
+        std::fs::remove_file(&model).unwrap();
+        let err = start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect_err("the new active build cannot restart");
+        let page_err = app.instance.lock().unwrap().clone();
+        eprintln!("R498_A553_UPDATE_FAILURE error={} page_state={} page_pid={} persisted_follow_active={} b100_exe_exists={}", err.english(), page_err.state, page_err.pid, inst.store.get("alpha").unwrap().engine.follow_active, bad_dir.join("llama-server.exe").exists());
+        assert_eq!(page_err.state, "error", "restart failure is not misreported as stopped or running");
+        assert_eq!(page_err.pid, 0);
+        assert_eq!(page_err.port, 0);
+        assert!(page_err.instance_id.is_empty());
+        assert!(host.running().is_none() && host.gateway.backend().is_none());
+        assert!(!inst.store.get("alpha").unwrap().engine.follow_active, "failed restart does not rewrite the original pin");
+
+        std::fs::write(&model, &bytes).unwrap();
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("original pin recovers after restart failure");
+        assert_eq!(host.running().unwrap().build.version, "b100");
+        let token = inst.registry.runner_handle("alpha").await.unwrap().token();
+        let stopped = inst.registry.stop_generation("alpha", token).await.unwrap();
+        assert!(stopped.error.is_none());
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("successor beta is not blocked by the old restart failure");
+        assert_eq!(host.running().unwrap().alias, "beta");
+        assert_eq!(app.instance.lock().unwrap().state, "running");
+        let token = inst.registry.runner_handle("beta").await.unwrap().token();
+        let _ = inst.registry.stop_generation("beta", token).await;
+    }
+
+    fn rv_accept_pid_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            plinth_engines::job::process_alive(pid)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            std::path::Path::new(&format!("/proc/{pid}")).exists()
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            unsafe extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+            let r = unsafe { kill(pid as i32, 0) };
+            r == 0 || std::io::Error::last_os_error().raw_os_error() == Some(1)
+        }
+    }
+
+    /// r4987800865 (Codex P2 on a3063a66): a failed adopted update restart must not let its
+    /// cleanup erase a healthy successor published after the ownership check. A synchronization
+    /// barrier pauses the failed cleanup between the successor check and the clears; a real
+    /// desktop start publishes beta during that window. Afterwards the successor's PID, token,
+    /// route, page and real process must all survive, including after the adopted sync pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800865_failed_restart_cleanup_keeps_successor_pid_token_route_page_and_process() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_start_rig(&t).await;
+        let handle = exact_llama_handle(&app);
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts adopted on b100");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let stop_a = inst.registry.stop_generation("alpha", runner_a.token()).await.unwrap();
+        assert!(stop_a.error.is_none(), "old adopted alpha stops before the restart attempt");
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha publication clears").await;
+
+        // The restart check fails: the model file vanished before the adopted restart prepares.
+        let model_a = lib.root().join("models").join(id_a.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let bytes_a = std::fs::read(&model_a).unwrap();
+        std::fs::remove_file(&model_a).unwrap();
+
+        let gate = app.test_gate("engupd.failed_cleanup.after_successor_check");
+        let previous = plinth_engines::types::BuildRef {
+            engine: plinth_engines::EngineId::LlamaCpp,
+            version: "b100".into(),
+            backend: plinth_engines::types::Backend::Cpu,
+        };
+        let task = tokio::spawn({
+            let app = app.clone();
+            let matched_a = matched_a.clone();
+            async move {
+                start_adopted_inner_for_update(&app, None, &matched_a, None, true, true, Some(previous)).await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(20), gate.reached()).await.expect("failed restart paused after successor check");
+        assert!(host.running().is_none(), "no successor is published when the ownership check runs");
+
+        // Healthy successor wins the freed switch/host locks during the failed-restart gap.
+        start_adopted_inner(&app, None, &matched_b, None).await.expect("healthy beta successor starts and publishes");
+        let running_b = host.running().expect("beta is published");
+        let runner_b = inst.registry.runner_handle("beta").await.unwrap();
+        let token_b = runner_b.token();
+        let pid_b = runner_b.view().pid.expect("beta pid");
+        let port_b = running_b.port;
+        let page_before = app.instance.lock().unwrap().clone();
+        assert_eq!(page_before.state, "running");
+        assert_eq!(page_before.alias, "beta");
+        assert_eq!(page_before.pid, pid_b);
+        assert_eq!(page_before.port, port_b);
+        assert_eq!(page_before.instance_id, running_b.instance);
+
+        gate.open();
+        let err = tokio::time::timeout(Duration::from_secs(20), task).await.expect("failed restart task joins").expect("join").expect_err("missing model fails the restart");
+        assert_eq!(err.coded.code, Code::ModelFilesMissing);
+
+        // The real update path runs the adopted sync pass after the restart returns; include it.
+        crate::real::engupd::rv_accept_sync_instance(&app, &handle, &host, true).await;
+        let page_after = app.instance.lock().unwrap().clone();
+        let running_after = host.running();
+        let backend_after = host.gateway.backend().map(|b| b.port);
+        let token_after = runner_b.token();
+        let successor_alive = rv_accept_pid_alive(pid_b);
+        let summary = format!(
+            "err={:?} successor_pid={} successor_token={:?} token_after={:?} alive={} page_before=(state={} alias={} pid={} port={} token={} started_ms={}) page_after=(state={} alias={} pid={} port={} token={} started_ms={}) running_after=(alias={:?} inst={:?} port={:?}) backend_after={backend_after:?}",
+            err.coded.code, pid_b, token_b, token_after, successor_alive,
+            page_before.state, page_before.alias, page_before.pid, page_before.port, page_before.instance_id, page_before.started_ms,
+            page_after.state, page_after.alias, page_after.pid, page_after.port, page_after.instance_id, page_after.started_ms,
+            running_after.as_ref().map(|r| r.alias.clone()), running_after.as_ref().map(|r| r.instance.clone()), running_after.as_ref().map(|r| r.port),
+        );
+        eprintln!("R4987800865 {summary}");
+
+        // Clean up the fixture's real children before asserting.
+        let _ = inst.registry.stop_generation("beta", token_b).await;
+        let _ = host.stop().await;
+        let _ = std::fs::write(&model_a, &bytes_a);
+
+        assert!(successor_alive, "successor real process must stay alive: {summary}");
+        assert_eq!(token_after, token_b, "successor runner token must not change: {summary}");
+        let running_after = running_after.expect("successor stays published on the host");
+        assert_eq!(running_after.alias, "beta", "{summary}");
+        assert_eq!(running_after.instance, running_b.instance, "host publication token must stay the successor's: {summary}");
+        assert_eq!(running_after.port, port_b, "{summary}");
+        assert_eq!(backend_after, Some(port_b), "gateway route must stay on the successor: {summary}");
+        assert_eq!(page_after.state, "running", "failed restart cleanup must not overwrite the successor page: {summary}");
+        assert_eq!(page_after.alias, "beta", "{summary}");
+        assert_eq!(page_after.pid, pid_b, "page PID must still be the successor's real PID: {summary}");
+        assert_eq!(page_after.port, port_b, "{summary}");
+        assert_eq!(page_after.instance_id, running_b.instance, "page instance token must stay the successor's: {summary}");
+        assert_eq!(page_after.started_ms, page_before.started_ms, "page start metadata must survive: {summary}");
+    }
+
+    /// r4987800867 (Codex P2 on a3063a66): with routing enabled, update pinned alpha from
+    /// b100 to b200, start beta without stopping alpha, then take alpha back through the
+    /// AlreadyRunning path. The published run/benchmark metadata must keep the actual b200
+    /// build while the saved pin stays b100; a later failed update must restore b200, not
+    /// downgrade to b100. Windows uses the real update feed (zip package).
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800867_routing_already_running_keeps_b200_metadata_and_failed_update_does_not_downgrade() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let feed = rv_update_feed();
+        let _env = rv_github(&feed);
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let first = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r4987800867-first-b200", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await.expect("first update reports");
+        let running_b200 = host.running().expect("alpha restarts on b200");
+        let runner_b200 = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_b200 = runner_b200.token();
+        let pid_b200 = runner_b200.view().pid.expect("alpha b200 pid");
+        let port_b200 = running_b200.port;
+        let first_outcome = first["outcome"].as_str().unwrap_or("?").to_string();
+
+        // Routing: start beta while alpha keeps running in the registry.
+        let beta_out = crate::real::cmds::instances_start_inner(&app, None, "beta").await;
+        let beta_started = beta_out.is_ok();
+        let alpha_alive_after_beta = rv_accept_pid_alive(pid_b200);
+        let alpha_token_after_beta = runner_b200.token();
+
+        // AlreadyRunning takeover of alpha (same process/token): metadata must use b200.
+        let takeover = crate::real::cmds::instances_start_inner(&app, None, "alpha").await;
+        let takeover_ok = takeover.is_ok();
+        let running_takeover = host.running();
+        let takeover_build = running_takeover.as_ref().map(|r| r.build.version.clone());
+        let takeover_options_build = running_takeover.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let takeover_port = running_takeover.as_ref().map(|r| r.port);
+        let takeover_backend = host.gateway.backend().map(|b| b.port);
+        let page_takeover = app.instance.lock().unwrap().clone();
+        let runner_takeover = inst.registry.runner_handle("alpha").await.unwrap();
+        let takeover_token = runner_takeover.token();
+        let takeover_pid = runner_takeover.view().pid;
+        let pin_after_takeover = inst.store.get("alpha").unwrap().engine.version.clone();
+
+        // Later failed update (b201 has no version): the build actually running before this
+        // update is b200, so recovery must restart b200, not the old pin b100.
+        let _ = std::fs::remove_dir_all(lib.root().join("cache/updates"));
+        feed.set(201, "noversion");
+        let second = crate::real::engupd::rv_accept_run_update(
+            &app, &exact_llama_handle(&app), "r4987800867-second-b201-fails", plinth_engines::EngineId::LlamaCpp,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)), true,
+            plinth_engines::host::IfRunning::StopUpdateRestart, None,
+        ).await;
+        let second_outcome = second.as_ref().map(|v| v["outcome"].as_str().unwrap_or("?").to_string()).unwrap_or_else(|e| format!("error:{:?}", e.coded.code));
+        let running_after_fail = host.running();
+        let after_build = running_after_fail.as_ref().map(|r| r.build.version.clone());
+        let after_options_build = running_after_fail.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let after_alias = running_after_fail.as_ref().map(|r| r.alias.clone());
+        let after_instance = running_after_fail.as_ref().map(|r| r.instance.clone());
+        let after_port = running_after_fail.as_ref().map(|r| r.port);
+        let after_runner = inst.registry.runner_handle("alpha").await;
+        let after_runner_pid = after_runner.as_ref().and_then(|r| r.view().pid);
+        let after_token = after_runner.as_ref().map(|r| r.token());
+        let page_after = app.instance.lock().unwrap().clone();
+        let backend_after = host.gateway.backend().map(|b| b.port);
+        let active_after = rv_active_version(&lib);
+        let pin_after_fail = inst.store.get("alpha").unwrap().engine.version.clone();
+        let alive_after_fail = after_runner_pid.is_some_and(rv_accept_pid_alive);
+        let summary = format!(
+            "first_outcome={first_outcome} initial_build={} initial_options_build={:?} beta_started={beta_started} alpha_alive_after_beta={alpha_alive_after_beta} alpha_token_same_after_beta={} takeover_ok={takeover_ok} takeover_build={takeover_build:?} takeover_options_build={takeover_options_build:?} takeover_port={takeover_port:?} takeover_backend={takeover_backend:?} takeover_token={takeover_token:?} takeover_pid={takeover_pid:?} page_takeover=(state={} alias={} pid={} port={} token={}) pin_after_takeover={pin_after_takeover:?} second_outcome={second_outcome} after_build={after_build:?} after_options_build={after_options_build:?} after_alias={after_alias:?} after_runner_pid={after_runner_pid:?} after_token={after_token:?} page_after=(state={} alias={} pid={} port={} token={}) backend_after={backend_after:?} active_after={active_after} pin_after_fail={pin_after_fail:?} alive_after_fail={alive_after_fail}",
+            running_b200.build.version, running_b200.options.build.as_ref().map(|b| b.version.as_str()),
+            alpha_token_after_beta == token_b200,
+            page_takeover.state, page_takeover.alias, page_takeover.pid, page_takeover.port, page_takeover.instance_id,
+            page_after.state, page_after.alias, page_after.pid, page_after.port, page_after.instance_id,
+        );
+        eprintln!("R4987800867 {summary}");
+
+        // Ordinary start after stopping the updated run must use the unchanged pin b100.
+        if let Some(r) = inst.registry.runner_handle("alpha").await {
+            let _ = inst.registry.stop_generation("alpha", r.token()).await;
+        }
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha clear before pin start").await;
+        let ordinary = start_adopted_inner(&app, None, &matched_a, None).await;
+        let ordinary_build = host.running().map(|r| r.build.version);
+        let ordinary_pin = inst.store.get("alpha").unwrap().engine.version.clone();
+        if let Some(r) = inst.registry.runner_handle("alpha").await { let _ = inst.registry.stop_generation("alpha", r.token()).await; }
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = host.stop().await;
+
+        assert_eq!(first_outcome, "updated", "{summary}");
+        assert_eq!(running_b200.build.version, "b200", "first update runs b200: {summary}");
+        assert_eq!(running_b200.options.build.as_ref().map(|b| b.version.as_str()), Some("b200"), "first update benchmark metadata is b200: {summary}");
+        assert_eq!(inst.store.get("alpha").unwrap().engine.version.as_deref(), Some("b100"), "saved pin stays b100: {summary}");
+        assert!(beta_started, "beta starts in routing mode: {summary}");
+        assert!(alpha_alive_after_beta, "alpha process stays alive when beta starts: {summary}");
+        assert_eq!(alpha_token_after_beta, token_b200, "beta start does not replace alpha token: {summary}");
+        assert!(takeover_ok, "AlreadyRunning alpha takeover succeeds: {summary}");
+        assert_eq!(takeover_token, token_b200, "AlreadyRunning takeover does not restart alpha: {summary}");
+        assert_eq!(takeover_pid, Some(pid_b200), "AlreadyRunning takeover keeps alpha PID: {summary}");
+        assert_eq!(takeover_build.as_deref(), Some("b200"), "takeover RunInfo.build keeps actual b200: {summary}");
+        assert_eq!(takeover_options_build.as_deref(), Some("b200"), "takeover RunInfo.options.build keeps actual b200: {summary}");
+        assert_eq!(takeover_port, Some(port_b200), "{summary}");
+        assert_eq!(takeover_backend, Some(port_b200), "{summary}");
+        assert_eq!(page_takeover.state, "running", "{summary}");
+        assert_eq!(page_takeover.alias, "alpha", "{summary}");
+        assert_eq!(page_takeover.pid, pid_b200, "{summary}");
+        assert_eq!(page_takeover.port, port_b200, "{summary}");
+        assert_eq!(page_takeover.instance_id, running_takeover.as_ref().unwrap().instance, "the page uses the new host publication token, not the old host generation: {summary}");
+        assert_eq!(pin_after_takeover.as_deref(), Some("b100"), "saved pin separation stays b100: {summary}");
+        assert_eq!(second_outcome, "failed", "later b201 update fails as configured: {summary}");
+        assert_eq!(after_build.as_deref(), Some("b200"), "later failed update recovers actual b200, not b100: {summary}");
+        assert_eq!(after_options_build.as_deref(), Some("b200"), "recovered benchmark metadata is b200: {summary}");
+        assert_eq!(after_alias.as_deref(), Some("alpha"), "{summary}");
+        assert!(after_runner_pid.is_some(), "recovered alpha process exists: {summary}");
+        assert_eq!(page_after.state, "running", "{summary}");
+        assert_eq!(page_after.alias, "alpha", "{summary}");
+        assert_eq!(page_after.pid, after_runner_pid.unwrap_or(0), "{summary}");
+        assert_eq!(page_after.instance_id, after_instance.unwrap_or_default(), "{summary}");
+        assert_eq!(backend_after, after_port, "{summary}");
+        assert_eq!(active_after, "b200-cpu", "{summary}");
+        assert_eq!(pin_after_fail.as_deref(), Some("b100"), "saved pin stays b100 after failed update: {summary}");
+        assert!(alive_after_fail, "recovered process is alive: {summary}");
+        assert!(ordinary.is_ok(), "ordinary start with saved pin succeeds: {summary}");
+        assert_eq!(ordinary_build.as_deref(), Some("b100"), "ordinary start uses the unchanged b100 pin: {summary}");
+        assert_eq!(ordinary_pin.as_deref(), Some("b100"), "{summary}");
+    }
+
+    /// Linux/WSL companion for r4987800867: reproduce the routed update state via the same
+    /// follow-active adopted start (the update feed package in the product test is Windows-only),
+    /// then verify beta routing and the AlreadyRunning alpha takeover snapshot.
+    #[cfg(not(windows))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4987800867_routing_already_running_keeps_actual_build_snapshot_linux() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (app, lib, inst, host, id_a, id_b) = desktop_routing_rig(&t).await;
+        let matched_a = match_instance_for(&lib.root(), "local/alpha", "alpha.gguf", None, Some(&id_a)).await.expect("alpha matches");
+        let matched_b = match_instance_for(&lib.root(), "local/beta", "beta.gguf", None, Some(&id_b)).await.expect("beta matches");
+        start_adopted_inner(&app, None, &matched_a, None).await.expect("alpha starts pinned b100");
+        let runner_a = inst.registry.runner_handle("alpha").await.unwrap();
+        let stop = inst.registry.stop_generation("alpha", runner_a.token()).await.unwrap();
+        assert!(stop.error.is_none());
+        wait_until(|| host.adopted_run().is_none() && host.running().is_none(), Duration::from_secs(15), "alpha clears before follow-active start").await;
+        let new_dir = lib.root().join("engines/llama_cpp/b200-cpu");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::copy(plinth_engines::contract::fake::helper_executable(), new_dir.join("llama-server.exe")).unwrap();
+        std::fs::write(new_dir.join("engine.json"), serde_json::to_vec(&json!({
+            "engine": "llama_cpp", "version": "b200", "backend": "cpu", "commit": null, "mode": "downloaded",
+            "external_dir": null, "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+        })).unwrap()).unwrap();
+        plinth_engines::active::write(&lib, plinth_engines::EngineId::LlamaCpp, "b200-cpu", Some("b100-cpu"), "probe").unwrap();
+        start_adopted_inner_with_follow_active(&app, None, &matched_a, None, true).await.expect("alpha follows active b200");
+        let running_b200 = host.running().expect("alpha runs b200");
+        let runner_b200 = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_b200 = runner_b200.token();
+        let pid_b200 = runner_b200.view().pid.expect("alpha pid");
+        let port_b200 = running_b200.port;
+        crate::real::cmds::instances_start_inner(&app, None, "beta").await.expect("beta starts routed");
+        let alpha_alive = rv_accept_pid_alive(pid_b200);
+        crate::real::cmds::instances_start_inner(&app, None, "alpha").await.expect("alpha AlreadyRunning takeover");
+        let running_takeover = host.running();
+        let takeover_build = running_takeover.as_ref().map(|r| r.build.version.clone());
+        let takeover_options_build = running_takeover.as_ref().and_then(|r| r.options.build.as_ref().map(|b| b.version.clone()));
+        let takeover_port = running_takeover.as_ref().map(|r| r.port);
+        let takeover_backend = host.gateway.backend().map(|b| b.port);
+        let page = app.instance.lock().unwrap().clone();
+        let runner_takeover = inst.registry.runner_handle("alpha").await.unwrap();
+        let token_after = runner_takeover.token();
+        let pin = inst.store.get("alpha").unwrap().engine.version.clone();
+        let summary = format!(
+            "initial_build={} initial_options_build={:?} alive_after_beta={alpha_alive} takeover_build={takeover_build:?} takeover_options_build={takeover_options_build:?} takeover_port={takeover_port:?} takeover_backend={takeover_backend:?} token_same={} page=(state={} alias={} pid={} port={} token={}) pin={pin:?}",
+            running_b200.build.version, running_b200.options.build.as_ref().map(|b| b.version.as_str()),
+            token_after == token_b200, page.state, page.alias, page.pid, page.port, page.instance_id,
+        );
+        eprintln!("R4987800867_LINUX {summary}");
+        let _ = inst.registry.stop_generation("alpha", token_b200).await;
+        let _ = crate::real::cmds::instances_stop_inner(&app, None, "beta").await;
+        let _ = host.stop().await;
+        assert_eq!(running_b200.build.version, "b200", "{summary}");
+        assert!(alpha_alive, "{summary}");
+        assert_eq!(token_after, token_b200, "AlreadyRunning keeps token: {summary}");
+        assert_eq!(takeover_build.as_deref(), Some("b200"), "takeover keeps actual b200 build: {summary}");
+        assert_eq!(takeover_options_build.as_deref(), Some("b200"), "takeover keeps actual b200 options.build: {summary}");
+        assert_eq!(takeover_port, Some(port_b200), "{summary}");
+        assert_eq!(takeover_backend, Some(port_b200), "{summary}");
+        assert_eq!(page.state, "running", "{summary}");
+        assert_eq!(page.alias, "alpha", "{summary}");
+        assert_eq!(page.pid, pid_b200, "{summary}");
+        assert_eq!(page.port, port_b200, "{summary}");
+        assert_eq!(page.instance_id, running_takeover.as_ref().unwrap().instance, "the page uses the new host publication token: {summary}");
+        assert_eq!(pin.as_deref(), Some("b100"), "saved pin remains b100: {summary}");
+    }
 }

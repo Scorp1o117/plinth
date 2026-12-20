@@ -409,6 +409,77 @@ fn id_parts(id: &str) -> Option<(&str, &str, &str, &str)> {
     (file_ok && [owner, name, folder].iter().all(|n| one_folder(n))).then_some((owner, name, folder, rel))
 }
 
+/// The model file a running page's chat should read for its vision facts: the exact row the page
+/// recorded (`library_id`/`revision`), never the unpinned `main` row of the same file name. This is
+/// the read-only listing lookup (`Probe`): it validates the row and file identity and answers the
+/// row's own first shard without streaming model bytes or re-running launch-time split equivalence.
+/// A saved companion selection keeps its name on the page while `launch_model_id` records the main
+/// file the start redirected it to; [`listed_vision_model_path`] resolves that redirect inside the
+/// same exact row only.
+pub(crate) fn vision_model_path(root: &Path, repo: &str, revision: Option<&str>, file: &str, library_id: Option<&str>) -> Option<PathBuf> {
+    if let Some(revision) = revision.map(str::trim).filter(|r| !r.is_empty()) {
+        let path = find_pinned_model_path(root, repo, revision, file).filter(|path| {
+            library_id.map(str::trim).filter(|id| !id.is_empty()).is_none_or(|id| model_id_of(root, path).is_some_and(|actual| actual.eq_ignore_ascii_case(id)))
+        });
+        return path;
+    }
+    if let Some(id) = library_id.map(str::trim).filter(|id| !id.is_empty()) {
+        return listed_vision_model_path(root, repo, file, id);
+    }
+    find_model_path(root, repo, file)
+}
+
+/// The vision source for an exact listed row id. The normal case names the row's own file. A saved
+/// companion selection (`Model-MTP-Q8_0.gguf`, `mmproj-F16.gguf`, ...) keeps that selection name on
+/// the page and the main file it redirects to in `library_id`, so the strict lookup by the selected
+/// name refuses it. Accept that redirect only when the name is exactly one listed file of the same
+/// row and `prepared_file` redirects it to the main file whose exact id is recorded; repository,
+/// row, revision and file identity are still checked again by the strict `Probe` lookup below.
+fn listed_vision_model_path(root: &Path, repo: &str, file: &str, library_id: &str) -> Option<PathBuf> {
+    if let Some(path) = listed_model_path_for(root, repo, None, file, library_id, LibraryPathUse::Probe) {
+        return Some(path);
+    }
+    let (owner, name, folder, rel) = id_parts(library_id)?;
+    let asked_repo = repo.trim().trim_end_matches('/');
+    if !format!("{owner}/{name}").eq_ignore_ascii_case(asked_repo) {
+        return None;
+    }
+    if file.is_empty() || file.contains(['\\', ':']) {
+        return None;
+    }
+    let row_id = format!("{owner}/{name}@{folder}");
+    let listed = list(root);
+    let row = listed.iter().find(|r| r["id"].as_str() == Some(row_id.as_str()))?;
+    let row_repo = row["repo"].as_str()?;
+    // A pinned commit row is answered only through the pinned branch above; never unlock it here.
+    if !row_repo.eq_ignore_ascii_case(asked_repo) || row["revision"].as_str().is_some() {
+        return None;
+    }
+    let listed_file = row["files"].as_array()?.iter().find(|f| f["id"].as_str() == Some(library_id))?;
+    if listed_file["name"].as_str() != Some(rel) || library_id != format!("{row_repo}/{folder}/{rel}") {
+        return None;
+    }
+    let have = folder_files(Path::new(row["path"].as_str()?));
+    let main = have.iter().find(|f| f.path == rel)?;
+    let selected: Vec<&FolderFile> = have.iter().filter(|f| {
+        if file.contains('/') {
+            f.path.eq_ignore_ascii_case(file)
+        } else {
+            f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))
+        }
+    }).collect();
+    if selected.len() != 1 || selected[0].path == rel {
+        return None;
+    }
+    let prepared = prepared_file(selected[0].absolute.clone(), &have)?;
+    if prepared != main.absolute {
+        return None;
+    }
+    // The strict probe validates the whole row and file (folder boundary, sidecar, real file)
+    // and answers the main file the companion redirected to.
+    listed_model_path_for(root, repo, None, rel, library_id, LibraryPathUse::Probe)
+}
+
 /// The path one exact library file id names, checked against the library as it is listed now.
 ///
 /// The id must be exactly the one the listing writes for the row it belongs to — the repository, the folder and the
@@ -459,6 +530,37 @@ fn digest_is(root: &Path, path: &Path, expected: &str, check: ShardCheck) -> boo
         }
     };
     actual.is_some_and(|sha| sha.eq_ignore_ascii_case(expected))
+}
+
+/// Two different paths may stand for one part only when they are the same file or hold equivalent
+/// bytes. The comparison follows the caller's digest policy; launch (`Fresh`) hashes both files
+/// now, never trusting a cached digest.
+fn equivalent_file_content(root: &Path, a: &Path, b: &Path, check: ShardCheck) -> bool {
+    let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) else { return false };
+    if !ma.is_file() || !mb.is_file() || ma.len() != mb.len() { return false; }
+    if same_file_identity(a, b) { return true; }
+    let lib = plinth_engines::Library::new(root);
+    match check {
+        ShardCheck::CachedOnly => {
+            let (Some(x), Some(y)) = (plinth_engines::model_digest::known(&lib, a), plinth_engines::model_digest::known(&lib, b)) else { return false };
+            x.eq_ignore_ascii_case(&y)
+        }
+        ShardCheck::CachedOrFresh => {
+            let (Ok(x), Ok(y)) = (
+                plinth_engines::model_digest::ensure(&lib, "weights", a, &plinth_engines::NoProgress),
+                plinth_engines::model_digest::ensure(&lib, "weights", b, &plinth_engines::NoProgress),
+            ) else { return false };
+            x.eq_ignore_ascii_case(&y)
+        }
+        ShardCheck::Fresh => {
+            let (ba, bb) = (plinth_runtime::digests::stat(a), plinth_runtime::digests::stat(b));
+            let (Ok((xa, na)), Ok((xb, nb))) = (plinth_core::hash::sha256_file(a), plinth_core::hash::sha256_file(b)) else { return false };
+            ba.is_some() && ba == plinth_runtime::digests::stat(a) && ba.is_some_and(|(size, _)| size == na)
+                && bb.is_some() && bb == plinth_runtime::digests::stat(b) && bb.is_some_and(|(size, _)| size == nb)
+                && na == nb
+                && xa.eq_ignore_ascii_case(&xb)
+        }
+    }
 }
 
 /// A referenced later shard can hand the engine an adjacent complete set in the source directory. The library's
@@ -665,7 +767,26 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     let parts = split_parts(files, &shard)?;
     let first_entry = parts.get(&1)?;
     if first_entry.path != first.path || first_entry.absolute != first.absolute {
-        return None;
+        // The selected row's first shard is a downloader-renamed duplicate beside the plain-named
+        // canonical part the engine will open (plain name wins). Accept that unique, explicit
+        // same-directory mapping only when the selected copy is renamed with the same split core
+        // and the two files hold equivalent bytes. No other path, near name, backup or sibling
+        // directory is ever considered.
+        let selected = parse_shard_name(&first.path)?;
+        let chosen = parse_shard_name(&first_entry.path)?;
+        let same_shard = selected.renamed
+            && !chosen.renamed
+            && selected.base == shard.base
+            && chosen.base == shard.base
+            && selected.index == 1
+            && chosen.index == 1
+            && selected.total == shard.total
+            && chosen.total == shard.total
+            && selected.expected == chosen.expected;
+        let same_dir = first.absolute.parent().zip(first_entry.absolute.parent()).is_some_and(|(a, b)| a == b);
+        if !same_shard || !same_dir || !equivalent_file_content(root, &first.absolute, &first_entry.absolute, check) {
+            return None;
+        }
     }
     let first_dir = first.absolute.parent()?;
     // `shard.base` is parsed from the row-relative path (for example `Q4_K_M/model`), which keeps
@@ -708,30 +829,48 @@ fn coherent_mixed_split(root: &Path, rev_dir: &Path, first: &FolderFile, files: 
     dirs.into_iter().find_map(|dir| split_coherent_in_dir(root, rev_dir, dir, &shard, &physical_base, &parts, check, allow_missing_last))
 }
 
-/// Collect the row's matching split entries by part number the way the engine pairs them: a plain expected
-/// name wins over any downloader-renamed duplicate beside it, while two renamed copies with no plain name
-/// remain ambiguous and are refused.
+/// Collect the row's matching split entries by part number the way the engine pairs them: the exact
+/// lowercase plain expected name wins over everything; otherwise a single unrenamed `.gguf` extension
+/// case variant with the exact same full stem wins over renamed copies; otherwise exactly one
+/// downloader-renamed copy is accepted. Several extension variants, or several renamed copies with no
+/// plain/extension name, remain ambiguous and are refused. This mirrors [`plinth_engines::split_shard_in`].
 fn split_parts<'a>(files: &'a [FolderFile], shard: &plinth_core::shard::ShardName) -> Option<std::collections::BTreeMap<u32, &'a FolderFile>> {
     use plinth_core::shard::parse_shard_name;
-    let mut parts: std::collections::BTreeMap<u32, (&'a FolderFile, bool)> = std::collections::BTreeMap::new();
+    struct Group<'a> {
+        plain: Option<&'a FolderFile>,
+        ext: Vec<&'a FolderFile>,
+        renamed: Vec<&'a FolderFile>,
+    }
+    let mut groups: std::collections::BTreeMap<u32, Group<'a>> = std::collections::BTreeMap::new();
     for f in files {
         let Some(other) = parse_shard_name(&f.path) else { continue };
         if other.base != shard.base || other.total != shard.total { continue; }
-        match parts.get_mut(&other.index) {
-            None => {
-                parts.insert(other.index, (f, other.renamed));
-            }
-            Some((slot, slot_renamed)) => {
-                if !other.renamed {
-                    *slot = f;
-                    *slot_renamed = false;
-                } else if *slot_renamed {
-                    return None;
-                }
-            }
+        let expected = format!("{}-{:05}-of-{:05}.gguf", shard.base, other.index, shard.total);
+        let group = groups.entry(other.index).or_insert_with(|| Group { plain: None, ext: Vec::new(), renamed: Vec::new() });
+        if other.renamed {
+            group.renamed.push(f);
+        } else if f.path == expected {
+            group.plain = Some(f);
+        } else if plinth_engines::extension_case_variant(&f.path, &expected) {
+            group.ext.push(f);
         }
     }
-    Some(parts.into_iter().map(|(index, (f, _))| (index, f)).collect())
+    let mut parts: std::collections::BTreeMap<u32, &'a FolderFile> = std::collections::BTreeMap::new();
+    for (index, group) in groups {
+        let chosen = if let Some(p) = group.plain {
+            p
+        } else if group.ext.len() == 1 {
+            group.ext[0]
+        } else if group.ext.len() > 1 {
+            return None;
+        } else if group.renamed.len() == 1 {
+            group.renamed[0]
+        } else {
+            return None;
+        };
+        parts.insert(index, chosen);
+    }
+    Some(parts)
 }
 
 /// The physical file-name shard base used for directory-local pairing (`Q4_K_M/m` -> `m`), while the
@@ -743,41 +882,18 @@ fn physical_shard_base(path: &Path) -> Option<String> {
 
 /// The file the engine's split opener will actually pair for one part in `dir`: the plain expected name
 /// wins; otherwise one unrenamed `.gguf` extension case variant with the exact same stem (#335), then
-/// exactly one downloader-renamed copy. None when absent, ambiguous or the plain copy is missing.
+/// exactly one downloader-renamed copy. None when absent or ambiguous. Uses the same unified resolver
+/// as `ModelFiles::from_gguf` so approval, verification and the engine never cross case variants.
 fn split_part_file(dir: &Path, base: &str, index: u32, total: u32) -> Option<PathBuf> {
-    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
-    if plain.is_file() { return Some(plain); }
-    match plinth_engines::unrenamed_extension_shard_in(dir, base, index, total) {
-        Ok(Some(p)) => return Some(p),
-        Err(()) => return None,
-        Ok(None) => {}
-    }
-    let mut found: Option<PathBuf> = None;
-    for e in std::fs::read_dir(dir).ok()?.flatten() {
-        let p = e.path();
-        if !p.is_file() { continue; }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
-        if plinth_core::shard::looks_like_renamed_shard(name, base, index, total) {
-            if found.is_some() { return None; }
-            found = Some(p);
-        }
-    }
-    found
+    plinth_engines::split_shard_in(dir, base, index, total).ok().flatten()
 }
 
 /// Whether a part exists physically in `dir` under its plain name, any unrenamed extension case
 /// variant (#335), or any downloader-renamed name. Used when the caller allows the last piece to be
-/// absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`.
-fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
-    let plain = dir.join(format!("{base}-{index:05}-of-{total:05}.gguf"));
-    if plain.is_file() { return true; }
-    if !matches!(plinth_engines::unrenamed_extension_shard_in(dir, base, index, total), Ok(None)) { return true; }
-    std::fs::read_dir(dir).ok().into_iter().flatten().flatten().any(|e| {
-        let p = e.path();
-        if !p.is_file() { return false; }
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return false };
-        plinth_core::shard::looks_like_renamed_shard(name, base, index, total)
-    })
+/// absent: an unlisted physical piece must never reach `ModelFiles::from_gguf`. An ambiguous set of
+/// physical candidates also counts as present so it blocks the missing-last path.
+pub(super) fn split_part_exists(dir: &Path, base: &str, index: u32, total: u32) -> bool {
+    !matches!(plinth_engines::split_shard_in(dir, base, index, total), Ok(None))
 }
 
 /// Verify one coherent directory for the present parts, using the exact files the engine will pair.
@@ -902,7 +1018,24 @@ pub(super) fn resolve_model_file(root: &Path, repo: &str, revision: Option<&str>
     resolve_model_file_with(root, repo, revision, file, exact_file, ShardCheck::CachedOrFresh)
 }
 
+/// Resolve Prepare's local selection when an explicit file name was given without a row id.
+/// Only that exact listed file answers (its relative path, or its basename when unique inside the
+/// row, case-insensitively as the rest of the locale matching does); a missing or ambiguous name is
+/// refused here and never substring-matched to a near quantization, another path or a backup.
+pub(super) fn resolve_named_local_file(root: &Path, repo: &str, file: &str) -> Option<ResolvedModelFile> {
+    if file.trim().is_empty() {
+        return None;
+    }
+    // Library listing paths use `/`; accept a saved Windows separator spelling for the same listed file.
+    let file = file.replace('\\', "/");
+    resolve_model_file_inner(root, repo, None, &file, false, true, ShardCheck::CachedOrFresh)
+}
+
 pub(super) fn resolve_model_file_with(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool, check: ShardCheck) -> Option<ResolvedModelFile> {
+    resolve_model_file_inner(root, repo, revision, file, exact_file, false, check)
+}
+
+fn resolve_model_file_inner(root: &Path, repo: &str, revision: Option<&str>, file: &str, exact_file: bool, exact_named: bool, check: ShardCheck) -> Option<ResolvedModelFile> {
     let (owner, name) = repo.split_once('/')?;
     if !one_folder(owner) || !one_folder(name) {
         return None;
@@ -992,6 +1125,27 @@ pub(super) fn resolve_model_file_with(root: &Path, repo: &str, revision: Option<
             };
             Some(ResolvedModelFile { path, revision: identity.clone(), file: f.path.clone(), launch_file })
         };
+        if exact_named {
+            let exact: Vec<&FolderFile> = candidates
+                .iter()
+                .copied()
+                .filter(|f| {
+                    if file.contains('/') {
+                        f.path.eq_ignore_ascii_case(file)
+                    } else {
+                        f.path.eq_ignore_ascii_case(file)
+                            || f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(file))
+                    }
+                })
+                .collect();
+            if exact.len() > 1 {
+                return None;
+            }
+            if let Some(f) = exact.first() {
+                return selected(f);
+            }
+            continue;
+        }
         if exact_file {
             if let Some(f) = candidates.iter().find(|f| f.path == file) { return selected(f); }
             continue;
@@ -1461,17 +1615,40 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // here could not judge (this PC has no build for its engine, or the pack is not the published one), the one engine that reads
     // that pack: `.basalt` is Basalt's, `.strata` is Strata's.
     let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
-    let Some(engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
+    let Some(mut engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
     if order.is_empty() {
         fields["engines"] = json!([engine]);
         fields["engine_default"] = json!(engine);
     }
-    let label = engine.parse::<plinth_engines::EngineId>().map(|id| id.label().to_string()).unwrap_or_else(|_| engine.clone());
     let first = if native {
         packs.iter().find(|f| pack_engine(&lower(f)) == Some(engine.as_str())).or_else(|| packs.first()).and_then(|f| f["name"].as_str()).unwrap_or("").to_string()
     } else {
         ggufs[0]["name"].as_str().unwrap_or("").to_string()
     };
+    // Adopt the recorded instance only when it names exactly this card file's live library row: its
+    // exact id (repository, revision folder and file with extension) and size must agree. A repo
+    // prefix never decides the engine of another revision, file or format.
+    let mut adopt_alias: Option<String> = None;
+    if let Some(file_row) = entry["files"].as_array().and_then(|fs| fs.iter().find(|f| f["name"].as_str() == Some(first.as_str()))) {
+        if let (Some(id), Some(size)) = (file_row["id"].as_str(), file_row["size_bytes"].as_u64()) {
+            let selected_sha = if let Some(sel) = super::instance_adopt::resolve_selection_row_with_id(&root, repo, None, &first, Some(id)) {
+                let (r2, p2) = (root.clone(), sel.path);
+                tokio::task::spawn_blocking(move || super::instance_adopt::digest_for_path(&r2, &p2))
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            if let Some(adopted) = super::instance_adopt::find_for_row(&root, id, Some(size), selected_sha.as_deref()) {
+                engine = adopted.engine;
+                fields["engines"] = json!([engine]);
+                fields["engine_default"] = json!(engine);
+                adopt_alias = Some(adopted.alias);
+            }
+        }
+    }
+    let label = engine.parse::<plinth_engines::EngineId>().map(|id| id.label().to_string()).unwrap_or_else(|_| engine.clone());
     let mut verdict = json!({ "level": level, "reason": reason, "vram_gb": size_gb.min(vram), "ram_gb": (size_gb - vram).max(0.0), "disk_gb": size_gb, "ctx": 4096, "engine": engine, "engine_note": Coded::new(Code::LocalEngineNote), "verified": false, "estimate": true, "gpu_layers": Value::Null, "total_layers": 0, "cpu_moe": false });
     // A `.basalt` pack is Basalt's own file, but "verified" is a claim about the bytes: it is made only when the pack's digest is a
     // pack Plinth published ([`plinth_engines::basalt::native_pack::is_verified`]). Any other pack is carded as unverified — the
@@ -1523,7 +1700,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
         "summary": Coded::new(Code::LocalSummary), "downloads": 0, "likes": 0, "verified": native && !unverified_basalt,
         "engines": fields["engines"].clone(), "engine_default": fields["engine_default"].clone(), "engine_order": fields["engine_order"].clone(),
         "files": [{ "name": first, "quant": plinth_runtime::library::guess_quant(&name, &[PathBuf::from(&first)]).unwrap_or_default(), "size_gb": size_gb, "split": if native { 1 } else { ggufs.len() }, "recommended": true, "verdict": verdict.clone(), "variant_id": "" }],
-        "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true,
+        "recommended": 0, "verdict": verdict, "moe": false, "offline": false, "local": true, "adopt_alias": adopt_alias,
     }))
 }
 
@@ -2149,6 +2326,81 @@ mod tests {
             assert_eq!(listed_model_path(&root, repo, None, FIRST, &row_id), Some(first.clone()), "{duplicate}: Prepare resolves the exact row");
             assert_eq!(resolve_choice(&root, repo, None, FIRST, Some(&row_id)).1, Some(first), "{duplicate}: Start resolves the exact row");
         }
+    }
+
+    /// A downloader-renamed first shard selected by its exact local row id is a legal member of the
+    /// same split when the plain-named canonical copy exists. The engine's plain-name-first rule maps
+    /// it uniquely to the canonical part; the mapping is accepted only for the same directory and
+    /// only when both copies hold equivalent content. Missing files, changed bytes, ambiguity and
+    /// later shards in another directory stay refused, and the selected row id is preserved.
+    #[test]
+    fn renamed_first_shard_beside_identical_canonical_copy_uses_unique_local_split_mapping() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/RenamedFirstCopy";
+        let dir = root.join("models").join(repo).join("imported");
+        let canonical = dir.join("m-00001-of-00002.gguf");
+        let renamed = dir.join("m-00001-of-00002-2.gguf");
+        let second = dir.join("m-00002-of-00002.gguf");
+        let first_bytes = gguf_bytes(4096);
+        let second_bytes = gguf_bytes(8192);
+        write(&canonical, &first_bytes);
+        write(&renamed, &first_bytes);
+        write(&second, &second_bytes);
+        let rel = "m-00001-of-00002-2.gguf";
+        let id = format!("{repo}/imported/{rel}");
+
+        let exact = resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh)
+            .expect("a renamed first shard with an identical canonical sibling is a legal exact local row");
+        assert_eq!(exact.path, canonical, "the engine's plain-name-first resolver chooses the canonical part");
+        assert_eq!(exact.file, rel, "the selected listed file keeps its row identity");
+        assert_eq!(exact.launch_target(repo), Some((rel, id.clone())));
+        assert_eq!(resolve_choice(&root, repo, None, rel, Some(&id)).1, Some(canonical.clone()));
+        assert_eq!(crate::real::engine::launch_model_id(&root, &canonical, None, Some(&id)).as_deref(), Some(id.as_str()));
+        assert_eq!(plinth_engines::ModelFiles::from_gguf(&canonical).unwrap().shards, vec![canonical.clone(), second.clone()]);
+
+        // A differently named copy is not an alias when its bytes differ, even at the same size.
+        let mut changed = first_bytes.clone();
+        *changed.last_mut().unwrap() ^= 0x55;
+        write(&canonical, &changed);
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::Fresh).is_none(), "changed canonical bytes are not the selected renamed shard");
+        assert!(resolve_choice(&root, repo, None, rel, Some(&id)).1.is_none());
+        write(&canonical, &first_bytes);
+
+        // Missing selected renamed file never falls back to the canonical or a near name.
+        std::fs::remove_file(&renamed).unwrap();
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "a missing selected file is refused, not substituted");
+        write(&renamed, &first_bytes);
+
+        // Without the canonical copy the renamed first shard is itself the engine's unique part.
+        std::fs::remove_file(&canonical).unwrap();
+        let alone = resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).expect("the unique renamed shard resolves when no plain copy exists");
+        assert_eq!(alone.path, renamed);
+        // Two renamed copies and no plain name are ambiguous.
+        write(&dir.join("m-00001-of-00002-3.gguf"), &first_bytes);
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "two renamed first shards without a plain one are ambiguous");
+        write(&canonical, &first_bytes);
+        std::fs::remove_file(dir.join("m-00001-of-00002-3.gguf")).unwrap();
+
+        // A missing later part refuses the whole exact row.
+        std::fs::remove_file(&second).unwrap();
+        assert!(resolve_listed_model_file(&root, repo, None, rel, &id, ShardCheck::CachedOrFresh).is_none(), "the complete later shards are required");
+        write(&second, &second_bytes);
+
+        // Nested directories keep their own boundary: a sibling quant folder never lends its second shard.
+        let nested_repo = "local/RenamedNestedCopy";
+        let nested = root.join("models").join(nested_repo).join("imported").join("nested").join("Q4_K_M");
+        let nested_rel = "nested/Q4_K_M/m-00001-of-00002-2.gguf";
+        let nested_id = format!("{nested_repo}/imported/{nested_rel}");
+        write(&nested.join("m-00001-of-00002.gguf"), &first_bytes);
+        write(&nested.join("m-00001-of-00002-2.gguf"), &first_bytes);
+        write(&nested.join("m-00002-of-00002.gguf"), &second_bytes);
+        let nested_ok = resolve_listed_model_file(&root, nested_repo, None, nested_rel, &nested_id, ShardCheck::CachedOrFresh)
+            .expect("the identical canonical alias resolves inside its own nested directory");
+        assert_eq!(nested_ok.path, nested.join("m-00001-of-00002.gguf"));
+        std::fs::create_dir_all(nested.parent().unwrap().join("Q6_K")).unwrap();
+        std::fs::rename(nested.join("m-00002-of-00002.gguf"), nested.parent().unwrap().join("Q6_K").join("m-00002-of-00002.gguf")).unwrap();
+        assert!(resolve_listed_model_file(&root, nested_repo, None, nested_rel, &nested_id, ShardCheck::CachedOrFresh).is_none(), "a sibling directory cannot complete the split");
     }
 
     #[test]
@@ -4209,5 +4461,104 @@ mod tests {
         assert!(split_part_exists(&namb.join("deep/Q4_K_M"), "Set-Namb", 2, 2), "nested ambiguous extension case blocks AllowMissingLast");
 
         let _ = std::fs::remove_dir_all(&probe);
+    }
+
+    /// Devin new 0002 resolver half: an explicit local filename without a row id must match the
+    /// exact listed file only — a near quantisation, a backup prefix, another path or ambiguous
+    /// duplicate basename is refused; case-insensitive exact/path-qualified hits still resolve,
+    /// and the unspecified-file recommendation is unchanged.
+    #[test]
+    fn named_local_prepare_file_requires_an_exact_unique_hit() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/Named";
+        let rev = root.join("models").join("local").join("Named").join("imported");
+        let bytes = gguf_bytes(4096);
+        write(&rev.join("model-Q4.gguf"), &bytes);
+        write(&rev.join("model-Q4-backup.gguf"), &bytes);
+        // Exact top-level hits (case-insensitive) answer with the listed file; missing names never fall
+        // through to a substring/subsequence or another path.
+        assert_eq!(resolve_named_local_file(&root, repo, "model-Q4.gguf").unwrap().path, rev.join("model-Q4.gguf"));
+        assert_eq!(resolve_named_local_file(&root, repo, "MODEL-q4.GGUF").unwrap().path, rev.join("model-Q4.gguf"));
+        assert!(resolve_named_local_file(&root, repo, "model-Q4_K_M.gguf").is_none());
+        assert!(resolve_named_local_file(&root, repo, "other/model-Q4.gguf").is_none());
+        assert!(resolve_named_local_file(&root, repo, "").is_none());
+        // A missing exact name is refused even when a backup model contains it as a prefix.
+        std::fs::remove_file(rev.join("model-Q4.gguf")).unwrap();
+        assert!(resolve_named_local_file(&root, repo, "model-Q4.gguf").is_none(), "never substitute model-Q4-backup.gguf");
+        // A unique basename in a subfolder resolves, and case-insensitive path qualification resolves too.
+        write(&rev.join("nested/Model-Q4.GGUF"), &bytes);
+        assert_eq!(resolve_named_local_file(&root, repo, "model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "nested/model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "nested\\model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"), "a saved Windows relative separator names the same listed path");
+        // Duplicate basename in another subfolder is ambiguous without a path; path-qualified still resolves.
+        write(&rev.join("other/Model-Q4.GGUF"), &bytes);
+        assert!(resolve_named_local_file(&root, repo, "model-q4.gguf").is_none(), "two basenames are ambiguous");
+        assert_eq!(resolve_named_local_file(&root, repo, "nested/model-q4.gguf").unwrap().path, rev.join("nested/Model-Q4.GGUF"));
+        assert_eq!(resolve_named_local_file(&root, repo, "other/model-q4.gguf").unwrap().path, rev.join("other/Model-Q4.GGUF"));
+        // The old unspecified-file recommendation still picks a model from the folder.
+        assert!(resolve_model_file(&root, repo, None, "", false).is_some(), "empty name keeps the folder's recommendation");
+    }
+
+    /// Saved companion selections keep the companion filename on the running page while
+    /// `launch_model_id` records the main file it redirected to. The chat's vision lookup must
+    /// follow that redirect only inside the exact listed row/revision/id it recorded and refuse
+    /// every other repository, folder, file, revision or traversal.
+    #[test]
+    fn vision_model_path_follows_a_saved_companion_only_inside_the_exact_listed_row() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let repo = "local/CompanionLookup";
+        let dir = root.join("models").join("local").join("CompanionLookup").join("imported");
+        let main = dir.join("Model.gguf");
+        let projector = dir.join("mmproj-F16.gguf");
+        let companion = dir.join("Model-MTP-Q8_0.gguf");
+        let other = dir.join("Other.gguf");
+        write(&main, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        write(&projector, &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]));
+        write(&companion, &structured_gguf("qwen35", None, Some(1), Some(1), &["blk.0.nextn.eh_proj.weight", "blk.0.nextn.enorm.weight"]));
+        write(&other, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let main_id = format!("{repo}/imported/Model.gguf");
+        let companion_id = format!("{repo}/imported/Model-MTP-Q8_0.gguf");
+        let other_id = format!("{repo}/imported/Other.gguf");
+
+        // The normal main id is still answered exactly, and the companion -> main redirect works
+        // for the recorded main id as well as for the companion's own strict id.
+        assert_eq!(vision_model_path(&root, repo, None, "Model.gguf", Some(&main_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&main_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&companion_id)), Some(main.clone()));
+        assert_eq!(vision_model_path(&root, repo, None, "mmproj-F16.gguf", Some(&main_id)), Some(main.clone()));
+        // Wrong repository, another main file, another row id, traversal or a missing file is refused.
+        assert!(vision_model_path(&root, "local/Other", None, "Model-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+        assert!(vision_model_path(&root, repo, None, "Other.gguf", Some(&main_id)).is_none(), "another model file is not a companion redirect");
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&other_id)).is_none(), "another main id is not answered by this companion");
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&format!("{repo}/other/Model.gguf"))).is_none());
+        assert!(vision_model_path(&root, repo, None, "../Model-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&format!("{repo}/imported/../imported/Model.gguf"))).is_none());
+        assert!(vision_model_path(&root, repo, None, "Missing-MTP-Q8_0.gguf", Some(&main_id)).is_none());
+
+        // A pinned commit row is answered only when the page names its exact revision and id;
+        // the companion redirect never unlocks a pinned row without the revision.
+        let commit = "a".repeat(40);
+        let rev = root.join("models").join("local").join("CompanionLookup").join(&commit);
+        let rev_model = rev.join("Model.gguf");
+        write(&rev_model, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let pinned_id = format!("{repo}/{commit}/Model.gguf");
+        assert_eq!(vision_model_path(&root, repo, Some(&commit), "Model.gguf", Some(&pinned_id)), Some(rev_model));
+        assert!(vision_model_path(&root, repo, None, "Model.gguf", Some(&pinned_id)).is_none());
+        assert!(vision_model_path(&root, repo, Some(&commit), "Model-MTP-Q8_0.gguf", Some(&pinned_id)).is_none());
+
+        std::fs::remove_file(&main).unwrap();
+        assert!(vision_model_path(&root, repo, None, "Model-MTP-Q8_0.gguf", Some(&main_id)).is_none(), "a deleted redirected main file is refused");
+
+        // A filename that starts with a space is part of the recorded identity: trimming it would
+        // turn a real listed model into a missing lookup and disable chat images for that model.
+        let lead_repo = "local/LeadingSpace";
+        let lead_dir = root.join("models").join("local").join("LeadingSpace").join("imported");
+        let lead_file = lead_dir.join(" Model.gguf");
+        write(&lead_file, &structured_gguf("llama", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let lead_id = format!("{lead_repo}/imported/ Model.gguf");
+        assert_eq!(vision_model_path(&root, lead_repo, None, " Model.gguf", Some(&lead_id)), Some(lead_file),
+            "a leading space in the filename is preserved by the vision lookup");
     }
 }

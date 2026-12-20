@@ -8,7 +8,7 @@
 # (a plan that has not started anything); the scratch folder is removed before the script ends. Changing what this script asks means bumping
 # `caps::record::RULES`.
 #
-# The request: {"pack", "vision", "exe", "lib_dirs", "alias", "candidate", "components", "manifest"}.
+# The request: {"pack", "vision", "exe", "lib_dirs", "alias", "candidate", "backend", "components", "manifest"}.
 import contextlib
 import importlib
 import io
@@ -77,7 +77,7 @@ def answer(state, given, out, family=None):
 
 
 def family_of(family, pack, candidate):
-    """(name, source): the control's own name for the pack, else Plinth's candidate when the control reads it as one of its `.strata` builds."""
+    """(name, source): the control's own name for the pack, else Plinth's candidate, else the build word a renamed pack's own family name starts with."""
     builds = tuple(getattr(family, "BUILDS", ()))
     build, err = quiet(family.build_of_file, pack)
     if err is None and build in builds:
@@ -86,6 +86,18 @@ def family_of(family, pack, candidate):
         named, err = quiet(family.build_of_model_name, candidate)
         if err is None and named in builds:
             return candidate, "Plinth's own table (the control does not know this file name)"
+    # A renamed build (issue #386, e.g. `...-Balanced-v3-abliterated.strata`) is not one of the control's exact MODEL_FILES,
+    # but its own file name starts with the control's family tag followed by a build word and a separator. Anchored at the
+    # start and checked by the control's own `build_of_model_name`: never a substring match, never a rename requirement.
+    tag = str(getattr(family, "TAG", "") or "").lower()
+    name = str(pack).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if tag and name.endswith(".strata"):
+        for b in builds:
+            key = tag + str(b).lower()
+            if name == key + ".strata" or name.startswith(key + "-") or name.startswith(key + "_"):
+                named, err = quiet(family.build_of_model_name, key)
+                if err is None and named in builds:
+                    return key, "the file name's build (the control does not know this file name)"
     return None, None
 
 
@@ -112,7 +124,7 @@ def run():
     ec, _ = load("strata_control.engine_component")
     pack, vision, alias = REQ["pack"], REQ["vision"], REQ.get("alias") or "plinth-caps-alias"
     args = ["--model", pack, "--vision", vision]
-    given = "model_name = the pack's family name (or the alias), args --model <pack> --vision <file>, the control's view of the engine = the build's own manifest"
+    given = "model_name = the alias first, then the pack's family name, args --model <pack> --vision <file>, the build's own backend, the control's view of the engine = the build's own manifest"
     if kind is None or family is None:
         return answer("unknown", given, "%s could not be imported (%s)" % (("serve.qwen4_kind", kind_err) if kind is None else ("strata_control.qwen4_family", family_err)))
     for need in ("extra_args",):
@@ -121,7 +133,6 @@ def run():
     for need in ("build_of_file", "build_of_model_name", "BUILDS", "TAG", "SHAPE"):
         if not hasattr(family, need):
             return answer("unknown", given, "strata_control.qwen4_family has no %s" % need)
-    name, source = family_of(family, pack, REQ.get("candidate"))
     scratch = None
     components = REQ.get("components") or ""
     try:
@@ -141,17 +152,34 @@ def run():
         if components:
             os.environ["STRATA_COMPONENTS_DIR"] = components
         seen, _err = quiet(family.installed_engine_version) if hasattr(family, "installed_engine_version") else (None, None)
-        cfg = {"model_name": name or alias, "backend": "cuda", "args": list(args), "lib_dirs": list(REQ.get("lib_dirs") or [])}
-        if name:
-            cfg["aliases"] = [alias]
-        out, err = quiet(kind.extra_args, cfg, list(args), REQ.get("exe") or None, announce=False)
-        shown = "model_name %s (%s), the control sees engine %s via %s" % (name or alias, source or "no family name: the control does not know this pack and Plinth has none", seen or "none", view)
+        backend = str(REQ.get("backend") or "cuda")
+
+        def ask(model_name, named=None):
+            cfg = {"model_name": model_name, "backend": backend, "args": list(args), "lib_dirs": list(REQ.get("lib_dirs") or [])}
+            if named:
+                cfg["aliases"] = [alias]
+            return quiet(kind.extra_args, cfg, list(args), REQ.get("exe") or None, announce=False)
+
+        # Ask with the person's own alias first: a control that already keeps `--vision` for it (0.1.83's main route, a usable
+        # vision section, or a newer rule) needs no family name rewrite, and its `model_name` stays the user's name.
+        out, err = ask(alias)
+        alias_shown = "model_name %s (the alias; this control keeps it without a family name), backend %s, the control sees engine %s via %s" % (alias, backend, seen or "none", view)
         if err:
-            return answer("unknown", given, "extra_args raised: %s (%s)" % (err, shown), name and {"name": name, "source": source})
-        fam = {"name": name, "source": source} if name else None
+            return answer("unknown", given, "extra_args raised: %s (%s)" % (err, alias_shown))
+        if "--vision" in out:
+            return answer("yes", given, "--vision kept (%s)" % alias_shown, None)
+        name, source = family_of(family, pack, REQ.get("candidate"))
+        if not name:
+            shown = "model_name %s (no family name: the control does not know this pack and Plinth has none), backend %s, the control sees engine %s via %s" % (alias, backend, seen or "none", view)
+            return answer("no", given, "--vision dropped (%s)" % shown, None)
+        out, err = ask(name, named=True)
+        shown = "model_name %s (%s), the alias %s, backend %s, the control sees engine %s via %s" % (name, source, alias, backend, seen or "none", view)
+        if err:
+            return answer("unknown", given, "extra_args raised: %s (%s)" % (err, shown), {"name": name, "source": source})
+        fam = {"name": name, "source": source}
         if "--vision" in out:
             return answer("yes", given, "--vision kept (%s)" % shown, fam)
-        return answer("no", given, "--vision dropped (%s)" % shown, fam)
+        return answer("no", given, "--vision dropped (%s; the alias did not keep it either)" % shown, fam)
     finally:
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)

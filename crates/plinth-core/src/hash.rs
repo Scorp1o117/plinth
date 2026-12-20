@@ -31,8 +31,56 @@ pub fn sha256_bytes(data: &[u8]) -> String {
 
 /// Streaming SHA-256 of a file. Returns `(hex digest, byte length)`.
 pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
+    test_hooks::note_file_hash(path);
     let mut file = File::open(path).at(path)?;
     sha256_reader(&mut file).at(path)
+}
+
+/// Test hooks for counting full-file SHA-256 reads (ordering, read-count and no-hash-after-stop
+/// assertions). Counters are opt-in per path: a path must be registered with `reset_file_hashes`
+/// before `sha256_file` counts it, so an ordinary hash (including temporary import staging files)
+/// never grows the process-wide map. A normal build has an empty map and pays one uncontended
+/// lock per full file hash.
+pub mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
+
+    fn reads() -> &'static Mutex<HashMap<PathBuf, usize>> {
+        static READS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        READS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(crate) fn note_file_hash(path: &Path) {
+        let mut map = reads().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = map.get_mut(path) {
+            *count += 1;
+        }
+    }
+
+    /// How many times `sha256_file(path)` was called in this process for this exact path.
+    pub fn file_hashes(path: &Path) -> usize {
+        reads().lock().unwrap_or_else(|p| p.into_inner()).get(path).copied().unwrap_or(0)
+    }
+
+    /// Register and reset the full-file hash counter for this exact path. Only registered paths
+    /// are counted; hashing any other path leaves the map untouched.
+    pub fn reset_file_hashes(path: &Path) {
+        reads().lock().unwrap_or_else(|p| p.into_inner()).insert(path.to_path_buf(), 0);
+    }
+
+    #[test]
+    fn hashing_an_untracked_file_does_not_retain_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("import-staging.gguf");
+        std::fs::write(&p, b"abc").unwrap();
+        let _ = super::sha256_file(&p).unwrap();
+        assert!(!reads().lock().unwrap().contains_key(&p), "hashing an untracked temporary path must not keep it in memory");
+        assert_eq!(file_hashes(&p), 0, "an untracked path is not counted");
+        reset_file_hashes(&p);
+        let _ = super::sha256_file(&p).unwrap();
+        assert_eq!(file_hashes(&p), 1, "an explicitly tracked path is counted");
+    }
 }
 
 pub(crate) fn sha256_reader<R: Read>(reader: &mut R) -> std::io::Result<(String, u64)> {

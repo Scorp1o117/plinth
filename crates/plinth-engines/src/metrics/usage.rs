@@ -5,6 +5,8 @@
 //!   SSE chunk of a streaming one; both are used as they are.
 //! * Anthropic-style answers carry `usage.input_tokens` / `output_tokens` (streaming: in
 //!   `message_start` and `message_delta`).
+//! * OpenAI Responses streaming carries generated text in `response.output_text.delta` string
+//!   deltas and final usage nested under `response.completed.response.usage`.
 //! * When an engine reports nothing, the counts are estimated (about four characters per token) and
 //!   the record says so.
 //!
@@ -61,6 +63,10 @@ impl Usage {
         if let Some(u) = v.pointer("/message/usage").filter(|u| u.is_object()) {
             self.merge_usage(u);
         }
+        // OpenAI Responses streaming: response.completed { response: { usage } }
+        if let Some(u) = v.pointer("/response/usage").filter(|u| u.is_object()) {
+            self.merge_usage(u);
+        }
         if let Some(t) = v.get("timings").filter(|t| t.is_object()) {
             self.merge_timings(t);
         }
@@ -79,7 +85,12 @@ impl Usage {
                 self.completion_tokens = Some(c);
             }
         }
-        if let Some(c) = u.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).or_else(|| n("cache_read_input_tokens")) {
+        if let Some(c) = u
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| u.pointer("/input_tokens_details/cached_tokens").and_then(Value::as_u64))
+            .or_else(|| n("cache_read_input_tokens"))
+        {
             self.cached_tokens = Some(c);
         }
     }
@@ -110,11 +121,15 @@ impl Usage {
 /// What the answer's JSON says about generated text, for the first-token time and for estimates.
 fn delta_text_len(v: &Value) -> usize {
     let s = |p: &str| v.pointer(p).and_then(Value::as_str).map_or(0, str::len);
-    s("/choices/0/delta/content")
+    let mut n = s("/choices/0/delta/content")
         + s("/choices/0/delta/reasoning_content")
         + s("/choices/0/text")
         + s("/delta/text")
-        + s("/delta/thinking")
+        + s("/delta/thinking");
+    if v.get("type").and_then(Value::as_str) == Some("response.output_text.delta") {
+        n += v.get("delta").and_then(Value::as_str).map_or(0, str::len);
+    }
+    n
 }
 
 fn full_text_len(v: &Value) -> usize {
@@ -122,6 +137,21 @@ fn full_text_len(v: &Value) -> usize {
     let mut n = s("/choices/0/message/content") + s("/choices/0/message/reasoning_content") + s("/choices/0/text");
     if let Some(parts) = v.get("content").and_then(Value::as_array) {
         n += parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).map(str::len).sum::<usize>();
+    }
+    if let Some(items) = v.get("output").and_then(Value::as_array) {
+        for item in items {
+            if item.get("type").and_then(Value::as_str) != Some("message") {
+                continue;
+            }
+            if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                n += parts
+                    .iter()
+                    .filter(|p| p.get("type").and_then(Value::as_str) == Some("output_text"))
+                    .filter_map(|p| p.get("text").and_then(Value::as_str))
+                    .map(str::len)
+                    .sum::<usize>();
+            }
+        }
     }
     n
 }
@@ -332,6 +362,18 @@ mod tests {
         UsageTap::new(stream, Instant::now())
     }
 
+    fn feed_chunks(t: &mut UsageTap, bytes: &[u8], chunk: usize) {
+        for part in bytes.chunks(chunk) {
+            t.push(part);
+        }
+        t.finish();
+    }
+
+    fn sse_json(data: serde_json::Value) -> String {
+        let kind = data.get("type").and_then(serde_json::Value::as_str).unwrap_or("message").to_string();
+        format!("event: {kind}\ndata: {data}\n\n")
+    }
+
     #[test]
     fn llama_cpp_plain_answer_gives_usage_and_timings() {
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"Hello."}}],"usage":{"completion_tokens":3,"prompt_tokens":36,"total_tokens":39,"prompt_tokens_details":{"cached_tokens":4}},
@@ -400,6 +442,176 @@ mod tests {
         assert!(r.tokens_estimated);
         assert_eq!((r.prompt_tokens, r.completion_tokens), (Some(15), Some(3)));
         assert_eq!(r.speed_source.as_deref(), Some("estimated"));
+    }
+
+    #[test]
+    fn responses_non_streaming_estimates_only_visible_output_text() {
+        let body = json!({
+            "object": "response",
+            "status": "completed",
+            "output": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_1",
+                    "summary": [{"type": "summary_text", "text": "summary-must-not-count"}],
+                    "content": [{"type": "reasoning_text", "text": "reasoning-text-must-not-count"}]
+                },
+                {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "name": "lookup",
+                    "arguments": "{\"query\":\"must-not-count\"}"
+                },
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "answer", "annotations": []}]
+                }
+            ]
+        })
+        .to_string();
+        let mut t = tap(false);
+        feed_chunks(&mut t, body.as_bytes(), 7);
+        let mut r = RequestRecord { status: 200, total_ms: 100, path: "/v1/responses".into(), ..Default::default() };
+        fill_record(&mut r, &t, 0);
+        assert_eq!(t.text_chars, 6, "only the message output_text bytes count");
+        assert_eq!(r.completion_tokens, Some(2), "6 visible bytes estimate to 2 tokens: {r:?}");
+        assert!(r.tokens_estimated);
+        assert_eq!(r.decode_tps, Some(20.0), "speed uses only visible output tokens");
+    }
+
+    #[test]
+    fn responses_non_streaming_without_visible_text_does_not_estimate() {
+        for body in [
+            json!({"output": [{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "only reasoning"}]}]}),
+            json!({"output": [{"type": "function_call", "arguments": "{\"x\":1}"}]}),
+            json!({"output": [{"type": "message", "content": [{"type": "reasoning_text", "text": "hidden part"}]}]}),
+            json!({"output": [{"type": "message", "content": [{"type": "refusal", "refusal": "no thanks"}]}]}),
+            json!({"output": []}),
+        ] {
+            let mut t = tap(false);
+            feed_chunks(&mut t, body.to_string().as_bytes(), 5);
+            let mut r = RequestRecord { status: 200, total_ms: 100, path: "/v1/responses".into(), ..Default::default() };
+            fill_record(&mut r, &t, 0);
+            assert_eq!(t.text_chars, 0, "non-visible output must not count: {body}");
+            assert_eq!(r.completion_tokens, None, "no visible text, no estimate: {r:?}");
+            assert!(r.decode_tps.is_none());
+            assert!(!r.tokens_estimated);
+        }
+    }
+
+    #[test]
+    fn responses_non_streaming_authoritative_usage_is_preserved() {
+        let body = json!({
+            "output": [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "reasoning-text-must-not-count"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "answer"}]}
+            ],
+            "usage": {
+                "input_tokens": 20,
+                "output_tokens": 7,
+                "input_tokens_details": {"cached_tokens": 3}
+            }
+        })
+        .to_string();
+        let mut t = tap(false);
+        feed_chunks(&mut t, body.as_bytes(), 5);
+        let mut r = RequestRecord { status: 200, total_ms: 100, path: "/v1/responses".into(), ..Default::default() };
+        fill_record(&mut r, &t, 0);
+        assert_eq!((r.prompt_tokens, r.completion_tokens, r.cached_tokens), (Some(20), Some(7), Some(3)));
+        assert!(!r.tokens_estimated);
+        assert_eq!(r.decode_tps, Some(70.0), "speed comes from authoritative output_tokens");
+        assert_eq!(t.text_chars, 6, "visible text length reflects only output_text");
+    }
+
+    #[test]
+    fn responses_streaming_done_and_duplicate_completed_do_not_recount_or_move_first_text() {
+        let completed = json!({
+            "type": "response.completed",
+            "response": {
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "abcdefgh"}]}],
+                "usage": {
+                    "input_tokens": 11,
+                    "output_tokens": 7,
+                    "input_tokens_details": {"cached_tokens": 2}
+                }
+            }
+        });
+        let pre = format!(
+            "{}{}",
+            sse_json(json!({"type": "response.reasoning_text.delta", "delta": "thinking-must-not-count"})),
+            sse_json(json!({"type": "response.function_call_arguments.delta", "delta": "{\"x\":1}"}))
+        );
+        let mut t = tap(true);
+        for part in pre.as_bytes().chunks(11) {
+            t.push(part);
+        }
+        assert_eq!(t.text_chars, 0);
+        assert_eq!(t.text_frames, 0);
+        assert!(t.first_token_ms.is_none(), "reasoning and tool deltas must not claim first text");
+        let delta = sse_json(json!({"type": "response.output_text.delta", "delta": "abcd"}));
+        for part in delta.as_bytes().chunks(5) {
+            t.push(part);
+        }
+        let first = t.first_token_ms.expect("real output_text.delta sets first token");
+        assert_eq!((t.text_chars, t.text_frames), (4, 1));
+        let done = sse_json(json!({"type": "response.output_text.done", "text": "abcdefgh"}));
+        for part in done.as_bytes().chunks(3) {
+            t.push(part);
+        }
+        assert_eq!((t.text_chars, t.text_frames, t.first_token_ms), (4, 1, Some(first)));
+        let completions = format!("{}{}", sse_json(completed.clone()), sse_json(completed));
+        for part in completions.as_bytes().chunks(7) {
+            t.push(part);
+        }
+        t.finish();
+        assert_eq!((t.text_chars, t.text_frames, t.first_token_ms), (4, 1, Some(first)), "done and completed must not recount text or move first token");
+        assert_eq!(t.frames, 6);
+        let mut r = RequestRecord { status: 200, stream: true, total_ms: 100, path: "/v1/responses".into(), ..Default::default() };
+        fill_record(&mut r, &t, 0);
+        assert_eq!((r.prompt_tokens, r.completion_tokens, r.cached_tokens), (Some(11), Some(7), Some(2)), "duplicate completions overwrite, never accumulate");
+        assert!(!r.tokens_estimated);
+        assert_eq!(r.ttft_ms, Some(first));
+        assert!(r.decode_tps.is_some());
+    }
+
+    #[test]
+    fn responses_streaming_without_usage_estimates_visible_text_once() {
+        let body = format!(
+            "{}{}{}{}",
+            sse_json(json!({"type": "response.reasoning_text.delta", "delta": "thinking-must-not-count"})),
+            sse_json(json!({"type": "response.output_text.delta", "delta": "abcd"})),
+            sse_json(json!({"type": "response.output_text.done", "text": "abcdefgh"})),
+            sse_json(json!({"type": "response.completed", "response": {"output": [{"type": "message", "content": [{"type": "output_text", "text": "abcdefgh"}]}]}}))
+        );
+        let mut t = tap(true);
+        feed_chunks(&mut t, body.as_bytes(), 9);
+        assert_eq!((t.text_chars, t.text_frames), (4, 1));
+        assert!(t.first_token_ms.is_some());
+        let mut r = RequestRecord { status: 200, stream: true, total_ms: 100, path: "/v1/responses".into(), ..Default::default() };
+        fill_record(&mut r, &t, 0);
+        assert_eq!(r.completion_tokens, Some(1), "4 visible bytes estimate to 1 token: {r:?}");
+        assert!(r.tokens_estimated);
+        assert_eq!(r.ttft_ms, t.first_token_ms);
+        assert!(r.decode_tps.is_some());
+    }
+
+    #[test]
+    fn chat_and_anthropic_non_streaming_estimates_are_unchanged() {
+        let mut chat = tap(false);
+        feed_chunks(&mut chat, br#"{"choices":[{"message":{"content":"chat text"}}]}"#, 6);
+        let mut chat_rec = RequestRecord { status: 200, total_ms: 100, path: "/v1/chat/completions".into(), ..Default::default() };
+        fill_record(&mut chat_rec, &chat, 0);
+        assert_eq!(chat_rec.completion_tokens, Some(3));
+        assert!(chat_rec.tokens_estimated);
+
+        let mut anthropic = tap(false);
+        feed_chunks(&mut anthropic, br#"{"content":[{"type":"text","text":"visible"}]}"#, 6);
+        let mut anthropic_rec = RequestRecord { status: 200, total_ms: 100, path: "/v1/messages".into(), ..Default::default() };
+        fill_record(&mut anthropic_rec, &anthropic, 0);
+        assert_eq!(anthropic_rec.completion_tokens, Some(2));
+        assert!(anthropic_rec.tokens_estimated);
     }
 
     #[test]
