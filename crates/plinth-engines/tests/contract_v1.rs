@@ -113,15 +113,46 @@ async fn wait_for_ready(
     child: &mut Child,
     run_dir: &Path,
 ) -> Health {
+    try_ready(engine, spec, child, run_dir).await.unwrap()
+}
+
+// Only a confirmed collision can be retried. Keep all other startup failures fatal.
+fn bind_conflict(log: &str, port: u16) -> bool {
+    let Some(code) = log
+        .trim_end()
+        .strip_suffix(')')
+        .and_then(|line| line.rsplit_once(" (os error "))
+        .and_then(|(_, code)| code.parse().ok())
+    else {
+        return false;
+    };
+    let err = std::io::Error::from_raw_os_error(code);
+    err.kind() == std::io::ErrorKind::AddrInUse
+        && log.trim_end() == format!("plinth_fake_engine: cannot listen on 127.0.0.1:{port}: {err}")
+}
+
+async fn try_ready(
+    engine: &dyn Engine,
+    spec: &LaunchSpec,
+    child: &mut Child,
+    run_dir: &Path,
+) -> Result<Health, String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().expect("the child can be polled") {
             let log = std::fs::read_to_string(run_dir.join("stderr.log")).unwrap_or_default();
+            if status.code() == Some(2) && bind_conflict(&log, spec.endpoint.port) {
+                return Err(log);
+            }
             panic!("the fake helper exited before it was ready ({status}); log tail: {log}");
         }
         let health = engine.health(spec).await;
+        // A different listener can answer while our helper exits.
+        if child.try_wait().expect("the child can be polled").is_some() {
+            continue;
+        }
         match health.state {
-            Readiness::Ready => return health,
+            Readiness::Ready => return Ok(health),
             Readiness::Refused(error) => {
                 panic!("the fake helper refused: {} ({error:?})", error.message)
             }
@@ -520,18 +551,31 @@ async fn pec_v1_readiness_does_not_promise_the_warmup() {
         },
     );
     let prepared = prepared_for(&engine, dir.path(), ModelFormat::Gguf);
-    let port = free_port().unwrap();
-    let spec = engine
-        .launch(&prepared, &preset(), &hardware(), port)
-        .expect("a launch spec");
-    let exe = spec
-        .validate(&prepared.build.build_dir, port)
-        .expect("a startable spec");
-    let run = dir.path().join("run-warmup");
-    let mut child = spawn(&spec, &run, &exe);
+    // free_port drops its socket before the helper binds. Retry that race once.
+    let mut retried = false;
+    let (spec, child, health) = loop {
+        let port = free_port().unwrap();
+        let spec = engine
+            .launch(&prepared, &preset(), &hardware(), port)
+            .expect("a launch spec");
+        let exe = spec
+            .validate(&prepared.build.build_dir, port)
+            .expect("a startable spec");
+        let run = dir.path().join(if retried { "run-retry" } else { "run-warmup" });
+        let mut child = spawn(&spec, &run, &exe);
+
+        match try_ready(&engine, &spec, &mut child, &run).await {
+            Ok(health) => break (spec, child, health),
+            Err(log) if !retried => {
+                eprintln!("retrying warm-up fixture after {log}");
+                retried = true;
+            }
+            Err(log) => panic!("second warm-up bind failed: {log}"),
+        }
+    };
+    let port = spec.endpoint.port;
 
     // `/health` answers ready. The contract says nothing about the warm-up; the supervisor sends it.
-    let health = wait_for_ready(&engine, &spec, &mut child, &run).await;
     assert!(matches!(health.state, Readiness::Ready));
     let warmup = health.warmup.expect("the fake declares a warm-up");
 
