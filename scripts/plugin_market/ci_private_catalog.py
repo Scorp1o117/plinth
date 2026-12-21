@@ -36,6 +36,10 @@ BROWSE_REQUIRED = (
     "BrowseTest.test_browse_unavailable_branches_leave_no_writes",
 )
 
+WORKFLOW_REQUIRED = (
+    "TwoProfileWorkflowTest.test_author_share_browse_pec_import_update_rollback",
+)
+
 
 class CatalogResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
@@ -51,7 +55,8 @@ if __name__ == "__main__":
     loader = unittest.TestLoader()
     patterns = []
     suite = unittest.TestSuite()
-    for module, names in (("test_private_catalog", REQUIRED), ("test_browse", BROWSE_REQUIRED)):
+    for module, names in (("test_private_catalog", REQUIRED), ("test_browse", BROWSE_REQUIRED),
+                          ("test_workflow", WORKFLOW_REQUIRED)):
         module_patterns = [f"{module}.{name}" for name in names]
         loader.testNamePatterns = module_patterns
         patterns.extend(module_patterns)

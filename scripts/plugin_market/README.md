@@ -191,6 +191,9 @@ directory. The standalone demo below has no access to this history.
 伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
 
 Run `python3 -IBS scripts/plugin_market/test_private_catalog.py -v`.
+Run the two-profile end-to-end author → share → browse/PEC → confirm import → update/rollback regression with
+`python -IBS scripts/plugin_market/test_workflow.py -v`.
+用 `python -IBS scripts/plugin_market/test_workflow.py -v` 运行双配置作者投稿/分享、浏览与 PEC、确认导入、更新回滚端到端回归。
 
 ## Preview a share or offline package / 预览分享或离线包
 
