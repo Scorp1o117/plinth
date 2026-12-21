@@ -1293,6 +1293,21 @@ mod tests {
         panic!("timed out waiting for {}", path.display());
     }
 
+    /// Publish a worker result only after the complete bytes are written and
+    /// synced, so a parent that waits for the final path never observes an
+    /// empty or partially written file.
+    fn write_worker_result(path: &Path, text: &str) {
+        use std::io::Write as _;
+        let file_name = path.file_name().unwrap().to_string_lossy();
+        let tmp = path.with_file_name(format!("{file_name}.tmp-{}", std::process::id()));
+        {
+            let mut file = std::fs::File::create(&tmp).unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
     fn spawn_claim_worker(mode: &str, envs: &[(&str, String)]) -> std::process::Child {
         let exe = std::env::current_exe().unwrap();
         let mut command = std::process::Command::new(exe);
@@ -1335,7 +1350,7 @@ mod tests {
                     Ok(claim) => format!("ok {}", claim.token()),
                     Err(error) => format!("err {error:?}"),
                 };
-                std::fs::write(result_file, outcome).unwrap();
+                write_worker_result(&result_file, &outcome);
             }
             "claim_wait" => {
                 let from = PathBuf::from(std::env::var("PLINTH_CLAIM_FROM").unwrap());
@@ -1345,7 +1360,7 @@ mod tests {
                     .parse()
                     .unwrap();
                 let claim = budget.claim_charge_transfer(&from, &to, bytes).unwrap();
-                std::fs::write(&result_file, format!("claimed {}", claim.token())).unwrap();
+                write_worker_result(&result_file, &format!("claimed {}", claim.token()));
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(200));
                 }
@@ -1358,7 +1373,7 @@ mod tests {
                     },
                     None => "none".to_string(),
                 };
-                std::fs::write(result_file, outcome).unwrap();
+                write_worker_result(&result_file, &outcome);
             }
             "commit" => {
                 let outcome = match budget.claims().unwrap().first() {
@@ -1368,7 +1383,7 @@ mod tests {
                     },
                     None => "none".to_string(),
                 };
-                std::fs::write(result_file, outcome).unwrap();
+                write_worker_result(&result_file, &outcome);
             }
             "chain_reuse" => {
                 let a = library.join("a");
@@ -1397,7 +1412,7 @@ mod tests {
                     third.token(),
                     budget.charged_paths().unwrap()
                 );
-                std::fs::write(result_file, outcome).unwrap();
+                write_worker_result(&result_file, &outcome);
             }
             other => panic!("unknown claim worker mode {other}"),
         }
