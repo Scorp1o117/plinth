@@ -186,6 +186,26 @@ class Author(unittest.TestCase):
             bad = dict(engine, args=engine["args"] + tail)
             call("check", dict(self.package, engine=bad), invalid=True)
 
+    def test_shared_reordered_slots_vector(self):
+        root = TOOL.resolve().parents[2]
+        raw = (root / "crates/plinth-engines/tests/fixtures/preview-slots.json").read_bytes()
+        engine = json.loads(raw)
+        package = {"id": engine["engine_id"], "version": "1.0.0",
+                   "name": "Synthetic Slots", "kind": "engine",
+                   "schemaVersion": 1, "engine": engine}
+        # The shared vector is the exact description the author tool exports;
+        # accept only a final LF/CRLF difference from checkout line endings.
+        pec = call("pec", package)
+        normalized = raw.replace(b"\r\n", b"\n")
+        self.assertIn(normalized, (pec, pec + b"\n"))
+        profile = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+                   "port": 9300, "format": "basalt_pack"}
+        view = json.loads(call("preview", {"package": package, "profile": profile}))
+        slots = [p["slot"] for p in view["parameters"]]
+        self.assertEqual(slots, ["loopback", "port", "model"])
+        self.assertEqual(set(slots), {"model", "port", "loopback"})
+        self.assertEqual(len(slots), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

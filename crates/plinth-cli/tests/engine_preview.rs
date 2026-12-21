@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const SAMPLE: &str = r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"private-id","executable":"bin/private-engine","args":["--model","{model}","--port","{port}","--host","{loopback}"],"formats":["basalt_pack"]}"#;
 const SENSITIVE: [&str; 5] = ["private-id", "private-engine", "{model}", "{port}", "{loopback}"];
@@ -167,6 +167,8 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
         assert_eq!(value["schema"], 1, "{value}");
         assert_eq!(value["format"], format, "{value}");
         assert_eq!(value["declared"], declared, "{value}");
+        assert_eq!(value["slots"], json!(["model", "port", "loopback"]), "{value}");
+        assert_eq!(value["fixed_args"], 3, "{value}");
         assert_eq!(value["support"], "unknown", "{value}");
         assert_eq!(value["unknown"], true, "{value}");
         assert_eq!(value["evidence"], "no independent build evidence", "{value}");
@@ -193,6 +195,8 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
         "custom engine preview (read-only)",
         "declared: no",
         "independent evidence: unknown",
+        "slots: model, port, loopback",
+        "fixed args: 3",
         "authorized: no; executed: no",
     ] {
         assert!(out.stdout.contains(needle), "{needle:?} missing from {}\n{}", out.stdout, out.stderr);
@@ -331,6 +335,135 @@ fn preview_exits_immediately_for_help_and_when_stdin_is_not_selected_or_invalid(
     for needle in ["--stdin", "--format", "--json", "gguf"] {
         assert!(out.stdout.contains(needle), "{needle:?} missing from --help:\n{}", out.stdout);
     }
+    assert_eq!(before, tree(&root));
+    assert!(!root.join("lib").exists(), "preview created the library");
+}
+
+const FIREFLY: &str = r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"firefly-demo","executable":"bin/firefly","args":["--model-path","{model}","--server-port","{port}","--bind","{loopback}","-c","{context}","-ngl","{gpu_layers}"],"formats":["gguf","strata_pack"]}"#;
+
+fn assert_no_raw_firefly(out: &Out) {
+    let all = format!("{}\n{}", out.stdout, out.stderr);
+    for raw in [
+        "firefly-demo",
+        "bin/firefly",
+        "--model-path",
+        "--server-port",
+        "--bind",
+        "-ngl",
+        "{model}",
+        "{port}",
+        "{loopback}",
+        "{context}",
+        "{gpu_layers}",
+    ] {
+        assert!(!all.contains(raw), "preview leaked {raw:?}: {all}");
+    }
+}
+
+#[test]
+fn preview_reports_builtin_slots_and_fixed_args_for_firefly_minimal_and_unlisted() {
+    let root = fixture("slots");
+    let before = tree(&root);
+    let out = plinth(&["engine", "preview", "gguf", "--stdin", "--json"], FIREFLY.as_bytes(), &root);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    let value = out.json();
+    assert_eq!(value["schema"], 1, "{value}");
+    assert_eq!(value["format"], "gguf", "{value}");
+    assert_eq!(value["declared"], true, "{value}");
+    assert_eq!(value["support"], "unknown", "{value}");
+    assert_eq!(value["unknown"], true, "{value}");
+    assert_eq!(value["trust"], "external", "{value}");
+    assert_eq!(value["loadable"], false, "{value}");
+    assert_eq!(value["authorized"], false, "{value}");
+    assert_eq!(value["executed"], false, "{value}");
+    assert_eq!(value["slots"], json!(["model", "port", "loopback", "context", "gpu_layers"]), "{value}");
+    assert_eq!(value["fixed_args"], 5, "{value}");
+    assert_no_raw_firefly(&out);
+    assert_eq!(before, tree(&root));
+
+    let out = plinth(&["engine", "preview", "gguf", "--stdin"], FIREFLY.as_bytes(), &root);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stderr.is_empty(), "{}", out.stderr);
+    for needle in [
+        "custom engine preview (read-only)",
+        "declared: yes",
+        "slots: model, port, loopback, context, gpu_layers",
+        "fixed args: 5",
+        "authorized: no; executed: no",
+    ] {
+        assert!(out.stdout.contains(needle), "{needle:?} missing from {}\n{}", out.stdout, out.stderr);
+    }
+    assert_no_raw_firefly(&out);
+    assert_eq!(before, tree(&root));
+
+    // An unlisted format remains a successful unknown preview while keeping the safe slot summary.
+    let out = plinth(&["engine", "preview", "basalt_pack", "--stdin", "--json"], FIREFLY.as_bytes(), &root);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let value = out.json();
+    assert_eq!(value["format"], "basalt_pack", "{value}");
+    assert_eq!(value["declared"], false, "{value}");
+    assert_eq!(value["support"], "unknown", "{value}");
+    assert_eq!(value["unknown"], true, "{value}");
+    assert_eq!(value["slots"], json!(["model", "port", "loopback", "context", "gpu_layers"]), "{value}");
+    assert_eq!(value["fixed_args"], 5, "{value}");
+    assert_no_raw_firefly(&out);
+    assert_eq!(before, tree(&root));
+
+    // Required-only valid description: no optional slots, only the fixed model/port pair count.
+    let mut minimal: Value = serde_json::from_str(FIREFLY).unwrap();
+    minimal["args"] = json!(["--model", "{model}", "--port", "{port}"]);
+    minimal["formats"] = json!(["gguf"]);
+    let out = plinth(&["engine", "preview", "gguf", "--stdin", "--json"], minimal.to_string().as_bytes(), &root);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    let value = out.json();
+    assert_eq!(value["declared"], true, "{value}");
+    assert_eq!(value["slots"], json!(["model", "port"]), "{value}");
+    assert_eq!(value["fixed_args"], 2, "{value}");
+    assert_no_raw_firefly(&out);
+    assert_eq!(before, tree(&root));
+    assert!(!root.join("lib").exists(), "preview created the library");
+}
+
+#[test]
+fn preview_rejects_no_slot_duplicate_and_sensitive_literal_templates_without_echo() {
+    let root = fixture("slot-errors");
+    let before = tree(&root);
+    let secret = "SENSITIVE-LITERAL-532";
+    let base = json!({
+        "schema": 1, "contract": "plinth.engine/v1", "engine_id": "private-id",
+        "executable": "bin/private-engine", "formats": ["gguf"]
+    });
+    let cases = [
+        ("no-slots", json!([])),
+        ("duplicate-slot", json!(["--model", "{model}", "--model-path", "{model}", "--port", "{port}"])),
+        ("sensitive-literal", json!(["--model", "{model}", "--port", "{port}", "--host", secret])),
+        ("unknown-slot", json!(["--model", "{model}", "--port", "{port}", "--host", "{unknown-slot}"])),
+    ];
+    for (name, args) in cases {
+        let mut description = base.clone();
+        description["args"] = args;
+        let input = description.to_string();
+        let out = plinth(&["engine", "preview", "gguf", "--stdin", "--json"], input.as_bytes(), &root);
+        assert_eq!(out.code, 64, "{name}: {}\n{}", out.stdout, out.stderr);
+        assert!(out.stdout.is_empty(), "{name}: {}", out.stdout);
+        out.last_error();
+        let all = format!("{}\n{}", out.stdout, out.stderr);
+        assert!(!all.contains(secret), "{name} leaked secret: {all}");
+        assert!(!all.contains("private-id") && !all.contains("private-engine"), "{name} leaked description fields: {all}");
+        assert!(!all.contains("--host") && !all.contains("--model-path"), "{name} leaked raw arguments: {all}");
+        assert!(!all.contains("{unknown-slot}"), "{name} leaked placeholder: {all}");
+        assert_eq!(before, tree(&root), "`{name}` changed files on disk");
+    }
+
+    let mut text_case = base;
+    text_case["args"] = json!(["--model", "{model}", "--port", "{port}", "--host", secret]);
+    let out = plinth(&["engine", "preview", "gguf", "--stdin"], text_case.to_string().as_bytes(), &root);
+    assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
+    let all = format!("{}\n{}", out.stdout, out.stderr);
+    assert!(!all.contains(secret) && !all.contains("private-id") && !all.contains("private-engine"), "{all}");
     assert_eq!(before, tree(&root));
     assert!(!root.join("lib").exists(), "preview created the library");
 }

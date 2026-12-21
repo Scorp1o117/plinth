@@ -7,6 +7,7 @@
 
 pub mod app_id;
 pub mod audio_contract;
+mod custom_engine_preview;
 pub mod i18n;
 pub mod release;
 pub mod single_instance;
@@ -133,6 +134,7 @@ pub fn run() {
             cmds::engine_scan_add,
             cmds::engine_scan_remove,
             cmds::engine_use_found,
+            cmds::engine_preview_description,
             cmds::engine_install,
             cmds::prepare_plan,
             cmds::prepare_run,

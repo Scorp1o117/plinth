@@ -80,6 +80,9 @@ pub enum Error {
     #[error("settings error: {0}")]
     Settings(String),
 
+    #[error("{0}")]
+    SettingsNotSaved(String),
+
     /// Turning remote access off could not be written down anywhere: not in the settings, not as a withdrawal of the
     /// confirmation record, and not as an entry in the credential store. The next start may open it again.
     #[error("remote access could not be recorded as turned off: {0}")]
@@ -163,6 +166,7 @@ impl plinth_core::msg::HasCode for Error {
             Error::ModelInUse(p) => Coded::new(C::LibRemoveRunning).with("path", p.clone()),
             Error::RecycleFailed { path, reason } => Coded::new(C::LibRecycleFailed).path("path", path).with("reason", reason.clone()),
             Error::Settings(m) => Coded::new(C::SettingsInvalid).with("detail", m.clone()),
+            Error::SettingsNotSaved(m) => Coded::new(C::SettingsNotSaved).with("detail", m.clone()),
             Error::RemoteRevokeUnwritten(_) => Coded::new(C::RemoteRevokeUnwritten),
             Error::InsufficientSpace { dir, needed, available } => {
                 Coded::new(C::DiskSpaceLow).path("dir", dir).with("needed", *needed).with("available", *available)
@@ -224,6 +228,7 @@ mod code_tests {
             (Error::ImportConflict { id: s(), from: p.clone(), files: 2, picked: p.clone() }, C::ImportConflict),
             (Error::ImportConflictLegacy { id: s(), files: 2, picked: p.clone() }, C::ImportConflictLegacy),
             (Error::Settings(s()), C::SettingsInvalid),
+            (Error::SettingsNotSaved(s()), C::SettingsNotSaved),
             (Error::RemoteRevokeUnwritten(s()), C::RemoteRevokeUnwritten),
             (Error::InsufficientSpace { dir: p.clone(), needed: 2, available: 1 }, C::DiskSpaceLow),
             (Error::HashMismatch { expected: s(), actual: s(), quarantined: p.clone(), origin: Some(s()) }, C::DownloadHashMismatch),

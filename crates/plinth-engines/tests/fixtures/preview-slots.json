@@ -1,0 +1,1 @@
+{"schema":1,"contract":"plinth.engine/v1","engine_id":"synthetic-slots","executable":"bin/synthetic-slots","args":["--bind","{loopback}","--server-port","{port}","--model-path","{model}"],"formats":[]}

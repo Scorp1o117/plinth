@@ -6,6 +6,7 @@ on:
     paths:
       - 'tools/engine-package/**'
       - '.github/workflows/engine-package.yml'
+      - 'crates/plinth-engines/tests/fixtures/preview-slots.json'
 
 permissions:
   contents: read

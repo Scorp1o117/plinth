@@ -39,6 +39,222 @@ profile = {"build": "/opt/demo", "model": "/data/model.gguf", "port": 9300,
 print(author("preview", {"package": package, "profile": profile}))
 ```
 
+## Local Pi entry: adapt the template and preview or cancel
+
+`pi_author.py` is the local JSON entry for a caller such as Pi. It starts from
+the fixed Firefly template, applies only public overrides (`id`, `version`,
+`name`, `executable`, `args`, `formats`), and reuses the existing author and
+binding preview functions. It never imports, binds, launches, uploads or
+persists an authorization. Every success response carries
+`"writes_nothing":true`, `"authorized":false` and `"executed":false`.
+
+Run `python3 -IBS tools/engine-package/pi_author.py ACTION` from the repository
+root with Python 3.9 or newer; stdout is one JSON object and invalid input
+exits 2 on stderr. `describe` takes an optional `overrides` object (empty
+input describes the unchanged template) and returns the validated `package`
+and its PEC `description`. That description is the same value printed by
+`author.py pec` and the form accepted by `plinth engine preview --stdin FORMAT
+--json`. The tool never opens any build, model or executable path while
+describing.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py describe
+```
+
+`pec` takes the same optional `overrides` and returns the copyable public PEC
+description text in `text`: the exact bytes printed by `author.py pec`, at most
+16 KiB UTF-8, with only the six public PEC fields (`schema`, `contract`,
+`engine_id`, `executable`, `args`, `formats`) and no package wrapper, hashes or
+local/private paths. Paste that text unchanged into the Engines page custom
+engine preview (choosing a format there) or pipe it to `plinth engine preview
+--stdin FORMAT --json`; it reads no build, model or executable path.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py pec
+```
+
+`export` takes the same optional `overrides` and returns the copyable public
+package text in `text`: byte-identical to `author.py export` with an empty
+`local` object, at most 16 KiB UTF-8, with only the six package envelope fields
+(`id`, `version`, `name`, `kind`, `schemaVersion`, `engine`) and no local
+settings, private paths, hashes or wrapper. It is intentionally separate from
+`pec`: `pec` is the engine description for the desktop preview, while `export`
+is the full public package for a catalog submission. It accepts no local or
+path input, writes no file, and never submits, uploads, binds or authorizes.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py export
+```
+
+`verify` reads one JSON request object `{"package_text":"<received public
+package JSON text>"}` on stdin; the **entire UTF-8 request including the JSON
+envelope and all JSON escaping** must be at most 16 KiB. `package_text` must be
+the full six-envelope-field public package text (not a PEC description, file
+path, command or private field). It reuses the strict `author.py` package
+validation and returns the validated six-field PEC description text in `text`
+(byte-identical to `author.py pec` for that package), with fixed no-echo
+errors on invalid, PEC-only, private-field or oversized input. It reads no file
+or path, writes no file, and never installs, submits, binds, authorizes or
+executes.
+
+```sh
+python3 -IBS -c 'import json,sys; print(json.dumps({"package_text": sys.stdin.read()}))' \
+  < received-package.json |
+  python3 -IBS tools/engine-package/pi_author.py verify
+```
+
+Because JSON escaping and the envelope count against the 16 KiB request limit,
+some valid public packages whose text is close to 16 KiB may not fit in this
+Pi request. Do not raise the limit; for such a package use the existing offline
+`python3 -IBS tools/engine-package/author.py pec < received-public-package.json`
+entry to validate the package text and print the same PEC description.
+
+`preview` takes the same optional `overrides`, a local author `profile` (the
+same fields as `author.py preview`), and optionally both `private_profile` and
+`selected_file` for the existing local binding preview. It returns the private
+local preview and, when both paths are supplied, the exact plan from
+`binding.py preview`, without writing a profile or binding and without
+creating a store. Keep `describe` output public and keep `preview` output and
+local paths private.
+
+When both paths are supplied, the existing `binding.plan` read boundary is:
+`private_profile` is resolved strictly as an existing directory (it is not
+created or opened as a database), and `selected_file` must be an absolute
+regular file outside the `.plinth-engine-bindings-v1` store, without a
+symbolic link or reparse point. `binding.plan` opens only that selected file
+read-only, checks its identity before and after hashing the whole file, and
+returns the local path and digest in the private plan. It never follows paths
+from the package, opens SQLite, or writes a store, journal, binding or
+consent. `describe` never opens or executes any path from JSON.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]},"profile":{"build":"/opt/demo","model":"/data/model.gguf","port":9300,"format":"gguf"},"private_profile":"/tmp/private profile","selected_file":"/data/selected-build"}' |
+python3 -IBS tools/engine-package/pi_author.py preview
+```
+
+`cancel` takes no input, does not read standard input, and is the explicit
+cancel path: `python3 -IBS tools/engine-package/pi_author.py cancel` returns
+`{"action":"cancel","cancelled":true,"writes_nothing":true,"authorized":false,"executed":false}`
+and touches nothing. Starting an import or launch remains a separate explicit
+user decision outside this entry. Run `python3 -IBS test_pi_author.py -v` for
+the isolated fixture tests.
+
+## Optional explicitly loaded Pi author extension
+
+`tools/engine-package/pi/plinth-author-extension.js` is an optional minimal Pi
+extension for the local author flow. It is deliberately not placed in
+`.pi/extensions` or `~/.pi/agent/extensions`, so it is never auto-discovered;
+do not install it globally or change Pi settings for it. Load it explicitly
+for one session with:
+
+```sh
+pi -e ./tools/engine-package/pi/plinth-author-extension.js
+```
+
+It registers one `plinth_author` tool with the `describe`, `preview`, `pec`,
+`export`, `verify` and `cancel` actions, mapping them to the existing
+`pi_author.py` entry. It uses
+Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
+fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
+fixed `../pi_author.py` script path resolved from the extension module itself,
+and fixed working directory; model input cannot name the command, script, cwd,
+or any local file. The child gets only a minimal environment allowlist (PATH
+and platform runtime/locale variables, never host tokens or the full
+environment), the bounded JSON request goes only on stdin (16 KiB request cap),
+combined stdout+stderr is capped at 64 KiB, timeout is 15 s, and `cancel` opens
+no stdin pipe. Abort before spawn never starts a process; abort/timeout/output
+overflow kills the child, destroys its pipes, removes listeners and clears its
+timer. Nonzero child exits and malformed outputs produce fixed sanitized
+errors without child stderr, model values, paths or tracebacks. Model
+`profile.build`/`profile.model` are display labels only and are never opened;
+`private_profile` and `selected_file` are neither in the schema nor accepted,
+so model input cannot select a local read path. It has no import, bind, launch,
+install, upload or authorization action.
+
+### Share an adapted engine to the desktop preview
+
+Call `plinth_author` with `action:"pec"` and optional public `overrides`; the
+tool's text content is the copyable public PEC description, not a JSON wrapper:
+
+```json
+{"action":"pec","overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}
+```
+
+The returned text is byte-identical to `author.py pec` for the same package and
+contains only the six PEC fields. It is at most 16 KiB UTF-8 and uses the same
+text input contract as the Engines page custom engine preview (#491): paste it
+unchanged into that dialog, choose the model format, and preview locally there.
+It never includes private local profile values, paths, hashes or wrapper keys,
+never reads model-selected paths, writes no file, and creates no binding,
+authorization or execution. `describe` remains available for structured
+inspection (`package`, `description`, digests and boundary flags); use `pec` for
+the directly copyable text.
+
+### Share a public package for a catalog submission
+
+Call `plinth_author` with `action:"export"` and optional public `overrides`;
+the returned content text is the exact public package bytes (identical to
+`author.py export` with `local:{}`), not the engine description and not a JSON
+wrapper. It contains exactly the six closed package envelope fields `id`,
+`version`, `name`, `kind`, `schemaVersion` and `engine`, is at most 16 KiB
+UTF-8 and has no trailing newline, local settings, private path, digest or log
+line:
+
+```json
+{"action":"export","overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}
+```
+
+This is deliberately separate from `pec` (the six-field PEC description for
+the Engines desktop preview). To share the package, the user must explicitly
+review the public fields, manually save the returned text unchanged to a file,
+derive its SHA-256 independently (including exact bytes/whitespace), and pass
+it to a chosen catalog submission workflow only if they decide to; for example
+`scripts/plugin_market/private_catalog.py DIR submit AUTHOR SHA256` reads raw
+package bytes from stdin. The tool never writes that file, hashes it, uploads,
+submits, binds, authorizes or executes anything, accepts no file/path/local
+input, and keeps `cancel` as a separate no-side-effect action.
+
+### Verify a received public package and get desktop PEC text
+
+Call `plinth_author` with `action:"verify"` and `package_text`: the exact
+public package JSON text received from another person. Only `action` and
+`package_text` are accepted; the text must be a full six-envelope-field
+package (not a PEC description, not a file path, command or private field).
+The tool checks the **entire UTF-8 request** `{"action":"verify",
+"package_text":"..."}` including JSON escaping and envelope against the
+existing 16 KiB limit before spawning; `pi_author.py` enforces the same limit
+on its request stdin. The tool reuses the same strict `author.py` validation
+and returns the validated six-field PEC description text as copyable content
+(byte-identical to `author.py pec` for that package), ready to paste into the
+Engines page custom engine preview for a read-only local check. Rejected or
+oversized input returns a fixed sanitized error with no echo of the received
+text; the output never mixes received untrusted names or instructions into the
+validated PEC fields. It reads no local file or path, writes nothing and never
+installs, submits, uploads, binds, authorizes or executes.
+
+If escaping and envelope make a valid package's verify request exceed 16 KiB,
+do not raise the limit: use the existing offline `python3 -IBS
+tools/engine-package/author.py pec < received-public-package.json` entry for
+that saved public package (it reads the package from stdin and prints the same
+PEC text without the Pi tool reading a path). Keep `verify` (received full
+package -> desktop PEC), `export` (template/overrides -> public package), and
+`pec` (template/overrides -> PEC) distinct.
+
+The extension is offline-simulated with the recorded tool interface and the
+real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:
+
+```sh
+node tools/engine-package/pi/offline_simulation.mjs
+```
+
+This simulation is not a Pi runtime or extension load test; the actual explicit
+`pi -e` load remains an unverified host boundary. The unittest wrapper
+`test_pi_extension.py` runs the same offline simulation during normal test
+discovery when Node is available (and skips when it is absent).
+
 ## Wire format and PEC
 
 `firefly.json` is a complete v1 package. Its six fields are required.

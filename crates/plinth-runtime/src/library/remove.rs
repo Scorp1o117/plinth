@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{forget_folder, import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
+use super::{binding_recovery, forget_folder, import_sidecar, settings_lock, strip_verbatim, Library, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -117,14 +117,34 @@ impl Library {
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
         let folder = self.resolve_model_folder(id)?;
-        let plan = self.removal_plan_for(&folder, delete_sources)?;
+        // Removal must not create a new lock sidecar in a folder it may refuse
+        // to touch (for example while a model is running): it holds the stable
+        // central lock for the whole operation and additionally waits for the
+        // legacy sidecar only when that file already exists.
+        let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&folder)
+            .map_err(settings_lock::SettingsLockError::into_error)?;
+        self.remove_folder_locked(&folder, delete_sources, expected, recycler)
+    }
+
+    /// Remove a folder whose settings lock is already held for the whole operation.
+    pub(crate) fn remove_folder_locked(
+        &self, folder: &Path, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
+    ) -> Result<RemovalOutcome> {
+        // Both explicit removal and replacing imports arrive here with the settings
+        // lock already held. Validate the exact destination under that lock before
+        // any planning, lock acquisition or deletion: an ancestor reparse point or a
+        // destination outside the models root must keep every original file intact.
+        let _validated = self.validate_model_folder_path(folder)?;
+        binding_recovery::refuse_delete(folder)?;
+        binding_recovery::test_hooks::run_after_recovery_check(folder);
+        let plan = self.removal_plan_for(folder, delete_sources)?;
         if plan.blocked.is_some() {
             return Err(Error::ModelInUse(plan.model_dir.to_string_lossy().into_owned()));
         }
         if delete_sources && expected.is_some_and(|expected| expected != plan.sources) {
             return Err(Error::InvalidRequest("the source files changed since the preview; review the removal plan again".into()));
         }
-        let references = referenced_paths(&folder);
+        let references = referenced_paths(folder);
         let paths = plan.library_files.iter().chain(&plan.blobs).map(|f| &f.path)
             .chain(references.iter()).chain(plan.sources.iter().filter(|_| delete_sources).map(|f| &f.path));
         // Keep the locks through removal of the revision and its CAS references.
@@ -181,7 +201,7 @@ impl Library {
             }
         }
         let mut cas = self.open_cas()?;
-        for manifest in self.removal_ref_ids(&folder, plan.manifest_id.as_deref()) {
+        for manifest in self.removal_ref_ids(folder, plan.manifest_id.as_deref()) {
             cas.remove_manifest(&manifest)?;
         }
         let hashes: Vec<String> = plan.blobs.iter().filter_map(|b| b.path.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();
@@ -234,29 +254,7 @@ impl Library {
         found.sort();
         match found.len() {
             0 => Err(Error::ModelNotFound(id.to_string())),
-            1 => {
-                let folder = found.remove(0);
-                let mut path = self.models_dir();
-                let rel = folder.strip_prefix(&path).expect("model directory is below models");
-                for part in std::iter::once(None).chain(rel.components().map(Some)) {
-                    if let Some(part) = part {
-                        let name = part.as_os_str().to_string_lossy();
-                        if name.ends_with(['.', ' ']) {
-                            return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
-                        }
-                        path.push(part);
-                    }
-                    if !plain_directory(&path)? {
-                        return Err(Error::InvalidRequest(format!("refusing to remove a redirected model folder: {}", path.display())));
-                    }
-                }
-                let models = self.models_dir();
-                let actual_models = fs::canonicalize(&models).at(&models)?;
-                let actual_folder = fs::canonicalize(&folder).at(&folder)?;
-                let relative = actual_folder.strip_prefix(&actual_models)
-                    .map_err(|_| Error::InvalidRequest("the selected model folder is outside the library".into()))?;
-                Ok(models.join(relative))
-            }
+            1 => self.validate_model_folder_path(&found.remove(0)),
             _ => {
                 let list: Vec<String> = found.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
                 Err(Error::InvalidRequest(format!(
@@ -266,6 +264,50 @@ impl Library {
                 )))
             }
         }
+    }
+
+    /// Validate one exact folder below `models/` before removal or replacement.
+    /// Every component must be a plain directory (no symlink/junction/reparse point),
+    /// empty, `.`, `..`, absolute/prefix and out-of-library paths are refused, and
+    /// the canonical destination must stay below the canonical models root. Only on
+    /// Windows are trailing dot/space names refused because only Windows aliases or
+    /// trims them; other platforms preserve the folder name verbatim. Any uncertain
+    /// I/O result is returned as an error so callers preserve the original files.
+    pub(crate) fn validate_model_folder_path(&self, folder: &Path) -> Result<PathBuf> {
+        let models = self.models_dir();
+        let rel = folder.strip_prefix(&models).map_err(|_| {
+            Error::InvalidRequest(format!("the selected model folder is outside the library: {}", folder.display()))
+        })?;
+        if rel.as_os_str().is_empty() {
+            return Err(Error::InvalidRequest(format!("{} is not a model folder below models", folder.display())));
+        }
+        let mut path = models.clone();
+        for part in std::iter::once(None).chain(rel.components().map(Some)) {
+            if let Some(part) = part {
+                if !matches!(part, std::path::Component::Normal(_)) {
+                    return Err(Error::InvalidRequest(format!("unsafe model folder path: {}", folder.display())));
+                }
+                #[cfg(windows)]
+                {
+                    let name = part.as_os_str().to_string_lossy();
+                    if name.ends_with(['.', ' ']) {
+                        return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
+                    }
+                }
+                path.push(part);
+            }
+            if !plain_directory(&path)? {
+                return Err(Error::InvalidRequest(format!(
+                    "refusing to remove or replace a redirected model folder: {}",
+                    path.display()
+                )));
+            }
+        }
+        let actual_models = fs::canonicalize(&models).at(&models)?;
+        let actual_folder = fs::canonicalize(folder).at(folder)?;
+        let relative = actual_folder.strip_prefix(&actual_models)
+            .map_err(|_| Error::InvalidRequest("the selected model folder is outside the library".into()))?;
+        Ok(models.join(relative))
     }
 
     /// The manifest ids a folder's files can be referenced under: the manifest's own id, and the downloader's
@@ -795,5 +837,63 @@ mod tests {
         assert!(matches!(lib.model_removal("local/nope@imported", false), Err(Error::ModelNotFound(_))));
         assert!(matches!(lib.model_removal("local", false), Err(Error::ModelNotFound(_))));
         assert!(matches!(lib.model_removal("../elsewhere", false), Err(Error::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn normal_in_place_import_and_removal_plan_bytes_and_receipt_agree() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("elsewhere").join("Normal-F16");
+        write(&src.join("m.gguf"), b"weights on another volume");
+        let lib = lib_in(&d);
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        lib.import_folder_with(cas, &src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "Normal-F16", "imported").unwrap();
+        assert!(!dir.join("plinth.model.json.lock").exists(), "in-place import must not create a settings lock sidecar");
+
+        let plan = lib.model_removal("local/Normal-F16@imported", false).unwrap();
+        assert_eq!(plan.library_files.len(), 2, "only the manifest and the import sidecar are in the library: {plan:?}");
+        assert_eq!(plan.sources.len(), 1);
+        assert_eq!(plan.library_bytes, meta_bytes(&plan));
+        assert_eq!(plan.frees_now_bytes, plan.library_bytes, "the user's weights stay where they are: {plan:?}");
+
+        let out = lib.remove_model("local/Normal-F16@imported", false).unwrap();
+        assert_eq!(out.plan, plan, "removal receipt must match the previewed plan");
+        assert_eq!(out.frees_now_bytes, plan.frees_now_bytes);
+        assert!(out.recycled.is_empty());
+        assert!(!dir.exists());
+        assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights on another volume");
+    }
+
+    #[test]
+    fn a_user_file_named_like_the_settings_lock_is_counted_and_preserved() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("same-volume").join("LockNamed");
+        let user_data = b"user lock-named file bytes";
+        write(&src.join("m.gguf"), b"weights");
+        write(&src.join("plinth.model.json.lock"), user_data);
+        let lib = lib_in(&d);
+        lib.import_folder(&src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "LockNamed", "imported").unwrap();
+        let user_link = dir.join("plinth.model.json.lock");
+        assert_eq!(fs::read(&user_link).unwrap(), user_data);
+
+        let running = filelock::start_lock(&dir.join("m.gguf")).unwrap();
+        assert!(matches!(lib.remove_model("local/LockNamed@imported", false), Err(Error::ModelInUse(_))));
+        assert_eq!(fs::read(&user_link).unwrap(), user_data, "locking an existing user file must not change its bytes");
+        drop(running);
+
+        let plan = lib.model_removal("local/LockNamed@imported", false).unwrap();
+        let listed = plan
+            .library_files
+            .iter()
+            .find(|f| f.path == user_link)
+            .expect("user file named like the lock sidecar must be counted, not ignored by filename");
+        assert_eq!(listed.size, user_data.len() as u64);
+        let out = lib.remove_model("local/LockNamed@imported", false).unwrap();
+        assert_eq!(out.plan, plan);
+        assert!(out.plan.library_files.iter().any(|f| f.path == user_link));
+        assert!(!dir.exists());
+        assert_eq!(fs::read(src.join("plinth.model.json.lock")).unwrap(), user_data, "the user's source file is untouched");
+        assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights");
     }
 }

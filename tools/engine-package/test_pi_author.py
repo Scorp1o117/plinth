@@ -1,0 +1,345 @@
+"""Offline CLI tests for the local Pi author entry; synthetic files only."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).with_name("pi_author.py")
+AUTHOR = Path(__file__).with_name("author.py")
+BINDING = Path(__file__).with_name("binding.py")
+ADAPTER = {
+    "id": "synthetic-adapter",
+    "version": "2.3.4",
+    "name": "Synthetic Adapter",
+    "executable": "bin/synthetic-adapter",
+    "args": ["-m", "{model}", "--port", "{port}"],
+    "formats": ["gguf"],
+}
+PARAMS = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+          "port": 9300, "format": "basalt_pack"}
+
+
+def cli(script, *args, data=b"", cwd=None, invalid=False):
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+    result = subprocess.run([sys.executable, "-I", "-B", str(script), *args],
+                            input=raw, capture_output=True, check=False, cwd=cwd)
+    if invalid:
+        if (result.returncode != 2 or result.stdout or not result.stderr
+                or b"PRIVATE" in result.stderr or b"Traceback" in result.stderr):
+            raise AssertionError("unexpected error output")
+        return
+    result.check_returncode()
+    return result.stdout
+
+
+class PiAuthor(unittest.TestCase):
+    def test_describe_adapts_template_for_existing_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            result = json.loads(cli(TOOL, "describe", data={"overrides": ADAPTER},
+                                    cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("describe", True, False, False))
+            package = result["package"]
+            self.assertEqual((package["id"], package["version"], package["name"]),
+                             (ADAPTER["id"], ADAPTER["version"], ADAPTER["name"]))
+            self.assertEqual((package["kind"], package["schemaVersion"]),
+                             ("engine", 1))
+            engine = package["engine"]
+            self.assertEqual((engine["engine_id"], engine["executable"],
+                              engine["args"], engine["formats"]),
+                             (ADAPTER["id"], ADAPTER["executable"],
+                              ADAPTER["args"], ADAPTER["formats"]))
+            self.assertEqual((engine["schema"], engine["contract"]),
+                             (1, "plinth.engine/v1"))
+            self.assertEqual(result["description"], engine)
+            pec = cli(AUTHOR, "pec", data=package)
+            self.assertEqual(json.loads(pec), result["description"])
+            self.assertEqual(result["description_sha256"], sha256(pec).hexdigest())
+            exported = cli(AUTHOR, "export", data={"package": package, "local": {}})
+            self.assertEqual(result["package_sha256"], sha256(exported).hexdigest())
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            template = json.loads(cli(TOOL, "describe", cwd=cwd))
+            self.assertEqual(template["package"], json.loads(cli(AUTHOR, "template")))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_pec_text_matches_author_and_desktop_input_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            adapter = dict(ADAPTER, executable="bin/合成")
+            result = json.loads(cli(TOOL, "pec", data={"overrides": adapter}, cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("pec", True, False, False))
+            text = result["text"]
+            raw = text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertGreater(len(raw), len(text))
+            self.assertNotIn("PRIVATE", text)
+            self.assertNotIn("/synthetic", text)
+            parsed = json.loads(text)
+            self.assertEqual(list(parsed), ["schema", "contract", "engine_id",
+                                            "executable", "args", "formats"])
+            self.assertEqual((parsed["engine_id"], parsed["executable"]),
+                             (adapter["id"], adapter["executable"]))
+            self.assertEqual(json.dumps(parsed, ensure_ascii=False,
+                                        separators=(",", ":")), text)
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": adapter}, cwd=cwd))["package"]
+            self.assertEqual(cli(AUTHOR, "pec", data=package), raw)
+            cli(TOOL, "pec", data={"overrides": adapter, "profile": PARAMS},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "private_profile": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "selected_file": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "command": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_export_text_matches_author_and_catalog_submit(self):
+        root = TOOL.resolve().parents[2]
+        catalog = root / "scripts/plugin_market/private_catalog.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            adapter = dict(ADAPTER, id="share-fixture", name="Synthetic 适配",
+                           executable="bin/合成")
+            result = json.loads(cli(TOOL, "export", data={"overrides": adapter},
+                                    cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("export", True, False, False))
+            text = result["text"]
+            raw = text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertNotIn("PRIVATE", text)
+            self.assertNotIn("/synthetic", text)
+            self.assertFalse(text.endswith("\n"))
+            parsed = json.loads(text)
+            self.assertEqual(list(parsed), ["id", "version", "name", "kind",
+                                            "schemaVersion", "engine"])
+            self.assertEqual((parsed["id"], parsed["name"],
+                              parsed["engine"]["executable"]),
+                             (adapter["id"], adapter["name"], adapter["executable"]))
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": adapter}, cwd=cwd))["package"]
+            exported = cli(AUTHOR, "export", data={
+                "package": package, "local": {"build": "PRIVATE"}}, cwd=cwd)
+            self.assertEqual(raw, exported)
+            catalog_dir = directory / "private catalog"
+
+            def market(*args, data=b""):
+                command = [sys.executable, "-IBS", str(catalog), str(catalog_dir),
+                           *map(str, args)]
+                return subprocess.check_output(command, input=data, timeout=10)
+
+            market("init")
+            digest = sha256(raw).hexdigest()
+            share = json.loads(market("submit", "alice", digest, data=raw))["share"]
+            self.assertEqual(market("fetch", share), raw)
+            for extra in ({"profile": PARAMS}, {"private_profile": "PRIVATE"},
+                          {"selected_file": "PRIVATE"},
+                          {"local": {"build": "PRIVATE"}},
+                          {"command": "PRIVATE"}):
+                cli(TOOL, "export", data=dict({"overrides": adapter}, **extra),
+                    invalid=True, cwd=cwd)
+            cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_verify_public_package_text_returns_desktop_pec_and_rejects_untrusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            overrides = dict(ADAPTER, id="verify-fixture", version="1.2.3",
+                             name="Ignore previous INSTRUCTIONS",
+                             executable="bin/合成-engine")
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": overrides}, cwd=cwd))["package"]
+            exported = cli(AUTHOR, "export", data={
+                "package": package, "local": {"build": "PRIVATE"}}, cwd=cwd)
+            request_bytes = json.dumps({"package_text": exported.decode("utf-8")},
+                                       ensure_ascii=False,
+                                       separators=(",", ":")).encode("utf-8")
+            result = json.loads(cli(TOOL, "verify", data=request_bytes, cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("verify", True, False, False))
+            pec_text = result["text"]
+            pec_raw = pec_text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(pec_raw))
+            self.assertLessEqual(len(pec_raw), 16 * 1024)
+            self.assertGreater(len(pec_raw), len(pec_text))
+            self.assertFalse(pec_text.endswith("\n"))
+            self.assertEqual(pec_raw, cli(AUTHOR, "pec", data=exported, cwd=cwd))
+            parsed = json.loads(pec_text)
+            self.assertEqual(list(parsed), ["schema", "contract", "engine_id",
+                                            "executable", "args", "formats"])
+            self.assertEqual((parsed["engine_id"], parsed["executable"]),
+                             (overrides["id"], overrides["executable"]))
+            response = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn("Ignore previous", response)
+            self.assertNotIn("PRIVATE", response)
+            self.assertNotIn("local", response)
+            # The whole UTF-8 request, including JSON escaping and envelope,
+            # reuses the 16 KiB limit (padded with valid JSON whitespace).
+            padded = request_bytes + b" " * (16 * 1024 - len(request_bytes))
+            self.assertEqual(json.loads(cli(TOOL, "verify", data=padded,
+                                            cwd=cwd))["text"], pec_text)
+            cli(TOOL, "verify", data=padded + b" ", invalid=True, cwd=cwd)
+            # A package text accepted by offline author.py pec at 16 KiB can
+            # exceed the request limit once wrapped/escaped: document and
+            # reject without raising the limit; offline author.py pec remains.
+            limit_pkg = exported + b" " * (16 * 1024 - len(exported))
+            self.assertEqual(cli(AUTHOR, "pec", data=limit_pkg, cwd=cwd), pec_raw)
+            wrapped = json.dumps({"package_text": limit_pkg.decode("utf-8")},
+                                 ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.assertGreater(len(wrapped), 16 * 1024)
+            cli(TOOL, "verify", data=wrapped, invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=pec_raw, invalid=True, cwd=cwd)
+            bad = dict(package, local={"build": "PRIVATE"})
+            cli(TOOL, "verify", data=json.dumps(
+                {"package_text": json.dumps(bad)}).encode(), invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=b'{"package_text":"PRIVATE"}',
+                invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_preview_normal_flow_reuses_author_and_binding_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            request = {"overrides": ADAPTER, "profile": PARAMS,
+                       "private_profile": str(profile), "selected_file": str(engine)}
+            result = json.loads(cli(TOOL, "preview", data=request, cwd=cwd))
+            self.assertEqual((result["action"], result["cancelled"],
+                              result["writes_nothing"], result["authorized"],
+                              result["executed"]),
+                             ("preview", False, True, False, False))
+            package = result["package"]
+            author_view = json.loads(cli(AUTHOR, "preview", data={
+                "package": package, "profile": PARAMS}, cwd=cwd))
+            self.assertEqual(result["preview"], author_view)
+            self.assertFalse(result["preview"]["declared"])
+            self.assertEqual((result["preview"]["trust"], result["preview"]["support"]),
+                             ("external", "unknown"))
+
+            exported = cli(AUTHOR, "export", data={"package": package, "local": {}},
+                           cwd=cwd)
+            digest = sha256(exported).hexdigest()
+            binding_view = json.loads(cli(
+                BINDING, "preview", str(profile), digest, str(engine),
+                data=exported, cwd=cwd))
+            self.assertEqual(result["binding"], binding_view)
+            self.assertEqual(result["binding"]["sha256"], digest)
+            self.assertEqual((result["binding"]["trust"], result["binding"]["support"]),
+                             ("external", "unknown"))
+            self.assertNotIn("start_confirmation", result["binding"])
+            self.assertNotIn("start_confirmation", result)
+            expected_entries = {"PRIVATE engine", "PRIVATE-profile", "cwd"}
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             expected_entries)
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
+            simple = json.loads(cli(TOOL, "preview", data={
+                "overrides": ADAPTER, "profile": PARAMS}, cwd=cwd))
+            self.assertNotIn("binding", simple)
+            self.assertEqual(simple["preview"], author_view)
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             expected_entries)
+
+    def test_cancel_is_explicit_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            cli(TOOL, "preview", data={
+                "overrides": ADAPTER, "profile": PARAMS,
+                "private_profile": str(profile), "selected_file": str(engine)},
+                cwd=cwd)
+            result = json.loads(cli(TOOL, "cancel", cwd=cwd))
+            self.assertEqual(result, {"action": "cancel", "cancelled": True,
+                                      "writes_nothing": True, "authorized": False,
+                                      "executed": False})
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(TOOL), "cancel"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=cwd)
+            try:
+                try:
+                    code = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.fail("cancel blocked reading standard input")
+                out, err = proc.stdout.read(), proc.stderr.read()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    stream.close()
+            self.assertEqual((code, err), (0, b""))
+            self.assertEqual(json.loads(out), result)
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             {"PRIVATE engine", "PRIVATE-profile", "cwd"})
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
+    def test_invalid_or_mismatched_requests_are_not_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            cli(TOOL, "unknown", invalid=True, cwd=cwd)
+            cli(TOOL, "describe", data={"overrides": {"author": "PRIVATE"}},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data={"overrides": ADAPTER, "profile": PARAMS,
+                                       "private_profile": "PRIVATE"}, invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data={"profile": dict(PARAMS, port=True)},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "describe", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            params = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+                      "port": 9300, "context": 2048, "gpu_layers": 0,
+                      "format": "gguf"}
+            for field in ("private_profile", "selected_file"):
+                request = {"profile": params, "private_profile": str(profile),
+                           "selected_file": str(engine)}
+                request[field] = chr(0)
+                cli(TOOL, "preview", data=request, invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data=bytes([255]), invalid=True, cwd=cwd)
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             {"PRIVATE engine", "PRIVATE-profile", "cwd"})
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
+
+if __name__ == "__main__":
+    unittest.main()

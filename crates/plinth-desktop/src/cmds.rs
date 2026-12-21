@@ -578,6 +578,11 @@ pub fn engine_list(m: M<'_>) -> Value {
 }
 
 #[tauri::command]
+pub fn engine_preview_description(req: crate::custom_engine_preview::CustomEnginePreviewReq) -> R<Value> {
+    crate::custom_engine_preview::preview_description(req).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
 pub fn engine_scan_list(m: M<'_>) -> Value {
     let i = m.inner.lock().unwrap();
     json!({ "folders": i.scan_dirs, "env": [] })

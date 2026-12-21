@@ -20,6 +20,30 @@ if os.name == "posix":
         "PrivateCatalogTest.test_posix_private_catalog_rejects_owner_and_mode_mismatches",
     )
 
+BROWSE_REQUIRED = (
+    "BrowseTest.test_browse_select_shows_metadata_permissions_and_preview_without_writing",
+    "BrowseTest.test_browse_lists_and_selects_versions_by_number_and_share_without_swap",
+    "BrowseTest.test_browse_query_filters_snapshot_numbering_and_rechecks_changes",
+    "BrowseTest.test_browse_compare_old_selected_version_is_read_only",
+    "BrowseTest.test_browse_compare_old_withdrawn_cross_package_and_unknown_policy",
+    "BrowseTest.test_browse_compare_old_rejects_changed_old_and_option_conflicts",
+    "BrowseTest.test_browse_releases_lock_while_waiting_and_rejects_stale_withdrawal",
+    "BrowseTest.test_browse_other_entry_change_preserves_selected_entry",
+    "BrowseTest.test_browse_rejects_same_share_changed_entry_after_revalidation",
+    "BrowseTest.test_browse_rejects_raw_catalog_tamper_before_revalidation",
+    "BrowseTest.test_browse_revalidate_rejects_changed_key_fields",
+    "BrowseTest.test_browse_pec_outputs_only_validated_public_description",
+    "BrowseTest.test_browse_pec_cancel_and_withdrawn_have_no_output",
+    "BrowseTest.test_browse_pec_changed_same_entry_has_no_output",
+    "BrowseTest.test_browse_pec_invalid_description_has_no_output",
+    "BrowseTest.test_browse_cancel_leaves_inputs_untouched",
+    "BrowseTest.test_browse_unavailable_branches_leave_no_writes",
+)
+
+WORKFLOW_REQUIRED = (
+    "TwoProfileWorkflowTest.test_author_share_browse_pec_import_update_rollback",
+)
+
 
 class CatalogResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
@@ -33,13 +57,20 @@ class CatalogResult(unittest.TextTestResult):
 
 if __name__ == "__main__":
     loader = unittest.TestLoader()
-    loader.testNamePatterns = ["test_private_catalog." + name for name in REQUIRED]
-    suite = loader.discover(str(Path(__file__).resolve().parent), pattern="test_private_catalog.py")
+    patterns = []
+    suite = unittest.TestSuite()
+    for module, names in (("test_private_catalog", REQUIRED), ("test_browse", BROWSE_REQUIRED),
+                          ("test_workflow", WORKFLOW_REQUIRED)):
+        module_patterns = [f"{module}.{name}" for name in names]
+        loader.testNamePatterns = module_patterns
+        patterns.extend(module_patterns)
+        suite.addTests(loader.discover(str(Path(__file__).resolve().parent),
+                                       pattern=f"{module}.py"))
     result = unittest.TextTestRunner(verbosity=2, resultclass=CatalogResult).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)
     if not result.testsRun:
         raise SystemExit("No private catalog tests ran")
-    for name in loader.testNamePatterns:
+    for name in patterns:
         if result.passed.count(name) != 1:
             raise SystemExit(f"Required test must pass exactly once: {name}")

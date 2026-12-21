@@ -235,6 +235,217 @@ function mtpChip(c, f) {
   const s = M.mtp.get(path);
   return s && s.state === 'old' && !s.dismissed ? `<span class="chip">${ico('download', true)}${t('models.mtp_update')}</span>` : '';
 }
+/* ---------- explicit shared companions in the preview (never guessed or preselected) ---------- */
+const SHARED_ROLES = [
+  { id: 'draft', kind: 'draft', key: 'models.shared_role_draft' },
+  { id: 'vision', kind: 'mmproj', key: 'models.shared_role_vision' },
+  { id: 'ple', kind: 'ple', key: 'models.shared_role_ple' },
+];
+const SHARED_STATE_KEYS = {
+  bound: 'models.shared_state_bound',
+  already_bound: 'models.shared_state_already_bound',
+  kept_existing: 'models.shared_state_kept_existing',
+  refused: 'models.shared_state_refused',
+};
+function newShared() {
+  return {
+    draft: { on: false, companion: '', models: [], profile: 'Shared MTP' },
+    vision: { on: false, companion: '', models: [] },
+    ple: { on: false, companion: '', models: [] },
+  };
+}
+function sharedState(i) { if (!i.shared) i.shared = newShared(); return i.shared; }
+function sharedCatalog(i) {
+  const selected = new Set(i.selected || []);
+  const files = [];
+  for (const c of i?.candidates || []) {
+    if (!selected.has(c.id)) continue;
+    for (const f of c.files || []) {
+      // Rust preview is authoritative for shared-binding eligibility (relative .gguf and not a
+      // later split shard, including downloader-renamed copies such as "…-00002-of-00002 (1).gguf").
+      if (typeof f?.name !== 'string' || f.bindable !== true) continue;
+      files.push({ candidate: c.id, file: f.name, kind: f.kind || 'model', size_gb: f.size_gb });
+    }
+  }
+  return { files, models: files.filter((f) => f.kind === 'model') };
+}
+const sharedRefValue = (r) => JSON.stringify({ candidate: r.candidate, file: r.file });
+const sharedKey = (r) => `${r.candidate}\u0000${r.file}`;
+function parseSharedRef(value) {
+  if (!value) return null;
+  try {
+    const o = JSON.parse(value);
+    if (o && typeof o.candidate === 'string' && typeof o.file === 'string') return { candidate: o.candidate, file: o.file };
+  } catch { /* not a selection */ }
+  return null;
+}
+function sharedRefFromKey(key) {
+  const text = String(key || '');
+  const at = text.indexOf('\u0000');
+  if (at < 0) return parseSharedRef(text);
+  return { candidate: text.slice(0, at), file: text.slice(at + 1) };
+}
+function hasSelectedModel(i) {
+  return i?.candidates?.some((c) => !c.companion_only && i.selected?.includes(c.id));
+}
+function sharedIncomplete(i) {
+  const st = i?.shared;
+  if (!st) return false;
+  for (const role of SHARED_ROLES) {
+    const s = st[role.id];
+    if (!s?.on) continue;
+    const ref = parseSharedRef(s.companion);
+    if (!ref || !i.selected.includes(ref.candidate) || !s.models?.length ||
+        s.models.some((key) => !i.selected.includes(sharedRefFromKey(key)?.candidate))) return true;
+    if (role.id === 'draft' && !String(s.profile || '').trim()) return true;
+  }
+  return false;
+}
+function sharedPayload(i) {
+  const st = i?.shared;
+  if (!st) return [];
+  const out = [];
+  for (const role of SHARED_ROLES) {
+    const s = st[role.id];
+    if (!s?.on) continue;
+    const companion = parseSharedRef(s.companion);
+    if (!companion) continue;
+    const models = (s.models || []).map(sharedRefFromKey).filter(Boolean);
+    if (!models.length) continue;
+    const item = { role: role.id, companion, models };
+    if (role.id === 'draft') item.profile = String(s.profile || '').trim();
+    out.push(item);
+  }
+  return out;
+}
+function sharedPreviewHtml(i) {
+  if (!i?.candidates || i.added || i.error || i.conflict || i.shared_failure) return '';
+  const st = sharedState(i);
+  const { files, models: liveModels } = sharedCatalog(i);
+  const roles = SHARED_ROLES.filter((role) => files.some((f) => f.kind === role.kind));
+  if (!roles.length || !liveModels.length) return '';
+  const label = (r) => `${r.candidate} · ${r.file}`;
+  const blocks = roles.map((role) => {
+    const s = st[role.id];
+    const companions = files.filter((f) => f.kind === role.kind);
+    const options = `<option value="">${t('models.shared_choose_companion')}</option>` + companions
+      .map((f) => `<option value="${esc(sharedRefValue(f))}"${s.companion === sharedRefValue(f) ? ' selected' : ''}>${esc(label(f))}</option>`).join('');
+    const modelRows = liveModels.map((m) => {
+      const key = sharedKey(m);
+      return `<label class="check"><input type="checkbox" data-shared-model="${role.id}" data-shared-candidate="${esc(m.candidate)}" data-shared-file="${esc(m.file)}"${(s.models || []).includes(key) ? ' checked' : ''}><span class="mono">${esc(label(m))}</span></label>`;
+    }).join('');
+    const profile = role.id === 'draft'
+      ? `<div class="input-row"><input class="input" data-shared-profile="draft" value="${esc(s.profile || '')}" placeholder="${ta('models.shared_profile_placeholder')}" aria-label="${ta('models.shared_profile')}" autocomplete="off"></div>`
+      : '';
+    return `<div class="stack" data-shared-role-box="${role.id}">
+      <label class="check"><input type="checkbox" data-shared-role="${role.id}"${s.on ? ' checked' : ''}><span class="t-item">${t(role.key)}</span></label>
+      ${s.on ? `<div class="stack" id="imp-shared-${role.id}">
+        <div class="input-row"><select class="input" data-shared-companion="${role.id}" aria-label="${ta(role.key)}">${options}</select></div>
+        ${profile}
+        <p class="t-meta">${t('models.shared_models')}</p>
+        <div class="stack">${modelRows}</div>
+      </div>` : ''}
+    </div>`;
+  }).join('');
+  return `<div class="stack" id="imp-shared">
+    <div><p class="t-item">${ico('link', true)} ${t('models.shared_title')}</p><p class="t-meta">${t('models.shared_help')}</p></div>
+    ${blocks}
+    ${sharedIncomplete(i) ? `<p class="t-meta" id="imp-shared-incomplete" role="status">${ico('info', true)} ${t('models.shared_incomplete')}</p>` : ''}
+  </div>`;
+}
+function sharedResultHtml(i) {
+  const reports = Array.isArray(i?.shared_bindings) ? i.shared_bindings : [];
+  if (!reports.length) return '';
+  const roleName = (id) => { const r = SHARED_ROLES.find((x) => x.id === id); return r ? t(r.key) : id; };
+  const blocks = reports.map((report) => {
+    const comp = report.companion || {};
+    const rows = (report.models || []).map((m) => {
+      const state = SHARED_STATE_KEYS[m.state] ? t(SHARED_STATE_KEYS[m.state]) : String(m.state || '');
+      const detail = m.detail ? `: ${esc(String(m.detail))}` : '';
+      return `<li class="t-meta"><span class="mono">${esc(m.id || `${m.candidate || ''} · ${m.file || ''}`)}</span> — ${esc(state)}${detail}</li>`;
+    }).join('');
+    return `<div class="stack" data-shared-result="${esc(report.role || '')}">
+      <p class="t-item">${esc(roleName(report.role))} · <span class="mono">${esc(comp.id || `${comp.candidate || ''} · ${comp.file || ''}`)}</span></p>
+      <ul class="items">${rows}</ul>
+    </div>`;
+  }).join('');
+  const kept = reports.flatMap((report) => Array.isArray(report.recovery_files) ? report.recovery_files : []);
+  const recovery = kept.length ? `<div data-shared-recovery="1"><p class="t-meta">${t('models.shared_recovery_files')}</p><ul>${kept.map((p) => `<li class="mono">${esc(String(p))}</li>`).join('')}</ul></div>` : '';
+  return `<div class="stack" id="import-shared-result" role="status"><p class="t-item">${t('models.shared_result_title')}</p>${blocks}${recovery}</div>`;
+}
+const SHARED_REASON_KEYS = {
+  lock_failed: 'models.shared_reason_lock_failed',
+  write_failed: 'models.shared_reason_write_failed',
+  not_attempted: 'models.shared_reason_not_attempted',
+  rolled_back: 'models.shared_reason_rolled_back',
+  conflict_preserved: 'models.shared_reason_conflict_preserved',
+  rollback_failed: 'models.shared_reason_rollback_failed',
+  uncertain: 'models.shared_reason_uncertain',
+  kept_existing: 'models.shared_reason_kept_existing',
+  refused: 'models.shared_reason_refused',
+};
+const SHARED_CONFLICT_KEYS = {
+  external_modified: 'models.shared_conflict_external_modified',
+  external_removed: 'models.shared_conflict_external_removed',
+  external_replaced: 'models.shared_conflict_external_replaced',
+  uncertain: 'models.shared_conflict_uncertain',
+  restore_failed: 'models.shared_conflict_restore_failed',
+};
+function sharedRoleName(id) { const r = SHARED_ROLES.find((x) => x.id === id); return r ? t(r.key) : String(id || ''); }
+function sharedRefLabel(m) {
+  if (m?.candidate && m?.file) return `${m.candidate} · ${m.file}`;
+  return String(m?.model || m?.id || '');
+}
+function sharedCompanionLabel(m) {
+  if (m?.companion_candidate && m?.companion_file) return `${m.companion_candidate} · ${m.companion_file}`;
+  return String(m?.companion || '');
+}
+function sharedFailureHtml(i) {
+  const f = i?.shared_failure;
+  if (!f) return '';
+  const applied = Array.isArray(f.applied) ? f.applied : [];
+  const unapplied = Array.isArray(f.unapplied) ? f.unapplied : [];
+  const conflicts = Array.isArray(f.conflicts) ? f.conflicts : [];
+  const appliedItems = applied.map((m) => {
+    const state = m.state === 'already_bound' ? t('models.shared_state_already_bound') : t('models.shared_state_bound');
+    const comp = m.companion ? ` · ${sharedCompanionLabel(m)}` : '';
+    const profile = m.profile ? ` · ${String(m.profile)}` : '';
+    return `<li class="t-meta"><span class="mono">${esc(sharedRefLabel(m))}</span> — ${esc(sharedRoleName(m.role))} · ${esc(state)}${esc(comp)}${esc(profile)}</li>`;
+  }).join('');
+  const unappliedItems = unapplied.map((m) => {
+    let label;
+    if (m.state === 'kept_existing') label = t('models.shared_state_kept_existing');
+    else if (m.state === 'refused') label = t('models.shared_state_refused');
+    else label = t(SHARED_REASON_KEYS[m.reason] || 'models.shared_reason_not_applied');
+    const comp = m.companion ? ` · ${sharedCompanionLabel(m)}` : '';
+    const profile = m.profile ? ` · ${String(m.profile)}` : '';
+    const detail = m.detail ? `: ${String(m.detail)}` : '';
+    return `<li class="t-meta"><span class="mono">${esc(sharedRefLabel(m))}</span> — ${esc(sharedRoleName(m.role))} · ${esc(label)}${esc(detail)}${esc(comp)}${esc(profile)}</li>`;
+  }).join('');
+  const conflictItems = conflicts.map((c) => {
+    const label = t(SHARED_CONFLICT_KEYS[c.kind] || c.kind || 'models.shared_conflict_uncertain');
+    const detail = c.detail ? `: ${String(c.detail)}` : '';
+    return `<li class="t-meta"><span class="mono">${esc(c.folder || '')}</span> — ${esc(label)}${esc(detail)}</li>`;
+  }).join('');
+  const recovery = [];
+  if (conflicts.length) recovery.push('models.shared_recovery_conflicts');
+  if (conflicts.some((c) => c.kind === 'restore_failed')) recovery.push('models.shared_recovery_rollback');
+  if (applied.length && unapplied.some((m) => m.state === 'not_applied')) recovery.push('models.shared_recovery_partial');
+  if (!recovery.length) recovery.push('models.shared_recovery_nothing');
+  return `<div class="err-block" id="import-shared-failure" role="alert" data-shared-reread="${i.shared_reread ? '1' : '0'}">${ico('warning')}<div class="grow">
+    <p class="t-item">${t('models.shared_failure_title')}</p>
+    ${f.detail ? `<p class="t-meta" id="import-shared-detail">${esc(String(f.detail))}</p>` : ''}
+    <p class="t-item">${t('models.shared_applied')}</p>
+    ${applied.length ? `<ul class="items">${appliedItems}</ul>` : `<p class="t-meta">${t('models.shared_none_applied')}</p>`}
+    <p class="t-item">${t('models.shared_unapplied')}</p>
+    ${unapplied.length ? `<ul class="items">${unappliedItems}</ul>` : `<p class="t-meta">${t('models.shared_none_unapplied')}</p>`}
+    ${conflicts.length ? `<p class="t-item">${t('models.shared_conflicts')}</p><ul class="items">${conflictItems}</ul>` : ''}
+    ${recovery.map((k) => `<p class="t-meta" data-shared-recovery="1">${ico('info', true)} ${t(k)}</p>`).join('')}
+    <p class="t-meta" id="import-shared-reread">${ico('refresh', true)} ${t('models.shared_reread')}</p>
+    <div class="chips"><button class="btn btn-outline sm" data-action="imp-scan">${ico('search', true)}${t('models.shared_reread_action')}</button></div>
+  </div></div>`;
+}
+
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
@@ -244,7 +455,7 @@ function importHtml() {
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
   const folderHint = hasMixedWeights ? 'models.import_mixed_weights'
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
-  const totalLabel = hasMixedWeights ? th('models.import_entries', { n: raw(total) })
+  const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
@@ -257,10 +468,13 @@ function importHtml() {
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
+      ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}
+      ${sharedFailureHtml(i)}
+      ${sharedResultHtml(i)}
       ${importBar(S.importing)}
-      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
@@ -534,13 +748,18 @@ export const actions = {
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
   async 'model-pick'(b) { const used = await useModel(M.detail, M.sel); if (used === false) return bad(b, t('models.this_model_cant_be_used')); if (used) closeDlg($('#dlg-model')); },
   async 'model-use'(b) { if ((await useModel(b.dataset.repo, null)) === false) bad(b, t('models.this_model_cant_be_used')); },
-  async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
-  async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
+  async 'imp-pick'() { if (S.importing) return; const p = await api.pickFolder(); if (p && !S.importing) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
+  async 'imp-scan'() { if (S.importing) return; M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
   'imp-toggle'(b) {
-    if (!M.imp?.candidates) return;
+    if (S.importing || !M.imp?.candidates) return;
     const all = M.imp.candidates.map((c) => c.id);
     M.imp.selected = b.dataset.mode === 'all' ? all : [];
+    if (M.imp.candidates.some((c) => c.files?.some((f) => SHARED_ROLES.some((role) => role.kind === f.kind)))) {
+      if (!M.imp.selected.length) M.imp.shared = newShared();
+      draw();
+      return;
+    }
     setCandidateTicks(el(), M.imp.selected);
     const none = !M.imp.selected.length;
     b.dataset.mode = none ? 'all' : 'none';
@@ -586,6 +805,7 @@ export const actions = {
     catch (e) { toast(e.message, 'error'); }
   },
   async 'imp-add'() { await doImport(false); },
+  'imp-cancel'() { if (S.importing) return; M.imp = null; draw(); },
   // The conflict was shown with the model that is already there, and this is the person's explicit yes to replacing it.
   async 'imp-replace'() { await doImport(true); },
   'imp-conflict-back'() { M.imp = { ...M.imp, conflict: null }; draw(); },
@@ -603,13 +823,18 @@ export const actions = {
  * backend refreshes the record and says so (`refreshed`), and the screen ends on a success message either way.
  */
 async function doImport(replace) {
-  if (S.importing || !M.imp?.path) return;
+  if (S.importing || !M.imp?.path || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
   S.importing = { pct: 0, message: null };
   if (replace) M.imp = { ...M.imp, conflict: null };
   draw();
   try {
-    const r = await api.importFolder(M.imp.path, true, M.imp.selected || [], replace);
-    M.imp = { ...r, path: M.imp.path, selected: M.imp.selected || [], conflict: null, error: null };
+    const { path, shared: choices } = M.imp;
+    // Keep the receipt's first import launchable even when a projector was ticked first.
+    const extras = new Set(M.imp.candidates.filter((c) => c.companion_only).map((c) => c.id));
+    const selected = [...M.imp.selected].sort((a, b) => Number(extras.has(a)) - Number(extras.has(b)));
+    const shared = sharedPayload(M.imp);
+    const r = await api.importFolder(path, true, selected, replace, shared);
+    M.imp = { ...r, path, selected, conflict: null, error: null, shared: choices, shared_failure: null };
     await import('../store.js').then((m) => m.refresh(['library']));
     notify('import-complete');
     toast(r.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library'));
@@ -618,6 +843,12 @@ async function doImport(replace) {
     if (e.code === 'import_conflict' || e.code === 'import_conflict_legacy') {
       const p = errParts(e);
       M.imp = { ...M.imp, error: null, conflict: { what: p.what, why: p.why } };
+    } else if (e.params?.shared_binding) {
+      // The binding transaction failed. Show the engine's fresh re-read of applied/unapplied/conflicting
+      // items and the safe recovery, re-read the library, and do not offer a blind retry of the same click.
+      M.imp = { ...M.imp, error: null, shared_failure: { ...e.params.shared_binding, detail: e.message }, shared_reread: false };
+      await import('../store.js').then((m) => m.refresh(['library'])).catch(() => {});
+      if (M.imp) M.imp = { ...M.imp, shared_reread: true };
     } else {
       M.imp = { ...M.imp, error: e.message };
     }
@@ -626,7 +857,34 @@ async function doImport(replace) {
 
 /** The ticks of the import preview: the screen keeps which candidates will be imported (issue #39). */
 export function onChange(e) {
+  if (S.importing) return;
   const box = e.target;
+  if (box?.dataset?.sharedRole && M.imp) {
+    const s = sharedState(M.imp)[box.dataset.sharedRole];
+    if (s) { s.on = !!box.checked; draw(); }
+    return;
+  }
+  if (box?.dataset?.sharedCompanion && M.imp) {
+    const s = sharedState(M.imp)[box.dataset.sharedCompanion];
+    if (s) { s.companion = box.value || ''; draw(); }
+    return;
+  }
+  if (box?.dataset?.sharedModel && M.imp) {
+    const s = sharedState(M.imp)[box.dataset.sharedModel];
+    if (s) {
+      const key = sharedKey({ candidate: box.dataset.sharedCandidate || '', file: box.dataset.sharedFile || '' });
+      const has = (s.models || []).includes(key);
+      if (box.checked && !has) s.models = [...(s.models || []), key];
+      if (!box.checked && has) s.models = (s.models || []).filter((k) => k !== key);
+      draw();
+    }
+    return;
+  }
+  if (box?.dataset?.sharedProfile && M.imp) {
+    const s = sharedState(M.imp).draft;
+    if (s) s.profile = box.value;
+    return;
+  }
   if (!box?.dataset?.imp || !M.imp?.candidates) return;
   const has = M.imp.selected.includes(box.dataset.imp);
   if (box.checked && !has) M.imp.selected.push(box.dataset.imp);
@@ -634,13 +892,36 @@ export function onChange(e) {
   const all = M.imp.selected.length === M.imp.candidates.length;
   const toggle = el().querySelector('[data-action="imp-toggle"]');
   if (toggle) { toggle.dataset.mode = all ? 'none' : 'all'; toggle.innerHTML = `${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}`; }
-  el().querySelector('[data-action="imp-add"]')?.setAttribute('aria-disabled', String(!M.imp.selected.length));
+  el().querySelector('[data-action="imp-add"]')?.setAttribute('aria-disabled', String(!M.imp.selected.length || sharedIncomplete(M.imp) || !!M.imp.shared_failure));
+  if (M.imp.shared) {
+    const selected = new Set(M.imp.selected);
+    const { files, models } = sharedCatalog(M.imp);
+    for (const role of SHARED_ROLES) {
+      const s = M.imp.shared[role.id];
+      if (!s) continue;
+      s.models = (s.models || []).filter((key) => selected.has(String(key).split('\u0000')[0]));
+      const ref = parseSharedRef(s.companion);
+      if (ref && !selected.has(ref.candidate)) s.companion = '';
+      if (!models.length || !files.some((f) => f.kind === role.kind)) s.on = false;
+    }
+    draw();
+  }
+}
+
+/** The draft profile name is kept while typing; no other field uses this input. */
+export function onInput(e) {
+  if (e.target?.dataset?.sharedProfile && M.imp) {
+    const s = sharedState(M.imp).draft;
+    if (s) s.profile = e.target.value;
+    const btn = el().querySelector('[data-action="imp-add"]');
+    if (btn) btn.setAttribute('aria-disabled', String(S.importing || !(M.imp.selected || []).length || sharedIncomplete(M.imp) || !!M.imp.shared_failure));
+  }
 }
 
 async function scan() {
   const p = M.imp.path;
   if (!p) { M.imp = { path: '', error: t('models.enter_a_folder_path_first') }; return draw(); }
-  try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).map((c) => c.id) }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
+  try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).filter((c) => !c.companion_only).map((c) => c.id), shared: newShared() }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
   draw();
 }
 export function onKey(e) { if (e.key === 'Enter' && imeKeystroke(e)) return; if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }

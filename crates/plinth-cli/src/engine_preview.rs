@@ -85,6 +85,8 @@ fn summary(view: &Preview<'_>) -> serde_json::Value {
         "evidence": support_reason(&view.support),
         "trust": trust_word(&view.trust),
         "loadable": view.trust.loadable(),
+        "slots": view.slots(),
+        "fixed_args": view.fixed_args(),
         "authorized": false,
         "executed": false,
     })
@@ -96,5 +98,12 @@ fn print_text(view: &Preview<'_>) {
     println!("  declared: {}", if view.declared { "yes" } else { "no" });
     println!("  independent evidence: {} ({})", support_word(&view.support), support_reason(&view.support));
     println!("  trust: {} (loadable: {})", trust_word(&view.trust), view.trust.loadable());
+    let slots = view.slots();
+    if slots.is_empty() {
+        println!("  slots: none");
+    } else {
+        println!("  slots: {}", slots.join(", "));
+    }
+    println!("  fixed args: {}", view.fixed_args());
     println!("  authorized: no; executed: no");
 }

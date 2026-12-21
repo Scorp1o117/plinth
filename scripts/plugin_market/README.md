@@ -179,15 +179,21 @@ Import and removal still require separate consent.
 只能查看变更。比较保留旧绑定，不生成确认值，导入和解绑仍需分别同意。
 
 Commands lock this catalog through the entire operation, including binding
-commit. Retry a busy command. Preserve a conflicting or damaged directory for
+commit; the interactive browser holds the lock only to list a snapshot and again
+to revalidate and preview after the selection, not while waiting for input.
+Retry a busy command. Preserve a conflicting or damaged directory for
 inspection. The checksum detects accidental damage, not forgery or rollback
 by its owner. Actor names simulate users under one OS account. No authentication,
 network or cross-catalog withdrawal service is provided. Always reopen the same
 directory. The standalone demo below has no access to this history.
+交互浏览器仅在列出快照和选择后重新校验、预览时持锁，等待输入时不持锁。
 占用时请重试。冲突或损坏时请保留现场。作者名仅模拟身份，校验不能防范目录所有者
 伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
 
 Run `python3 -IBS scripts/plugin_market/test_private_catalog.py -v`.
+Run the two-profile end-to-end author → share → browse/PEC → confirm import → update/rollback regression with
+`python -IBS scripts/plugin_market/test_workflow.py -v`.
+用 `python -IBS scripts/plugin_market/test_workflow.py -v` 运行双配置作者投稿/分享、浏览与 PEC、确认导入、更新回滚端到端回归。
 
 ## Preview a share or offline package / 预览分享或离线包
 
@@ -222,6 +228,118 @@ The author is simulated and `verified` stays false. Nothing is installed or run.
 
 Run the cross-module tests / 运行跨模块测试
 `python -IBS scripts/plugin_market/test_preview.py -v`.
+
+## Browse a private catalog before import / 导入前浏览私有目录
+
+Browse an existing private catalog directory, choose an active package, show its
+source, version, permissions and a read-only pre-import preview without writing
+a binding. The browser reuses the private catalog lock/restore and the preview
+confirmation from `link.py`; it never downloads, installs, trusts, changes
+permissions, or runs an engine.
+打开已有的私有目录，选择可用包，显示来源、版本、权限及只读的导入前预览；不会写入绑定，
+也不会下载、安装、写入信任、修改权限或运行引擎。
+
+```sh
+python -IBS scripts/plugin_market/browse.py "$DIR" "$PROFILE" "$FILE" '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}'
+```
+
+Use `--query QUERY` (or `--query=QUERY`) to filter the initial list with the
+existing catalog search: a case-insensitive substring over the share key
+(`author/id@version`) and public name (v1 packages have no separate description
+field). Numbers refer only to the filtered snapshot and remain bound to those
+entries during the lock/revalidation step; an empty filter result cancels safely,
+and withdrawal, cancel and `--pec` behavior are unchanged.
+用 `--query QUERY`（或 `--query=QUERY`）复用现有目录搜索按分享键
+（`author/id@version`）与公开名称做不区分大小写子串筛选（v1 包没有独立描述字段）；
+编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
+`--pec` 纯输出行为不变。
+
+### Compare the selected version with an old share / 与显式旧版分享比较
+
+Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
+share from the same catalog after selecting the new version; `browse.py DIR
+--compare-old OLD_SHARE [--json]` needs no profile/file, and the full existing
+form validates local inputs internally without printing them. The read-only
+result reuses the existing compare classification and same-snapshot lock
+revalidation, and shows old/new source, version, withdrawn status and public PEC
+declaration changes (`schema/contract/engine_id/executable/args/formats`); it
+never prints private preview parameters, local paths, or a confirmation token,
+and writes no binding, authorization, installation, rollback or automatic
+change. Unknown old shares and option conflicts are rejected explicitly; old
+withdrawn/cross-package/invalid cases follow existing compare policy and never
+silently swap packages. Default output and `--pec` pure output are unchanged;
+`--pec` with `--compare-old` is a conflict.
+用 `--compare-old OLD_SHARE`（别名 `--compare OLD_SHARE`）在选定新版本后与同一目录中
+显式旧版比较；`browse.py DIR --compare-old OLD_SHARE [--json]` 不需要配置/文件，完整原有
+形式仅在内部校验本地输入且不输出。只读结果复用既有比较分类与同快照重取锁复核，展示旧/新
+来源、版本、撤回状态与公开 PEC 声明变化（`schema/contract/engine_id/executable/args/formats`），
+不展示私有预览参数、本机路径或确认票，不写绑定/授权、不安装、不回滚、不自动变更；未知旧版
+与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
+`--pec` 与 `--compare-old` 冲突。
+
+Enter a listed number or exact share. A blank line, `q` or `cancel` stops
+without showing a preview or writing anything. `--json` emits the structured
+result on stdout and keeps the menu and prompt on stderr. The permissions block
+reports the effective authorization boundary because v1 packages declare no OS
+permission scopes: trust is external, verified is false, execution/installation/
+network/trust/permission writes are not granted, and a later import still needs
+its own explicit confirmation. Unavailable catalogs, withdrawn/unknown choices,
+missing profiles or files exit 1 with `unavailable:` and leave inputs untouched.
+输入列表编号或完整分享标识；空行、`q` 或 `cancel` 会取消且不显示预览、不写任何文件。
+`--json` 在标准输出给出结构化结果，菜单和提示留在标准错误。v1 包没有系统权限字段，
+权限块显示实际授权边界：trust 为 external、verified 为 false，不授予执行、安装、联网、
+信任写入或权限修改，之后导入仍需单独明确确认。目录不可用、目标已撤回或未知、配置或
+文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。配置目录和所选文件须位于目录外；
+预览会显示所选本地路径，请保持输出私密。复用目录锁和恢复只读取目录并持有锁，可能更新访问时间，
+但不改目录内容、权限位、修改时间、配置目录或绑定存储。
+
+The browser releases the catalog lock while waiting for input, so another
+command can add or withdraw entries without waiting for the menu. After a choice
+it reacquires the lock and rechecks the catalog identity, the originally listed
+entry (including source, name, version and digest) and its withdrawal status.
+A number stays bound to the entry shown at listing time; a withdrawn, changed or
+unavailable selection is rejected with an `unavailable:` message asking to
+refresh and choose again, never silently switching to a same-name entry. A
+corrupted snapshot is rejected by the normal catalog validation before
+revalidation; a validly rewritten same-share entry with changed name, digest or
+key fields is rejected by the revalidation with that refresh message. A
+cancelled choice does not revalidate or write anything.
+浏览器等待输入时释放目录锁，其他命令可新增或撤回条目；选择后会重新取锁核对目录标识、
+原先列出条目（含来源、名称、版本、摘要）及撤回状态。编号始终绑定列出时的条目；已撤回、
+已变化或不可用的选择会以 `unavailable:` 拒绝并提示刷新重选，绝不静默换成同名条目；
+损坏的快照先由正常目录校验拒绝，合法重写同 share 但改动名称、摘要或关键字段时由条目复核
+以同一刷新提示拒绝；取消不回查也不写入任何文件。
+
+### Emit only a public PEC template / 只输出可公开 PEC 模板
+
+Use `--pec` to emit only the selected package's validated public PEC description
+(`schema`, `contract`, `engine_id`, `executable`, `args`, `formats` with the
+original `{model}`/`{port}` placeholders) as one compact UTF-8 JSON value on
+stdout, with no trailing newline, menu, path, profile, binding, confirmation
+token, resolved local parameter, or extra hint. Prompts/menu stay on stderr.
+`browse.py DIR --pec` needs only the catalog and an explicit selection; the
+existing full form `browse.py DIR PROFILE FILE [PARAMS_JSON] --pec` also
+validates those local inputs through the preview path without printing them.
+Cancellation prints no stdout bytes and exits 0; withdrawn, changed, invalid,
+non-exportable, or malformed inputs print no stdout bytes and exit 1. The
+selected raw package is validated and converted by the existing author `pec`
+format, so the result matches the desktop custom-engine description input
+(closed six-field object, at most 16 KiB, UTF-8). Default output and `--json` are
+unchanged; `--pec` cannot be combined with `--json`; no file, binding, import or
+authorization is written.
+`--pec` 仅在用户明确选择后把已校验的公开 PEC 模板（保留 `{model}`、`{port}` 等占位符）
+以紧凑 UTF-8 JSON 写到标准输出，不带结尾换行、菜单、路径、配置、绑定、确认 token、
+已解析本机参数或额外提示；菜单/提示留在标准错误。只给目录与 `--pec` 即可，也兼容原有
+完整参数形式并在内部校验本地输入但不输出。取消时标准输出为空且退出 0；撤回、变化、非法、
+不可导出或畸形输入时标准输出为空且退出 1。默认输出与 `--json` 不变，且不可与 `--pec` 同用；
+不落盘、不导入、不写授权。
+
+Keep the chosen profile and file outside the catalog directory; the preview shows
+the chosen local paths, so keep its output private. Reusing the catalog lock and
+restore only takes the lock and reads catalog data: it may advance access times,
+but does not change catalog contents, modes, mtimes, profile or binding storage.
+
+Run the browser tests / 运行浏览测试 `python -IBS scripts/plugin_market/test_browse.py -v`.
 
 ## Confirm a local reference / 确认本机引用
 

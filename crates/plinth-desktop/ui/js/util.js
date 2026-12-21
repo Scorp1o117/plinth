@@ -343,7 +343,7 @@ export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.to
  *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import. */
 export function candidateRows(cands, selected) {
   return cands.map((c) => {
-    const kind = c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
+    const kind = c.companion_only ? t('models.shared_role_vision') : c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
     // What a native Strata package still lacks (issues #75 and #94): the import is allowed, and the warning names the files
     // and the folder they belong in, so it is shown on the candidate itself.
     const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(msgText(w))}</span>`).join('');

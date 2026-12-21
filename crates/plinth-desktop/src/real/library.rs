@@ -3,6 +3,7 @@
 use super::{
     errors,
     hw::hub_hardware,
+    shared_bindings::{self, SharedBindingRequest},
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
@@ -44,6 +45,10 @@ fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
         plinth_core::native::PackRole::Ple => "ple",
         plinth_core::native::PackRole::Main => "model",
     }
+}
+
+pub(super) fn import_file_kind(path: &Path) -> &'static str {
+    file_kind(plinth_runtime::gguf_peek::file_role(path))
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
@@ -1317,6 +1322,34 @@ fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value>
         .collect()
 }
 
+/// Candidate preview rows plus each candidate's own relative files and their listed role
+/// (`model`, `mmproj`, `draft`, `ple`), without exposing any absolute filesystem path.
+pub(super) fn candidates_json_at(candidates: &[plinth_runtime::ImportCandidate], src: &Path) -> Vec<Value> {
+    let mut out = candidates_json(candidates);
+    for (i, candidate) in candidates.iter().enumerate() {
+        let dir = if candidate.rel.is_empty() {
+            src.to_path_buf()
+        } else {
+            src.join(candidate.rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        let files = candidate
+            .files
+            .iter()
+            .map(|rel| {
+                let abs = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                json!({
+                    "name": rel,
+                    "kind": import_file_kind(&abs),
+                    "bindable": shared_bindings::is_shared_bindable_file(rel),
+                    "size_gb": gb(std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0)),
+                })
+            })
+            .collect::<Vec<_>>();
+        out[i]["files"] = json!(files);
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum ImportWeight<'a> {
     File(&'a str),
@@ -1398,12 +1431,27 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
 pub async fn import_folder(
     app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
 ) -> Result<Value, String> {
-    let src = PathBuf::from(&path);
-    if !src.is_dir() {
+    import_folder_with_shared(app, handle, path, confirm, only, replace, Vec::new()).await
+}
+
+/// [`import_folder`] with explicit shared-companion choices from the preview. A preview scan
+/// (`confirm = false`) never reads or applies them; a confirmed import revalidates every ref
+/// against the scan before importing and against the library listing before writing a binding.
+pub async fn import_folder_with_shared(
+    app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
+    shared_bindings: Vec<SharedBindingRequest>,
+) -> Result<Value, String> {
+    let requested = PathBuf::from(&path);
+    if !requested.is_dir() {
         return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
     }
+    // Preview, preflight and the confirmed runtime scan must all use the same canonical source
+    // folder (junction/symlink/short-name aliases resolved) so candidate ids, especially
+    // content-addressed projector-only ids, match through confirmation.
+    let src = plinth_runtime::library::canonical_import_source(&requested)
+        .map_err(|e| errors::from_runtime(&e).plain())?;
     let src2 = src.clone();
-    let scan = tokio::task::spawn_blocking(move || plinth_runtime::scan_import(&src2))
+    let (scan, model_count) = tokio::task::spawn_blocking(move || plinth_runtime::library::scan_import_with_projectors(&src2))
         .await
         .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
         .map_err(|e| {
@@ -1439,9 +1487,14 @@ pub async fn import_folder(
         }
     }
     let first = &scan.candidates[0];
+    let mut preview = candidates_json_at(&scan.candidates, &src);
+    for entry in &mut preview[model_count..] {
+        entry["companion_only"] = json!(true);
+    }
     let mut result = json!({
         "path": path, "local_repo": first.id, "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
-        "candidates": candidates_json(&scan.candidates),
+        "candidates": preview,
+        "unavailable_projectors": &scan.unavailable_projectors,
         "folder_hint": if confirm { None } else { import_folder_hint(&scan.candidates) },
         "files_scanned": scan.files_scanned,
         "depth_limited": scan.depth_limited,
@@ -1453,8 +1506,42 @@ pub async fn import_folder(
         return Ok(result);
     }
     // The ticked models; every one is imported when the screen did not say (the default is all of them).
-    let keys: Vec<String> = if only.is_empty() { scan.ids() } else { only };
-    scan.pick(&keys).map_err(|e| errors::from_runtime(&e).plain())?;
+    let keys: Vec<String> = if only.is_empty() { scan.ids().into_iter().take(model_count).collect() } else { only };
+    let picked = scan.pick(&keys).map_err(|e| errors::from_runtime(&e).plain())?;
+    if !shared_bindings.is_empty() {
+        let pre_src = src.clone();
+        let selected: Vec<_> = picked.iter().copied().cloned().collect();
+        let pre_requests = shared_bindings.clone();
+        tokio::task::spawn_blocking(move || {
+            shared_bindings::precheck_preview(&pre_src, &selected, &pre_requests)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))??;
+    }
+    // Check recovery before the first side effect (opening/creating the library
+    // root or adopting the library selection); the runtime keeps its final check.
+    for candidate in &picked {
+        shared_bindings::check_import_recovery_at(&root, &candidate.id)?;
+    }
+    if replace {
+        // Match the runtime's read-only replacement classification exactly: only candidates whose
+        // existing row has *different* files will be deleted/replaced and need the destructive
+        // recovery guard. Unchanged rows (Existing::Same) are refreshed without deleting anything.
+        let (root_for_check, src_for_check, keys_for_check) = (root.clone(), src.clone(), keys.clone());
+        let replacing = tokio::task::spawn_blocking(move || {
+            plinth_runtime::library::replacement_ids_at(&root_for_check, &src_for_check, &keys_for_check, true)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| errors::from_runtime(&e).plain())?;
+        for candidate in &picked {
+            if replacing.iter().any(|id| id.eq_ignore_ascii_case(&candidate.id)) {
+                shared_bindings::check_import_replacement_recovery_at(&root, &candidate.id)?;
+            }
+        }
+    }
+    #[cfg(test)]
+    app.cross_test_gate("library.import.after_recovery_precheck").await;
     let lib = Library::open(&root).map_err(|e| errors::from_runtime(&e).plain())?;
     // Adopt the library as the active one so the imported models are found afterwards.
     {
@@ -1486,11 +1573,7 @@ pub async fn import_folder(
                 json!({ "task_id": p.task_id, "kind": "import", "step": "import", "state": state, "pct": pct, "bytes_done": p.bytes_done, "bytes_total": p.bytes_total, "message": p.message.as_ref().map(|m| m.to_json()), "file": p.label }),
             );
         });
-        if replace {
-            lib.import_selected_replacing(&src3, &keys2, &sink)
-        } else {
-            lib.import_selected(&src3, &keys2, &sink)
-        }
+        lib.import_with_projectors(&src3, &keys2, replace, &sink)
     })
     .await
     .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
@@ -1531,6 +1614,20 @@ pub async fn import_folder(
     } else {
         Coded::new(Code::LibNoteImported).with("hard", hard).to_json()
     };
+    if !shared_bindings.is_empty() {
+        let bind_root = root.clone();
+        let bind_requests = shared_bindings;
+        let reports = tokio::task::spawn_blocking(move || {
+            shared_bindings::apply_shared_bindings(&bind_root, &bind_requests)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| {
+            app.log(handle, "error", "library", format!("Shared companion binding failed: {e}"));
+            e
+        })?;
+        result["shared_bindings"] = reports;
+    }
     Ok(result)
 }
 /// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.
@@ -4583,5 +4680,401 @@ mod tests {
         let lead_id = format!("{lead_repo}/imported/ Model.gguf");
         assert_eq!(vision_model_path(&root, lead_repo, None, " Model.gguf", Some(&lead_id)), Some(lead_file),
             "a leading space in the filename is preserved by the vision lookup");
+    }
+
+    #[cfg(windows)]
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum DesktopRecoveryCase {
+        None,
+        Pending,
+        Retained,
+    }
+
+    #[cfg(windows)]
+    struct DesktopImportRig {
+        _temp: tempfile::TempDir,
+        app: Arc<App>,
+        handle: AppHandle,
+        library_a: PathBuf,
+        library_b: PathBuf,
+        model_dir: PathBuf,
+        new_source: PathBuf,
+        settings_path: PathBuf,
+        settings_before: Vec<u8>,
+        library_a_before: std::collections::BTreeMap<String, Vec<u8>>,
+        model_before: std::collections::BTreeMap<String, Vec<u8>>,
+    }
+
+    #[cfg(windows)]
+    fn snapshot_tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            let Ok(rd) = std::fs::read_dir(dir) else { return };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[cfg(windows)]
+    fn desktop_import_rig(recovery: DesktopRecoveryCase, active_b: bool) -> DesktopImportRig {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let mount = temp.path().join("mount");
+        std::fs::create_dir_all(&mount).unwrap();
+        let library_a = temp.path().join("library-a");
+        let library_b = mount.join("Plinth");
+        Library::open(&library_a).unwrap();
+        write(&library_a.join("a-sentinel.txt"), b"library-a sentinel");
+
+        let old_source = temp.path().join("old source").join("Model");
+        write(&old_source.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let lib_b = Library::open(&library_b).unwrap();
+        let imported = lib_b.import_folder(&old_source, &plinth_runtime::progress::NullSink).unwrap();
+        let model_dir = imported.model_dir;
+        let recovery_root = match recovery {
+            DesktopRecoveryCase::None => None,
+            DesktopRecoveryCase::Pending => {
+                let root = model_dir.join(".plinth-binding-pending");
+                write(&root.join("pending"), b"");
+                write(&root.join("original").join("plinth.model.json"), b"pending original");
+                write(&root.join("candidate").join("plinth.model.json"), b"pending candidate");
+                Some(root)
+            }
+            DesktopRecoveryCase::Retained => {
+                let root = model_dir.join(".plinth-binding-retained");
+                write(&root.join("forward-entry").join("plinth.model.json"), b"retained original bytes");
+                Some(root)
+            }
+        };
+        let _ = recovery_root;
+        let new_source = temp.path().join("new source").join("Model");
+        write(&new_source.join("new-Q8_0.gguf"), b"new model bytes");
+
+        let profile = temp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let settings_path = profile.join("settings.json");
+        let store = plinth_runtime::settings::SettingsStore::at(&settings_path);
+        let mut settings = plinth_runtime::Settings::default();
+        settings.library_roots = vec![library_a.clone(), library_b.clone()];
+        settings.active_library = if active_b { Some(library_b.clone()) } else { None };
+        store.save(&settings).unwrap();
+        let settings_before = std::fs::read(&settings_path).unwrap();
+
+        let app = Arc::new(App::for_test(&profile));
+        *app.hw.lock().unwrap() = Some(Arc::new(plinth_runtime::HardwareProfile {
+            cpu: None,
+            memory: None,
+            gpus: vec![],
+            cuda_driver_version: None,
+            volumes: vec![plinth_runtime::hardware::VolumeInfo {
+                mount: mount.to_string_lossy().into_owned(),
+                label: None,
+                filesystem: None,
+                total_bytes: 1 << 40,
+                free_bytes: 1 << 39,
+                media_type: plinth_runtime::hardware::MediaType::Ssd,
+                disk_model: None,
+                fixed: true,
+            }],
+            os: None,
+            summary: Default::default(),
+            notes: vec![],
+            probe_ms: 0,
+        }));
+        let handle = {
+            use tauri::Manager;
+            tauri::Builder::default()
+                .any_thread()
+                .manage(app.clone())
+                .build(tauri::generate_context!())
+                .expect("isolated Tauri handle")
+                .handle()
+                .clone()
+        };
+        let library_a_before = snapshot_tree(&library_a);
+        let model_before = snapshot_tree(&model_dir);
+        DesktopImportRig {
+            _temp: temp,
+            app,
+            handle,
+            library_a,
+            library_b,
+            model_dir,
+            new_source,
+            settings_path,
+            settings_before,
+            library_a_before,
+            model_before,
+        }
+    }
+
+    #[cfg(windows)]
+    async fn run_desktop_import(rig: &DesktopImportRig, replace: bool) -> Result<Value, String> {
+        let src = rig.new_source.to_string_lossy().into_owned();
+        // The source path has a space in its parent, so preview guess does not contact the Hub.
+        import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            src,
+            true,
+            vec![],
+            replace,
+            vec![],
+        ).await
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_replace_pending_recovery_refuses_before_library_adoption() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::Pending, false);
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(rig.app.library_root().await, rig.library_b);
+        let error = run_desktop_import(&rig, true).await.unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        let detail = error["params"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(".plinth-binding-pending"), "{detail}");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), rig.settings_before, "pending refusal must not persist a library selection");
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(rig.app.library_root().await, rig.library_b);
+        assert_eq!(snapshot_tree(&rig.model_dir), rig.model_before);
+        assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_replace_retained_only_recovery_refuses_before_library_adoption() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::Retained, false);
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(rig.app.library_root().await, rig.library_b);
+        let error = run_desktop_import(&rig, true).await.unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        let detail = error["params"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(".plinth-binding-retained"), "{detail}");
+        assert!(detail.contains("Nothing was deleted or moved"), "{detail}");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), rig.settings_before, "failed replace must not persist a library selection");
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(rig.app.library_root().await, rig.library_b);
+        assert_eq!(snapshot_tree(&rig.model_dir), rig.model_before, "old model and retained original must stay intact");
+        assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_replace_without_recovery_still_imports_and_adopts_library() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, false);
+        let result = run_desktop_import(&rig, true).await.unwrap();
+        assert_eq!(result["added"], json!(true), "{result}");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&rig.settings_path).unwrap()).unwrap();
+        assert_eq!(saved["active_library"], json!(rig.library_b.to_string_lossy()), "{saved}");
+        assert!(rig.model_dir.join("new-Q8_0.gguf").is_file());
+        assert!(!rig.model_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_non_replace_controls_still_reach_normal_conflict_and_keep_retained_entries() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::Retained, true);
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        let error = run_desktop_import(&rig, false).await.unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_ne!(error["code"], "invalid_request", "a non-replacing import must not be turned into a recovery refusal: {error}");
+        assert_eq!(error["code"], "import_conflict", "{error}");
+        let detail = error["params"].to_string();
+        assert!(!detail.contains(".plinth-binding-retained"), "{error}");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), rig.settings_before);
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        assert_eq!(snapshot_tree(&rig.model_dir), rig.model_before);
+        assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn desktop_replace_recovery_appearing_after_precheck_is_rejected_without_deleting_or_success() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, false);
+        let gate = rig.app.test_gate("library.import.after_recovery_precheck");
+        let import = run_desktop_import(&rig, true);
+        tokio::pin!(import);
+        tokio::select! {
+            result = &mut import => panic!("import finished before the precheck gate: {result:?}"),
+            reached = tokio::time::timeout(std::time::Duration::from_secs(10), gate.reached()) => reached.unwrap(),
+        }
+        // The desktop prechecks already passed; now recovery data appears before the runtime import.
+        let recovery = rig.model_dir.join(".plinth-binding-late");
+        write(&recovery.join("forward-entry").join("plinth.model.json"), b"late retained original");
+        let model_after_late_state = snapshot_tree(&rig.model_dir);
+        let source_before = snapshot_tree(&rig.new_source);
+        gate.open();
+        let error = import.await.unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        let detail = error["params"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(".plinth-binding-late"), "{detail}");
+        assert!(detail.contains("Nothing was deleted or moved"), "{detail}");
+        // The late state is caught by the runtime final check; adoption may already have happened
+        // after the precheck and is intentionally not rolled back here.
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        assert_eq!(snapshot_tree(&rig.model_dir), model_after_late_state, "old model and late recovery original must stay intact");
+        assert!(!rig.model_dir.join("new-Q8_0.gguf").exists(), "replacement must not be imported");
+        assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
+        assert_eq!(snapshot_tree(&rig.new_source), source_before, "source folder must be untouched");
+    }
+
+    #[cfg(windows)]
+    fn desktop_mixed_batch_rig(recovery: DesktopRecoveryCase) -> (DesktopImportRig, PathBuf) {
+        let rig = desktop_import_rig(recovery, false);
+        let temp = rig._temp.path();
+        let old_other = temp.join("old other source").join("Other");
+        write(&old_other.join("old-Q4_K_M.gguf"), b"old other bytes");
+        let lib_b = Library::open(&rig.library_b).unwrap();
+        lib_b.import_folder(&old_other, &plinth_runtime::progress::NullSink).unwrap();
+        let mixed = temp.join("mixed source");
+        write(&mixed.join("Model").join("old-Q4_K_M.gguf"), b"old model bytes");
+        write(&mixed.join("Other").join("new-Q8_0.gguf"), b"new other bytes");
+        (rig, mixed)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_mixed_batch_refreshes_unchanged_retained_model_and_replaces_changed_model() {
+        let (rig, mixed) = desktop_mixed_batch_rig(DesktopRecoveryCase::Retained);
+        let retained = rig.model_dir.join(".plinth-binding-retained/forward-entry/plinth.model.json");
+        let source_before = snapshot_tree(&mixed);
+        let result = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            mixed.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            true,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["added"], json!(true), "{result}");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        let imported = result["imported"].as_array().unwrap();
+        let model_row = imported.iter().find(|row| row["id"] == "local/Model").unwrap();
+        assert_eq!(model_row["refreshed"], json!(true), "{model_row}");
+        let other_row = imported.iter().find(|row| row["id"] == "local/Other").unwrap();
+        assert_eq!(other_row["refreshed"], json!(false), "{other_row}");
+        assert_eq!(std::fs::read(&retained).unwrap(), b"retained original bytes");
+        assert!(rig.model_dir.join("old-Q4_K_M.gguf").is_file());
+        assert!(!rig.model_dir.join("plinth.model.json").exists());
+        let other_dir = rig.library_b.join("models/local/Other/imported");
+        assert!(other_dir.join("new-Q8_0.gguf").is_file());
+        assert!(!other_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(snapshot_tree(&mixed), source_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model() {
+        let (rig, mixed) = desktop_mixed_batch_rig(DesktopRecoveryCase::Pending);
+        let before = snapshot_tree(&rig.model_dir);
+        let error = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            mixed.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            true,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        let detail = error["params"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(".plinth-binding-pending"), "{detail}");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), rig.settings_before);
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(snapshot_tree(&rig.model_dir), before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, false);
+        let temp = rig._temp.path();
+        let target = temp.join("linked collection").join("Collection");
+        write(
+            &target.join("A/Model-Q4_K_M.gguf"),
+            &structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]),
+        );
+        write(
+            &target.join("mmproj-F16.gguf"),
+            &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]),
+        );
+        let link = temp.join("VisionModels");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "this test needs a real junction");
+        let path = link.to_string_lossy().into_owned();
+        let preview = import_folder_with_shared(&rig.app, &rig.handle, path.clone(), false, vec![], false, vec![]).await.unwrap();
+        let preview_candidates = preview["candidates"].as_array().unwrap();
+        let projector = preview_candidates
+            .iter()
+            .find(|c| c["companion_only"] == json!(true))
+            .expect("root projector candidate");
+        let projector_id = projector["id"].as_str().unwrap().to_string();
+        assert!(
+            projector_id.starts_with("local/Collection-projectors-"),
+            "preview must use the canonical folder identity, got {projector_id}"
+        );
+        assert!(
+            !preview_candidates.iter().any(|c| c["id"].as_str().is_some_and(|id| id.starts_with("local/VisionModels-projectors-"))),
+            "{preview_candidates:?}"
+        );
+        let request = SharedBindingRequest {
+            role: "vision".into(),
+            companion: shared_bindings::SharedFileRef {
+                candidate: projector_id.clone(),
+                file: "mmproj-F16.gguf".into(),
+            },
+            models: vec![shared_bindings::SharedFileRef {
+                candidate: "local/A".into(),
+                file: "Model-Q4_K_M.gguf".into(),
+            }],
+            profile: None,
+        };
+        let result = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            path,
+            true,
+            vec!["local/A".into(), projector_id.clone()],
+            false,
+            vec![request],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["added"], json!(true), "{result}");
+        let settings = rig.library_b.join("models/local/A/imported/plinth.model.json");
+        let meta: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(
+            meta["models"]["Model-Q4_K_M.gguf"]["mmproj"],
+            json!({"mode": "file", "file": format!("{projector_id}/imported/mmproj-F16.gguf")}),
+            "{meta}"
+        );
+        assert!(rig.library_b.join("models").join(&projector_id).join("imported/mmproj-F16.gguf").is_file());
+        assert_eq!(std::fs::read(target.join("A/Model-Q4_K_M.gguf")).unwrap(), structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let _ = std::fs::remove_dir(&link);
     }
 }

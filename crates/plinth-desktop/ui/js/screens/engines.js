@@ -5,6 +5,7 @@ import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../s
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import * as official from '../official.js';
+import * as customPreview from '../custom-engine-preview.js';
 import { api } from '../api.js';
 import { H, buildText } from '../hub.js';
 import { flip } from '../motion.js';
@@ -211,7 +212,7 @@ export function render() {
   const paint = () => {
     el().innerHTML = `
     <div class="page-head">
-      <div><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1></div>
+      <div class="page-title-row"><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1><button class="btn btn-outline sm" type="button" data-action="custom-engine-open">${ico('search', true)}${t('engines.custom_preview_entry')}</button></div>
       <p class="t-meta">${t('engines.intro')}</p>
     </div>
     <div class="engines-grid">
@@ -222,6 +223,7 @@ export function render() {
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
+      <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
@@ -256,13 +258,15 @@ export function update(what) {
   if (what === 'refresh' || what === 'current' || what === 'instance') render();
 }
 
-/** What is typed into the official-folder dialog, and Enter in its fields. */
-export function onInput(e) { official.onInput(e); }
+/** What is typed into the official-folder or custom-preview dialog, and Enter in the official fields. */
+export function onInput(e) { official.onInput(e); customPreview.onInput(e); }
+export function onChange(e) { customPreview.onChange(e); }
 export function onKey(e) { official.onKey(e); }
 
 export const actions = {
   ...engUpdActions,
   ...official.actions,
+  ...customPreview.actions,
   async 'eng-install'(b) {
     const id = b.dataset.eng, e = S.engines.find((x) => x.id === id);
     try {
