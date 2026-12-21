@@ -22,7 +22,7 @@ pub struct Candidate {
     pub(super) entry: String,
     pub(super) aliases: Vec<String>,
     pub(super) files: Vec<FileEntry>,
-    pub(super) min_runtime: Option<semver::Version>,
+    pub(super) min_runtime: Option<ComponentVersion>,
     pub(super) archs: Vec<String>,
 }
 impl Candidate {
@@ -38,7 +38,7 @@ impl Candidate {
     pub fn files(&self) -> &[FileEntry] {
         &self.files
     }
-    pub fn min_runtime(&self) -> Option<&semver::Version> {
+    pub fn min_runtime(&self) -> Option<&ComponentVersion> {
         self.min_runtime.as_ref()
     }
 }
@@ -143,7 +143,7 @@ struct Manifest {
     entrypoint: String,
     files: Vec<FileEntry>,
     archs: Vec<String>,
-    min_runtime: Option<semver::Version>,
+    min_runtime: Option<ComponentVersion>,
     #[serde(default)]
     features: Vec<String>,
 }

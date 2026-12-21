@@ -80,6 +80,60 @@ impl Kind {
     }
 }
 
+/// Strata also ships numeric revisions such as 0.1.75.2. Keep the spelling
+/// in metadata and identity. Release tags still have their own stable grammar.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
+pub struct ComponentVersion(String);
+
+impl TryFrom<String> for ComponentVersion {
+    type Error = io::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        component_parts(&value)?;
+        Ok(Self(value))
+    }
+}
+
+impl ComponentVersion {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+fn component_parts(s: &str) -> Result<semver::Version> {
+    if let Ok(v) = semver::Version::parse(s) {
+        return Ok(v);
+    }
+    let bad = || invalid("invalid component version");
+    let (base, rev) = s.rsplit_once('.').ok_or_else(bad)?;
+    let v = semver::Version::parse(base).map_err(|_| bad())?;
+    require(
+        v.pre.is_empty()
+            && v.build.is_empty()
+            && rev.bytes().all(|c| c.is_ascii_digit())
+            && (rev == "0" || !rev.starts_with('0'))
+            && rev.parse::<u64>().is_ok(),
+        "invalid component version",
+    )?;
+    Ok(v)
+}
+
+fn component_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+    let x = component_parts(a).ok()?;
+    let y = component_parts(b).ok()?;
+    // compare_versions zero-pads missing numeric segments. Validate first:
+    // its permissive number extraction is not a safe input grammar.
+    if x.pre.is_empty() && y.pre.is_empty() {
+        fn core(s: &str) -> &str {
+            s.split_once('+').map_or(s, |(v, _)| v)
+        }
+        crate::update::issues::compare_versions(core(a), core(b))
+    } else {
+        Some(x.cmp_precedence(&y))
+    }
+}
+
 /// Raw backend and variant stay separate, e.g. hip/strix and hip/rdna3.
 /// A multi-backend pack has one sorted set and no invented host platform.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -178,8 +232,7 @@ impl Key {
         if matches!(self.track.kind, Kind::Drafter { .. }) {
             require(self.version.parse::<u64>().is_ok(), "invalid pack version")
         } else {
-            semver::Version::parse(&self.version)
-                .map_err(|_| invalid("invalid component version"))?;
+            component_parts(&self.version)?;
             Ok(())
         }
     }

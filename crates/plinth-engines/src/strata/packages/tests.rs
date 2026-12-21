@@ -517,3 +517,166 @@ fn control_only_update_and_recovery_from_broken_current() {
     assert!(s.active(track).is_err());
     assert_eq!(s.rollback(track, 2).unwrap().active, Some(a));
 }
+
+#[test]
+fn review_legacy_manifest_four_part() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let dir = t.path().join("engines/strata/0.1.75.1-cuda13");
+    let mut m = manifest(&dir, "", "a");
+    m["version"] = json!("0.1.75.1");
+    m.as_object_mut().unwrap().remove("build_id");
+    write(&dir, &m);
+    file(&dir, "engine.json", br#"{"engine":"strata","version":"0.1.75.1","backend":"cuda13","server_exe":"strata.exe"}"#);
+    let row = store.open(&dir).unwrap();
+    assert!(row.legacy && row.key.build_id.starts_with("legacy-"));
+    assert_eq!(row.key.version, "0.1.75.1");
+}
+
+#[test]
+fn review_legacy_bare_four_part() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let dir = t.path().join("engines/strata/0.1.75.1-cuda13");
+    file(&dir, "engine.json", br#"{"engine":"strata","version":"0.1.75.1","backend":"cuda13","server_exe":"strata.exe"}"#);
+    for f in ["strata.exe", "strata-vision.exe", "cudart64_13.dll"] {
+        file(&dir, f, b"fixture");
+    }
+    file(&dir, "BUILD.json", br#"{"backend":"cuda","cuda":"13.0","version":"0.1.75.1"}"#);
+    let row = store.open(&dir).unwrap();
+    assert!(row.legacy && row.key.build_id.starts_with("bare-"));
+    assert_eq!(row.key.version, "0.1.75.1");
+}
+
+#[test]
+fn review_control_four_part_and_runtime() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let ctl = control(&store, &t.path().join("ctl"), "0.1.75.2");
+    assert_eq!(store.open(&ctl.root).unwrap(), ctl);
+    let dir = t.path().join("engine");
+    let mut m = manifest(&dir, "hy4", "a");
+    m["version"] = json!("0.1.75.1");
+    m["min_runtime"] = json!("0.1.75.2");
+    write(&dir, &m);
+    let package = store.import(&inspect(&dir, WIN).unwrap()).unwrap();
+    let track = &package.key.track;
+    let paired = |c| Activation { package: package.clone(), control: Some(c) };
+    let old = control(&store, &t.path().join("old"), "0.1.75.1");
+    assert!(store.activate(track, 0, paired(old)).is_err());
+    let first = store.activate(track, 0, paired(ctl.clone())).unwrap();
+    let new = control(&store, &t.path().join("new"), "0.1.75.10");
+    let next = store.update(track, 1, paired(new)).unwrap();
+    assert!(store.update(track, 2, paired(ctl)).is_err());
+    assert_eq!(store.state(track).unwrap(), next);
+    assert_eq!(store.rollback(track, 2).unwrap().active, first.active);
+}
+
+#[test]
+fn review_version_order_and_invalid_input() {
+    let t = tempdir().unwrap();
+    let mut k = candidate(t.path(), "", "a").key;
+    let mut a = asset(&k);
+    for (from, to, newer) in [
+        ("0.1.75", "0.1.75.1", true),
+        ("0.1.75.1", "0.1.75", false),
+        ("0.1.75.2", "0.1.75.10", true),
+        ("0.1.75.10", "0.1.75.2", false),
+        ("0.1.75.10", "0.1.76", true),
+        ("0.1.75", "0.1.75-rc.1", false),
+    ] {
+        k.version = from.into();
+        a.key.version = to.into();
+        assert_eq!(a.updates(&k), newer, "{from} to {to}");
+    }
+    for bad in [
+        "", "1.2", "0.1.75.", "0.1.75.01", "0.1.75.1.0", "0.1.75.-1",
+        "0.1.75.1/evil", "0.1.75.18446744073709551616", "v0.1.75.1", "1..3.4",
+    ] {
+        a.key.version = bad.into();
+        assert!(a.key.check().is_err(), "{bad}");
+        assert!(!a.updates(&k), "{bad}");
+        let mut m = manifest(t.path(), "", "a");
+        m["min_runtime"] = json!(bad);
+        write(t.path(), &m);
+        assert!(inspect(t.path(), WIN).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn review_catalog_keeps_four_part_versions_and_strict_tags() {
+    let row = json!({
+        "platform": WIN, "version": "0.1.75.1", "format": "tar.gz",
+        "backend": "cuda", "variant": "cuda13", "archs": ["sm_89"],
+        "build_id": "id", "sha256": hash(b"a"), "manifest_sha256": hash(b"b"),
+        "min_runtime": "0.1.75.2", "size": 8,
+        "url": "strata-engine-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz"
+    });
+    let doc = json!({
+        "feed": "strata-updates", "schema_version": 1, "channel": "stable",
+        "sequence": 5, "engine": {"packages": [row]}, "dsv41": {"packages": []},
+        "shape_engines": {"packages": []}, "drafters": {"packages": []},
+        "control": {"version": "0.1.75.2", "packages": [{
+            "platform": WIN, "format": "zip", "sha256": hash(b"c"), "size": 8,
+            "entry": "strata.py", "url": "strata-control-0.1.75.2-windows-x86_64.zip"
+        }]}
+    });
+    let bytes = serde_json::to_vec(&doc).unwrap();
+    let rows = catalog(Feed::Main, "v0.2.35", &bytes).unwrap();
+    assert_eq!(rows[0].key.version, "0.1.75.1");
+    assert_eq!(rows[1].key.version, "0.1.75.2");
+    assert_eq!(serde_json::to_value(&rows[0]).unwrap()["min_runtime"], "0.1.75.2");
+    assert!(catalog(Feed::Main, "v0.2.35.1", &bytes).is_err());
+}
+
+#[test]
+fn review_same_version_older_producer_is_not_an_update() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let ctl = control(&store, &t.path().join("ctl"), "0.1.86");
+    let install = |id, tag: &str| {
+        let c = candidate(&t.path().join(id), "hy4", id);
+        let mut a = asset(c.key());
+        a.source.tag = tag.into();
+        Activation {
+            package: store.install(&a, &c).unwrap(),
+            control: Some(ctl.clone()),
+        }
+    };
+    let new = install("new", "v0.2.10");
+    let old = install("old", "v0.2.9");
+    let track = &new.package.key.track;
+    let before = store.activate(track, 0, new.clone()).unwrap();
+    assert!(store.update(track, 1, old.clone()).is_err());
+    assert_eq!(store.state(track).unwrap(), before);
+    store.activate(track, 1, old).unwrap();
+    store.update(track, 2, new.clone()).unwrap();
+}
+
+#[test]
+fn review_control_update_rejects_rebound_local_engine() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let package = store.import(&candidate(&t.path().join("src"), "", "id")).unwrap();
+    let track = &package.key.track;
+    let before = store.activate(track, 0, Activation {
+        package: package.clone(),
+        control: Some(control(&store, &t.path().join("ctl"), "0.1.84")),
+    }).unwrap();
+    let next = Activation {
+        package: package.clone(),
+        control: Some(control(&store, &t.path().join("new"), "0.1.85")),
+    };
+    let mut changed = next.clone();
+    changed.package.root = t.path().join("other");
+    assert!(store.update(track, 1, changed).is_err());
+    assert!(store.update(track, 0, next.clone()).is_err());
+    assert_eq!(store.state(track).unwrap(), before);
+    let after = store.update(track, 1, next.clone()).unwrap();
+    assert_eq!(after.active, Some(next));
+}

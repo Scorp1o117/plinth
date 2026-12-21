@@ -28,7 +28,7 @@ pub struct Producer {
 pub struct Asset {
     pub key: Key,
     pub source: Producer,
-    pub min_runtime: Option<semver::Version>,
+    pub min_runtime: Option<ComponentVersion>,
     pub feed: Feed,
     pub release: String,
     pub sequence: u64,
@@ -48,13 +48,14 @@ impl Asset {
         if self.key.track != current.track || self.key == *current {
             return false;
         }
+        self.version_order(current).is_some_and(|o| !o.is_lt())
+    }
+    pub(super) fn version_order(&self, current: &Key) -> Option<std::cmp::Ordering> {
         match self.key.track.kind {
-            Kind::Drafter { .. } => {
-                matches!((self.key.version.parse::<u64>(),current.version.parse::<u64>()),(Ok(a),Ok(b)) if a>=b)
-            }
-            _ => {
-                matches!((semver::Version::parse(&self.key.version),semver::Version::parse(&current.version)),(Ok(a),Ok(b)) if a>=b)
-            }
+            Kind::Drafter { .. } => Some(
+                self.key.version.parse::<u64>().ok()?.cmp(&current.version.parse().ok()?),
+            ),
+            _ => component_order(&self.key.version, &current.version),
         }
     }
 }
@@ -93,16 +94,19 @@ struct Row {
     url: String,
     size: u64,
     sha256: String,
-    min_runtime: Option<semver::Version>,
+    min_runtime: Option<ComponentVersion>,
     format: Option<String>,
     entry: Option<String>,
     #[serde(default)]
     archs: Vec<String>,
 }
 fn stable(tag: &str) -> bool {
+    producer_version(tag).is_some()
+}
+pub(super) fn producer_version(tag: &str) -> Option<semver::Version> {
     tag.strip_prefix('v')
         .and_then(|v| semver::Version::parse(v).ok())
-        .is_some_and(|v| v.pre.is_empty() && v.build.is_empty())
+        .filter(|v| v.pre.is_empty() && v.build.is_empty())
 }
 
 /// Decode an already fetched feed. Return every applicable version, including

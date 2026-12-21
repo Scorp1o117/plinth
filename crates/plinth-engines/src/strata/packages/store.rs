@@ -26,10 +26,30 @@ pub struct Installed {
     pub root: PathBuf,
     pub entry: String,
     pub aliases: Vec<String>,
-    pub min_runtime: Option<semver::Version>,
+    pub min_runtime: Option<ComponentVersion>,
     pub source: Option<Asset>,
     pub legacy: bool,
 }
+impl Installed {
+    fn updates(&self, old: &Self) -> bool {
+        let Some(asset) = &self.source else { return false };
+        if !asset.updates(&old.key) {
+            return false;
+        }
+        // A historical row in a newer feed can still name an older producer.
+        // Only ties need a producer comparison. Local builds have no such proof.
+        if asset.version_order(&old.key) != Some(std::cmp::Ordering::Equal) {
+            return true;
+        }
+        old.source.as_ref().is_some_and(|prev| {
+            matches!(
+                (catalog::producer_version(&asset.source.tag), catalog::producer_version(&prev.source.tag)),
+                (Some(new), Some(old)) if new >= old
+            )
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activation {
     pub package: Installed,
@@ -362,10 +382,10 @@ impl<'a> Store<'a> {
                     && &self.open(&ctl.root)? == ctl,
                 "Control mismatch",
             )?;
-            let v = semver::Version::parse(&ctl.key.version)
-                .map_err(|_| invalid("invalid Control version"))?;
             require(
-                pkg.min_runtime.as_ref().is_none_or(|min| &v >= min),
+                pkg.min_runtime.as_ref().is_none_or(|min| {
+                    component_order(&ctl.key.version, min.as_str()).is_some_and(|o| !o.is_lt())
+                }),
                 "Control below min_runtime",
             )?;
             return self.policy.control_support(pkg, ctl);
@@ -386,48 +406,47 @@ impl<'a> Store<'a> {
     /// Revalidate the full build and paired Control under the track lock.
     /// The expected generation prevents stale UI actions, including ABA.
     pub fn activate(&self, t: &Track, generation: u64, next: Activation) -> Result<State> {
-        self.switch(t, generation, Some(next))
+        self.switch(t, generation, Some(next), false)
     }
     /// An update must stay on the selected track. Explicit selection and
     /// rollback have separate paths and can intentionally select an older build.
     pub fn update(&self, t: &Track, generation: u64, next: Activation) -> Result<State> {
-        let old = self
-            .state(t)?
-            .active
-            .ok_or_else(|| invalid("no active build"))?;
-        let asset = next
-            .package
-            .source
-            .as_ref()
-            .ok_or_else(|| invalid("release required"))?;
+        self.switch(t, generation, Some(next), true)
+    }
+    fn check_update(old: &Activation, next: &Activation) -> Result<()> {
         let engine_changed = old.package.key != next.package.key;
         if engine_changed {
-            require(
-                asset.updates(&old.package.key),
-                "not an update for this track",
-            )?;
+            require(next.package.updates(&old.package), "not an update for this track")?;
+        } else {
+            // A Control-only update must retain the entire selected installation.
+            require(next.package == old.package, "engine selection changed")?;
         }
         if old.control != next.control {
             let ctl = next
                 .control
                 .as_ref()
-                .and_then(|c| c.source.as_ref())
                 .ok_or_else(|| invalid("verified Control required"))?;
             require(
                 old.control
                     .as_ref()
-                    .is_some_and(|prev| ctl.updates(&prev.key)),
+                    .is_some_and(|prev| ctl.updates(prev)),
                 "not a Control update",
             )?;
         } else {
             require(engine_changed, "no update")?;
         }
-        self.switch(t, generation, Some(next))
+        Ok(())
     }
     pub fn rollback(&self, t: &Track, generation: u64) -> Result<State> {
-        self.switch(t, generation, None)
+        self.switch(t, generation, None, false)
     }
-    fn switch(&self, t: &Track, generation: u64, next: Option<Activation>) -> Result<State> {
+    fn switch(
+        &self,
+        t: &Track,
+        generation: u64,
+        next: Option<Activation>,
+        update: bool,
+    ) -> Result<State> {
         t.check()?;
         let _track = self.lock(&format!("active-{}", t.id()))?;
         let old = self.state(t)?;
@@ -436,6 +455,10 @@ impl<'a> Store<'a> {
             .or(old.previous.clone())
             .ok_or_else(|| invalid("no rollback package"))?;
         require(&target.package.key.track == t, "wrong update track")?;
+        if update {
+            let current = old.active.as_ref().ok_or_else(|| invalid("no active build"))?;
+            Self::check_update(current, &target)?;
+        }
         self.assess(&target)?;
         if old.active.as_ref() == Some(&target) {
             return Ok(old);
