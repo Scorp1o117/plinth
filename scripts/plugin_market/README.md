@@ -254,6 +254,29 @@ and withdrawal, cancel and `--pec` behavior are unchanged.
 编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
 `--pec` 纯输出行为不变。
 
+### Compare the selected version with an old share / 与显式旧版分享比较
+
+Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
+share from the same catalog after selecting the new version; `browse.py DIR
+--compare-old OLD_SHARE [--json]` needs no profile/file, and the full existing
+form validates local inputs internally without printing them. The read-only
+result reuses the existing compare classification and same-snapshot lock
+revalidation, and shows old/new source, version, withdrawn status and public PEC
+declaration changes (`schema/contract/engine_id/executable/args/formats`); it
+never prints private preview parameters, local paths, or a confirmation token,
+and writes no binding, authorization, installation, rollback or automatic
+change. Unknown old shares and option conflicts are rejected explicitly; old
+withdrawn/cross-package/invalid cases follow existing compare policy and never
+silently swap packages. Default output and `--pec` pure output are unchanged;
+`--pec` with `--compare-old` is a conflict.
+用 `--compare-old OLD_SHARE`（别名 `--compare OLD_SHARE`）在选定新版本后与同一目录中
+显式旧版比较；`browse.py DIR --compare-old OLD_SHARE [--json]` 不需要配置/文件，完整原有
+形式仅在内部校验本地输入且不输出。只读结果复用既有比较分类与同快照重取锁复核，展示旧/新
+来源、版本、撤回状态与公开 PEC 声明变化（`schema/contract/engine_id/executable/args/formats`），
+不展示私有预览参数、本机路径或确认票，不写绑定/授权、不安装、不回滚、不自动变更；未知旧版
+与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
+`--pec` 与 `--compare-old` 冲突。
+
 Enter a listed number or exact share. A blank line, `q` or `cancel` stops
 without showing a preview or writing anything. `--json` emits the structured
 result on stdout and keeps the menu and prompt on stderr. The permissions block

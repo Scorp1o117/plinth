@@ -65,6 +65,11 @@ class BrowseTest(unittest.TestCase):
                    str(self.store if store is None else store), "--pec"]
         return subprocess.run(command, input=data, capture_output=True, timeout=10)
 
+    def browse_compare_only(self, *options, data=b"", store=None):
+        command = [sys.executable, "-IBS", str(TOOL),
+                   str(self.store if store is None else store), *options]
+        return subprocess.run(command, input=data, capture_output=True, timeout=10)
+
     def start_browse(self, *options):
         if not options:
             options = ("--json",)
@@ -241,6 +246,182 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(preserved["selection"]["share"], "alice/other-demo@1.0.0")
         self.assertEqual(preserved["preview"]["package"]["sha256"], other_digest)
         self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_compare_old_selected_version_is_read_only(self):
+        package = json.loads(RAW)
+        package["version"] = "2.0.0"
+        package["engine"] = dict(package["engine"], executable="bin/firefly-v2",
+                                 formats=["gguf"])
+        raw2 = browser.author.encode(package)
+        digest2 = sha256(raw2).hexdigest()
+        self.catalog("submit", "alice", digest2, data=raw2)
+        before = self.snapshot()
+
+        same = self.browse("--json", "--compare-old", SHARE, data=b"1\n")
+        self.assertEqual(same.returncode, 0, same.stderr)
+        same_view = json.loads(same.stdout)
+        self.assertEqual(same_view["status"], "compared")
+        self.assertEqual(same_view["change"], "same-package")
+        self.assertEqual(same_view["declarations"]["changed"], {})
+        self.assertEqual((same_view["old"]["version"], same_view["new"]["version"]),
+                         ("1.0.0", "1.0.0"))
+        self.assertNotIn("confirmation", same_view)
+
+        compared = self.browse("--json", "--compare-old", SHARE, "--query", "firefly",
+                               data=b"2\n")
+        self.assertEqual(compared.returncode, 0, compared.stderr)
+        view = json.loads(compared.stdout)
+        self.assertEqual(view["status"], "compared")
+        self.assertEqual(view["change"], "different-version")
+        self.assertEqual(view["old"]["share"], SHARE)
+        self.assertEqual(view["old"]["source"], "catalog")
+        self.assertEqual(view["old"]["version"], "1.0.0")
+        self.assertFalse(view["old"]["withdrawn"])
+        self.assertEqual(view["new"]["share"], "alice/firefly-demo@2.0.0")
+        self.assertEqual(view["new"]["source"], "catalog")
+        self.assertEqual(view["new"]["version"], "2.0.0")
+        self.assertEqual(view["new"]["sha256"], digest2)
+        self.assertFalse(view["new"]["withdrawn"])
+        self.assertEqual(view["declarations"]["old"], json.loads(RAW)["engine"])
+        self.assertEqual(view["declarations"]["new"], package["engine"])
+        self.assertEqual(view["declarations"]["changed"], {
+            "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
+            "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
+        })
+        self.assertFalse(view["author_authenticated"])
+        self.assertFalse(view["binding_written"])
+        self.assertNotIn("confirmation", view)
+        self.assertNotIn(str(self.root).encode(), compared.stdout)
+        self.assertNotIn(str(self.profile).encode(), compared.stdout)
+        self.assertNotIn(str(self.engine).encode(), compared.stdout)
+        self.assertNotIn(SECRET, compared.stdout)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.snapshot(), before)
+
+        only = self.browse_compare_only("--json", "--compare-old", SHARE,
+                                        data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(only.returncode, 0, only.stderr)
+        self.assertEqual(json.loads(only.stdout), view)
+        self.assertEqual(self.snapshot(), before)
+
+        text = self.browse("--compare-old", SHARE, data=b"2\n")
+        self.assertEqual(text.returncode, 0, text.stderr)
+        output = text.stdout.decode()
+        for label in ("Comparison: different-version", "Old: alice/firefly-demo@1.0.0",
+                      "source: catalog", "version: 1.0.0",
+                      "New: alice/firefly-demo@2.0.0", "Declarations:",
+                      "executable:", "bin/firefly-v2"):
+            self.assertIn(label, output)
+        self.assertNotIn(str(self.root), output)
+        self.assertNotIn(str(self.profile), output)
+        self.assertNotIn(SECRET.decode(), output)
+        self.assertNotIn("confirmation", output)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_compare_old_withdrawn_cross_package_and_unknown_policy(self):
+        package = json.loads(RAW)
+        package["version"] = "2.0.0"
+        package["engine"] = dict(package["engine"], executable="bin/firefly-v2",
+                                 formats=["gguf"])
+        raw2 = browser.author.encode(package)
+        digest2 = sha256(raw2).hexdigest()
+        self.catalog("submit", "alice", digest2, data=raw2)
+        other = json.loads(RAW)
+        other["id"] = "other-demo"
+        other["name"] = "Other Demo"
+        other["engine"] = dict(other["engine"], engine_id="other-demo")
+        other_raw = browser.author.encode(other)
+        other_digest = sha256(other_raw).hexdigest()
+        self.catalog("submit", "alice", other_digest, data=other_raw)
+        before = self.snapshot()
+
+        cross = self.browse("--json", "--compare-old", "alice/other-demo@1.0.0",
+                            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(cross.returncode, 0, cross.stderr)
+        cross_view = json.loads(cross.stdout)
+        self.assertEqual(cross_view["change"], "different-id")
+        self.assertEqual(cross_view["old"]["share"], "alice/other-demo@1.0.0")
+        self.assertEqual(cross_view["old"]["source"], "catalog")
+        self.assertEqual(cross_view["old"]["version"], "1.0.0")
+        self.assertEqual(cross_view["new"]["version"], "2.0.0")
+        self.assertEqual(cross_view["declarations"]["changed"], {
+            "engine_id": {"old": "other-demo", "new": "firefly-demo"},
+            "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
+            "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
+        })
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        self.catalog("withdraw", "alice", SHARE)
+        after_withdraw = self.snapshot()
+        withdrawn = self.browse("--json", "--compare-old", SHARE,
+                                data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(withdrawn.returncode, 0, withdrawn.stderr)
+        withdrawn_view = json.loads(withdrawn.stdout)
+        self.assertEqual(withdrawn_view["change"], "different-version")
+        self.assertTrue(withdrawn_view["old"]["withdrawn"])
+        self.assertEqual(withdrawn_view["old"]["version"], "1.0.0")
+        self.assertEqual(withdrawn_view["new"]["version"], "2.0.0")
+        self.assertEqual(withdrawn_view["declarations"]["changed"], {
+            "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
+            "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
+        })
+        self.assertEqual(self.snapshot(), after_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        cancel = self.browse("--json", "--compare-old", SHARE, data=b"\n")
+        self.assertEqual(cancel.returncode, 0, cancel.stderr)
+        self.assertEqual(json.loads(cancel.stdout),
+                         {"status": "cancelled", "binding_written": False})
+        unknown = self.browse("--json", "--compare-old", "alice/missing@1.0.0",
+                              data=b"1\n")
+        self.assertEqual(unknown.returncode, 1)
+        self.assertEqual(unknown.stdout, b"")
+        self.assertIn(b"unavailable:", unknown.stderr)
+        self.assertIn(b"unknown old share", unknown.stderr)
+        self.assertEqual(self.snapshot(), after_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_compare_old_rejects_changed_old_and_option_conflicts(self):
+        package = json.loads(RAW)
+        package["version"] = "2.0.0"
+        package["engine"] = dict(package["engine"], executable="bin/firefly-v2",
+                                 formats=["gguf"])
+        raw2 = browser.author.encode(package)
+        self.catalog("submit", "alice", sha256(raw2).hexdigest(), data=raw2)
+        events = json.loads((self.store / "catalog").read_bytes()[32:].decode())
+        changed_old = RAW.replace(b"Firefly Demo", b"Firefly Changed")
+        events[0][2] = changed_old.decode()
+        events[0][3] = sha256(changed_old).hexdigest()
+        proc = self.start_browse("--json", "--compare-old", SHARE)
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        with browser.catalog.locked(self.store) as catalog_id:
+            browser.catalog.save(self.store / "catalog", catalog_id, events)
+        changed_snapshot = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"old version changed since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_snapshot)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        conflict = self.browse("--pec", "--compare-old", SHARE, data=b"1\n")
+        self.assertEqual(conflict.returncode, 1)
+        self.assertEqual(conflict.stdout, b"")
+        self.assertIn(b"choose --pec or --compare-old, not both", conflict.stderr)
+        missing = self.browse("--compare-old", data=b"1\n")
+        self.assertEqual(missing.returncode, 1)
+        self.assertEqual(missing.stdout, b"")
+        self.assertIn(b"expected an old share after --compare-old", missing.stderr)
+        duplicate = self.browse("--json", "--compare-old", SHARE,
+                                "--compare", SHARE, data=b"1\n")
+        self.assertEqual(duplicate.returncode, 1)
+        self.assertEqual(duplicate.stdout, b"")
+        self.assertIn(b"use --compare-old once", duplicate.stderr)
+        self.assertEqual(self.snapshot(), changed_snapshot)
         self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_releases_lock_while_waiting_and_rejects_stale_withdrawal(self):

@@ -12,7 +12,7 @@ from scripts.plugin_market import link, private_catalog as catalog
 from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
-USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--json] or "
+USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--compare-old OLD_SHARE] [--json] or "
          "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] --pec")
 
 
@@ -64,6 +64,63 @@ def public_pec(market, share):
     encoded = author.encode(author.run("pec", raw))
     author.require(len(encoded) <= author.LIMIT, "PEC description exceeds 16 KiB")
     return encoded
+
+
+DECLARATION_FIELDS = ("schema", "contract", "engine_id", "executable", "args", "formats")
+
+
+def public_entry(entry, *, withdrawn=False):
+    keys = ("share", "source", "author", "id", "name", "version", "sha256",
+            "digest_checked", "verified")
+    result = {key: entry.get(key) for key in keys}
+    result["withdrawn"] = bool(entry.get("withdrawn", withdrawn))
+    return result
+
+
+def package_bytes(market, record, events):
+    if not record.get("withdrawn"):
+        return market.fetch(record["share"])[1]
+    for action, actor, value, digest in events:
+        if action != "submit" or actor != record["author"] or digest != record["sha256"]:
+            continue
+        raw = value.encode()
+        package = author.decode(raw)
+        if (package.get("id") == record["id"]
+                and package.get("version") == record["version"]
+                and package.get("name") == record["name"]):
+            return raw
+    raise Unavailable("old share package is unavailable for declaration comparison")
+
+
+def compare_selection(listed_catalog_id, catalog_id, selected, old_listed, old_share,
+                      history, events, market):
+    author.require(catalog_id == listed_catalog_id,
+                   "catalog changed since it was listed; refresh and choose again")
+    old = history.get(old_share)
+    if old is None:
+        raise Unavailable("unknown old share")
+    if any(old.get(field) != old_listed.get(field) for field in ENTRY_FIELDS):
+        raise Unavailable("old version changed since it was listed; refresh and choose again")
+    raw_new = market.fetch(selected["share"])[1]
+    raw_old = package_bytes(market, old, events)
+    new_pec = author.run("pec", raw_new)
+    old_pec = author.run("pec", raw_old)
+    changed = {}
+    for field in DECLARATION_FIELDS:
+        if old_pec.get(field) != new_pec.get(field):
+            changed[field] = {"old": old_pec.get(field), "new": new_pec.get(field)}
+    return {
+        "status": "compared",
+        "catalog_id": catalog_id,
+        "change": catalog.change_kind(selected["id"], selected["version"],
+                                      selected["sha256"], old),
+        "old": public_entry(old),
+        "new": public_entry(selected, withdrawn=False),
+        "declarations": {"old": old_pec, "new": new_pec, "changed": changed},
+        "author_authenticated": False,
+        "binding_written": False,
+        "old_binding_retained": True,
+    }
 
 
 def write_bytes(stream, data):
@@ -146,6 +203,59 @@ def render(result):
     return "\n".join(lines) + "\n"
 
 
+def render_compare(result):
+    old = result["old"]
+    new = result["new"]
+    declarations = result["declarations"]
+    lines = [
+        f"Comparison: {result['change']}",
+        f"Old: {old['share']} (source: {old['source']}, version: {old['version']}, "
+        f"withdrawn: {'yes' if old['withdrawn'] else 'no'})",
+        f"New: {new['share']} (source: {new['source']}, version: {new['version']})",
+        "Declarations:",
+    ]
+    if declarations["changed"]:
+        for field, values in declarations["changed"].items():
+            lines.append(f"  {field}: {values['old']!r} -> {values['new']!r}")
+    else:
+        lines.append("  (no public declaration changes)")
+    lines.append("No binding, authorization, installation, rollback, or consent token was issued.")
+    return "\n".join(lines) + "\n"
+
+
+def split_compare(args):
+    compare_old = None
+    rest = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        matched = False
+        for prefix in ("--compare-old", "--compare"):
+            if arg == prefix:
+                if index + 1 >= len(args):
+                    raise Unavailable(f"expected an old share after {prefix}")
+                value = args[index + 1]
+                step = 2
+                matched = True
+                break
+            if arg.startswith(prefix + "="):
+                value = arg[len(prefix) + 1:]
+                step = 1
+                matched = True
+                break
+        if not matched:
+            rest.append(arg)
+            index += 1
+            continue
+        if compare_old is not None:
+            raise Unavailable("use --compare-old once")
+        if not value:
+            raise Unavailable(f"expected an old share after {prefix}")
+        compare_old = value
+        index += step
+    return compare_old, rest
+
+
 def split_query(args):
     query = ""
     found = False
@@ -176,8 +286,11 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     as_pec = "--pec" in args
     args = [arg for arg in args if arg not in ("--json", "--pec")]
     query, args = split_query(args)
+    compare_old, args = split_compare(args)
     author.require(not (as_json and as_pec), "choose --json or --pec, not both")
-    if as_pec:
+    if as_pec and compare_old is not None:
+        raise Unavailable("choose --pec or --compare-old, not both")
+    if as_pec or compare_old is not None:
         author.require(len(args) in (1, 3, 4), USAGE)
     else:
         author.require(len(args) in (3, 4), USAGE)
@@ -199,8 +312,13 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
                 author.require(not Path(choice).resolve().is_relative_to(root_resolved),
                                "keep profiles and selected files outside the catalog")
         with catalog.locked(root) as listed_catalog_id:
-            market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None)
+            history = {} if compare_old is not None else None
+            market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None,
+                                           history=history)
             available = entries(market, query)
+            old_listed = history.get(compare_old) if compare_old is not None else None
+            if compare_old is not None and old_listed is None:
+                raise Unavailable("unknown old share")
         prompt = err if (as_json or as_pec) else out
         print("Available packages:", file=prompt, flush=True)
         if query.strip():
@@ -222,13 +340,19 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
             listed = next(item for item in available if item["share"] == choice)
             with catalog.locked(root) as catalog_id:
                 history = {}
-                market, _, _ = catalog.restore(root / "catalog", catalog_id, None,
-                                                history=history)
-                revalidate(listed_catalog_id, catalog_id, listed, history, entries(market))
+                market, _, events = catalog.restore(root / "catalog", catalog_id, None,
+                                                    history=history)
+                selected = revalidate(listed_catalog_id, catalog_id, listed, history,
+                                      entries(market))
                 if as_pec:
                     if profile is not None:
                         preview_selection(market, choice, profile, engine, params)
                     pec_bytes = public_pec(market, choice)
+                elif compare_old is not None:
+                    if profile is not None:
+                        preview_selection(market, choice, profile, engine, params)
+                    result = compare_selection(listed_catalog_id, catalog_id, selected,
+                                               old_listed, compare_old, history, events, market)
                 else:
                     result = preview_selection(market, choice, profile, engine, params)
     except Unavailable:
@@ -244,6 +368,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         return pec_bytes
     if as_json:
         out.write(author.encode(result).decode("utf-8") + "\n")
+    elif compare_old is not None and result.get("status") == "compared":
+        out.write(render_compare(result))
     else:
         out.write(render(result))
     return result
