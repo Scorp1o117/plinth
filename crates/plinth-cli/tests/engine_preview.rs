@@ -1,12 +1,13 @@
-//! `plinth engine preview` reads one bounded custom engine description from stdin and
+//! `plinth engine preview --stdin` reads one bounded custom engine description from stdin and
 //! reports whether one model format is declared, without touching a library, configuration,
 //! engine build, referenced file, engine discovery, network, probe or process. Its unknown
 //! result is not a failure and its summary never echoes description fields or input errors.
 
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -72,7 +73,7 @@ fn fixture(name: &str) -> PathBuf {
     root
 }
 
-fn plinth(args: &[&str], stdin: &[u8], root: &Path) -> Out {
+fn base_command(args: &[&str], root: &Path) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_plinth"));
     c.args(args).current_dir(root);
     for key in [
@@ -90,6 +91,11 @@ fn plinth(args: &[&str], stdin: &[u8], root: &Path) -> Out {
         .env("PLINTH_DATA_DIR", root.join("app-data"))
         .env("PLINTH_ENGINE_SCAN", root.join("scan"))
         .env("PLINTH_NO_MIRROR", "1");
+    c
+}
+
+fn plinth(args: &[&str], stdin: &[u8], root: &Path) -> Out {
+    let mut c = base_command(args, root);
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().expect("start plinth");
     if let Some(mut input) = child.stdin.take() {
@@ -101,6 +107,40 @@ fn plinth(args: &[&str], stdin: &[u8], root: &Path) -> Out {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+/// Run with a stdin pipe that stays open and is never written: the command must exit without
+/// attempting to read the description if it was not explicitly selected or if it only needs help.
+fn plinth_with_open_stdin(args: &[&str], root: &Path, limit: Duration) -> Out {
+    let mut c = base_command(args, root);
+    c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn().expect("start plinth");
+    let _stdin = child.stdin.take();
+    let mut out = child.stdout.take().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let t1 = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = out.read_to_string(&mut b);
+        b
+    });
+    let t2 = std::thread::spawn(move || {
+        let mut b = String::new();
+        let _ = err.read_to_string(&mut b);
+        b
+    });
+    let started = Instant::now();
+    let code = loop {
+        if let Some(status) = child.try_wait().expect("wait for plinth") {
+            break status.code().unwrap_or(-1);
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`plinth {}` waited for stdin while it stayed open", args.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    Out { code, stdout: t1.join().unwrap(), stderr: t2.join().unwrap() }
 }
 
 fn assert_no_sensitive(out: &Out) {
@@ -120,7 +160,7 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
         ("strata_pack", false),
         ("sherpa_onnx", false),
     ] {
-        let out = plinth(&["engine", "preview", format, "--json"], SAMPLE.as_bytes(), &root);
+        let out = plinth(&["engine", "preview", format, "--stdin", "--json"], SAMPLE.as_bytes(), &root);
         assert_eq!(out.code, 0, "{format}: {}\n{}", out.stdout, out.stderr);
         assert!(out.stderr.is_empty(), "{format}: {}", out.stderr);
         let value = out.json();
@@ -139,14 +179,14 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
     }
 
     // `--format` and the inherited `engines` alias are accepted too.
-    let out = plinth(&["engines", "preview", "--format", "gguf", "--json"], SAMPLE.as_bytes(), &root);
+    let out = plinth(&["engines", "preview", "--format", "gguf", "--stdin", "--json"], SAMPLE.as_bytes(), &root);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["declared"], false, "{}", out.stdout);
     assert_no_sensitive(&out);
     assert_eq!(before, tree(&root));
 
     // Human-readable output says the same, and an undeclared format is still a successful preview.
-    let out = plinth(&["engine", "preview", "gguf"], SAMPLE.as_bytes(), &root);
+    let out = plinth(&["engine", "preview", "gguf", "--stdin"], SAMPLE.as_bytes(), &root);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stderr.is_empty(), "{}", out.stderr);
     for needle in [
@@ -162,7 +202,7 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
 
     // A description naming an absent executable succeeds: its referenced file is not checked or opened.
     let missing = SAMPLE.replace("bin/private-engine", "bin/absent-engine");
-    let out = plinth(&["engine", "preview", "basalt_pack", "--json"], missing.as_bytes(), &root);
+    let out = plinth(&["engine", "preview", "basalt_pack", "--stdin", "--json"], missing.as_bytes(), &root);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["declared"], true, "{}", out.stdout);
     assert!(!out.stdout.contains("bin/absent-engine"), "{}", out.stdout);
@@ -171,7 +211,7 @@ fn preview_reports_declared_and_unlisted_formats_without_failure_or_side_effects
     // Exactly 16 KiB is accepted; the reader's +1 byte is rejected below.
     let mut exact = SAMPLE.as_bytes().to_vec();
     exact.resize(16 * 1024, b' ');
-    let out = plinth(&["engine", "preview", "basalt_pack", "--json"], &exact, &root);
+    let out = plinth(&["engine", "preview", "basalt_pack", "--stdin", "--json"], &exact, &root);
     assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
     assert_eq!(out.json()["declared"], true, "{}", out.stdout);
     assert_eq!(before, tree(&root));
@@ -210,7 +250,7 @@ fn preview_rejects_empty_invalid_oversized_and_bad_format_input_without_echo_or_
         ("oversized", oversized),
     ];
     for (name, input) in invalid_cases {
-        let out = plinth(&["engine", "preview", "gguf", "--json"], &input, &root);
+        let out = plinth(&["engine", "preview", "gguf", "--stdin", "--json"], &input, &root);
         assert_eq!(out.code, 64, "{name}: {}\n{}", out.stdout, out.stderr);
         assert!(out.stdout.is_empty(), "{name}: {}", out.stdout);
         let error = out.last_error();
@@ -222,7 +262,7 @@ fn preview_rejects_empty_invalid_oversized_and_bad_format_input_without_echo_or_
     }
 
     // Text mode uses the same static error and does not echo input either.
-    let out = plinth(&["engine", "preview", "gguf"], &[0xff], &root);
+    let out = plinth(&["engine", "preview", "gguf", "--stdin"], &[0xff], &root);
     assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(out.stderr.starts_with("error: "), "{}", out.stderr);
@@ -231,20 +271,66 @@ fn preview_rejects_empty_invalid_oversized_and_bad_format_input_without_echo_or_
 
     // A bad format argument is rejected before stdin is read and is never echoed.
     let bad_format = "secret-format-token";
-    let out = plinth(&["engine", "preview", bad_format, "--json"], SAMPLE.as_bytes(), &root);
+    let out = plinth(&["engine", "preview", bad_format, "--stdin", "--json"], SAMPLE.as_bytes(), &root);
     assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
     assert!(out.stdout.is_empty(), "{}", out.stdout);
     assert!(!out.stderr.contains(bad_format), "{}", out.stderr);
     out.last_error();
     assert_eq!(before, tree(&root));
 
-    // Missing or duplicated format is a usage error, not a request to guess.
-    let out = plinth(&["engine", "preview", "--json"], SAMPLE.as_bytes(), &root);
+    // Missing --stdin, missing format or duplicated format is a usage error, not a request to read or guess.
+    let out = plinth(&["engine", "preview", "gguf", "--json"], SAMPLE.as_bytes(), &root);
+    assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    let error = out.last_error();
+    assert!(error["error"]["message"].as_str().unwrap().contains("--stdin"), "{error}");
+    assert_no_sensitive(&out);
+    let out = plinth(&["engine", "preview", "--stdin", "--json"], SAMPLE.as_bytes(), &root);
     assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
     out.last_error();
-    let out = plinth(&["engine", "preview", "gguf", "--format", "basalt_pack", "--json"], SAMPLE.as_bytes(), &root);
+    let out = plinth(&["engine", "preview", "gguf", "--format", "basalt_pack", "--stdin", "--json"], SAMPLE.as_bytes(), &root);
     assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
     out.last_error();
+    assert_eq!(before, tree(&root));
+    assert!(!root.join("lib").exists(), "preview created the library");
+}
+
+#[test]
+fn preview_exits_immediately_for_help_and_when_stdin_is_not_selected_or_invalid() {
+    let root = fixture("waiting");
+    let before = tree(&root);
+    let limit = Duration::from_secs(10);
+
+    // No --stdin with stdin held open: the usage error appears without reading or waiting.
+    let out = plinth_with_open_stdin(&["engine", "preview", "gguf", "--json"], &root, limit);
+    assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    let error = out.last_error();
+    assert!(error["error"]["message"].as_str().unwrap().contains("--stdin"), "{error}");
+    assert_no_sensitive(&out);
+    assert_eq!(before, tree(&root));
+
+    // Missing format with --stdin held open: checked before any terminal/read call.
+    let out = plinth_with_open_stdin(&["engine", "preview", "--stdin", "--json"], &root, limit);
+    assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.is_empty(), "{}", out.stdout);
+    out.last_error();
+    assert_eq!(before, tree(&root));
+
+    // A bad format with --stdin held open: validated before reading.
+    let bad_format = "secret-format-token";
+    let out = plinth_with_open_stdin(&["engine", "preview", bad_format, "--stdin", "--json"], &root, limit);
+    assert_eq!(out.code, 64, "{}\n{}", out.stdout, out.stderr);
+    assert!(!out.stderr.contains(bad_format), "{}", out.stderr);
+    out.last_error();
+    assert_eq!(before, tree(&root));
+
+    // --help with stdin held open exits immediately, mentions the explicit input/format flags, and writes nothing.
+    let out = plinth_with_open_stdin(&["engine", "preview", "--help"], &root, limit);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    for needle in ["--stdin", "--format", "--json", "gguf"] {
+        assert!(out.stdout.contains(needle), "{needle:?} missing from --help:\n{}", out.stdout);
+    }
     assert_eq!(before, tree(&root));
     assert!(!root.join("lib").exists(), "preview created the library");
 }

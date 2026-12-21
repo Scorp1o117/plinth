@@ -1,12 +1,12 @@
-//! `plinth engine preview`: validate one untrusted custom engine description from
-//! bounded standard input and check one model format without touching a library,
-//! configuration, engine build, filesystem, network, probe or process.
+//! `plinth engine preview --stdin`: validate one untrusted custom engine description from
+//! bounded non-interactive standard input and check one model format without touching a
+//! library, configuration, engine build, filesystem, network, probe or process.
 //!
 //! This reuses `contract::custom::Description::import` and `preview(format, None)`.
 //! It has no build identity or independent capability evidence, so every answer
 //! stays unknown, external, and neither authorized nor executed.
 
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 
 use plinth_engines::contract::{
     custom::{Description, Preview},
@@ -18,10 +18,15 @@ use crate::out::{self, exit};
 
 const MAX_DESCRIPTION_BYTES: usize = 16 * 1024;
 pub(crate) const FORMAT_EXPECTED: &str = "expected a model format: gguf, strata_pack, basalt_pack or sherpa_onnx";
+pub(crate) const STDIN_REQUIRED: &str = "engine preview needs --stdin to read the description from standard input";
+pub(crate) const STDIN_TERMINAL: &str = "engine preview needs a non-interactive description on standard input";
 
 pub(crate) fn run(format_word: &str) -> Result<u8, Box<dyn std::error::Error>> {
     let format: ModelFormat = serde_json::from_value(serde_json::Value::String(format_word.to_string()))
         .map_err(|_| out::usage(FORMAT_EXPECTED))?;
+    if std::io::stdin().is_terminal() {
+        return Err(out::usage(STDIN_TERMINAL));
+    }
     let mut reader = std::io::stdin().lock().take((MAX_DESCRIPTION_BYTES + 1) as u64);
     let mut input = String::new();
     reader

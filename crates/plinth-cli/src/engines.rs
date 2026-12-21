@@ -227,7 +227,7 @@ pub enum EngineCommand {
     /// Show what each installed engine build can do and what says so (the engine, its control, or a measurement of that exact build).
     /// Read-only: it writes no record and nothing else; a build without a valid record is asked in memory.
     Caps(crate::engine_caps::CapsArgs),
-    /// Preview a custom engine description from bounded standard input against one model format.
+    /// Preview a custom engine description read from bounded standard input (requires --stdin) against one model format.
     /// Read-only: no library, config, file access, engine discovery, execution or authorization.
     Preview {
         /// Model format to check: gguf, strata_pack, basalt_pack or sherpa_onnx.
@@ -236,6 +236,9 @@ pub enum EngineCommand {
         /// Model format to check (alternative to the positional FORMAT).
         #[arg(long = "format", value_name = "FORMAT")]
         format_flag: Option<String>,
+        /// Read the description from non-interactive standard input (at most 16 KiB).
+        #[arg(long)]
+        stdin: bool,
     },
     /// Download and install an engine: llama.cpp (the build for this PC, or --backend), or Strata,
     /// PolyStrata and the Basalt parts (Python, converter, CUDA libraries) from their pinned downloads.
@@ -783,12 +786,15 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::List { lib } => list(lib),
         EngineCommand::Scan { command } => engine_scan(command),
         EngineCommand::Caps(args) => crate::engine_caps::run(args),
-        EngineCommand::Preview { format, format_flag } => {
+        EngineCommand::Preview { format, format_flag, stdin } => {
             let word = match (format, format_flag) {
                 (Some(word), None) | (None, Some(word)) => word,
                 (Some(_), Some(_)) => return Err(out::usage("specify the model format once")),
                 (None, None) => return Err(out::usage(crate::engine_preview::FORMAT_EXPECTED)),
             };
+            if !stdin {
+                return Err(out::usage(crate::engine_preview::STDIN_REQUIRED));
+            }
             crate::engine_preview::run(&word)
         }
         EngineCommand::Import { lib, engine, dir, verify_official, release, package, yes } => {

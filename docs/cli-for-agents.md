@@ -6,9 +6,9 @@ program `plinth.exe`; on Linux it is `plinth`, installed by the `.deb` as `/usr/
 command with the same flags and the same `--json` shapes.
 
 - **No MCP server.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs.
-- **One command reads stdin, and only to confirm.** `plinth library remove` asks `[y/N]` on a terminal unless `--yes`
-  is given; with no terminal it refuses (exit 2) instead of prompting. Every other command never reads stdin: a command
-  that would need confirmation has a flag instead (the guarded commands have `--dry-run`).
+- **Only two commands read stdin, and only when explicitly requested or confirming.** `plinth library remove` asks
+  `[y/N]` on a terminal unless `--yes` is given; with no terminal it refuses (exit 2) instead of prompting. `plinth engine preview --stdin FORMAT` reads one custom engine description from bounded non-interactive standard input (at most 16 KiB); without `--stdin`, or on an interactive terminal, it exits usage without reading or waiting. Every other
+  command never reads stdin: a command that would need confirmation has a flag instead (the guarded commands have `--dry-run`).
 - **Output is English.** Text mode is for people and has not changed. Use `--json` (or `PLINTH_JSON=1`) for machines.
 
 Short version for an agent: [`skills/plinth-cli/SKILL.md`](../skills/plinth-cli/SKILL.md).
