@@ -3,14 +3,51 @@
 // inert contract::custom Description::import/preview. A local file is read only through the
 // browser file input (bounded to 16 KiB + 1 bytes, strict UTF-8) into the same textarea, with
 // no native file-picker command, permission, upload, storage, installation or execution.
+// A successful preview can be explicitly kept for this page session only in module memory. The
+// staged list displays safe summary fields only, never the raw description, paths or arguments;
+// reopening a staged entry revalidates it with the existing backend command and never reuses a
+// previous result as current. Reloading the page drops this memory and leaves nothing behind.
 import { $, esc, ico, openDlg, closeDlg, applyVars } from './util.js';
 import { api } from './api.js';
 import { t } from './i18n.js';
 
 export const MAX_DESCRIPTION_BYTES = 16 * 1024;
+export const MAX_STAGED_ENTRIES = 8;
+export const MAX_STAGED_BYTES = MAX_STAGED_ENTRIES * MAX_DESCRIPTION_BYTES;
 const FORMATS = ['gguf', 'strata_pack', 'basalt_pack', 'sherpa_onnx'];
 const SLOTS = ['model', 'port', 'loopback', 'context', 'gpu_layers'];
 let state = null;
+let staged = [];
+let nextStagedId = 1;
+
+function byteLength(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+function safeSummary(result, fallbackFormat) {
+  const r = result && typeof result === 'object' ? result : {};
+  const format = FORMATS.includes(r.format)
+    ? r.format
+    : (FORMATS.includes(fallbackFormat) ? fallbackFormat : 'gguf');
+  const present = Array.isArray(r.slots) ? r.slots : [];
+  return {
+    format,
+    declared: r.declared === true,
+    unknown: r.unknown === true || r.support === 'unknown',
+    slots: SLOTS.filter((slot) => present.includes(slot)),
+    fixed_args: Number.isInteger(r.fixed_args) && r.fixed_args >= 0 ? r.fixed_args : 0,
+  };
+}
+
+function isStagedExact(description, format) {
+  return staged.some((entry) => entry.description === description && entry.format === format);
+}
+
+function canStage(s) {
+  if (!s || !s.result || !s.previewed || s.error || s.busy || s.reading) return false;
+  if (s.description !== s.previewed.description || s.format !== s.previewed.format) return false;
+  return !isStagedExact(s.previewed.description, s.previewed.format);
+}
 
 function formatLabel(format) {
   switch (format) {
@@ -68,6 +105,45 @@ function resultHtml() {
   </div></div>`;
 }
 
+function stageItemHtml(entry) {
+  const r = entry.summary;
+  const declared = r.declared
+    ? t('engines.custom_preview_declared_yes')
+    : t('engines.custom_preview_declared_no');
+  const support = r.unknown
+    ? t('engines.custom_preview_support_unknown')
+    : t('engines.custom_preview_support_other');
+  const slotHtml = r.slots.length
+    ? r.slots.map((slot) => `<code>${esc(slot)}</code>`).join(' ')
+    : esc(t('engines.custom_preview_slots_none'));
+  const fixed = Number.isInteger(r.fixed_args) && r.fixed_args >= 0 ? r.fixed_args : 0;
+  return `<div class="row" data-stage-id="${entry.id}">
+    <div class="grow">
+      <p class="t-item">${esc(t('engines.custom_stage_entry', { n: entry.id }))}</p>
+      <p class="t-meta">${esc(formatLabel(r.format))} · ${esc(declared)} · ${esc(support)}</p>
+      <p class="t-meta">${esc(t('engines.custom_preview_slots'))}: ${slotHtml} · ${esc(t('engines.custom_preview_fixed_args'))}: <span class="tabular">${esc(fixed)}</span></p>
+    </div>
+    <div class="chips">
+      <button class="btn btn-outline sm" type="button" data-action="custom-engine-stage-open" data-stage-id="${entry.id}">${ico('search', true)}${esc(t('engines.custom_stage_open'))}</button>
+      <button class="btn btn-ghost sm" type="button" data-action="custom-engine-stage-remove" data-stage-id="${entry.id}">${ico('close', true)}${esc(t('engines.custom_stage_remove'))}</button>
+    </div>
+  </div>`;
+}
+
+/** Safe list for the Engines page: only counts and static declaration facts, never raw descriptions or values. */
+export function stageContent() {
+  const rows = staged.map(stageItemHtml).join('');
+  return `<header><h2 class="t-card" id="h-engstaged">${esc(t('engines.custom_stage_title'))}</h2><span class="t-meta">${esc(t('engines.custom_stage_count', { n: staged.length, max: MAX_STAGED_ENTRIES }))}</span></header>
+  <p class="t-meta">${esc(t('engines.custom_stage_note'))}</p>
+  ${staged.length ? `<div class="engine-list">${rows}</div>` : `<p class="t-meta">${esc(t('engines.custom_stage_empty'))}</p>`}
+  <div class="chips"><button class="btn btn-ghost sm" type="button" data-action="custom-engine-stage-clear" ${staged.length ? '' : 'aria-disabled="true"'}>${ico('close', true)}${esc(t('engines.custom_stage_clear'))}</button></div>`;
+}
+
+function paintStage() {
+  const panel = $('#custom-engine-stage');
+  if (panel) panel.innerHTML = stageContent();
+}
+
 function html() {
   const options = FORMATS.map((format) =>
     `<option value="${format}"${state.format === format ? ' selected' : ''}>${esc(formatLabel(format))}</option>`).join('');
@@ -92,11 +168,21 @@ function html() {
       <select class="input" id="custom-engine-format">${options}</select>
     </div>
     <div id="custom-engine-result" role="${role}" aria-live="${live}">${resultHtml()}</div>
+    <p class="t-meta">${esc(t('engines.custom_preview_stage_note'))}</p>
+    <div class="t-meta" id="custom-engine-stage-notice" role="status" aria-live="polite">${esc(state.notice || '')}</div>
     <div class="foot">
       <button class="btn btn-ghost" type="button" data-action="custom-engine-cancel">${esc(t('common.cancel'))}</button>
+      <button class="btn btn-outline" type="button" id="custom-engine-stage-go" data-action="custom-engine-stage" ${canStage(state) ? '' : 'aria-disabled="true"'}>${ico('success', true)}${esc(t('engines.custom_preview_stage'))}</button>
       <button class="btn btn-primary" type="button" id="custom-engine-go" data-action="custom-engine-preview" ${state.busy || state.reading ? 'aria-disabled="true"' : ''}>${ico('search', true)}${esc(t('engines.custom_preview_check'))}</button>
     </div>
   </div>`;
+}
+
+function setDisabled(el, disabled) {
+  if (!el) return;
+  if (disabled) el.setAttribute('aria-disabled', 'true');
+  else if (el.removeAttribute) el.removeAttribute('aria-disabled');
+  else el.setAttribute('aria-disabled', 'false');
 }
 
 function patch() {
@@ -107,12 +193,10 @@ function patch() {
     result.setAttribute('role', state.error ? 'alert' : 'status');
     result.setAttribute('aria-live', state.error ? 'assertive' : 'polite');
   }
-  const go = $('#custom-engine-go');
-  if (go) {
-    if (state.busy || state.reading) go.setAttribute('aria-disabled', 'true');
-    else if (go.removeAttribute) go.removeAttribute('aria-disabled');
-    else go.setAttribute('aria-disabled', 'false');
-  }
+  setDisabled($('#custom-engine-go'), state.busy || state.reading);
+  setDisabled($('#custom-engine-stage-go'), !canStage(state));
+  const notice = $('#custom-engine-stage-notice');
+  if (notice) notice.innerHTML = state.notice ? esc(state.notice) : '';
 }
 
 function draw() {
@@ -124,14 +208,24 @@ function draw() {
   $('#custom-engine-description')?.focus();
 }
 
+function newState(description = '', format = 'gguf', stagedId = null) {
+  return {
+    description, format, result: null, previewed: null, error: '', notice: '',
+    busy: false, reading: false, revision: 0, stagedId,
+  };
+}
+
 /** Clear a shown result and any in-flight result or file read, without touching the input. */
 function invalidate() {
   if (!state) return;
   state.revision++;
   state.result = null;
+  state.previewed = null;
   state.error = '';
+  state.notice = '';
   state.busy = false;
   state.reading = false;
+  state.stagedId = null;
 }
 
 function syncDescription(text) {
@@ -140,29 +234,34 @@ function syncDescription(text) {
 }
 
 export function openPreview() {
-  state = { description: '', format: 'gguf', result: null, error: '', busy: false, reading: false, revision: 0 };
+  state = newState();
   draw();
   syncDescription('');
   const result = $('#custom-engine-result');
   if (result) result.innerHTML = '';
+  patch();
 }
 
 export async function preview() {
   const current = state;
   if (!current || current.busy || current.reading) return;
-  if (!current.description.trim()) {
+  const description = current.description;
+  const format = current.format;
+  current.notice = '';
+  current.previewed = null;
+  if (!description.trim()) {
     current.error = t('engines.custom_preview_missing');
     current.result = null;
     patch();
     return;
   }
-  if (new TextEncoder().encode(current.description).length > MAX_DESCRIPTION_BYTES) {
+  if (byteLength(description) > MAX_DESCRIPTION_BYTES) {
     current.error = t('engines.custom_preview_too_large');
     current.result = null;
     patch();
     return;
   }
-  if (!FORMATS.includes(current.format)) {
+  if (!FORMATS.includes(format)) {
     current.error = t('engines.custom_preview_invalid_format');
     current.result = null;
     patch();
@@ -174,15 +273,28 @@ export async function preview() {
   current.error = '';
   patch();
   try {
-    const result = await api.enginePreviewDescription(current.description, current.format);
+    const result = await api.enginePreviewDescription(description, format);
     if (state !== current || rev !== current.revision) return;
     current.busy = false;
     current.result = result && typeof result === 'object' ? result : null;
-    if (!current.result) current.error = t('engines.custom_preview_invalid');
+    if (!current.result) {
+      current.error = t('engines.custom_preview_invalid');
+      current.previewed = null;
+    } else {
+      current.previewed = { description, format };
+      if (current.stagedId != null) {
+        const entry = staged.find((item) => item.id === current.stagedId);
+        if (entry && entry.description === description && entry.format === format) {
+          entry.summary = safeSummary(current.result, format);
+          paintStage();
+        }
+      }
+    }
   } catch (err) {
     if (state !== current || rev !== current.revision) return;
     current.busy = false;
     current.result = null;
+    current.previewed = null;
     current.error = errorText(err);
   }
   patch();
@@ -204,6 +316,9 @@ async function chooseFile(file) {
   const rev = ++current.revision;
   current.description = '';
   current.result = null;
+  current.previewed = null;
+  current.stagedId = null;
+  current.notice = '';
   current.error = '';
   current.busy = false;
   current.reading = true;
@@ -242,6 +357,9 @@ async function chooseFile(file) {
   current.description = text;
   current.reading = false;
   current.result = null;
+  current.previewed = null;
+  current.stagedId = null;
+  current.notice = '';
   current.error = '';
   current.revision++;
   syncDescription(text);
@@ -269,13 +387,72 @@ export function onChange(e) {
   patch();
 }
 
+function stageCurrent() {
+  const current = state;
+  if (!canStage(current)) return;
+  const snapshot = current.previewed;
+  if (!snapshot || current.description !== snapshot.description || current.format !== snapshot.format) return;
+  const bytes = byteLength(snapshot.description);
+  const total = staged.reduce((sum, entry) => sum + entry.bytes, 0) + bytes;
+  if (staged.length >= MAX_STAGED_ENTRIES || total > MAX_STAGED_BYTES) {
+    current.notice = t('engines.custom_stage_full', { max: MAX_STAGED_ENTRIES });
+    patch();
+    return;
+  }
+  const id = nextStagedId++;
+  staged.push({
+    id,
+    description: snapshot.description,
+    format: snapshot.format,
+    bytes,
+    summary: safeSummary(current.result, snapshot.format),
+  });
+  current.stagedId = id;
+  current.notice = t('engines.custom_stage_saved');
+  paintStage();
+  patch();
+}
+
+async function openStaged(entry) {
+  state = newState(entry.description, entry.format, entry.id);
+  draw();
+  syncDescription(entry.description);
+  const result = $('#custom-engine-result');
+  if (result) result.innerHTML = '';
+  patch();
+  await preview();
+}
+
+function removeStaged(id) {
+  const index = staged.findIndex((entry) => entry.id === id);
+  if (index < 0) return;
+  const [removed] = staged.splice(index, 1);
+  if (state && state.stagedId === removed.id) invalidate();
+  paintStage();
+  patch();
+}
+
+function clearStaged() {
+  if (!staged.length) return;
+  staged = [];
+  if (state && state.stagedId != null) invalidate();
+  paintStage();
+  patch();
+}
+
 function cancel() {
   if (state) {
     state.revision++;
+    state.result = null;
+    state.previewed = null;
+    state.notice = '';
+    state.stagedId = null;
     state = null;
   }
   const result = $('#custom-engine-result');
   if (result) result.innerHTML = '';
+  const notice = $('#custom-engine-stage-notice');
+  if (notice) notice.innerHTML = '';
   const dlg = $('#dlg-custom-engine');
   if (dlg) closeDlg(dlg);
 }
@@ -284,9 +461,15 @@ if (typeof document !== 'undefined') {
   document.addEventListener('close', (e) => {
     if (e?.target?.id !== 'dlg-custom-engine' || !state) return;
     state.revision++;
+    state.result = null;
+    state.previewed = null;
+    state.notice = '';
+    state.stagedId = null;
     state = null;
     const result = $('#custom-engine-result');
     if (result) result.innerHTML = '';
+    const notice = $('#custom-engine-stage-notice');
+    if (notice) notice.innerHTML = '';
   });
 }
 
@@ -295,4 +478,16 @@ export const actions = {
   'custom-engine-pick'() { const input = $('#custom-engine-file'); if (input) input.click(); },
   async 'custom-engine-preview'() { await preview(); },
   'custom-engine-cancel'() { cancel(); },
+  'custom-engine-stage'() { stageCurrent(); },
+  async 'custom-engine-stage-open'(b) {
+    const id = Number(b?.dataset?.stageId);
+    const entry = staged.find((item) => item.id === id);
+    if (!entry) return;
+    await openStaged(entry);
+  },
+  'custom-engine-stage-remove'(b) {
+    const id = Number(b?.dataset?.stageId);
+    removeStaged(id);
+  },
+  'custom-engine-stage-clear'() { clearStaged(); },
 };

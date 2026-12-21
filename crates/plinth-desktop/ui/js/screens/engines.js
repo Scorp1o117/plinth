@@ -223,6 +223,7 @@ export function render() {
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
+      <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
