@@ -227,6 +227,16 @@ pub enum EngineCommand {
     /// Show what each installed engine build can do and what says so (the engine, its control, or a measurement of that exact build).
     /// Read-only: it writes no record and nothing else; a build without a valid record is asked in memory.
     Caps(crate::engine_caps::CapsArgs),
+    /// Preview a custom engine description from bounded standard input against one model format.
+    /// Read-only: no library, config, file access, engine discovery, execution or authorization.
+    Preview {
+        /// Model format to check: gguf, strata_pack, basalt_pack or sherpa_onnx.
+        #[arg(value_name = "FORMAT")]
+        format: Option<String>,
+        /// Model format to check (alternative to the positional FORMAT).
+        #[arg(long = "format", value_name = "FORMAT")]
+        format_flag: Option<String>,
+    },
     /// Download and install an engine: llama.cpp (the build for this PC, or --backend), or Strata,
     /// PolyStrata and the Basalt parts (Python, converter, CUDA libraries) from their pinned downloads.
     Install {
@@ -773,6 +783,14 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
         EngineCommand::List { lib } => list(lib),
         EngineCommand::Scan { command } => engine_scan(command),
         EngineCommand::Caps(args) => crate::engine_caps::run(args),
+        EngineCommand::Preview { format, format_flag } => {
+            let word = match (format, format_flag) {
+                (Some(word), None) | (None, Some(word)) => word,
+                (Some(_), Some(_)) => return Err(out::usage("specify the model format once")),
+                (None, None) => return Err(out::usage(crate::engine_preview::FORMAT_EXPECTED)),
+            };
+            crate::engine_preview::run(&word)
+        }
         EngineCommand::Import { lib, engine, dir, verify_official, release, package, yes } => {
             if let Some(folder) = verify_official {
                 return import_official(&lib, &engine, &folder, release.as_deref(), package.as_deref(), yes);
