@@ -1029,22 +1029,56 @@ fn manifestless_preview_bypasses_cache_for_a_non_regular_file() {
 #[test]
 fn manifestless_preview_bypasses_cache_when_metadata_is_unreadable() {
     use std::os::unix::fs::PermissionsExt;
+    struct RestorePermissions {
+        path: PathBuf,
+        mode: u32,
+        active: bool,
+    }
+    impl RestorePermissions {
+        fn restore(&mut self) -> std::io::Result<()> {
+            let result = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+            if result.is_ok() {
+                self.active = false;
+            }
+            result
+        }
+    }
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            if self.active {
+                let result = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+                if !std::thread::panicking() {
+                    result.expect("restore temporary directory permissions");
+                }
+            }
+        }
+    }
+
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let build = synthetic_manifestless_build(root);
     write_fixed(&build.server_exe, b"aaaa");
     let now = Now::of(&build, &mut vec![]).unwrap();
+    assert!(std::fs::metadata(&build.server_exe).is_ok(), "readable control path before chmod");
     let original = std::fs::metadata(root).unwrap().permissions().mode();
+    let mut restore = RestorePermissions { path: root.to_owned(), mode: original, active: false };
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0)).unwrap();
-    let unreadable = std::fs::metadata(&build.server_exe).is_err();
-    let asked = cached_features(&build.server_exe, &now, || panic!("unreadable metadata must bypass the cache without probing"));
-    let lib = Library::new(root.to_owned());
-    let preview = preview_state(&lib, &build);
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(original)).unwrap();
+    restore.active = true;
+    let unreadable = match std::fs::metadata(&build.server_exe) {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => true,
+        Err(e) => panic!("unexpected metadata error after chmod: {e}"),
+    };
     if !unreadable {
+        restore.restore().expect("restore temporary directory permissions");
         eprintln!("metadata stayed readable under mode 000 (privileged user); permission regression skipped");
         return;
     }
+    let asked = cached_features(&build.server_exe, &now, || panic!("unreadable metadata must bypass the cache without probing"));
+    let lib = Library::new(root.to_owned());
+    let preview = preview_state(&lib, &build);
+    restore.restore().expect("restore temporary directory permissions");
+    assert!(std::fs::metadata(&build.server_exe).is_ok(), "readable control path restored");
     assert!(matches!(asked, Features::CannotBeAsked(_)));
     assert_eq!(preview, Tri::Unknown);
 }
