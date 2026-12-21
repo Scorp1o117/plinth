@@ -47,6 +47,68 @@ class PrivateCatalogTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout if args[0] == "fetch" else json.loads(proc.stdout)
 
+    def test_init_retries_after_transient_storage_failure(self):
+        for target, name in ((os, "open"), (os, "fsync"), (os, "link"),
+                             (Path, "unlink"), (tool.binding, "publish")):
+            with self.subTest(name=name):
+                self.store = self.store.with_name(name)
+                before = set(self.store.parent.iterdir())
+                original = getattr(target, name)
+                failed = False
+
+                def fail_once(*args, **kwargs):
+                    nonlocal failed
+                    if failed or (name == "open" and Path(args[0]).name != "owner"):
+                        return original(*args, **kwargs)
+                    failed = True
+                    raise OSError("synthetic failure")
+
+                with patch.object(target, name, fail_once):
+                    with self.assertRaisesRegex(OSError, "synthetic failure"):
+                        tool.main([self.store, "init"])
+                self.assertTrue(failed)
+                self.assertEqual(set(self.store.parent.iterdir()), before)
+                self.call("init")
+                self.assertEqual(self.call("search"), [])
+
+    def test_init_cannot_replace_empty_competing_directory(self):
+        self.store = self.store.with_name("race")
+        publish = tool.binding.publish
+        winner = []
+
+        def compete(stage, destination):
+            destination.mkdir(mode=0o700)
+            winner.append(destination.stat())
+            publish(stage, destination)
+
+        with patch.object(tool.binding, "publish", compete):
+            with self.assertRaises(OSError):
+                tool.main([self.store, "init"])
+        self.assertTrue(os.path.samestat(winner[0], self.store.stat()))
+        self.assertEqual(list(self.store.iterdir()), [])
+
+    def test_failed_init_preserves_replaced_stage_entry_and_old_debris(self):
+        old = self.store.with_name(".plinth-catalog-init-old")
+        old.mkdir()
+        (old / "owner").write_bytes(b"keep")
+        self.store = self.store.with_name("replacement")
+        replacement = self.store.with_name("other")
+        replacement.write_bytes(b"foreign")
+        staged = []
+
+        def replace_owner(stage, destination):
+            staged.append(stage)
+            replacement.replace(stage / "owner")
+            raise OSError("publication failed")
+
+        with patch.object(tool.binding, "publish", replace_owner):
+            with self.assertRaises(ValueError):
+                tool.main([self.store, "init"])
+        self.assertFalse(self.store.exists())
+        self.call("init")
+        self.assertEqual((staged[0] / "owner").read_bytes(), b"foreign")
+        self.assertEqual((old / "owner").read_bytes(), b"keep")
+
     def test_restart_withdraw_and_reject_both_old_confirmations(self):
         entry = self.call("submit", "alice", SHA, data=RAW)
         self.assertEqual(entry["share"], SHARE)

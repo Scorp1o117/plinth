@@ -43,6 +43,14 @@ test profile and inert file outside the catalog. In a POSIX shell, set
 使用私有本地目录下尚不存在的绝对路径作为 `DIR`。只有显式初始化才创建目录。
 另选目录外的测试配置目录和无执行用途的普通文件作为 `PROFILE`、`FILE`。
 
+Initialization prepares a private sibling and requires exclusive directory
+rename (Windows, Linux renameat2 or macOS renamex_np). If publication fails,
+retry after correcting the cause while the destination is absent. Preserve any
+old partial directory or ambiguous staging files for inspection. Use a fresh
+path if the destination is occupied.
+初始化在同级私有目录内完成，要求系统支持无覆盖重命名。发布失败后，若目标仍不存在，
+排除故障即可原路径重试。保留旧残件或归属不明的暂存文件供检查，目标被占用时另选路径。
+
 ```sh
 market() { python3 -IBS scripts/plugin_market/private_catalog.py "$DIR" "$@"; }
 market init

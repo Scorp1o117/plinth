@@ -53,20 +53,32 @@ def checksum(catalog_id, path, data):
     return sha256(author.encode([catalog_id, identity(path)]) + data).digest()
 
 
-def save(path, catalog_id, events):
+def file_id(stream):
+    info = os.fstat(stream.fileno())
+    return info.st_dev, info.st_ino
+
+
+def save(path, catalog_id, events, *, created=None):
     data = author.encode(events)
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
         stage = Path(out.name)
+        if created is not None:
+            created[stage] = file_id(out)
         out.write(checksum(catalog_id, stage, data) + data)
         out.flush()
         os.fsync(out.fileno())
     # Never publish a partial write. Unexpected leftovers block further access.
-    if events:
+    if created is None:
+        author.require(events, CONFLICT)
         os.replace(stage, path)
-    else:
-        # First publication must never replace an existing entry.
-        os.link(stage, path)
-        stage.unlink()
+        return
+    # A competing snapshot name must survive even inside the private stage.
+    author.require(identity(stage) == created[stage], CONFLICT)
+    os.link(stage, path)
+    created[path] = created[stage]
+    check_entries(created)
+    stage.unlink()
+    del created[stage]
 
 
 def restore(path, catalog_id, actor):
@@ -90,6 +102,60 @@ def restore(path, catalog_id, actor):
     return market, accounts.get(actor), events
 
 
+def check_entries(created):
+    # A failed unlink can leave two names for the same snapshot.
+    for path, expected in created.items():
+        info = path.lstat()
+        author.require((info.st_dev, info.st_ino) == expected
+                       and info.st_nlink == list(created.values()).count(expected), CONFLICT)
+
+
+def discard_stage(stage, stage_id, created):
+    # Never sweep a directory or adopt a prior attempt.
+    while created:
+        author.require(identity(stage, directory=True) == stage_id
+                       and set(stage.iterdir()) == set(created), CONFLICT)
+        check_entries(created)
+        path = next(iter(created))
+        path.unlink()
+        del created[path]
+    author.require(identity(stage, directory=True) == stage_id, CONFLICT)
+    stage.rmdir()
+
+
+def initialize(root):
+    try:
+        binding.check_creation_access()
+    except author.Invalid as error:
+        raise author.Invalid("cannot create private catalog in this session") from error
+    author.require(not os.path.lexists(root), CONFLICT)
+    stage = root.with_name(".plinth-catalog-init-" + os.urandom(16).hex())
+    stage.mkdir(mode=0o700)
+    stage_id = identity(stage, directory=True)
+    created = {}
+    try:
+        owner = stage / "owner"
+        fd = os.open(owner, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "wb") as marker:
+            created[owner] = file_id(marker)
+            marker.write(os.urandom(32))
+        snapshot = stage / "catalog"
+        with locked(stage) as catalog_id:
+            save(snapshot, catalog_id, [], created=created)
+            _, _, events = restore(snapshot, catalog_id, None)
+            author.require(not events, CONFLICT)
+        # Release handles before a Windows rename. Only an exclusive directory
+        # rename may commit. Even an empty competing destination must survive.
+        author.require(identity(stage, directory=True) == stage_id
+                       and set(stage.iterdir()) == set(created)
+                       and all(identity(p) == key for p, key in created.items()), CONFLICT)
+        binding.publish(stage, root)
+    except Exception:
+        discard_stage(stage, stage_id, created)
+        raise
+    return {"catalog_id": catalog_id}
+
+
 def main(args):
     usage = ("private_catalog.py DIR (init | submit AUTHOR SHA256 | withdraw AUTHOR SHARE | "
              "search [QUERY] | fetch SHARE | preview ... | import ...)")
@@ -100,18 +166,7 @@ def main(args):
     path = root / "catalog"
     if action == "init":
         author.require(not rest, usage)
-        # A private Windows DACL can deny the creating AppContainer access too.
-        try:
-            binding.check_creation_access()
-        except author.Invalid as error:
-            raise author.Invalid("cannot create private catalog in this session") from error
-        root.mkdir(mode=0o700)
-        fd = os.open(root / "owner", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        with os.fdopen(fd, "wb") as marker:
-            marker.write(os.urandom(32))
-        with locked(root) as catalog_id:
-            save(path, catalog_id, [])
-        return {"catalog_id": catalog_id}
+        return initialize(root)
 
     change = action in ("submit", "withdraw")
     if change:
