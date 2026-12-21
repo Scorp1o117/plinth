@@ -1,7 +1,7 @@
 //! Host modal dialog. No webview-supplied result, control text or window handle.
 use super::confirmation::Document;
 use std::cell::{Cell, RefCell};
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 
 const BODY: i32 = 101;
 const SEND: i32 = 102;
+const NOTICE: i32 = 103;
 const EDIT: u32 = WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY) as u32;
 
 struct Dialog {
@@ -48,7 +49,7 @@ fn template() -> Vec<u32> {
         ),
         (BODY, 0x81, WS_TABSTOP | WS_BORDER | EDIT, [8, 8, 304, 144], ""),
         (
-            103,
+            NOTICE,
             0x82,
             0,
             [8, 156, 304, 24],
@@ -70,6 +71,69 @@ fn template() -> Vec<u32> {
         v.push(0);
     }
     v.chunks_exact(2).map(|p| p[0] as u32 | ((p[1] as u32) << 16)).collect()
+}
+
+// Use the dialog font's measured 8x8 dialog units. Reserve space for
+// both buttons and a wrapping notice before giving the rest to the EDIT.
+fn compact_layout(w: i32, h: i32, x: i32, y: i32) -> Option<[(i32, [i32; 4]); 4]> {
+    if x <= 0 || y <= 0 || w < 21 * x || h < 11 * y {
+        return None;
+    }
+    let row = h - 3 * y;
+    let notice = row - 5 * y;
+    Some([
+        (BODY, [x, y, w - 2 * x, notice - y - y / 2]),
+        (NOTICE, [x, notice, w - 2 * x, 4 * y + y / 2]),
+        (IDCANCEL, [w - 20 * x, row, 9 * x, 2 * y]),
+        (SEND, [w - 10 * x, row, 9 * x, 2 * y]),
+    ])
+}
+
+unsafe fn fit_work_area(hwnd: HWND) -> bool {
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect) == 0
+        || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &mut monitor) == 0
+    {
+        return false;
+    }
+    let work = monitor.rcWork;
+    let width = work.right - work.left;
+    let height = work.bottom - work.top;
+    let w = width.min(rect.right - rect.left);
+    let h = height.min(rect.bottom - rect.top);
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    if w == rect.right - rect.left && h == rect.bottom - rect.top
+        && rect.left >= work.left && rect.top >= work.top
+        && rect.right <= work.right && rect.bottom <= work.bottom
+    {
+        return true;
+    }
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    let left = work.left + (width - w) / 2;
+    let top = work.top + (height - h) / 2;
+    let mut unit = RECT { right: 8, bottom: 8, ..Default::default() };
+    if SetWindowPos(hwnd, null_mut(), left, top, w, h, flags) == 0
+        || GetClientRect(hwnd, &mut rect) == 0
+        || MapDialogRect(hwnd, &mut unit) == 0
+    {
+        return false;
+    }
+    let Some(layout) = compact_layout(rect.right, rect.bottom, unit.right, unit.bottom) else {
+        return false;
+    };
+    for (id, [x, y, w, h]) in layout {
+        let child = GetDlgItem(hwnd, id);
+        if child.is_null() || SetWindowPos(child, null_mut(), x, y, w, h, flags) == 0 {
+            return false;
+        }
+    }
+    true
 }
 
 // SAFETY: only synchronous calls to this modal dialog's own child. Check
@@ -177,7 +241,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, w: usize, l: isize) ->
         }
         match msg {
             WM_INITDIALOG => {
-                if state.ready {
+                if state.ready || !fit_work_area(hwnd) {
                     return cancel();
                 }
                 if !load(edit, &state.doc) || FAILED.get() || SetTimer(hwnd, 1, 150, None) == 0 {
@@ -276,6 +340,8 @@ fn hidden_edit_control() {
         assert_eq!(IsWindowVisible(edit), 0);
         let source = "演示😼\n".repeat(16000) + "SYNTHETIC-HIDDEN-END";
         let doc = Document::new("https://synthetic.invalid/v1/chat/completions", "Model-A", &source).unwrap();
+        let [(_, [_, _, w, h]), ..] = compact_layout(672, 352, 32, 32).unwrap();
+        assert_ne!(MoveWindow(edit, 0, 0, w, h, 0), 0);
         assert!(load(edit, &doc), "load failed");
         assert_eq!(read(edit, &doc).unwrap().len(), doc.units.len());
         println!("loaded {} UTF16 units into real message-only EDIT", doc.units.len());
@@ -296,9 +362,26 @@ fn hidden_edit_control() {
         assert!(load(edit, &doc));
         SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
         assert!(read(edit, &doc).is_none());
+        // Restore the original viewport for the no-scroll short-document check.
+        assert_ne!(MoveWindow(edit, 0, 0, 400, 160, 0), 0);
         let short = Document::new("https://synthetic.invalid", "模型", "a\r\nb").unwrap();
         assert!(load(edit, &short));
         assert!(tail_visible(edit, short.units.len()));
         DestroyWindow(edit);
     }
+}
+
+#[test]
+fn compact_controls_stay_inside_small_scaled_clients() {
+    for (w, h, x, y) in [(992, 562, 32, 32), (624, 340, 16, 16), (672, 352, 32, 32)] {
+        let [(_, body), (_, note), (_, cancel), (_, send)] = compact_layout(w, h, x, y).unwrap();
+        for [left, top, width, height] in [body, note, cancel, send] {
+            assert!(left >= 0 && top >= 0 && width > 0 && height > 0);
+            assert!(left + width <= w && top + height <= h);
+        }
+        assert!(body[3] >= y && body[1] + body[3] <= note[1]);
+        assert!(note[1] + note[3] <= send[1]);
+        assert!(cancel[0] + cancel[2] <= send[0]);
+    }
+    assert!(compact_layout(300, 100, 32, 32).is_none());
 }
