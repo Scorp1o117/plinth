@@ -166,19 +166,92 @@ pub fn answered_by_features(cap: Cap) -> bool {
     FEATURE_CAPS.iter().any(|(_, c)| *c == cap)
 }
 
-/// What one process has already found out about one exe, so a plan that is computed often does not start the engine each time. The key is
-/// the path, size, modification time and available manifest digest. Reinstalls can preserve all three filesystem values. Nothing that
-/// depends on a model is cached here, and nothing is written anywhere.
+/// What one process has already found out about one exe, so a plan that is computed often does not start the engine each time.
+/// The key is the path, size, modification time and available manifest digest; on Unix, without a manifest digest it also names
+/// the executable's actual file identity and, when available, its inode change time. Nothing that depends on a model is cached
+/// here, nothing is written anywhere. Non-Unix keeps the mainline path/size/mtime/manifest key without extra access.
 #[derive(Debug, Clone, Default)]
 struct Seen {
     features: Option<Features>,
     sha256: Option<String>,
 }
 
-type SeenKey = (PathBuf, u64, u64, Option<String>);
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileChangeStamp {
+    seconds: i64,
+    nanoseconds: i64,
+}
 
-fn seen_key(exe: &Path, now: &Now) -> SeenKey {
-    (exe.to_owned(), now.exe_size, now.exe_mtime_ns, now.manifest_sha256.clone())
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SeenKey {
+    exe: PathBuf,
+    exe_size: u64,
+    exe_mtime_ns: u64,
+    manifest_sha256: Option<String>,
+    #[cfg(unix)]
+    file_identity: Option<String>,
+    #[cfg(unix)]
+    change_stamp: Option<FileChangeStamp>,
+}
+
+/// The executable snapshot used only when the install manifest cannot name its digest on Unix. `None` makes callers bypass
+/// the cache and preview as unknown rather than open a special file, probe it or reuse another identity's answer.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileVersion {
+    identity: String,
+    change_stamp: Option<FileChangeStamp>,
+}
+
+/// Unix takes every value from one `Metadata` snapshot: size, mtime, regular-file kind, `dev`/`ino` identity and, when the
+/// filesystem records it, the inode change time. It never opens the executable for reading.
+#[cfg(unix)]
+fn file_version(exe: &Path, now: &Now) -> Option<FileVersion> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(exe).ok()?;
+    if !meta.is_file() || meta.len() != now.exe_size || super::record::mtime_ns(&meta) != now.exe_mtime_ns {
+        return None;
+    }
+    let seconds = meta.ctime();
+    let nanoseconds = meta.ctime_nsec();
+    let change_stamp = (1..1_000_000_000).contains(&nanoseconds).then_some(FileChangeStamp { seconds, nanoseconds });
+    Some(FileVersion { identity: format!("{:x}-{:016x}", meta.dev(), meta.ino()), change_stamp })
+}
+
+#[cfg(unix)]
+fn cache_key(exe: &Path, now: &Now, version: Option<FileVersion>) -> Option<SeenKey> {
+    if let Some(manifest_sha256) = now.manifest_sha256.clone() {
+        return Some(SeenKey {
+            exe: exe.to_owned(),
+            exe_size: now.exe_size,
+            exe_mtime_ns: now.exe_mtime_ns,
+            manifest_sha256: Some(manifest_sha256),
+            file_identity: None,
+            change_stamp: None,
+        });
+    }
+    let version = version?;
+    Some(SeenKey {
+        exe: exe.to_owned(),
+        exe_size: now.exe_size,
+        exe_mtime_ns: now.exe_mtime_ns,
+        manifest_sha256: None,
+        file_identity: Some(version.identity),
+        change_stamp: version.change_stamp,
+    })
+}
+
+#[cfg(unix)]
+fn seen_key(exe: &Path, now: &Now) -> Option<SeenKey> {
+    let version = if now.manifest_sha256.is_some() { None } else { Some(file_version(exe, now)?) };
+    cache_key(exe, now, version)
+}
+
+/// Non-Unix keeps the mainline semantics: no extra handle, no extra access; same path/size/mtime/manifest key as 7727cb5d.
+#[cfg(not(unix))]
+fn seen_key(exe: &Path, now: &Now) -> Option<SeenKey> {
+    Some(SeenKey { exe: exe.to_owned(), exe_size: now.exe_size, exe_mtime_ns: now.exe_mtime_ns, manifest_sha256: now.manifest_sha256.clone() })
 }
 
 fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<SeenKey, Seen>> {
@@ -191,8 +264,29 @@ pub fn features_cached(build: &InstalledBuild, now: &Now, runner: &Runner) -> Fe
     cached_features(&build.server_exe, now, || ask_features(build, runner))
 }
 
+#[cfg(unix)]
 fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
-    let key = seen_key(exe, now);
+    let version = if now.manifest_sha256.is_some() { None } else { file_version(exe, now) };
+    cached_features_with_version(exe, now, version, ask)
+}
+
+#[cfg(not(unix))]
+fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
+    match seen_key(exe, now) {
+        Some(key) => cached_features_by_key(key, ask),
+        None => ask(),
+    }
+}
+
+#[cfg(unix)]
+fn cached_features_with_version(exe: &Path, now: &Now, version: Option<FileVersion>, ask: impl FnOnce() -> Features) -> Features {
+    let Some(key) = cache_key(exe, now, version) else {
+        return Features::CannotBeAsked("the executable's file identity is unavailable or it is not a regular file".into());
+    };
+    cached_features_by_key(key, ask)
+}
+
+fn cached_features_by_key(key: SeenKey, ask: impl FnOnce() -> Features) -> Features {
     if let Some(f) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.features.clone())) {
         return f;
     }
@@ -203,13 +297,26 @@ fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Fea
     f
 }
 
+#[cfg(unix)]
+fn missing_identity_sha256(_build: &InstalledBuild, _now: &Now, _notes: &mut Vec<String>) -> String {
+    String::new()
+}
+
+#[cfg(not(unix))]
+fn missing_identity_sha256(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>) -> String {
+    now.sha256(build, notes)
+}
+
 /// The exe's SHA-256 for a plan that has no record: the manifest's, else the file hashed once per process and exe (the table of measured
-/// builds is keyed by it, and it is only needed when the engine did not answer for itself).
+/// builds is keyed by it, and it is only needed when the engine did not answer for itself). On Unix an executable whose identity
+/// cannot be sampled yields an empty digest instead of being opened or reusing another identity's answer; non-Unix keeps mainline.
 pub fn sha256_cached(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>) -> String {
     if let Some(s) = &now.manifest_sha256 {
         return s.clone();
     }
-    let key = seen_key(&build.server_exe, now);
+    let Some(key) = seen_key(&build.server_exe, now) else {
+        return missing_identity_sha256(build, now, notes);
+    };
     if let Some(s) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.sha256.clone())) {
         return s;
     }
@@ -697,4 +804,247 @@ fn preview_does_not_reuse_negative_features_across_manifest_digests() {
     assert_ne!(first.manifest_sha256.unwrap(), second.manifest_sha256.clone().unwrap());
     cached_features(&build.server_exe, &second, || Features::CannotBeAsked("unavailable".into()));
     assert_eq!(preview(), Tri::Unknown);
+}
+
+#[cfg(all(test, unix))]
+fn synthetic_manifestless_build(root: &Path) -> InstalledBuild {
+    use crate::types::{Backend, BuildRef, InstallMode};
+    InstalledBuild {
+        build: BuildRef { engine: EngineId::Strata, version: "test".into(), backend: Backend::Cpu },
+        root: root.to_owned(),
+        bin_dir: root.to_owned(),
+        server_exe: root.join("inert"),
+        mode: InstallMode::Downloaded,
+        commit: None,
+        components: BTreeMap::new(),
+    }
+}
+
+#[cfg(all(test, unix))]
+fn fixed_metadata_time() -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+}
+
+#[cfg(all(test, unix))]
+fn write_fixed(path: &Path, bytes: &[u8]) {
+    let mut file = std::fs::File::create(path).unwrap();
+    std::io::Write::write_all(&mut file, bytes).unwrap();
+    file.set_modified(fixed_metadata_time()).unwrap();
+}
+
+#[cfg(all(test, unix))]
+fn negative_features() -> Features {
+    let line = "features vision=0";
+    Features::Answered { line: line.into(), pairs: pairs_of(line) }
+}
+
+#[cfg(all(test, unix))]
+fn preview_state(lib: &Library, build: &InstalledBuild) -> Tri {
+    super::fact_of(lib, build, Cap::NativeVision, super::Mode::Preview).state
+}
+
+#[cfg(all(test, unix))]
+fn same_metadata_replacement_starts_unknown(root: &Path, prepare_manifest: impl FnOnce(&Path)) {
+    prepare_manifest(root);
+    let build = synthetic_manifestless_build(root);
+    write_fixed(&build.server_exe, b"aaaa");
+    let first = Now::of(&build, &mut vec![]).unwrap();
+    assert!(first.manifest_sha256.is_none());
+    cached_features(&build.server_exe, &first, negative_features);
+    let lib = Library::new(root.to_owned());
+    assert_eq!(preview_state(&lib, &build), Tri::No);
+
+    let next = root.join("inert.next");
+    write_fixed(&next, b"bbbb");
+    std::fs::rename(&next, &build.server_exe).unwrap();
+    let second = Now::of(&build, &mut vec![]).unwrap();
+    assert_eq!((first.exe_size, first.exe_mtime_ns), (second.exe_size, second.exe_mtime_ns));
+    assert!(second.manifest_sha256.is_none());
+    cached_features(&build.server_exe, &second, || Features::CannotBeAsked("unavailable".into()));
+    assert_eq!(preview_state(&lib, &build), Tri::Unknown);
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_reuses_negative_features_for_unchanged_build_without_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    assert!(now.manifest_sha256.is_none());
+    cached_features(&build.server_exe, &now, negative_features);
+    assert!(matches!(cached_features(&build.server_exe, &now, || panic!("unchanged executable must hit the cache")), Features::Answered { .. }));
+    let lib = Library::new(tmp.path().to_owned());
+    assert_eq!(preview_state(&lib, &build), Tri::No);
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_does_not_reuse_negative_features_without_manifest_after_same_metadata_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    same_metadata_replacement_starts_unknown(tmp.path(), |_| {});
+}
+
+#[cfg(unix)]
+#[test]
+fn preview_does_not_reuse_negative_features_when_manifest_omits_exe_after_same_metadata_replacement() {
+    let tmp = tempfile::tempdir().unwrap();
+    same_metadata_replacement_starts_unknown(tmp.path(), |root| {
+        std::fs::write(root.join("other.txt"), b"keep").unwrap();
+        let upstream = crate::build_manifest::Upstream::new("test/test", "test", vec![], crate::update::ChecksumTrust::Pinned);
+        crate::build_manifest::write(root, EngineId::Strata, "test", upstream).unwrap();
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_does_not_reuse_negative_features_without_manifest_after_same_metadata_in_place_write() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let build = synthetic_manifestless_build(root);
+    write_fixed(&build.server_exe, b"aaaa");
+    let first = Now::of(&build, &mut vec![]).unwrap();
+    let first_meta = std::fs::metadata(&build.server_exe).expect("observed metadata");
+    let first_ctime = (first_meta.ctime(), first_meta.ctime_nsec());
+    if !(1..1_000_000_000).contains(&first_ctime.1) {
+        eprintln!("IN_PLACE_CROSS_TICK_UNCOVERED: inode subsecond change time unavailable on this filesystem");
+        return;
+    }
+    let first_version = file_version(&build.server_exe, &first).expect("regular file metadata");
+    let first_key = seen_key(&build.server_exe, &first).expect("manifestless key");
+    cached_features(&build.server_exe, &first, negative_features);
+    let lib = Library::new(root.to_owned());
+    assert_eq!(preview_state(&lib, &build), Tri::No);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut observed = false;
+    while Instant::now() < deadline {
+        {
+            let mut file = std::fs::File::options().write(true).open(&build.server_exe).expect("open temp file for in-place rewrite");
+            std::io::Write::write_all(&mut file, b"bbbb").expect("rewrite temp file");
+            file.set_modified(fixed_metadata_time()).expect("restore mtime");
+        }
+        let meta = std::fs::metadata(&build.server_exe).expect("observed metadata after rewrite");
+        if (meta.ctime(), meta.ctime_nsec()) != first_ctime {
+            observed = true;
+            break;
+        }
+        let now = Instant::now();
+        if now < deadline {
+            std::thread::sleep((deadline - now).min(Duration::from_millis(50)));
+        }
+    }
+    if !observed {
+        eprintln!("IN_PLACE_CROSS_TICK_UNCOVERED: ctime did not advance within the bounded 2s wait");
+        return;
+    }
+    eprintln!("IN_PLACE_CROSS_TICK_OBSERVED: ctime advanced within the bounded wait");
+
+    let second = Now::of(&build, &mut vec![]).unwrap();
+    let second_version = file_version(&build.server_exe, &second).expect("regular file metadata");
+    let second_meta = std::fs::metadata(&build.server_exe).expect("observed metadata after rewrite");
+    assert_eq!((first_meta.dev(), first_meta.ino()), (second_meta.dev(), second_meta.ino()), "in-place write keeps the same file identity");
+    assert_eq!(first_version.identity, second_version.identity, "observed and production identities agree");
+    assert_eq!((first.exe_size, first.exe_mtime_ns), (second.exe_size, second.exe_mtime_ns), "same length and mtime");
+    assert_eq!((first_meta.len(), first_meta.mtime(), first_meta.mtime_nsec()), (second_meta.len(), second_meta.mtime(), second_meta.mtime_nsec()));
+    assert!(second.manifest_sha256.is_none());
+    let second_key = seen_key(&build.server_exe, &second).expect("manifestless key");
+    assert_ne!(first_key, second_key, "a changed ctime must change the cache key");
+    cached_features(&build.server_exe, &second, || Features::CannotBeAsked("unavailable".into()));
+    assert_eq!(preview_state(&lib, &build), Tri::Unknown);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifestless_cache_invalidates_on_change_stamp_only_and_hits_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join("inert");
+    let now = Now { exe_size: 4, exe_mtime_ns: 1_700_000_000_000_000_000, manifest_sha256: None };
+    let version = |seconds: i64, nanoseconds: i64| FileVersion {
+        identity: "volume-a".into(),
+        change_stamp: Some(FileChangeStamp { seconds, nanoseconds }),
+    };
+    let first = cached_features_with_version(&exe, &now, Some(version(10, 250)), negative_features);
+    assert!(matches!(first, Features::Answered { .. }));
+    let hit = cached_features_with_version(&exe, &now, Some(version(10, 250)), || panic!("identical fields must hit the cache"));
+    assert!(matches!(hit, Features::Answered { .. }));
+    let changed = cached_features_with_version(&exe, &now, Some(version(10, 251)), || Features::CannotBeAsked("unavailable".into()));
+    assert!(matches!(changed, Features::CannotBeAsked(_)), "only the timestamp changed; the cache must miss");
+    let after_hit = cached_features_with_version(&exe, &now, Some(version(10, 251)), || panic!("the changed timestamp must be cached"));
+    assert!(matches!(after_hit, Features::CannotBeAsked(_)));
+}
+
+#[cfg(unix)]
+#[test]
+fn manifestless_cache_key_degrades_without_change_stamp_or_identity() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = tmp.path().join("inert");
+    let now = Now { exe_size: 4, exe_mtime_ns: 1_700_000_000_000_000_000, manifest_sha256: None };
+    let version = |identity: &str| FileVersion { identity: identity.into(), change_stamp: None };
+
+    let first = cached_features_with_version(&exe, &now, Some(version("volume-a")), negative_features);
+    assert!(matches!(first, Features::Answered { .. }));
+    let hit = cached_features_with_version(&exe, &now, Some(version("volume-a")), || panic!("same identity without a change stamp must hit"));
+    assert!(matches!(hit, Features::Answered { .. }));
+    let replaced = cached_features_with_version(&exe, &now, Some(version("volume-b")), || Features::CannotBeAsked("unavailable".into()));
+    assert!(matches!(replaced, Features::CannotBeAsked(_)), "a different identity must miss even without a change stamp");
+    let unknown = cached_features_with_version(&exe, &now, None, || panic!("unavailable metadata must bypass the cache without probing"));
+    assert!(matches!(unknown, Features::CannotBeAsked(_)), "missing identity metadata must bypass the cache, not reuse an old identity");
+}
+
+#[cfg(unix)]
+#[test]
+fn manifestless_cache_bypasses_when_the_executable_is_unavailable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    std::fs::remove_file(&build.server_exe).unwrap();
+    let asked = cached_features(&build.server_exe, &now, || panic!("a missing executable must bypass the cache without probing"));
+    assert!(matches!(asked, Features::CannotBeAsked(_)));
+    let lib = Library::new(tmp.path().to_owned());
+    assert_eq!(preview_state(&lib, &build), Tri::Unknown);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifestless_preview_bypasses_cache_for_a_non_regular_file() {
+    use std::os::unix::net::UnixListener;
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    let _listener = UnixListener::bind(&build.server_exe).unwrap();
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    assert!(now.manifest_sha256.is_none());
+    assert!(file_version(&build.server_exe, &now).is_none());
+    let asked = cached_features(&build.server_exe, &now, || panic!("a non-regular file must bypass the cache without probing"));
+    assert!(matches!(asked, Features::CannotBeAsked(_)));
+    let mut notes = Vec::new();
+    assert!(sha256_cached(&build, &now, &mut notes).is_empty());
+    let lib = Library::new(tmp.path().to_owned());
+    assert_eq!(preview_state(&lib, &build), Tri::Unknown);
+}
+
+#[cfg(unix)]
+#[test]
+fn manifestless_preview_bypasses_cache_when_metadata_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let build = synthetic_manifestless_build(root);
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    let original = std::fs::metadata(root).unwrap().permissions().mode();
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0)).unwrap();
+    let unreadable = std::fs::metadata(&build.server_exe).is_err();
+    let asked = cached_features(&build.server_exe, &now, || panic!("unreadable metadata must bypass the cache without probing"));
+    let lib = Library::new(root.to_owned());
+    let preview = preview_state(&lib, &build);
+    std::fs::set_permissions(root, std::fs::Permissions::from_mode(original)).unwrap();
+    if !unreadable {
+        eprintln!("metadata stayed readable under mode 000 (privileged user); permission regression skipped");
+        return;
+    }
+    assert!(matches!(asked, Features::CannotBeAsked(_)));
+    assert_eq!(preview, Tri::Unknown);
 }
