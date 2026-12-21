@@ -159,3 +159,6 @@ impl<'a> Tickets<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wire_tls;

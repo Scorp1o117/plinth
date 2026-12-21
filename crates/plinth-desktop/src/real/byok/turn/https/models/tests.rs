@@ -203,3 +203,8 @@ fn timeout_drops_pending_transport_without_a_second_attempt() {
         assert!(matches!(result, Err(FAILED)));
     });
 }
+
+// Set only by the opt-in loopback test, consumed on this thread by one client.
+thread_local! {
+    pub(super) static NEXT_CA: std::cell::Cell<Option<reqwest::Certificate>> = const { std::cell::Cell::new(None) };
+}

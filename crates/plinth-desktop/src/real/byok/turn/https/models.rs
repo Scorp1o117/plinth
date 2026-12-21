@@ -74,6 +74,14 @@ impl Listing<'_> {
         if !confirm(self.endpoint.as_str()) {
             return Err(CANCELLED);
         }
+        #[cfg(test)]
+        let builder = || {
+            let client = builder();
+            match tests::NEXT_CA.take() {
+                Some(ca) => client.tls_certs_only([ca]).timeout(Duration::from_secs(8)),
+                None => client,
+            }
+        };
         let client = builder().build().map_err(|_| FAILED)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
