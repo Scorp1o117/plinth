@@ -70,6 +70,26 @@ reserved. Existing bindings, selected files and offline copies remain intact.
 撤回前可用 `fetch` 获取原包。明确确认后才能用相同参数和确认值导入。
 同一目录撤回后，分享与离线入口均拒绝旧确认，版本仍保留，已有引用和文件不受影响。
 
+To compare an update or rollback, supply the **current** profile, selected file
+and bound package digest, then the exact target share in this catalog.
+
+```sh
+market compare "$PROFILE" "$FILE" "$CURRENT_SHA256" alice/firefly-demo@2.0.0
+```
+
+`change` compares IDs, versions and bytes without sorting version labels.
+`current.source` is unknown. An exact `catalog_match` reports only this catalog's
+claim and withdrawal status. A null match leaves that status unknown.
+`target.author` is a simulated account. Digest checks do not authenticate it
+or verify the engine. A withdrawn target remains visible here for comparison
+only. This command keeps the old binding and returns no confirmation token.
+Import and removal still require separate consent.
+
+比较更新或回滚时，先填当前配置、所选文件和当前绑定包的摘要，再指定目标分享标识。
+版本号不自动排序。旧包原始来源未知，摘要相同只表示本目录有对应记录，没有匹配时
+无法判断撤回状态。作者是模拟账户，摘要一致不能证明身份或引擎已验证。已撤回的目标
+只能查看变更。比较保留旧绑定，不生成确认值，导入和解绑仍需分别同意。
+
 Commands lock this catalog through the entire operation, including binding
 commit. Retry a busy command. Preserve a conflicting or damaged directory for
 inspection. The checksum detects accidental damage, not forgery or rollback

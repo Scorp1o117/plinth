@@ -81,7 +81,7 @@ def save(path, catalog_id, events, *, created=None):
     del created[stage]
 
 
-def restore(path, catalog_id, actor):
+def restore(path, catalog_id, actor, *, history=None):
     author.require(set(path.parent.iterdir()) == {path, path.parent / "owner"}, CONFLICT)
     identity(path)
     saved = path.read_bytes()
@@ -95,10 +95,14 @@ def restore(path, catalog_id, actor):
     market = Catalog(list(accounts.values()), catalog_id=catalog_id)
     for action, name, value, digest in events:
         if action == "submit":
-            market.submit(accounts[name], value.encode(), digest)
+            item = market.submit(accounts[name], value.encode(), digest)
+            if history is not None:
+                history[item.share] = dict(asdict(item), share=item.share, withdrawn=False)
         else:
             author.require(action == "withdraw" and digest is None, CONFLICT)
             market.withdraw(accounts[name], value)
+            if history is not None:
+                history[value]["withdrawn"] = True
     return market, accounts.get(actor), events
 
 
@@ -156,9 +160,33 @@ def initialize(root):
     return {"catalog_id": catalog_id}
 
 
+def compare(history, catalog_id, profile, engine, digest, share):
+    """Describe either direction without guessing version order or issuing consent."""
+    author.require(author.text(digest, "[0-9a-fA-F]{64}"), "expected a SHA-256 digest")
+    author.require(share in history, "unknown target share")
+    current = binding.check(profile, digest.lower(), engine)
+    target = history[share]
+    # The binding records bytes, not where they were obtained. Even an exact
+    # match in this catalog cannot establish the original publisher.
+    match = next((item for item in history.values() if item["sha256"] == current["sha256"]), None)
+    if current["id"] != target["id"]:
+        change = "different-id"
+    elif current["sha256"] == target["sha256"]:
+        change = "same-package"
+    elif current["version"] == target["version"]:
+        change = "same-version-different-digest"
+    else:
+        change = "different-version"
+    return {"catalog_id": catalog_id, "change": change,
+            "current": dict(current, source="unknown", catalog_match=match),
+            "target": target, "author_authenticated": False,
+            "old_binding_retained": True}
+
+
 def main(args):
     usage = ("private_catalog.py DIR (init | submit AUTHOR SHA256 | withdraw AUTHOR SHARE | "
-             "search [QUERY] | fetch SHARE | preview ... | import ...)")
+             "search [QUERY] | fetch SHARE | compare PROFILE FILE SHA256 SHARE | "
+             "preview ... | import ...)")
     author.require(len(args) >= 2, usage)
     directory, action, *rest = args
     root = Path(directory)
@@ -177,15 +205,20 @@ def main(args):
         binding.inspect_package(raw, digest)
     # Hold one lock from the fresh read through binding commit or catalog update.
     with locked(root) as catalog_id:
-        market, actor, events = restore(path, catalog_id, rest[0] if change else None)
+        history = {} if action == "compare" else None
+        market, actor, events = restore(path, catalog_id, rest[0] if change else None,
+                                        history=history)
         if action == "search" and len(rest) <= 1:
             return [dict(asdict(item), share=item.share) for item in market.search(*rest)]
         if action == "fetch" and len(rest) == 1:
             return market.fetch(rest[0])[1]
-        if action in ("preview", "import") and len(rest) >= 3:
+        if action in ("preview", "import", "compare") and len(rest) >= 3:
             for choice in rest[:2]:
                 author.require(not Path(choice).resolve().is_relative_to(root.resolve()),
                                "keep profiles and selected files outside the catalog")
+            if action == "compare":
+                author.require(len(rest) == 4, usage)
+                return compare(history, catalog_id, *rest)
             return link.main([action, *rest], market=market)
         if action == "submit":
             item = market.submit(actor, raw, digest)

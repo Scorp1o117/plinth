@@ -270,6 +270,78 @@ class PrivateCatalogTest(unittest.TestCase):
                 self.assertEqual(self.engine.read_bytes(), b"synthetic")
                 self.assertEqual(other.read_bytes(), b"inert alternative")
 
+    def snapshot(self):
+        root = self.store.parent
+        return {p.relative_to(root): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in root.rglob("*")}
+
+    def test_compare_update_and_rollback_preserves_both_profiles(self):
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        digest = sha256(newer).hexdigest()
+        self.call("submit", "alice", SHA, data=RAW)
+        share = self.call("submit", "alice", digest, data=newer)["share"]
+        empty = self.snapshot()
+        self.call("compare", self.a, self.engine, SHA, share, reject=True)
+        self.assertEqual(self.snapshot(), empty)
+        for profile, source in ((self.a, SHARE), (self.b, share)):
+            args = (profile, self.engine, source)
+            token = self.call("preview", *args)["confirmation"]
+            self.call("import", *args, "--confirm", token)
+
+        before = self.snapshot()
+        update = self.call("compare", self.a, self.engine, SHA.upper(), share)
+        self.assertEqual(update["change"], "different-version")
+        self.assertEqual(update["current"]["version"], "1.0.0")
+        self.assertEqual(update["target"]["version"], "2.0.0")
+        self.assertEqual(update["target"]["sha256"], digest)
+        self.assertFalse(update["target"]["withdrawn"])
+        self.assertTrue(update["old_binding_retained"])
+        self.assertNotIn("confirmation", update)
+        self.assertNotIn(self.engine.name, json.dumps(update))
+        self.call("compare", self.a, self.engine, SHA, "alice/firefly-demo@missing", reject=True)
+        self.call("compare", self.b, self.engine, SHA, share, reject=True)
+        self.call("compare", self.a, self.engine, SHA, share, "--confirm", token, reject=True)
+        self.assertEqual(self.snapshot(), before)
+
+        self.call("withdraw", "alice", share)
+        before = self.snapshot()
+        blocked = self.call("compare", self.a, self.engine, SHA, share)
+        self.assertTrue(blocked["target"]["withdrawn"])
+        self.call("fetch", share, reject=True)
+        rollback = self.call("compare", self.b, self.engine, digest, SHARE)
+        self.assertTrue(rollback["current"]["catalog_match"]["withdrawn"])
+        self.assertEqual(rollback["current"]["sha256"], digest)
+        self.assertFalse(rollback["target"]["withdrawn"])
+        self.assertEqual(rollback["target"]["sha256"], SHA)
+        self.assertTrue(rollback["old_binding_retained"])
+        self.assertTrue(tool.binding.check(self.b, digest, self.engine)["bound"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_compare_does_not_infer_origin_from_name_or_digest(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        args = (self.b, self.engine, SHARE)
+        token = self.call("preview", *args)["confirmation"]
+        self.call("import", *args, "--confirm", token)
+        for name, raw, change in (("same", RAW, "same-package"),
+                                  ("changed", RAW + b" ", "same-version-different-digest"),
+                                  ("other", RAW.replace(b"firefly-demo", b"other-id"), "different-id")):
+            with self.subTest(name=name):
+                self.store = self.store.with_name(name)
+                self.call("init")
+                digest = sha256(raw).hexdigest()
+                share = self.call("submit", "bob", digest, data=raw)["share"]
+                before = self.snapshot()
+                view = self.call("compare", self.b, self.engine, SHA, share)
+                self.assertEqual(view["change"], change)
+                self.assertEqual(view["current"]["source"], "unknown")
+                self.assertEqual(view["current"]["catalog_match"] is None, digest != SHA)
+                self.assertEqual(view["target"]["source"], "catalog")
+                self.assertEqual(view["target"]["author"], "bob")
+                self.assertTrue(view["target"]["digest_checked"])
+                self.assertFalse(view["target"]["verified"])
+                self.assertFalse(view["author_authenticated"])
+                self.assertEqual(self.snapshot(), before)
+
     def test_concurrent_writers_and_held_lock(self):
         with tool.locked(self.store):
             error = self.call("submit", "alice", SHA, data=RAW, reject=True)
