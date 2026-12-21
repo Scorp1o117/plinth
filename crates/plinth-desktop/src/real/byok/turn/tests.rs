@@ -4,6 +4,7 @@ use super::*;
 use plinth_runtime::secrets::MemorySecrets;
 use std::io::{Read, Write};
 use std::sync::atomic::AtomicUsize;
+use std::sync::Condvar;
 use std::net::{TcpListener, TcpStream};
 
 // Compatibility adapter for the original #424 callback fixtures only.
@@ -1021,4 +1022,283 @@ fn host_turns_native_presenter_discards_late_reply_after_window_loss() {
     assert_eq!(*session.generation.borrow(), generation + 1);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert!(host.cancel(&owner, "late").is_err());
+}
+
+fn wiring_gate() -> Arc<(Mutex<(bool, bool)>, Condvar)> {
+    Arc::new((Mutex::new((false, false)), Condvar::new()))
+}
+
+fn wiring_enter(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    state.0 = true;
+    gate.1.notify_all();
+}
+
+fn wiring_wait_release(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    while !state.1 {
+        state = gate.1.wait(state).unwrap();
+    }
+}
+
+fn wiring_release(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    state.1 = true;
+    gate.1.notify_all();
+}
+
+fn wiring_wait_entered(gate: &(Mutex<(bool, bool)>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut state = gate.0.lock().unwrap();
+    while !state.0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false; };
+        let (next, _) = gate.1.wait_timeout(state, left).unwrap();
+        state = next;
+    }
+    true
+}
+
+#[test]
+fn host_turns_wiring_attach_reuses_owner_and_replaces_old() {
+    let (_dir, old_session, old_profile) = lifecycle_session();
+    let (_new_dir, new_session, new_profile) = lifecycle_session();
+    let host = TurnHost::new_with(approve_units);
+    let old = host.attach("main", "main", 42, || old_session.clone()).unwrap();
+    let current = host.current().unwrap();
+    assert!(old.owner().same(&current.owner()));
+    assert!(Arc::ptr_eq(&old.main_shared(), &current.main_shared()));
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!old.owner().same(&forged));
+
+    old.stage(turn_draft(&old_profile), "old".into()).unwrap();
+    let old_generation = *old_session.generation.borrow();
+    let old_main = old.main_shared();
+    let new = host.attach("main", "main", 42, || new_session.clone()).unwrap();
+    assert!(old.owner().destroyed());
+    assert!(!new.owner().destroyed());
+    assert!(!old.owner().same(&new.owner()));
+    assert_eq!(*old_session.generation.borrow(), old_generation + 1);
+    assert_eq!(*new_session.generation.borrow(), 0);
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+    assert!(old.stage(turn_draft(&old_profile), "again".into()).is_err());
+    assert!(old.cancel("old").is_err());
+    assert!(new.review_with("old", never).is_err());
+
+    // An old Destroyed callback carries only its own Main; it never removes or
+    // revokes the replacement, and repeated callbacks stay idempotent.
+    host.destroy(&old_main);
+    assert!(host.current().is_some());
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+    assert_eq!(*new_session.generation.borrow(), 0);
+    new.stage(turn_draft(&new_profile), "new".into()).unwrap();
+    assert_eq!(
+        new.review_with("new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+
+    // A wrong webview label never replaces the current host instance.
+    assert!(host.attach("aux", "main", 42, || new_session.clone()).is_err());
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+
+    // The production constructor wires the native presenter to the same Main.
+    let native = TurnHost::new_native();
+    let (_native_dir, native_session, native_profile) = lifecycle_session();
+    let native_instance = native.attach("main", "main", 42, || native_session.clone()).unwrap();
+    assert!(!native_instance.owner().destroyed());
+    native_instance.stage(turn_draft(&native_profile), "native-ticket".into()).unwrap();
+    let generation = *native_session.generation.borrow();
+    assert!(!native_instance.cancel("native-ticket").unwrap());
+    assert_eq!(*native_session.generation.borrow(), generation + 1);
+    let generation = *native_session.generation.borrow();
+    native.destroy(&native_instance.main_shared());
+    assert!(native.current().is_none());
+    assert_eq!(*native_session.generation.borrow(), generation + 1);
+}
+
+#[test]
+fn host_turns_wiring_cancel_close_destroy_and_reopen() {
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(approve_units);
+    let first = host.attach("main", "main", 42, || session.clone()).unwrap();
+    first.stage(turn_draft(&profile), "cancel".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!first.cancel("cancel").unwrap());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(first.cancel("cancel").is_err());
+    // Cancelling one ticket leaves the same trusted instance usable for another.
+    first.stage(turn_draft(&profile), "alive".into()).unwrap();
+    assert_eq!(
+        first.review_with("alive", |_, _, _| Ok(|| Ok((200, answer("still-ok").into_bytes())))),
+        Ok("still-ok".into())
+    );
+
+    // Explicit close invalidates/closes the holder without destroying the owner;
+    // the next attach replaces it cleanly.
+    first.stage(turn_draft(&profile), "close".into()).unwrap();
+    let generation = *session.generation.borrow();
+    first.close().unwrap();
+    assert!(!first.owner().destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(first.stage(turn_draft(&profile), "after-close".into()).is_err());
+    assert!(first.cancel("close").is_err());
+    assert!(first.close().is_err());
+    assert!(host.current().is_some());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let second = host.attach("main", "main", 42, || session2.clone()).unwrap();
+    assert!(first.owner().destroyed());
+    assert!(!second.owner().destroyed());
+    assert!(host.current().unwrap().owner().same(&second.owner()));
+    let second_main = second.main_shared();
+    let generation = *session2.generation.borrow();
+    host.destroy(&second_main);
+    assert!(host.current().is_none());
+    assert!(second.owner().destroyed());
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    host.destroy(&second_main);
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    assert!(second.stage(turn_draft(&profile2), "dead".into()).is_err());
+
+    // Reopen on the same label/HWND with a fresh Session/HostTurns.
+    let (_dir3, session3, profile3) = lifecycle_session();
+    let third = host.attach("main", "main", 42, || session3.clone()).unwrap();
+    assert!(!third.owner().destroyed());
+    assert!(!first.owner().same(&third.owner()));
+    assert!(!second.owner().same(&third.owner()));
+    assert!(host.current().unwrap().owner().same(&third.owner()));
+    assert!(second.stage(turn_draft(&profile2), "old-token".into()).is_err());
+    third.stage(turn_draft(&profile3), "reopened".into()).unwrap();
+    let generation = *session3.generation.borrow();
+    assert_eq!(
+        third.review_with("reopened", |_, _, _| Ok(|| Ok((200, answer("reopened-ok").into_bytes())))),
+        Ok("reopened-ok".into())
+    );
+    assert_eq!(*session3.generation.borrow(), generation);
+}
+
+#[test]
+fn host_turns_wiring_keeps_listing_lifecycle_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let host = TurnHost::new_with(approve_units);
+    let turn = host.attach("main", "main", 42, || turn_session.clone()).unwrap();
+    listing.stage(&listing_profile.key_ref, "listing".into()).unwrap();
+    turn.stage(turn_draft(&turn_profile), "turn".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+
+    turn.cancel("turn").unwrap();
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+
+    let (_turn2_dir, turn2_session, turn2_profile) = lifecycle_session();
+    let turn2 = host.attach("main", "main", 42, || turn2_session.clone()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+    listing.cancel("listing").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    assert_eq!(*turn2_session.generation.borrow(), 0);
+
+    // Listing replacement/destroy never clears or revokes the turn host state.
+    let (_listing2_dir, listing2_session, _) = lifecycle_session();
+    let listing2_main = Main::attach(&mut listing_current, "main", "main", 42, || listing2_session.clone()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 2);
+    assert!(host.current().unwrap().owner().same(&turn2.owner()));
+    turn2.stage(turn_draft(&turn2_profile), "turn2".into()).unwrap();
+    let turn2_generation = *turn2_session.generation.borrow();
+    assert_eq!(
+        turn2.review_with("turn2", |_, _, _| Ok(|| Ok((200, answer("turn2-ok").into_bytes())))),
+        Ok("turn2-ok".into())
+    );
+    assert_eq!(*turn2_session.generation.borrow(), turn2_generation);
+    assert_eq!(*listing2_session.generation.borrow(), 0);
+
+    // Destroying the turn owner never revokes the listing owner/session.
+    host.destroy(&turn2.main_shared());
+    assert!(host.current().is_none());
+    assert_eq!(*listing2_session.generation.borrow(), 0);
+    assert!(!listing2_main.owner.destroyed());
+    let listing2 = super::https::models::tickets::HostTickets::new(listing2_main, approve_listing);
+    listing2.stage(&listing_profile.key_ref, "listing2".into()).unwrap();
+    let listing2_generation = *listing2_session.generation.borrow();
+    listing2.cancel("listing2").unwrap();
+    assert_eq!(*listing2_session.generation.borrow(), listing2_generation + 1);
+}
+
+#[test]
+fn host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it() {
+    let (_dir, session, profile) = lifecycle_session();
+    let gate = wiring_gate();
+    let presenter = {
+        let gate = gate.clone();
+        move |_: usize, doc: &[u16], _: Live| {
+            wiring_enter(&gate);
+            wiring_wait_release(&gate);
+            Some(doc.to_vec())
+        }
+    };
+    let host = Arc::new(TurnHost::new_with(presenter));
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    instance.stage(turn_draft(&profile), "modal".into()).unwrap();
+    let generation = *session.generation.borrow();
+    let main = instance.main_shared();
+    let review_instance = instance.clone();
+    let mut review_thread = Some(std::thread::spawn(move || review_instance.review_with("modal", never)));
+    assert!(wiring_wait_entered(&gate, Duration::from_secs(2)), "presenter did not start");
+
+    // The host state remains readable while the modal presenter is blocked.
+    let probe_host = host.clone();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let probe_thread = std::thread::spawn(move || {
+        let _ = probe_tx.send(probe_host.current().is_some());
+    });
+    if !probe_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+        wiring_release(&gate);
+        if let Some(thread) = review_thread.take() {
+            let _ = thread.join();
+        }
+        let _ = probe_thread.join();
+        panic!("host state lock was held across the modal presenter");
+    }
+    probe_thread.join().unwrap();
+
+    // Destroying the owner/current host does not wait for the modal presenter;
+    // the live predicate flips and its late acceptance is rejected.
+    let destroy_host = host.clone();
+    let destroy_main = main.clone();
+    let (destroy_tx, destroy_rx) = std::sync::mpsc::channel();
+    let mut destroy_thread = Some(std::thread::spawn(move || {
+        destroy_host.destroy(&destroy_main);
+        let _ = destroy_tx.send(());
+    }));
+    if destroy_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        wiring_release(&gate);
+        if let Some(thread) = review_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = destroy_thread.take() {
+            let _ = thread.join();
+        }
+        panic!("destroy waited for the modal presenter");
+    }
+    destroy_thread.take().unwrap().join().unwrap();
+    assert!(host.current().is_none());
+    assert!(instance.owner().destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    wiring_release(&gate);
+    let review_result = review_thread.take().unwrap().join().unwrap();
+    assert_eq!(review_result, Err(CANCELLED));
+    assert!(host.current().is_none());
+
+    // Reopen after the modal was cancelled; the released gate lets the fake
+    // presenter approve immediately, without any real dialog.
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let reopened = host.attach("main", "main", 42, || session2.clone()).unwrap();
+    reopened.stage(turn_draft(&profile2), "reopened".into()).unwrap();
+    assert_eq!(
+        reopened.review_with("reopened", |_, _, _| Ok(|| Ok((200, answer("after-modal").into_bytes())))),
+        Ok("after-modal".into())
+    );
 }
