@@ -58,6 +58,7 @@
 //! program. See [`check_manifest`] and [`EngineManifest::resolve`].
 
 pub mod custom;
+pub mod custom_binding;
 pub mod fake;
 pub mod runner;
 
