@@ -167,26 +167,36 @@ pub fn answered_by_features(cap: Cap) -> bool {
 }
 
 /// What one process has already found out about one exe, so a plan that is computed often does not start the engine each time. The key is
-/// the exe's path, size and modification time: a changed exe is another key. Only the exe's own answers are kept, never anything that
-/// depends on a model, and nothing is written anywhere.
+/// the path, size, modification time and available manifest digest. Reinstalls can preserve all three filesystem values. Nothing that
+/// depends on a model is cached here, and nothing is written anywhere.
 #[derive(Debug, Clone, Default)]
 struct Seen {
     features: Option<Features>,
     sha256: Option<String>,
 }
 
-fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u64), Seen>> {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u64), Seen>>> = std::sync::OnceLock::new();
+type SeenKey = (PathBuf, u64, u64, Option<String>);
+
+fn seen_key(exe: &Path, now: &Now) -> SeenKey {
+    (exe.to_owned(), now.exe_size, now.exe_mtime_ns, now.manifest_sha256.clone())
+}
+
+fn seen() -> &'static std::sync::Mutex<std::collections::HashMap<SeenKey, Seen>> {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<SeenKey, Seen>>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default)
 }
 
-/// `--features` of `build` for a plan that has no record: asked once per process and exe (path, size, modification time), then remembered.
+/// `--features` of `build` for a plan that has no record: asked once per process and build key.
 pub fn features_cached(build: &InstalledBuild, now: &Now, runner: &Runner) -> Features {
-    let key = (build.server_exe.clone(), now.exe_size, now.exe_mtime_ns);
+    cached_features(&build.server_exe, now, || ask_features(build, runner))
+}
+
+fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
+    let key = seen_key(exe, now);
     if let Some(f) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.features.clone())) {
         return f;
     }
-    let f = ask_features(build, runner);
+    let f = ask();
     if let Ok(mut m) = seen().lock() {
         m.entry(key).or_default().features = Some(f.clone());
     }
@@ -199,7 +209,7 @@ pub fn sha256_cached(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>)
     if let Some(s) = &now.manifest_sha256 {
         return s.clone();
     }
-    let key = (build.server_exe.clone(), now.exe_size, now.exe_mtime_ns);
+    let key = seen_key(&build.server_exe, now);
     if let Some(s) = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.sha256.clone())) {
         return s;
     }
@@ -648,4 +658,43 @@ pub fn fresh_record(build: &InstalledBuild, now: &Now, runner: &Runner, notes: &
     // the build's own compiler targets, read once here so a plan never has to read a 65 MB CUDA library again
     rec.cuda = crate::cuda_arch::from_files(build);
     rec
+}
+
+#[test]
+fn preview_does_not_reuse_negative_features_across_manifest_digests() {
+    use crate::types::{Backend, BuildRef, InstallMode};
+    use crate::{build_manifest, update::ChecksumTrust};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_owned();
+    let build = InstalledBuild {
+        build: BuildRef { engine: EngineId::Strata, version: "test".into(), backend: Backend::Cpu },
+        root: root.clone(),
+        bin_dir: root.clone(),
+        server_exe: root.join("inert"),
+        mode: InstallMode::Downloaded,
+        commit: None,
+        components: BTreeMap::new(),
+    };
+    let install = |bytes: &[u8]| {
+        let mut file = std::fs::File::create(&build.server_exe).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
+        drop(file);
+        let upstream = build_manifest::Upstream::new("test/test", "test", vec![], ChecksumTrust::Pinned);
+        build_manifest::write(&root, EngineId::Strata, "test", upstream).unwrap();
+        Now::of(&build, &mut vec![]).unwrap()
+    };
+    let lib = Library::new(root.clone());
+    let preview = || super::fact_of(&lib, &build, Cap::NativeVision, super::Mode::Preview).state;
+    let first = install(b"aaaa");
+    let line = "features vision=0";
+    cached_features(&build.server_exe, &first, || Features::Answered { line: line.into(), pairs: pairs_of(line) });
+    assert_eq!(preview(), Tri::No);
+
+    let second = install(b"bbbb");
+    assert_eq!((first.exe_size, first.exe_mtime_ns), (second.exe_size, second.exe_mtime_ns));
+    assert_ne!(first.manifest_sha256.unwrap(), second.manifest_sha256.clone().unwrap());
+    cached_features(&build.server_exe, &second, || Features::CannotBeAsked("unavailable".into()));
+    assert_eq!(preview(), Tri::Unknown);
 }
