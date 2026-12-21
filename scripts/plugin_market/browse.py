@@ -121,16 +121,20 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     out = output_stream if output_stream is not None else sys.stdout
     err = error_stream if error_stream is not None else sys.stderr
     try:
+        root_resolved = root.resolve()
+        for choice in (profile, engine):
+            author.require(not Path(choice).resolve().is_relative_to(root_resolved),
+                           "keep profiles and selected files outside the catalog")
         with catalog.locked(root) as catalog_id:
             market, _, _ = catalog.restore(root / "catalog", catalog_id, None)
             available = entries(market)
             prompt = err if as_json else out
-            print("Available packages:", file=prompt)
+            print("Available packages:", file=prompt, flush=True)
             if not available:
-                print("  (none)", file=prompt)
+                print("  (none)", file=prompt, flush=True)
             for index, item in enumerate(available, 1):
                 print(f"  {index}. {item['share']} - {item['name']} "
-                      f"(source: {item['source']})", file=prompt)
+                      f"(source: {item['source']})", file=prompt, flush=True)
             print("Select a package number or share (blank line cancels): ",
                   end="", file=prompt, flush=True)
             line = inp.readline()

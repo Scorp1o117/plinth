@@ -249,7 +249,14 @@ missing profiles or files exit 1 with `unavailable:` and leave inputs untouched.
 `--json` 在标准输出给出结构化结果，菜单和提示留在标准错误。v1 包没有系统权限字段，
 权限块显示实际授权边界：trust 为 external、verified 为 false，不授予执行、安装、联网、
 信任写入或权限修改，之后导入仍需单独明确确认。目录不可用、目标已撤回或未知、配置或
-文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。
+文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。配置目录和所选文件须位于目录外；
+预览会显示所选本地路径，请保持输出私密。复用目录锁和恢复只读取目录并持有锁，可能更新访问时间，
+但不改目录内容、权限位、修改时间、配置目录或绑定存储。
+
+Keep the chosen profile and file outside the catalog directory; the preview shows
+the chosen local paths, so keep its output private. Reusing the catalog lock and
+restore only takes the lock and reads catalog data: it may advance access times,
+but does not change catalog contents, modes, mtimes, profile or binding storage.
 
 Run the browser tests / 运行浏览测试 `python -IBS scripts/plugin_market/test_browse.py -v`.
 
