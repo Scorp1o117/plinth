@@ -1,0 +1,31 @@
+name: Private catalog tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/private-catalog.yml'
+      - 'scripts/plugin_market/**'
+      - 'tools/engine-package/author.py'
+      - 'tools/engine-package/binding.py'
+      - 'tools/engine-package/firefly.json'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-catalog-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check private catalog initialization and lifecycle
+        run: |
+          env -i HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin \
+            python3 -IBS scripts/plugin_market/ci_private_catalog.py
