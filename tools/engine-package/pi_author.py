@@ -78,7 +78,10 @@ def export(request):
     return dict(BOUNDARY, action="export", text=text, bytes=len(raw))
 
 
-def verify(raw):
+def verify(request):
+    author.fields(request, "package_text")
+    author.require(isinstance(request["package_text"], str), "expected package text")
+    raw = request["package_text"].encode("utf-8")
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
     package = author.decode(raw)
     pec = author.encode(author.validate(package))
@@ -118,8 +121,6 @@ def run(action, raw):
     author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
     if action == "cancel":
         return cancel()
-    if action == "verify":
-        return verify(raw)
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
     request = {} if action in ("describe", "pec", "export") and not raw.strip() else author.decode(raw)
     if action == "describe":
@@ -128,6 +129,8 @@ def run(action, raw):
         return pec(request)
     if action == "export":
         return export(request)
+    if action == "verify":
+        return verify(request)
     return preview(request)
 
 

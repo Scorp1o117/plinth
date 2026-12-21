@@ -89,18 +89,28 @@ printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-
 python3 -IBS tools/engine-package/pi_author.py export
 ```
 
-`verify` reads only one raw received public package JSON text on stdin (the
-full six-envelope-field package, not a PEC description and not a JSON wrapper
-around a file path/command); the total UTF-8 text must be at most 16 KiB. It
-reuses the strict `author.py` package validation and returns the validated
-six-field PEC description text in `text` (byte-identical to `author.py pec` for
-that package), with fixed no-echo errors on invalid, PEC-only, private-field or
-oversized input. It reads no file or path, writes no file, and never installs,
-submits, binds, authorizes or executes.
+`verify` reads one JSON request object `{"package_text":"<received public
+package JSON text>"}` on stdin; the **entire UTF-8 request including the JSON
+envelope and all JSON escaping** must be at most 16 KiB. `package_text` must be
+the full six-envelope-field public package text (not a PEC description, file
+path, command or private field). It reuses the strict `author.py` package
+validation and returns the validated six-field PEC description text in `text`
+(byte-identical to `author.py pec` for that package), with fixed no-echo
+errors on invalid, PEC-only, private-field or oversized input. It reads no file
+or path, writes no file, and never installs, submits, binds, authorizes or
+executes.
 
 ```sh
-python3 -IBS tools/engine-package/pi_author.py verify < received-package.json
+python3 -IBS -c 'import json,sys; print(json.dumps({"package_text": sys.stdin.read()}))' \
+  < received-package.json |
+  python3 -IBS tools/engine-package/pi_author.py verify
 ```
+
+Because JSON escaping and the envelope count against the 16 KiB request limit,
+some valid public packages whose text is close to 16 KiB may not fit in this
+Pi request. Do not raise the limit; for such a package use the existing offline
+`python3 -IBS tools/engine-package/author.py pec < received-public-package.json`
+entry to validate the package text and print the same PEC description.
 
 `preview` takes the same optional `overrides`, a local author `profile` (the
 same fields as `author.py preview`), and optionally both `private_profile` and
@@ -212,18 +222,26 @@ input, and keeps `cancel` as a separate no-side-effect action.
 Call `plinth_author` with `action:"verify"` and `package_text`: the exact
 public package JSON text received from another person. Only `action` and
 `package_text` are accepted; the text must be a full six-envelope-field
-package (not a PEC description, not a file path, command or private field) and
-must be at most 16 KiB UTF-8 in total. The tool reuses the same strict
-`author.py` validation and returns the validated six-field PEC description
-text as copyable content (byte-identical to `author.py pec` for that package),
-ready to paste into the Engines page custom engine preview for a read-only
-local check. Rejected or oversized input returns a fixed sanitized error with
-no echo of the received text; the output never mixes received untrusted names
-or instructions into the validated PEC fields. It reads no local file or path,
-writes nothing and never installs, submits, uploads, binds, authorizes or
-executes. Keep `verify` (received full package -> desktop PEC), `export`
-(template/overrides -> public package), and `pec` (template/overrides -> PEC)
-distinct.
+package (not a PEC description, not a file path, command or private field).
+The tool checks the **entire UTF-8 request** `{"action":"verify",
+"package_text":"..."}` including JSON escaping and envelope against the
+existing 16 KiB limit before spawning; `pi_author.py` enforces the same limit
+on its request stdin. The tool reuses the same strict `author.py` validation
+and returns the validated six-field PEC description text as copyable content
+(byte-identical to `author.py pec` for that package), ready to paste into the
+Engines page custom engine preview for a read-only local check. Rejected or
+oversized input returns a fixed sanitized error with no echo of the received
+text; the output never mixes received untrusted names or instructions into the
+validated PEC fields. It reads no local file or path, writes nothing and never
+installs, submits, uploads, binds, authorizes or executes.
+
+If escaping and envelope make a valid package's verify request exceed 16 KiB,
+do not raise the limit: use the existing offline `python3 -IBS
+tools/engine-package/author.py pec < received-public-package.json` entry for
+that saved public package (it reads the package from stdin and prints the same
+PEC text without the Pi tool reading a path). Keep `verify` (received full
+package -> desktop PEC), `export` (template/overrides -> public package), and
+`pec` (template/overrides -> PEC) distinct.
 
 The extension is offline-simulated with the recorded tool interface and the
 real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:

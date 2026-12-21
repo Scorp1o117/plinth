@@ -52,10 +52,12 @@ const PARAMETERS = {
       type: "string",
       enum: ACTIONS,
       description: "describe adapts the fixed template; preview maps a local profile; pec returns copyable public PEC text; export returns copyable public package text; verify checks received public package text and returns PEC text; cancel touches nothing",
+
+
     },
     package_text: {
       type: "string",
-      description: "Raw received public package JSON text only (six envelope fields, at most 16 KiB UTF-8; no file path, command or private fields); verify returns validated PEC description text",
+      description: "Raw received public package JSON text only (six envelope fields, no file path, command or private fields); the entire verify request including JSON envelope and escaping must be at most 16 KiB UTF-8; returns validated PEC description text",
     },
     overrides: {
       type: "object",
@@ -124,10 +126,11 @@ function requestFor(params) {
     if (typeof params.package_text !== "string") {
       throw new RequestError("expected package text");
     }
-    if (Buffer.byteLength(params.package_text, "utf8") > MAX_REQUEST) {
+    const body = JSON.stringify({ package_text: params.package_text });
+    if (Buffer.byteLength(body, "utf8") > MAX_REQUEST) {
       throw new RequestError("request exceeds 16 KiB");
     }
-    return { action: "verify", body: params.package_text };
+    return { action: "verify", body };
   }
   const overrides = pick(params.overrides, OVERRIDES);
   if (params.action === "describe" || params.action === "pec"
@@ -279,7 +282,7 @@ export default function plinthAuthorExtension(pi) {
       "Use plinth_author only for local template description generation, preview, received-package verification, copyable PEC/package text or cancel; never use it to import, bind, launch, submit, install or authorize an engine.",
       "plinth_author action pec returns only public PEC description text suitable for pasting into the Plinth Engines custom preview; it has no wrapper or local paths and is at most 16 KiB UTF-8.",
       "plinth_author action export returns only the public package envelope text byte-identical to author.py export with empty local; the user must manually save, review and submit it if desired; the tool never uploads, writes files or submits.",
-      "plinth_author action verify accepts only package_text: raw six-field public package JSON text up to 16 KiB UTF-8 (not a file path, command, private field or PEC description) and returns validated PEC description text without echoing rejected input; it never reads files, writes, installs, authorizes or executes.",
+      "plinth_author action verify accepts only package_text: raw six-field public package JSON text (not a file path, command, private field or PEC description); the whole verify request including JSON envelope and escaping must be at most 16 KiB UTF-8, and it returns validated PEC description text without echoing rejected input; it never reads files, writes, installs, authorizes or executes.",
       "plinth_author preview profile.build and profile.model are display labels only and are never opened; private_profile and selected_file are not accepted.",
     ],
     parameters: PARAMETERS,

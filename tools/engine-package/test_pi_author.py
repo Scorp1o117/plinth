@@ -167,7 +167,10 @@ class PiAuthor(unittest.TestCase):
                                      data={"overrides": overrides}, cwd=cwd))["package"]
             exported = cli(AUTHOR, "export", data={
                 "package": package, "local": {"build": "PRIVATE"}}, cwd=cwd)
-            result = json.loads(cli(TOOL, "verify", data=exported, cwd=cwd))
+            request_bytes = json.dumps({"package_text": exported.decode("utf-8")},
+                                       ensure_ascii=False,
+                                       separators=(",", ":")).encode("utf-8")
+            result = json.loads(cli(TOOL, "verify", data=request_bytes, cwd=cwd))
             self.assertEqual((result["action"], result["writes_nothing"],
                               result["authorized"], result["executed"]),
                              ("verify", True, False, False))
@@ -187,14 +190,26 @@ class PiAuthor(unittest.TestCase):
             self.assertNotIn("Ignore previous", response)
             self.assertNotIn("PRIVATE", response)
             self.assertNotIn("local", response)
-            padded = exported + b" " * (16 * 1024 - len(exported))
+            # The whole UTF-8 request, including JSON escaping and envelope,
+            # reuses the 16 KiB limit (padded with valid JSON whitespace).
+            padded = request_bytes + b" " * (16 * 1024 - len(request_bytes))
             self.assertEqual(json.loads(cli(TOOL, "verify", data=padded,
                                             cwd=cwd))["text"], pec_text)
+            cli(TOOL, "verify", data=padded + b" ", invalid=True, cwd=cwd)
+            # A package text accepted by offline author.py pec at 16 KiB can
+            # exceed the request limit once wrapped/escaped: document and
+            # reject without raising the limit; offline author.py pec remains.
+            limit_pkg = exported + b" " * (16 * 1024 - len(exported))
+            self.assertEqual(cli(AUTHOR, "pec", data=limit_pkg, cwd=cwd), pec_raw)
+            wrapped = json.dumps({"package_text": limit_pkg.decode("utf-8")},
+                                 ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            self.assertGreater(len(wrapped), 16 * 1024)
+            cli(TOOL, "verify", data=wrapped, invalid=True, cwd=cwd)
             cli(TOOL, "verify", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             cli(TOOL, "verify", data=pec_raw, invalid=True, cwd=cwd)
             bad = dict(package, local={"build": "PRIVATE"})
-            cli(TOOL, "verify", data=json.dumps(bad).encode(),
-                invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=json.dumps(
+                {"package_text": json.dumps(bad)}).encode(), invalid=True, cwd=cwd)
             cli(TOOL, "verify", data=b'{"package_text":"PRIVATE"}',
                 invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
