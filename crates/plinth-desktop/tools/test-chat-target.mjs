@@ -54,6 +54,38 @@ test('missing, stale, malformed or unavailable bindings never select a fallback'
   assert.deepEqual(denied.state, { kind: 'failed' });
 });
 
+test('explicit availability errors are retryable while missing, stale, repair and mismatches stay final', async () => {
+  for (const raw of ['byok_store', 'byok_unavailable']) {
+    let fail = true;
+    const target = chatTarget({
+      byok: async () => { if (fail) throw { raw }; return profile; },
+      checkByokTarget: async () => { if (fail) throw { raw }; return profile; },
+    });
+    await target.preview();
+    assert.deepEqual(target.state, { kind: 'unavailable' });
+    await target.preview();
+    assert.deepEqual(target.state, { kind: 'unavailable' });
+    fail = false;
+    await target.preview();
+    assert.equal(target.state.kind, 'verified');
+    assert.equal(target.state.keyRef, profile.keyRef);
+  }
+  const checkFail = chatTarget({
+    byok: async () => profile,
+    checkByokTarget: async () => { throw { raw: 'byok_store' }; },
+  });
+  await checkFail.preview();
+  assert.deepEqual(checkFail.state, { kind: 'unavailable' });
+  for (const raw of ['byok_stale', 'byok_invalid', 'byok_too_large', 'byok_failed']) {
+    const target = chatTarget({
+      byok: async () => profile,
+      checkByokTarget: async () => { throw { raw }; },
+    });
+    await target.preview();
+    assert.deepEqual(target.state, { kind: 'failed' }, raw);
+  }
+});
+
 test('a revoked selection cannot overwrite a newer preview even if its check completes last', async () => {
   const slow = Promise.withResolvers();
   const next = { ...profile, keyRef: 'ref-b', model: 'next' };

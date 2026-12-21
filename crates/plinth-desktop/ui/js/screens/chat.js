@@ -263,7 +263,8 @@ function turnHtml(url) {
 function renderPreview() {
   const { kind, displayUrl, model } = target.state;
   const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
-    repair: 'chat.target_repair', failed: 'chat.target_failed', verified: 'chat.target_verified' }[kind];
+    repair: 'chat.target_repair', failed: 'chat.target_failed', unavailable: 'chat.target_failed',
+    verified: 'chat.target_verified' }[kind];
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
       <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
@@ -577,7 +578,7 @@ export const actions = {
       } : null;
       parked = draft;
       parkedEpoch++;
-    } else if (local()) {
+    } else if (local() || target.state.kind === 'unavailable') {
       draft = parked;
     } else {
       dropParked();
@@ -593,8 +594,10 @@ export const actions = {
       if (sameParked(target.state, draft)) {
         external.text = draft.text;
         if (draft.status) external.status = draft.status;
+        dropParked();
+      } else if (target.state.kind !== 'unavailable') {
+        dropParked();
       }
-      dropParked();
     }
     if (!local() && el() && !el().hidden) render();
   },
