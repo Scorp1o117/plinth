@@ -3485,3 +3485,202 @@ fn real_install_process_killed_after_claim_reopens_recovers_and_retries() {
     assert_existing_and_user_intact(&existing);
     no_proof_or_stage_leftovers(library);
 }
+
+struct CancelWhenProofStarts {
+    library: PathBuf,
+}
+
+impl Progress for CancelWhenProofStarts {
+    fn event(&self, _: crate::adapter::ProgressEvent) {}
+
+    fn cancelled(&self) -> bool {
+        fs::read_dir(&self.library)
+            .map(|entries| {
+                entries.filter_map(|entry| entry.ok()).any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".strata-archive-proof-")
+                })
+            })
+            .unwrap_or(false)
+    }
+}
+
+#[test]
+fn cancel_during_archive_proof_aborts_executable_and_control_staging() {
+    for control in [false, true] {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path().to_path_buf();
+        let package = if control {
+            synthetic_control_archive_package(
+                b"proof cancellation control payload",
+                "0.1.77",
+                "v0.2.30",
+            )
+        } else {
+            synthetic_archive_package(
+                b"proof cancellation engine payload",
+                "0.1.77",
+                "build-proof-cancel",
+                "v0.2.30",
+            )
+        };
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let destination = library
+            .join("engines/strata")
+            .join(package.asset.key.directory());
+        let retained = library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .join(&package.asset.source.name);
+        let record = library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()));
+        let budget = Budget::new(
+            &library,
+            package.asset.source.size + 2 * package.unpacked_bytes + 8192,
+        );
+        let sink = CancelWhenProofStarts {
+            library: library.clone(),
+        };
+        let (result, _) = install_archive_package(
+            &library,
+            &doc,
+            &package,
+            Some(budget.clone()),
+            &sink,
+            true,
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().to_lowercase().contains("cancel"),
+            "control={control}: expected cancellation, got {error}"
+        );
+        assert!(
+            !destination.exists(),
+            "control={control}: cancelled install published the destination"
+        );
+        assert!(!retained.exists(), "control={control}: retained archive left");
+        assert!(!record.exists(), "control={control}: verification record left");
+        assert_existing_and_user_intact(&existing);
+        assert_eq!(budget.used().unwrap(), 0, "control={control}");
+        assert!(budget.claims().unwrap().is_empty(), "control={control}");
+        assert!(
+            budget.charged_paths().unwrap().is_empty(),
+            "control={control}: {:?}",
+            budget.charged_paths().unwrap()
+        );
+        assert_eq!(budget.dead_records().unwrap().count, 0, "control={control}");
+        no_proof_or_stage_leftovers(&library);
+    }
+}
+
+#[test]
+fn publication_not_retracted_preserves_payload_accounting_and_recovery_evidence() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let package = synthetic_archive_package(
+        b"publication not retracted payload",
+        "0.1.77",
+        "build-not-retracted",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let hook_destination = destination.clone();
+    crate::strata::packages::set_after_publish_rename_hook(move || {
+        fs::write(
+            hook_destination.join("concurrent-extra.txt"),
+            b"concurrent extra content",
+        )
+        .unwrap();
+    });
+    let budget = Budget::new(&library, archive_bytes + 3 * unpacked + 8192);
+    let (result, _) = install_archive_package(
+        &library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    crate::strata::packages::clear_after_publish_rename_hook();
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("cannot retract package"), "{text}");
+    assert!(text.contains("left in place"), "{text}");
+    assert!(text.contains("preserved payload charge claim"), "{text}");
+    assert!(text.contains("preserved retained archive charge claim"), "{text}");
+    assert!(text.contains("preserved staging evidence"), "{text}");
+    assert!(text.contains("preserved verification record"), "{text}");
+    assert!(destination.is_dir());
+    assert!(destination.join(RECEIPT_FILE).is_file());
+    assert_eq!(
+        fs::read(destination.join("strata.exe")).unwrap(),
+        b"publication not retracted payload"
+    );
+    assert_eq!(
+        fs::read(destination.join("concurrent-extra.txt")).unwrap(),
+        b"concurrent extra content"
+    );
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    let stage_paths: Vec<_> = fs::read_dir(&library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert_eq!(stage_paths.len(), 1, "preserved staging: {stage_paths:?}");
+    assert!(stage_paths[0].is_dir());
+    assert_existing_and_user_intact(&existing);
+    let budget_inspect = Budget::new(&library, 2_000_000);
+    let destination_key = budget_path_key(&library, &destination).unwrap();
+    let retained_key = budget_path_key(&library, &retained).unwrap();
+    let claims = budget_inspect.claims().unwrap();
+    assert_eq!(claims.len(), 2, "claims: {claims:?}");
+    let payload_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == destination_key)
+        .expect("payload claim");
+    let retained_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == retained_key)
+        .expect("retained archive claim");
+    assert_eq!(payload_claim.bytes(), unpacked);
+    assert!(payload_claim.from_key().starts_with(".strata-package-"));
+    assert_eq!(retained_claim.bytes(), archive_bytes);
+    assert!(retained_claim.from_key().starts_with(".strata-package-"));
+    let charged = budget_inspect.charged_paths().unwrap();
+    assert_eq!(charged.len(), 2, "charged: {charged:?}");
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &destination_key)
+            .map(|(_, value)| *value),
+        Some(unpacked)
+    );
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &retained_key)
+            .map(|(_, value)| *value),
+        Some(archive_bytes)
+    );
+    assert_eq!(budget_inspect.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(budget_inspect.dead_records().unwrap().count, 0);
+}

@@ -16,6 +16,7 @@ use super::packages::{
     Result, State, Store, Track,
 };
 use crate::{
+    adapter::{NoProgress, Progress},
     download::sha256_file,
     engine_manifest::{self, Doc, TrustedManifest},
     types::EngineId,
@@ -44,6 +45,9 @@ fn lock<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>> {
     mutex
         .lock()
         .map_err(|_| invalid("package policy lock is poisoned"))
+}
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, crate::Error::Cancelled.to_string())
 }
 
 /// Host checks which this adapter must not replace or weaken.
@@ -256,6 +260,17 @@ impl<'a> SignedPackagePolicy<'a> {
         archive: &Path,
         candidate: Candidate,
     ) -> Result<StagedPackage> {
+        self.stage_with_progress(asset, download, archive, candidate, &NoProgress)
+    }
+
+    pub fn stage_with_progress(
+        &self,
+        asset: Asset,
+        download: &TargetFile,
+        archive: &Path,
+        candidate: Candidate,
+        sink: &dyn Progress,
+    ) -> Result<StagedPackage> {
         require(
             asset.key == *candidate.key(),
             "release and extracted package identities differ",
@@ -291,6 +306,7 @@ impl<'a> SignedPackagePolicy<'a> {
                     archive.path(),
                     &scratch_parent,
                     budget.as_ref(),
+                    sink,
                 )?;
                 let derived = contents
                     .candidate
@@ -313,6 +329,9 @@ impl<'a> SignedPackagePolicy<'a> {
                 )?;
                 super::package_host::verify_directory_matches(candidate.root(), &contents.files)?;
             }
+        }
+        if sink.cancelled() {
+            return Err(cancelled());
         }
         Ok(StagedPackage {
             asset,
@@ -405,6 +424,28 @@ impl<'a> SignedPackagePolicy<'a> {
         root: &Path,
         files: &[FileEntry],
     ) -> Result<Installed> {
+        self.install_control_with_progress(
+            store,
+            asset,
+            download,
+            archive,
+            root,
+            files,
+            &NoProgress,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn install_control_with_progress(
+        &self,
+        store: &Store<'_>,
+        asset: Asset,
+        download: &TargetFile,
+        archive: &Path,
+        root: &Path,
+        files: &[FileEntry],
+        sink: &dyn Progress,
+    ) -> Result<Installed> {
         require(
             asset.key.track.kind == Kind::Control,
             "not a Control package",
@@ -419,12 +460,16 @@ impl<'a> SignedPackagePolicy<'a> {
             archive,
             store.library_root(),
             budget.as_ref(),
+            sink,
         )?;
         require(
             super::package_host::canonical_files(files)? == expected,
             "supplied Control file table differs from the verified archive",
         )?;
         super::package_host::verify_directory_matches(root, &expected)?;
+        if sink.cancelled() {
+            return Err(cancelled());
+        }
         self.with_official(&asset, proof, || {
             store.install_control(&asset, root, &expected)
         })

@@ -229,6 +229,7 @@ pub(super) fn archive_contents(
     archive: &Path,
     scratch_parent: &Path,
     budget: Option<&Budget>,
+    sink: &dyn Progress,
 ) -> Result<ArchiveContents> {
     plain_path(archive)?;
     plain_path(scratch_parent)?;
@@ -241,26 +242,29 @@ pub(super) fn archive_contents(
         .tempdir_in(scratch_parent)?;
     plain_path(scratch.path())?;
     let unpacked = scratch.path().join("unpacked");
-    let written = extract_archive(asset, archive, &unpacked, &NoProgress, budget)?;
+    let written = extract_archive(asset, archive, &unpacked, sink, budget)?;
     plain_path(&unpacked)?;
     let result = (|| -> Result<ArchiveContents> {
-        match &asset.key.track.kind {
+        if sink.cancelled() {
+            return Err(crate_error(crate::Error::Cancelled));
+        }
+        let contents = match &asset.key.track.kind {
             Kind::Control => {
                 let actual = actual_files(&unpacked, false)?;
                 let files = canonical_files(&actual)?;
                 check_control_metadata(&unpacked, &files, &asset.key)?;
-                Ok(ArchiveContents {
+                ArchiveContents {
                     files,
                     candidate: None,
-                })
+                }
             }
             Kind::Drafter { .. } => {
                 let inspected = super::packages::inspect_drafter(&unpacked, asset)?;
                 let files = verify_files(&unpacked, inspected.files())?;
-                Ok(ArchiveContents {
+                ArchiveContents {
                     files,
                     candidate: Some(inspected),
-                })
+                }
             }
             _ => {
                 let platform = asset
@@ -271,12 +275,16 @@ pub(super) fn archive_contents(
                     .ok_or_else(|| invalid("executable package has no platform"))?;
                 let inspected = super::packages::inspect(&unpacked, platform)?;
                 let files = verify_files(&unpacked, inspected.files())?;
-                Ok(ArchiveContents {
+                ArchiveContents {
                     files,
                     candidate: Some(inspected),
-                })
+                }
             }
+        };
+        if sink.cancelled() {
+            return Err(crate_error(crate::Error::Cancelled));
         }
+        Ok(contents)
     })();
     let closed = scratch.close();
     if closed.is_ok() && written > 0 {
@@ -301,8 +309,9 @@ pub(super) fn archive_files(
     archive: &Path,
     scratch_parent: &Path,
     budget: Option<&Budget>,
+    sink: &dyn Progress,
 ) -> Result<Vec<FileEntry>> {
-    Ok(archive_contents(asset, archive, scratch_parent, budget)?.files)
+    Ok(archive_contents(asset, archive, scratch_parent, budget, sink)?.files)
 }
 
 pub(super) fn verify_directory_matches(root: &Path, expected: &[FileEntry]) -> Result<()> {
@@ -643,8 +652,13 @@ impl PackageHost for VerifiedPackageHost {
         let expected = match &package.key.track.kind {
             Kind::Control => {
                 let archive = self.require_verified_archive(asset)?;
-                let contents =
-                    archive_contents(asset, &archive, &self.library, self.budget.as_ref())?;
+                let contents = archive_contents(
+                    asset,
+                    &archive,
+                    &self.library,
+                    self.budget.as_ref(),
+                    &NoProgress,
+                )?;
                 check_control_metadata(&package.root, &contents.files, &package.key)?;
                 require(package.entry == "strata.py", "incorrect Control entrypoint")?;
                 require(
@@ -664,8 +678,13 @@ impl PackageHost for VerifiedPackageHost {
             }
             _ => {
                 let archive = self.require_verified_archive(asset)?;
-                let contents =
-                    archive_contents(asset, &archive, &self.library, self.budget.as_ref())?;
+                let contents = archive_contents(
+                    asset,
+                    &archive,
+                    &self.library,
+                    self.budget.as_ref(),
+                    &NoProgress,
+                )?;
                 let candidate = contents
                     .candidate
                     .ok_or_else(|| invalid("verified archive has no component identity"))?;
@@ -1086,6 +1105,10 @@ fn rollback_failed(original: io::Error, rollback: io::Error) -> io::Error {
         original.kind(),
         format!("{original}; rollback failed: {rollback}"),
     )
+}
+
+fn publication_left_destination(error: &io::Error, destination: &Path) -> bool {
+    error.to_string().contains("cannot retract package") && destination.exists()
 }
 
 /// Move the verified release archive under the library before publishing the
@@ -1797,21 +1820,77 @@ fn install_verified_prepared(
 
         // Route every staging error after persistence through the same rollback.
         let publish = || match &asset.key.track.kind {
-            Kind::Control => policy.install_control(
+            Kind::Control => policy.install_control_with_progress(
                 store,
                 asset.clone(),
                 target,
                 &archive_path,
                 &unpacked,
                 &record.files,
+                sink,
             ),
             _ => {
                 let inspected = candidate.ok_or_else(|| invalid("missing inspected package"))?;
-                let staged = policy.stage(asset.clone(), target, &archive_path, inspected)?;
+                let staged = policy.stage_with_progress(
+                    asset.clone(),
+                    target,
+                    &archive_path,
+                    inspected,
+                    sink,
+                )?;
+                if sink.cancelled() {
+                    return Err(crate_error(crate::Error::Cancelled));
+                }
                 policy.install(store, staged)
             }
         };
-        let installed = publish()?;
+        let installed = match publish() {
+            Ok(installed) => installed,
+            Err(error) => {
+                if publication_left_destination(&error, &destination) {
+                    let mut details = vec![format!("{error}")];
+                    details.push(format!(
+                        "published destination {} was left in place; preserving payload accounting and recovery evidence",
+                        destination.display()
+                    ));
+                    if let Some(claim) = guard.charge_claim.as_ref() {
+                        details.push(format!(
+                            "preserved payload charge claim {} (from {} to {})",
+                            claim.token(),
+                            claim.from_key(),
+                            claim.to_key()
+                        ));
+                    }
+                    if let Some(retained) = guard.retained.as_ref() {
+                        details.push(format!(
+                            "preserved retained archive evidence at {}",
+                            retained.path.display()
+                        ));
+                        if let Some(claim) = retained.claim.as_ref() {
+                            details.push(format!(
+                                "preserved retained archive charge claim {} (from {} to {})",
+                                claim.token(),
+                                claim.from_key(),
+                                claim.to_key()
+                            ));
+                        }
+                    }
+                    if let Some(stage) = guard.stage.take() {
+                        let path = stage.keep();
+                        details.push(format!("preserved staging evidence at {}", path.display()));
+                    }
+                    if guard.record_touched {
+                        details.push(format!(
+                            "preserved verification record at {}",
+                            host.verification_record_path(&asset.key).display()
+                        ));
+                    }
+                    guard.committed = true;
+                    return Err(invalid(details.join("; ")));
+                }
+                return Err(error);
+            }
+        };
         require(
             installed.key == asset.key,
             "installed package identity differs from the signed release",
