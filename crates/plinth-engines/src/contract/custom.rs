@@ -42,6 +42,30 @@ pub struct Preview<'a> {
     pub support: Support,
 }
 
+const BUILTIN_SLOTS: [(&str, &str); 5] = [
+    ("{model}", "model"),
+    ("{port}", "port"),
+    ("{loopback}", "loopback"),
+    ("{context}", "context"),
+    ("{gpu_layers}", "gpu_layers"),
+];
+
+impl Preview<'_> {
+    /// Names of the built-in typed placeholders present in the template, in parser order.
+    /// Never returns flags, raw arguments, paths, values or user-defined names; unknown
+    /// tokens are ignored and duplicate tokens are reported once.
+    pub fn slots(&self) -> Vec<&'static str> {
+        let present = |token: &str| self.args.chunks_exact(2).any(|pair| pair[1].as_str() == token);
+        BUILTIN_SLOTS.iter().filter(|(token, _)| present(token)).map(|(_, name)| *name).collect()
+    }
+
+    /// Number of fixed flag/placeholder argument pairs in the template. `Description::import`
+    /// already rejects unknown, literal, duplicate or incomplete argument pairs.
+    pub fn fixed_args(&self) -> usize {
+        self.args.len() / 2
+    }
+}
+
 impl Description {
     /// Errors never echo untrusted fields, paths or argument values.
     pub fn import(json: &str) -> Result<Self, &'static str> {
@@ -276,6 +300,73 @@ mod tests {
         for pair in [r#""--model","{model}","#, r#""--port","{port}","#] {
             assert!(Description::import(&SAMPLE.replace(pair, "")).is_err());
         }
+    }
+
+    #[test]
+    fn preview_lists_only_builtin_slots_and_fixed_count_without_raw_args() {
+        let package: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../tools/engine-package/firefly.json")).unwrap();
+        let firefly = Description::import(&package["engine"].to_string()).unwrap();
+        let preview = firefly.preview(ModelFormat::Gguf, None);
+        assert_eq!(preview.slots(), vec!["model", "port", "loopback", "context", "gpu_layers"]);
+        assert_eq!(preview.fixed_args(), 5);
+        assert!(preview.declared);
+        assert!(matches!(preview.support, Support::Unknown { .. }));
+
+        let minimal = Description::import(
+            r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"third-party","executable":"bin/run","args":["--model","{model}","--port","{port}"],"formats":[]}"#,
+        )
+        .unwrap();
+        let minimal = minimal.preview(ModelFormat::Gguf, None);
+        assert_eq!(minimal.slots(), vec!["model", "port"]);
+        assert_eq!(minimal.fixed_args(), 2);
+
+        // Defensive summary on arbitrary args: empty, duplicate and unknown tokens do not panic or leak values.
+        fn make_preview<'a>(key: &'a EngineKey, exe: &'a str, args: &'a [String]) -> Preview<'a> {
+            Preview {
+                engine_id: key,
+                executable: exe,
+                args,
+                trust: ManifestTrust::External,
+                format: ModelFormat::Gguf,
+                declared: false,
+                support: Support::Unknown { why: "test".into() },
+            }
+        }
+        let key = EngineKey::new("third-party").unwrap();
+        let empty: Vec<String> = Vec::new();
+        let view = make_preview(&key, "bin/run", &empty);
+        assert!(view.slots().is_empty());
+        assert_eq!(view.fixed_args(), 0);
+        let duplicates: Vec<String> = ["--model", "{model}", "--model-path", "{model}", "--port", "{port}"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let view = make_preview(&key, "bin/run", &duplicates);
+        assert_eq!(view.slots(), vec!["model", "port"]);
+        assert_eq!(view.fixed_args(), 3);
+        let unknown: Vec<String> = ["--model", "{model}", "--unknown", "{unknown}", "--port", "{port}"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let view = make_preview(&key, "bin/run", &unknown);
+        assert_eq!(view.slots(), vec!["model", "port"]);
+        assert_eq!(view.fixed_args(), 3);
+        assert!(!view.support.blocks());
+
+        // Strict import still rejects no-slot, duplicate and sensitive literal templates without echoing them.
+        for args in [
+            r#"["--api-key","SENSITIVE-LITERAL"]"#,
+            r#"["--model","{model}","--port","{port}","--host","SENSITIVE-LITERAL"]"#,
+            r#"["--model","{model}","--model-path","{model}","--port","{port}"]"#,
+        ] {
+            let input = format!(
+                r#"{{"schema":1,"contract":"plinth.engine/v1","engine_id":"third-party","executable":"bin/run","args":{args},"formats":[]}}"#
+            );
+            let error = Description::import(&input).unwrap_err();
+            assert!(!error.contains("SENSITIVE-LITERAL") && !error.contains("{model}") && !error.contains("--host"));
+        }
+        assert!(Description::import(include_str!("../../../../tools/engine-package/firefly.json")).is_err());
     }
 
     #[test]
