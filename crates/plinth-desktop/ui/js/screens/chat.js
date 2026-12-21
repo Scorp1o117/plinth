@@ -214,6 +214,7 @@ async function reviewTurn() {
     if (!same()) return;
     external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
       : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
+      : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
       : e?.raw === 'byok_stale' ? 'chat.turn_stale' : 'chat.turn_failed' };
   }
   if (target.state === profile) render();

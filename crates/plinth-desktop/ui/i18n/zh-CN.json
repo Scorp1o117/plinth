@@ -225,6 +225,7 @@
   "chat.turn_stale": "配置已变更或确认已过期，请重新核对目标。",
   "chat.turn_discarded": "交接后未获得可用回复，服务可能已收到消息。重试前请核对配置。",
   "chat.turn_failed": "未收到回复，请检查文本和服务配置后重试。不会自动重发。",
+  "chat.turn_unverified": "未发送：无法确认当前窗口的身份，文字仍保留在输入框。",
   "chat.turn_reply": "仅本次的回复",
   "chat.turn_https": "发送需使用 HTTPS，请到“设置 → 网络”修改地址。",
   "chat.target_return": "返回本地聊天",

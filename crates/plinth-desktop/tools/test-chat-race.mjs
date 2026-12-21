@@ -646,3 +646,82 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     document.querySelector = original;
   }
 });
+
+test('byok_caller_unverified shows the explicit not-sent error in both languages and keeps the draft', async () => {
+  reset();
+  chat.destroy();
+  S.instance = { state: 'stopped' };
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-unverified', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let html, box, button, failAt = null;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args?.req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') {
+      if (failAt === 'prepare') throw 'byok_caller_unverified';
+      return 'ticket-unverified';
+    }
+    if (cmd === 'byok_review_turn') {
+      if (failAt === 'review') throw 'byok_caller_unverified';
+      return 'unreviewed-reply';
+    }
+    if (cmd === 'byok_cancel_turn') return false;
+    throw new Error(`unexpected bridge call ${cmd}`);
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+  const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+  const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  const localDraft = 'LOCAL-DRAFT-MUST-STAY';
+  const draft = '  BYOK-DRAFT-MUST-STAY\n第二行  ';
+  try {
+    S.chat = {
+      messages: [{ role: 'user', content: 'local history', done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: localDraft } });
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      await actions['chat-local']();
+      await actions['chat-byok']();
+      for (const stage of ['prepare', 'review']) {
+        failAt = stage;
+        type(draft);
+        const before = seen.length;
+        button.click();
+        await settle();
+        await settle();
+        const expected = (lang === 'en' ? en : zh)['chat.turn_unverified'];
+        assert.equal(html.includes(expected), true, `${lang}/${stage}: explicit unverified error must be shown`);
+        assert.match(html, lang === 'en' ? /Not sent/ : /未发送/);
+        assert.equal(html.includes((lang === 'en' ? en : zh)['chat.turn_failed']), false, `${lang}/${stage}: must not use the generic failure text`);
+        assert.equal(box.value, draft, `${lang}/${stage}: BYOK draft must remain`);
+        assert.equal(chat.draftText(), localDraft, `${lang}/${stage}: local draft must remain`);
+        assert.deepEqual(seen.slice(before)[0], ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft }]);
+        assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+        assert.equal(seen.some(([cmd]) => cmd === 'byok_cancel_turn'), false);
+        if (stage === 'prepare') assert.equal(seen.slice(before).some(([cmd]) => cmd === 'byok_review_turn'), false);
+        else assert.deepEqual(seen.slice(-1), [['byok_review_turn', { id: 'ticket-unverified' }]]);
+        assert.equal(html.includes('unreviewed-reply'), false);
+      }
+    }
+  } finally {
+    i18n.setLanguage('en');
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
