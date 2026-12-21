@@ -1,61 +1,59 @@
 //! Private host boundary. The host creates one Window per actual WebView lifetime
 //! and retains it until destruction. Never deserialize window identity or consent.
+use super::super::super::window::{Main, Window};
 use super::super::super::STORE;
 use super::{checked, Listing, Result, Session, Value, CANCELLED, STALE};
-use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-struct Window(NonZeroUsize);
-
-impl Window {
-    fn main(label: &str, hwnd: usize) -> Result<Self> {
-        if label != "main" {
-            return Err(STALE);
-        }
-        Ok(Self(NonZeroUsize::new(hwnd).ok_or(STALE)?))
-    }
-}
-
-// Only a trusted native presenter may issue this receipt after an explicit
-// click and a complete control readback. No presenter or IPC is installed yet.
-type Presenter<'a> = dyn Fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>> + Sync + 'a;
-
-struct Slot<'a> {
+struct Slot {
     id: String,
-    pending: Option<Listing<'a>>,
+    pending: Option<Listing>,
 }
 
 #[derive(Default)]
-struct State<'a> {
+struct State {
     closed: bool,
-    slot: Option<Slot<'a>>,
+    slot: Option<Slot>,
 }
 
-struct Tickets<'a> {
-    owner: &'a Window,
-    session: &'a Session,
-    present: &'a Presenter<'a>,
-    state: Mutex<State<'a>>,
+// Owns clones of the exact lifecycle Window (shared destroyed flag) and Session
+// (shared generation channel), so a ticket holder never borrows the lifecycle
+// slot or its own fields. The presenter type stays generic so the host can keep
+// a 'static callback while tests may borrow one for the duration of the test.
+struct Tickets<P> {
+    owner: Window,
+    session: Arc<Session>,
+    present: P,
+    state: Mutex<State>,
 }
 
-impl<'a> Tickets<'a> {
-    fn new(owner: &'a Window, session: &'a Session, present: &'a Presenter<'a>) -> Self {
+impl<P> Tickets<P>
+where
+    P: Fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>> + Sync,
+{
+    // The lifecycle supplies both pieces together. A new window never shares
+    // the previous window's cancellation channel.
+    fn for_main(main: &Arc<Main>, present: P) -> Self {
+        Self::new(&main.owner, &main.session, present)
+    }
+
+    fn new(owner: &Window, session: &Arc<Session>, present: P) -> Self {
         Self {
-            owner,
-            session,
+            owner: owner.clone(),
+            session: session.clone(),
             present,
             state: Mutex::default(),
         }
     }
 
-    fn authorize(&self, caller: &Window) -> Result<std::sync::MutexGuard<'_, State<'a>>> {
+    fn authorize(&self, caller: &Window) -> Result<std::sync::MutexGuard<'_, State>> {
         // A recycled HWND or a second window with the same label is insufficient.
-        if !std::ptr::eq(self.owner, caller) {
+        if !self.owner.same(caller) {
             return Err(STALE);
         }
         let state = self.state.lock().map_err(|_| STORE)?;
-        if state.closed {
+        if state.closed || self.owner.destroyed() {
             return Err(STALE);
         }
         Ok(state)
@@ -70,6 +68,9 @@ impl<'a> Tickets<'a> {
         let mut state = self.authorize(caller)?;
         state.slot = None;
         let listing = self.session.prepare_models(key_ref)?;
+        if caller.destroyed() {
+            return Err(STALE);
+        }
         state.slot = Some(Slot {
             id: id.clone(),
             pending: Some(listing),
@@ -115,7 +116,7 @@ impl<'a> Tickets<'a> {
         &self,
         caller: &Window,
         id: &str,
-        execute: impl FnOnce(Listing<'a>, &dyn Fn(&str) -> bool) -> Result<Value>,
+        execute: impl FnOnce(Listing, &dyn Fn(&str) -> bool) -> Result<Value>,
     ) -> Result<Value> {
         // Take before invoking any host code. Keep only the ID for cancellation.
         let listing = self
@@ -128,7 +129,11 @@ impl<'a> Tickets<'a> {
         let result = (|| {
             let deadline = listing.expires;
             let generation = listing.generation;
-            let live = || Instant::now() < deadline && *self.session.generation.borrow() == generation;
+            let live = || {
+                !caller.destroyed()
+                    && Instant::now() < deadline
+                    && *self.session.generation.borrow() == generation
+            };
             if !live() {
                 return Err(STALE);
             }
@@ -141,7 +146,7 @@ impl<'a> Tickets<'a> {
             execute(listing, &|url| {
                 url == endpoint
                     && live()
-                    && (self.present)(caller.0.get(), &document, &live)
+                    && (self.present)(caller.hwnd.get(), &document, &live)
                         .is_some_and(|receipt| receipt == document)
                     && live()
             })
@@ -154,6 +159,65 @@ impl<'a> Tickets<'a> {
         }
         state.slot = None;
         result
+    }
+}
+
+// Minimal host-owned holder: it owns the lifecycle Main (exact Window/Session
+// revocation channel) and the ticket state together, with no self-reference.
+// Moving this value between synchronous host scopes keeps the prepared ticket
+// addressable; Main::destroy on the old Arc revokes it and never the replacement.
+// Send + Sync lets the host keep it in managed state or a blocking worker, but
+// it does not authenticate an IPC caller: the host must still map the actual
+// caller WebView to this holder before calling any method.
+pub(crate) struct HostTickets<P> {
+    main: Arc<Main>,
+    tickets: Tickets<P>,
+}
+
+impl<P> HostTickets<P>
+where
+    P: Fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>> + Send + Sync,
+{
+    pub(crate) fn new(main: Arc<Main>, present: P) -> Self {
+        let tickets = Tickets::for_main(&main, present);
+        Self { main, tickets }
+    }
+
+    pub(crate) fn stage(&self, key_ref: &str, id: String) -> std::result::Result<String, &'static str> {
+        self.tickets.stage(&self.main.owner, key_ref, id)
+    }
+
+    pub(crate) fn prepare(&self, key_ref: &str) -> std::result::Result<String, &'static str> {
+        self.tickets.prepare(&self.main.owner, key_ref)
+    }
+
+    pub(crate) fn review(&self, id: &str) -> std::result::Result<Value, &'static str> {
+        self.tickets.review(&self.main.owner, id)
+    }
+
+    pub(crate) fn cancel(&self, id: &str) -> std::result::Result<(), &'static str> {
+        self.tickets.cancel(&self.main.owner, id)
+    }
+
+    pub(crate) fn expire(&self, id: &str) -> std::result::Result<(), &'static str> {
+        self.tickets.expire(id)
+    }
+
+    pub(crate) fn close(&self) -> std::result::Result<(), &'static str> {
+        self.tickets.close(&self.main.owner)
+    }
+
+    pub(crate) fn destroy(&self) {
+        self.main.destroy();
+    }
+
+    #[cfg(test)]
+    fn consume_with(
+        &self,
+        id: &str,
+        execute: impl FnOnce(Listing, &dyn Fn(&str) -> bool) -> Result<Value>,
+    ) -> Result<Value> {
+        self.tickets.consume(&self.main.owner, id, execute)
     }
 }
 

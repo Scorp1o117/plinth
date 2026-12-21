@@ -161,6 +161,13 @@ jobs:
             'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
             'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
             'tickets::wire_tls::reviewed_listing_over_private_tls',
+            'tickets::tests::lifecycle_destroy_discards_in_flight_result',
+            'tickets::tests::lifecycle_destroy_during_confirmation_prevents_handoff',
+            'tickets::tests::lifecycle_replacing_same_handle_rejects_old_owner_and_late_destroy',
+            'tickets::tests::host_tickets_prepare_scope_exit_consumes_once',
+            'tickets::tests::host_tickets_cancel_and_destroy_reject_later_scope',
+            'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
+            'tickets::tests::ticket_holder_send_sync_contract',
           ].map(name => 'real::byok::turn::https::models::' + name)
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],

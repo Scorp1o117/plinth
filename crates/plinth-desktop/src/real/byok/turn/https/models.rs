@@ -5,11 +5,12 @@ use super::super::{checked, diag, Profile, Session, STALE};
 use super::{builder, destination, receive, Result, Url, CANCELLED, FAILED, LIMIT};
 use serde_json::Value;
 use std::future::{poll_fn, Future};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-pub(in super::super) struct Listing<'a> {
-    session: &'a Session,
+pub(in super::super) struct Listing {
+    session: Arc<Session>,
     generation: u64,
     expires: Instant,
     target: Profile,
@@ -17,7 +18,7 @@ pub(in super::super) struct Listing<'a> {
 }
 
 impl Session {
-    pub(in super::super) fn prepare_models(&self, key_ref: &str) -> Result<Listing<'_>> {
+    pub(in super::super) fn prepare_models(self: &Arc<Self>, key_ref: &str) -> Result<Listing> {
         let generation = self.invalidate()?;
         let target = self.locked(|store| preview_profile(store, key_ref))?;
         // Match describeService: add /v1 only to a bare origin.
@@ -30,7 +31,7 @@ impl Session {
         };
         let endpoint = destination(&format!("{base}{suffix}"))?;
         Ok(Listing {
-            session: self,
+            session: self.clone(),
             generation,
             expires: Instant::now() + Duration::from_secs(60),
             target,
@@ -39,7 +40,7 @@ impl Session {
     }
 }
 
-impl Listing<'_> {
+impl Listing {
     // Blocking worker only. The host supplies the confirmation callback, never
     // a renderer-provided decision. Consuming self prevents ticket replay.
     pub(in super::super) fn list_models(self, confirm: impl FnOnce(&str) -> bool) -> Result<Value> {
@@ -159,7 +160,7 @@ impl Listing<'_> {
     }
 }
 
-mod tickets;
+pub(in super::super) mod tickets;
 
 #[cfg(test)]
 mod tests;

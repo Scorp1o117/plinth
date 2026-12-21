@@ -142,7 +142,7 @@ fn reviewed_listing_over_private_tls() {
             |session, key_ref| {
                 let owner = Window::main("main", 42).unwrap();
                 let calls = std::sync::atomic::AtomicUsize::new(0);
-                let present = |_, doc: &[u16], live: &dyn Fn() -> bool| {
+                let present = |_: usize, doc: &[u16], live: &dyn Fn() -> bool| {
                     assert!(live());
                     assert_eq!(calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst), 0);
                     let text = String::from_utf16(doc).unwrap();

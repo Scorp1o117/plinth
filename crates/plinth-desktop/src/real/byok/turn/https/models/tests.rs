@@ -2,19 +2,20 @@ use super::super::super::super::{gate::Gate, remove, save, KeyRef, Save};
 use super::*;
 use std::cell::Cell;
 use std::future::{ready, Ready};
+use std::sync::Arc;
 
 const WAIT: Duration = Duration::from_secs(2);
 const KEY: &str = "synthetic-list-only";
 const BASE: &str = "https://fixture.invalid/tenant/v1/";
 const URL: &str = "https://fixture.invalid/tenant/v1/models";
 
-pub(super) fn fixture(base: &str, key: &str, run: impl FnOnce(&Session, &str)) {
+pub(super) fn fixture(base: &str, key: &str, run: impl FnOnce(&Arc<Session>, &str)) {
     let dir = tempfile::tempdir().unwrap();
-    let session = Session {
+    let session = Arc::new(Session {
         generation: tokio::sync::watch::channel(0).0,
         gate: Gate::new(dir.path(), "SyntheticOnly/list").unwrap(),
         store: Default::default(),
-    };
+    });
     let profile = session
         .locked(|store| {
             save(
