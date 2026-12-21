@@ -17,6 +17,7 @@ use serde_json::Value;
 
 pub mod caps_shim;
 pub mod components;
+pub mod packages;
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};
@@ -132,6 +133,12 @@ impl StrataAdapter {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Opt-in package inventory. The caller must supply the host trust and
+    /// smoke checks. Existing install and launch behavior is unchanged.
+    pub fn package_store<'a>(&self, policy: &'a dyn packages::Policy) -> packages::Result<packages::Store<'a>> {
+        packages::Store::new(self.library.root(), policy)
     }
 
     fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
