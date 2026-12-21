@@ -29,3 +29,28 @@ jobs:
         run: |
           env -i HOME="$RUNNER_TEMP" TMPDIR="$RUNNER_TEMP" PATH=/usr/bin:/bin \
             python3 -IBS scripts/plugin_market/ci_private_catalog.py
+
+  windows:
+    name: Private catalog tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check private catalog initialization and lifecycle
+        shell: pwsh
+        run: |
+          $python = (Get-Command python.exe -CommandType Application | Select-Object -First 1).Source
+          $start = [Diagnostics.ProcessStartInfo]::new($python, '-IBS scripts/plugin_market/ci_private_catalog.py')
+          $start.UseShellExecute = $false
+          $start.WorkingDirectory = $env:GITHUB_WORKSPACE
+          $start.Environment.Clear()
+          $start.Environment['SystemRoot'] = $env:SystemRoot
+          $scratch = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString()))
+          foreach ($key in 'HOME', 'USERPROFILE', 'TEMP', 'TMP', 'APPDATA', 'LOCALAPPDATA') {
+            $start.Environment[$key] = $scratch.FullName
+          }
+          $process = [Diagnostics.Process]::Start($start)
+          $process.WaitForExit()
+          exit $process.ExitCode
