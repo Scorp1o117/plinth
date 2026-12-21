@@ -268,9 +268,11 @@ impl Library {
 
     /// Validate one exact folder below `models/` before removal or replacement.
     /// Every component must be a plain directory (no symlink/junction/reparse point),
-    /// names may not end in a dot or space, and the canonical destination must stay
-    /// below the canonical models root. Any uncertain I/O result is returned as an
-    /// error so callers preserve the original files.
+    /// empty, `.`, `..`, absolute/prefix and out-of-library paths are refused, and
+    /// the canonical destination must stay below the canonical models root. Only on
+    /// Windows are trailing dot/space names refused because only Windows aliases or
+    /// trims them; other platforms preserve the folder name verbatim. Any uncertain
+    /// I/O result is returned as an error so callers preserve the original files.
     pub(crate) fn validate_model_folder_path(&self, folder: &Path) -> Result<PathBuf> {
         let models = self.models_dir();
         let rel = folder.strip_prefix(&models).map_err(|_| {
@@ -285,9 +287,12 @@ impl Library {
                 if !matches!(part, std::path::Component::Normal(_)) {
                     return Err(Error::InvalidRequest(format!("unsafe model folder path: {}", folder.display())));
                 }
-                let name = part.as_os_str().to_string_lossy();
-                if name.ends_with(['.', ' ']) {
-                    return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
+                #[cfg(windows)]
+                {
+                    let name = part.as_os_str().to_string_lossy();
+                    if name.ends_with(['.', ' ']) {
+                        return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
+                    }
                 }
                 path.push(part);
             }

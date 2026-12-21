@@ -2908,6 +2908,80 @@ mod tests {
         assert_eq!(fs::read(&projector).unwrap(), b"projector bytes");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_trailing_dot_and_space_folder_names_import_refresh_and_remove_verbatim() {
+        use std::os::unix::ffi::OsStrExt;
+        for name in ["Model v1.", "Model v2 "] {
+            let d = tempfile::tempdir().unwrap();
+            let sink = crate::progress::NullSink;
+            let src = d.path().join("sources").join(name);
+            let weight = src.join("Q4.gguf");
+            write(&weight, b"weights with a verbatim unix folder name");
+            let lib = Library::open(d.path().join("library")).unwrap();
+            let first = lib.import_folder(&src, &sink).unwrap();
+            assert_eq!(first.manifest_id, format!("local/{name}"));
+            assert_eq!(first.model_dir.parent().unwrap().file_name().unwrap().as_bytes(), name.as_bytes());
+            assert_eq!(first.source.file_name().unwrap().as_bytes(), name.as_bytes());
+            let disk_names: Vec<Vec<u8>> = fs::read_dir(first.model_dir.parent().unwrap().parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+                .collect();
+            assert!(disk_names.iter().any(|disk| disk == name.as_bytes()), "{name}: {disk_names:?}");
+            assert_eq!(fs::read(first.model_dir.join("Q4.gguf")).unwrap(), b"weights with a verbatim unix folder name");
+            assert_eq!(fs::read(&weight).unwrap(), b"weights with a verbatim unix folder name");
+
+            // Remove the materialized link so refresh must repair it through the same verbatim name.
+            fs::remove_file(first.model_dir.join("Q4.gguf")).unwrap();
+            let reimported = lib.import_folder(&src, &sink).unwrap();
+            assert!(reimported.refreshed, "{name}: unchanged folder must refresh on Unix");
+            assert_eq!(reimported.model_dir, first.model_dir);
+            assert_eq!(reimported.model_dir.parent().unwrap().file_name().unwrap().as_bytes(), name.as_bytes());
+            let side: ImportSidecar = serde_json::from_slice(&fs::read(reimported.model_dir.join(IMPORT_SIDECAR)).unwrap()).unwrap();
+            assert_eq!(side.source_folder.file_name().unwrap().as_bytes(), name.as_bytes());
+            assert_eq!(fs::read(reimported.model_dir.join("Q4.gguf")).unwrap(), b"weights with a verbatim unix folder name");
+
+            let id = format!("local/{name}@imported");
+            let plan = lib.model_removal(&id, false).unwrap();
+            assert_eq!(plan.model_dir, reimported.model_dir);
+            assert!(!plan.library_files.is_empty(), "{name}");
+            let outcome = lib.remove_model(&id, false).unwrap();
+            assert_eq!(outcome.plan.model_dir, reimported.model_dir);
+            assert!(!reimported.model_dir.exists());
+            assert_eq!(fs::read(&weight).unwrap(), b"weights with a verbatim unix folder name");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_trailing_dot_and_space_folder_names_remain_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        for name in ["Model v1.", "Model v2 "] {
+            let model_dir = lib.model_dir("local", name, "imported").unwrap();
+            let error = lib.validate_model_folder_path(&model_dir).unwrap_err();
+            assert!(matches!(error, Error::InvalidRequest(_)), "{name}: {error}");
+            assert!(error.to_string().contains("unsafe model folder name"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn folder_validation_refuses_empty_parent_and_outside_paths() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let models = lib.models_dir();
+        let error = lib.validate_model_folder_path(&models).unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        let parent_escape = models.join("..").join("outside").join("imported");
+        let error = lib.validate_model_folder_path(&parent_escape).unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        assert!(error.to_string().contains("unsafe model folder path"), "{error}");
+        let outside = d.path().join("outside").join("imported");
+        let error = lib.validate_model_folder_path(&outside).unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        assert!(error.to_string().contains("outside the library"), "{error}");
+    }
+
 }
 
 // Importing a chosen model from a folder on another volume, with a linker that never links: its files are hashed
