@@ -83,7 +83,9 @@ class FirstLaunchTests(unittest.TestCase):
         token = self.request()
         snapshot = launch._snapshot
         stamp = binding.stamp
-        original = self.file.stat()
+        # The binding records fstat. Windows path and handle ctime can differ.
+        with self.file.open("rb") as stream:
+            original = os.fstat(stream.fileno())
 
         def coarse_stamp(info):
             # Even unchanged metadata must not substitute for a content check.
@@ -98,6 +100,7 @@ class FirstLaunchTests(unittest.TestCase):
 
         with patch.object(launch, "_snapshot", edit), patch.object(binding, "stamp", coarse_stamp):
             self.assertRaisesRegex(author.Invalid, "engine changed before handoff", self.start, token)
+        self.assertEqual(self.file.read_bytes(), b"edit")
         self.assertEqual(self.starts, [])
         self.assertRaises(author.Invalid, self.start, token)
 
