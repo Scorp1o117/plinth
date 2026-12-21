@@ -205,3 +205,77 @@ test('handoff re-reads public fields and rejects copies after any selection chan
   }
   assert.equal(received.length, 1);
 });
+
+// The saved OpenAI host takes only a reference. It returns decoded { data: [{ id }] }
+// or rejects. Broken envelopes below exercise the caller defensively, not a wire API.
+test('saved list refresh cannot retain a previous candidate or publish a partial catalog', async () => {
+  const saved = { ...profile, baseUrl: 'https://one.invalid/team/v1/' };
+  for (const [response, expected] of [
+    [() => { throw new Error('byok_request_failed'); }, /Preview unavailable/],
+    [() => ({ data: [{ id: 'partial' }, { id: '   ' }] }), /Preview unavailable/],
+    [() => ({ data: [{ id: 'partial' }], error: 'private failure' }), /Preview unavailable/],
+    [() => ({ data: [{ id: 'partial' }, { id: 42 }] }), /Preview unavailable/],
+    [() => ({ data: [] }), /returned no models/],
+  ]) {
+    const calls = [];
+    function listByRef(keyRef) {
+      calls.push(keyRef);
+      return calls.length === 1 ? { data: [{ id: 'prior' }] } : response();
+    }
+    const { root, view, first, pick } = mount('en', target => listByRef(target.keyRef), () => saved);
+    view.prepare(saved);
+    assert.equal(root.querySelector('code').textContent, 'https://one.invalid/team/v1/models');
+    await first().click();
+    pick(1);
+    await first().click();
+    const old = view.candidate;
+    assert.equal(old.model, 'prior');
+    const received = [];
+    view.prepare(saved);
+    assert.equal(view.handoff(old, value => received.push(value)), false);
+    await first().click();
+    assert.deepEqual(calls, [saved.keyRef, saved.keyRef]);
+    assert.match(root.textContent, expected);
+    assert.match(root.textContent, /Local model · Same/);
+    assert.doesNotMatch(root.textContent, /prior|partial|byok_request_failed|private failure|fixture-ref/);
+    assert.equal(root.querySelector('select'), undefined);
+    assert.equal(view.candidate, undefined);
+    assert.equal(view.handoff(old, value => received.push(value)), false);
+    assert.deepEqual(received, []);
+  }
+});
+
+test('saved list recheck finishing after a source switch cannot retire a newer handoff', async () => {
+  const next = { ...profile, baseUrl: 'https://two.invalid', keyRef: 'ref-two' };
+  for (const outcome of ['resolve', 'reject']) {
+    const checking = Promise.withResolvers();
+    const pending = Promise.withResolvers();
+    const calls = [];
+    const { root, view, first, pick } = mount('en', ({ keyRef }) => {
+      calls.push(keyRef);
+      return { data: [{ id: 'Same' }, { id: 'Same' }] };
+    }, ref => {
+      if (ref === next.keyRef) return next;
+      if (!calls.length) return profile;
+      checking.resolve();
+      return pending.promise;
+    });
+    view.prepare(profile);
+    const old = first().click();
+    await checking.promise; // The first listing has returned, but its binding is still being checked.
+    view.prepare(next);
+    await first().click();
+    assert.equal(root.querySelector('select').children.length, 2); // placeholder + one deduplicated ID
+    pick(1);
+    await first().click();
+    const displayed = view.candidate;
+    const before = root.textContent;
+    pending[outcome](outcome === 'resolve' ? profile : new Error('stale binding'));
+    await old;
+    assert.deepEqual(calls, [profile.keyRef, next.keyRef]);
+    assert.equal(root.textContent, before);
+    const received = [];
+    assert.equal(view.handoff(displayed, value => received.push(value)), true);
+    assert.deepEqual(received, [{ protocol: 'openai', baseUrl: next.baseUrl, model: 'Same' }]);
+  }
+});
