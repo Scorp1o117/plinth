@@ -1449,13 +1449,17 @@ mod tests {
         dir.join(".test-displaced")
     }
 
+    fn rollback_slot(dir: &Path) -> PathBuf {
+        dir.join(".test-rollback-displaced")
+    }
+
     fn commit_edit(edit: &FolderEdit, retained: &mut Vec<PathBuf>) -> Result<WrittenStamp, String> {
         write_at(&edit.dir, &edit.folder, edit.original.as_ref(), retained, slot(&edit.dir), || {})
     }
 
     fn restore_with_hook(dir: &Path, original: Option<&[u8]>, stamp: &WrittenStamp,
         retained: &mut Vec<PathBuf>, hook: impl FnOnce()) -> Result<WrittenCheck, String> {
-        restore_at(dir, original, stamp, retained, slot(dir), hook)
+        restore_at(dir, original, stamp, retained, rollback_slot(dir), hook)
     }
 
     fn publish(dir: &Path, expected: Option<&WrittenStamp>, replacement: Option<&Path>,
@@ -2864,6 +2868,30 @@ mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), b"new choice");
                 assert_eq!(err.params["rollback"], "conflict");
             }
+        }
+    }
+
+    #[test]
+    fn rollback_uses_separate_recovery_slot_when_forward_slot_is_retained() {
+        for replaced in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let target = dir.join(FILE_NAME);
+            let stamp = write_atomic_capture(dir, &FolderFile { schema: SCHEMA, models: BTreeMap::new() }).unwrap();
+            // POSIX publish_at keeps the forward recovery directory (and its displaced inode).
+            write(&slot(dir).join(FILE_NAME), b"retained forward original");
+            if replaced {
+                let other = dir.join("external");
+                std::fs::write(&other, b"new choice").unwrap();
+                std::fs::rename(other, &target).unwrap();
+            } else {
+                std::fs::write(&target, b"new choice").unwrap();
+            }
+            let mut kept = Vec::new();
+            let result = restore_with_hook(dir, Some(b"original"), &stamp, &mut kept, || {}).unwrap();
+            assert!(matches!(result, WrittenCheck::Conflict { .. }), "{result:?}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"new choice");
+            assert_eq!(std::fs::read(slot(dir).join(FILE_NAME)).unwrap(), b"retained forward original");
         }
     }
 
