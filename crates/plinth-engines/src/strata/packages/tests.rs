@@ -658,6 +658,30 @@ fn review_same_version_older_producer_is_not_an_update() {
 }
 
 #[test]
+fn review_legacy_dual_program_receipt() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let dir = t.path().join("engines/strata/0.1.81-cuda12");
+    let q4 = file(&dir, "strata-q4-lite.exe", b"q4");
+    let gguf = file(&dir, "strata.exe", b"gguf");
+    let mut m = json!({"version":"0.1.81","backend":"cuda12","files":[q4,gguf]});
+    write(&dir, &m);
+    file(&dir, "engine.json", br#"{"engine":"strata","version":"0.1.81","backend":"cuda12","server_exe":"strata-q4-lite.exe"}"#);
+    let row = store.open(&dir).unwrap();
+    assert!(row.legacy && row.source.is_none());
+    assert_eq!(row.key.track.kind, Kind::Q4Lite);
+    assert!(inspect(&dir, WIN).is_err());
+    m["schema_version"] = json!(2);
+    write(&dir, &m);
+    assert!(store.open(&dir).is_err());
+    m.as_object_mut().unwrap().remove("schema_version");
+    write(&dir, &m);
+    file(&dir, "strata.exe", b"xxxx");
+    assert!(store.open(&dir).is_err());
+}
+
+#[test]
 fn review_control_update_rejects_rebound_local_engine() {
     let t = tempdir().unwrap();
     let host = FakeHost::default();

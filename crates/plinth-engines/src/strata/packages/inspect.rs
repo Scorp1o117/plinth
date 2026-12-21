@@ -183,8 +183,63 @@ pub(super) fn inspect_legacy(root: &Path, platform: &str) -> Result<Candidate> {
         Ok(_) => inspect_manifest(root, platform, true),
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DualReceipt {
+    version: String,
+    backend: String,
+    files: Vec<FileEntry>,
+}
+
+impl DualReceipt {
+    fn inspect(self, root: &Path, platform: &str, fingerprint: String) -> Result<Candidate> {
+        require(
+            matches!(self.backend.as_str(), "cuda12" | "cuda13"),
+            "unrecognized dual-program backend",
+        )?;
+        let suffix = if platform.starts_with("windows") { ".exe" } else { "" };
+        let entry = format!("strata-q4-lite{suffix}");
+        let main = format!("strata{suffix}");
+        require(
+            [&entry, &main].iter().all(|name| {
+                self.files.iter().any(|f| &f.path == *name && f.bytes > 0)
+            }),
+            "dual-program Q4 executable missing",
+        )?;
+        let key = Key {
+            track: Track {
+                kind: Kind::Q4Lite,
+                platform: Some(platform.into()),
+                backends: vec!["cuda".into()],
+                variant: self.backend.clone(),
+            },
+            version: self.version,
+            build_id: format!("legacy-{fingerprint}"),
+            fingerprint,
+        };
+        key.check()?;
+        check_files(root, &self.files)?;
+        Ok(Candidate {
+            src: root.into(),
+            key,
+            entry,
+            aliases: vec![self.backend],
+            files: self.files,
+            min_runtime: None,
+            archs: vec![],
+        })
+    }
+}
+
 fn inspect_manifest(root: &Path, platform: &str, legacy: bool) -> Result<Candidate> {
     let bytes = read(&root.join(MANIFEST))?;
+    // Only a registered legacy row can use the original unversioned
+    // dual-program receipt. Never downgrade a malformed modern manifest.
+    if legacy {
+        if let Ok(old) = serde_json::from_slice::<DualReceipt>(&bytes) {
+            return old.inspect(root, platform, hash(&bytes));
+        }
+    }
     let m: Manifest = serde_json::from_slice(&bytes)?;
     require(
         m.schema_version == 2
