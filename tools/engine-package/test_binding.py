@@ -221,7 +221,8 @@ class BindingTests(unittest.TestCase):
                     if populated:
                         db.write_bytes(b"other database")
             self.assertEqual(db.parent.stat().st_ino, original)
-            self.assertEqual(list(profile.iterdir()), [db.parent])
+            # location() resolves the profile, including Windows short names.
+            self.assertEqual(list(profile.resolve(strict=True).iterdir()), [db.parent])
             self.assertEqual(list(db.parent.iterdir()), [db] if populated else [])
             if populated:
                 self.assertEqual(db.read_bytes(), b"other database")
