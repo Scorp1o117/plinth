@@ -25,6 +25,9 @@ BROWSE_REQUIRED = (
     "BrowseTest.test_browse_lists_and_selects_versions_by_number_and_share_without_swap",
     "BrowseTest.test_browse_releases_lock_while_waiting_and_rejects_stale_withdrawal",
     "BrowseTest.test_browse_other_entry_change_preserves_selected_entry",
+    "BrowseTest.test_browse_rejects_same_share_changed_entry_after_revalidation",
+    "BrowseTest.test_browse_rejects_raw_catalog_tamper_before_revalidation",
+    "BrowseTest.test_browse_revalidate_rejects_changed_key_fields",
     "BrowseTest.test_browse_cancel_leaves_inputs_untouched",
     "BrowseTest.test_browse_unavailable_branches_leave_no_writes",
 )

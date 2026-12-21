@@ -263,11 +263,15 @@ entry (including source, name, version and digest) and its withdrawal status.
 A number stays bound to the entry shown at listing time; a withdrawn, changed or
 unavailable selection is rejected with an `unavailable:` message asking to
 refresh and choose again, never silently switching to a same-name entry. A
+corrupted snapshot is rejected by the normal catalog validation before
+revalidation; a validly rewritten same-share entry with changed name, digest or
+key fields is rejected by the revalidation with that refresh message. A
 cancelled choice does not revalidate or write anything.
 浏览器等待输入时释放目录锁，其他命令可新增或撤回条目；选择后会重新取锁核对目录标识、
 原先列出条目（含来源、名称、版本、摘要）及撤回状态。编号始终绑定列出时的条目；已撤回、
 已变化或不可用的选择会以 `unavailable:` 拒绝并提示刷新重选，绝不静默换成同名条目；
-取消不回查也不写入任何文件。
+损坏的快照先由正常目录校验拒绝，合法重写同 share 但改动名称、摘要或关键字段时由条目复核
+以同一刷新提示拒绝；取消不回查也不写入任何文件。
 
 Keep the chosen profile and file outside the catalog directory; the preview shows
 the chosen local paths, so keep its output private. Reusing the catalog lock and

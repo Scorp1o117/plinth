@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = Path(__file__).with_name("browse.py")
@@ -16,6 +17,9 @@ RAW = FIREFLY.read_bytes()
 SHA = sha256(RAW).hexdigest()
 SHARE = "alice/firefly-demo@1.0.0"
 SECRET = b"secret-body-9f3a"
+
+with patch.object(sys, "path", [str(ROOT), *sys.path]):
+    from scripts.plugin_market import browse as browser
 
 
 class BrowseTest(unittest.TestCase):
@@ -198,6 +202,94 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), changed)
         self.assertEqual(list(self.profile.iterdir()), [])
         self.assertEqual(self.engine.read_bytes(), SECRET)
+
+    def test_browse_rejects_same_share_changed_entry_after_revalidation(self):
+        events = json.loads((self.store / "catalog").read_bytes()[32:].decode())
+        self.assertEqual(events[0][:2], ["submit", "alice"])
+        changed = RAW.replace(b"Firefly Demo", b"Firefly Changed")
+        changed_sha = sha256(changed).hexdigest()
+        self.assertNotEqual(changed_sha, SHA)
+        events[0][2] = changed.decode()
+        events[0][3] = changed_sha
+        proc = self.start_browse()
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        with browser.catalog.locked(self.store) as catalog_id:
+            browser.catalog.save(self.store / "catalog", catalog_id, events)
+        changed_snapshot = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"unavailable:", stderr)
+        self.assertIn(b"selection changed since it was listed; refresh and choose again",
+                      stderr)
+        self.assertNotIn(b"Preview before import", stderr)
+        self.assertEqual(self.snapshot(), changed_snapshot)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.engine.read_bytes(), SECRET)
+
+    def test_browse_rejects_raw_catalog_tamper_before_revalidation(self):
+        proc = self.start_browse()
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        path = self.store / "catalog"
+        tampered = path.read_bytes().replace(b"Firefly Demo", b"Firefly Tampered")
+        self.assertNotEqual(tampered, path.read_bytes())
+        path.write_bytes(tampered)
+        changed_snapshot = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"unavailable:", stderr)
+        self.assertIn(b"private catalog conflict or corruption", stderr)
+        self.assertNotIn(b"selection changed since it was listed", stderr)
+        self.assertNotIn(b"Preview before import", stderr)
+        self.assertEqual(self.snapshot(), changed_snapshot)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.engine.read_bytes(), SECRET)
+
+    def test_browse_revalidate_rejects_changed_key_fields(self):
+        listed = {
+            "author": "alice", "id": "firefly-demo", "version": "1.0.0",
+            "name": "Firefly Demo", "sha256": SHA, "source": "catalog",
+            "digest_checked": True, "verified": False, "share": SHARE,
+        }
+        history = {SHARE: dict(listed, withdrawn=False)}
+        self.assertEqual(browser.revalidate("catalog-id", "catalog-id", listed,
+                                            history, [listed]), listed)
+        replacement = {
+            "author": "bob", "id": "other", "version": "2.0.0",
+            "name": "Firefly Changed", "sha256": "0" * 64, "source": "offline",
+            "digest_checked": False, "verified": True, "share": "bob/other@2.0.0",
+        }
+        for field in browser.ENTRY_FIELDS:
+            with self.subTest(field=field):
+                changed = dict(listed, **{field: replacement[field]})
+                with self.assertRaises(browser.Unavailable) as caught:
+                    browser.revalidate("catalog-id", "catalog-id", listed,
+                                       history, [changed])
+                message = str(caught.exception)
+                if field == "share":
+                    self.assertIn("selection is no longer available; refresh and choose again",
+                                  message)
+                else:
+                    self.assertIn("selection changed since it was listed; refresh and choose again",
+                                  message)
+        with self.assertRaises(browser.Unavailable) as caught:
+            browser.revalidate("old-id", "new-id", listed, history, [listed])
+        self.assertIn("catalog changed since it was listed; refresh and choose again",
+                      str(caught.exception))
+        withdrawn = {SHARE: dict(listed, withdrawn=True)}
+        with self.assertRaises(browser.Unavailable) as caught:
+            browser.revalidate("catalog-id", "catalog-id", listed, withdrawn, [listed])
+        self.assertIn("selection was withdrawn since it was listed; refresh and choose again",
+                      str(caught.exception))
+        with self.assertRaises(browser.Unavailable) as caught:
+            browser.revalidate("catalog-id", "catalog-id", listed, {}, [listed])
+        self.assertIn("selection is no longer available; refresh and choose again",
+                      str(caught.exception))
+        with self.assertRaises(browser.Unavailable) as caught:
+            browser.revalidate("catalog-id", "catalog-id", listed, history, [])
+        self.assertIn("selection is no longer available; refresh and choose again",
+                      str(caught.exception))
 
     def test_browse_cancel_leaves_inputs_untouched(self):
         before = self.snapshot()
