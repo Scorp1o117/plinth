@@ -1494,6 +1494,7 @@ pub async fn import_folder_with_shared(
     let mut result = json!({
         "path": path, "local_repo": first.id, "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
         "candidates": preview,
+        "unavailable_projectors": &scan.unavailable_projectors,
         "folder_hint": if confirm { None } else { import_folder_hint(&scan.candidates) },
         "files_scanned": scan.files_scanned,
         "depth_limited": scan.depth_limited,

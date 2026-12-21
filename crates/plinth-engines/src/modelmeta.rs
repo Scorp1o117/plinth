@@ -2267,4 +2267,197 @@ mod tests {
         assert_eq!(std::fs::read(src2.join("plinth.model.json.lock")).unwrap(), user_data, "the user's source file is untouched");
         assert_eq!(std::fs::read(src2.join("m.gguf")).unwrap(), b"weights");
     }
+
+    #[cfg(any(windows, unix))]
+    fn fix_make_dir_link_for_test(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(win(link))
+                .arg(win(target))
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn fix_remove_dir_link_for_test(link: &Path) {
+        let _ = std::fs::remove_dir(link);
+    }
+
+    #[cfg(unix)]
+    fn fix_remove_dir_link_for_test(link: &Path) {
+        let _ = std::fs::remove_file(link);
+    }
+
+    #[cfg(any(windows, unix))]
+    fn fix_snapshot_tree_for_test(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[cfg(windows)]
+    struct FixUnreadableEngine {
+        _file: std::fs::File,
+    }
+
+    #[cfg(windows)]
+    fn fix_hold_unreadable_engine(path: &Path) -> FixUnreadableEngine {
+        use std::os::windows::fs::OpenOptionsExt;
+        FixUnreadableEngine {
+            _file: std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    struct FixUnreadableEngine {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FixUnreadableEngine {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    fn fix_hold_unreadable_engine(path: &Path) -> FixUnreadableEngine {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        FixUnreadableEngine { path: path.to_path_buf(), mode }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn fix_replacement_refuses_redirected_repository_and_normal_path_still_replaces() {
+        let write = |p: &Path, b: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        let d = tempfile::tempdir().unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let lib = plinth_runtime::Library::open(d.path().join("library")).unwrap();
+        let old_src = d.path().join("old-source/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let old = lib.import_folder(&old_src, &sink).unwrap();
+        let repo_dir = old.model_dir.parent().unwrap().to_path_buf();
+        let outside = d.path().join("outside-library/Model");
+        std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        std::fs::rename(&repo_dir, &outside).unwrap();
+        assert!(fix_make_dir_link_for_test(&repo_dir, &outside), "needs directory link");
+        write(&outside.join("imported/sentinel.txt"), b"external sentinel bytes");
+        let before = fix_snapshot_tree_for_test(&outside);
+        let new_src = d.path().join("new-source/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        let error = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(error, plinth_runtime::Error::InvalidRequest(_)), "{error}");
+        let msg = error.to_string();
+        assert!(msg.contains("redirected") || msg.contains("outside the library"), "{msg}");
+        assert_eq!(fix_snapshot_tree_for_test(&outside), before, "external redirected repository and sentinel must be untouched");
+        assert!(outside.join("imported/sentinel.txt").is_file());
+        let batch_src = d.path().join("batch-source");
+        write(&batch_src.join("Model/new-Q8_0.gguf"), b"new model bytes");
+        write(&batch_src.join("Other/Q4.gguf"), b"other readable model bytes");
+        let batch_error = lib
+            .import_selected_replacing(&batch_src, &["local/Other".into(), "local/Model".into()], &sink)
+            .unwrap_err();
+        assert!(matches!(batch_error, plinth_runtime::Error::InvalidRequest(_)), "{batch_error}");
+        assert_eq!(fix_snapshot_tree_for_test(&outside), before, "batch replacement must not touch the redirected repository");
+        assert!(!lib.models_dir().join("local/Other").exists(), "no earlier target may be imported before a refused replacement");
+        fix_remove_dir_link_for_test(&repo_dir);
+
+        let d2 = tempfile::tempdir().unwrap();
+        let lib2 = plinth_runtime::Library::open(d2.path().join("library")).unwrap();
+        let old2_src = d2.path().join("old/Model");
+        write(&old2_src.join("old.gguf"), b"old normal");
+        lib2.import_folder(&old2_src, &sink).unwrap();
+        let new2_src = d2.path().join("new/Model");
+        write(&new2_src.join("new.gguf"), b"new normal");
+        let replaced = lib2.import_folder_replacing(&new2_src, &sink).unwrap();
+        assert!(replaced.model_dir.join("new.gguf").is_file());
+        assert!(!replaced.model_dir.join("old.gguf").exists());
+        assert_eq!(std::fs::read(old2_src.join("old.gguf")).unwrap(), b"old normal");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn fix_unreadable_parent_projector_is_candidate_scoped_and_rejects_stale_selection() {
+        let write = |p: &Path, b: &[u8]| {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        };
+        let d = tempfile::tempdir().unwrap();
+        let sink = plinth_runtime::progress::NullSink;
+        let src = d.path().join("Collection");
+        write(&src.join("Model/Q4.gguf"), b"readable model bytes");
+        let projector = src.join("mmproj-F16.gguf");
+        write(&projector, b"projector bytes");
+        let (readable, models) = plinth_runtime::library::scan_import_with_projectors(&src).unwrap();
+        assert_eq!(models, 1);
+        assert_eq!(readable.candidates.len(), 2);
+        let model_id = readable.candidates[0].id.clone();
+        let old_projector = readable.candidates[1].id.clone();
+        let lib = plinth_runtime::Library::open(d.path().join("library")).unwrap();
+        let imported = lib.import_with_projectors(&src, &[model_id.clone(), old_projector.clone()], false, &sink).unwrap();
+        assert_eq!(imported.len(), 2);
+        let settings = imported[0].model_dir.join("plinth.model.json");
+        let binding = format!(
+            "{{\"schema\":1,\"models\":{{\"Q4.gguf\":{{\"mmproj\":{{\"mode\":\"file\",\"file\":\"{}/imported/mmproj-F16.gguf\"}}}}}}}}",
+            old_projector
+        );
+        write(&settings, binding.as_bytes());
+        let library_before = fix_snapshot_tree_for_test(lib.root());
+        let held = fix_hold_unreadable_engine(&projector);
+        let (scan, models) = plinth_runtime::library::scan_import_with_projectors(&src).unwrap();
+        assert_eq!(models, 1);
+        assert_eq!(scan.ids(), [model_id.clone()]);
+        assert!(scan.unavailable_projectors.iter().any(|p| p.files == ["mmproj-F16.gguf"] && !p.reason.is_empty()));
+        let stale = lib.import_with_projectors(&src, &[model_id.clone(), old_projector.clone()], true, &sink).unwrap_err();
+        assert!(matches!(stale, plinth_runtime::Error::InvalidRequest(_)), "{stale}");
+        let stale_msg = stale.to_string();
+        assert!(stale_msg.contains("optional parent projector") && stale_msg.contains("unavailable"), "{stale_msg}");
+        assert_eq!(std::fs::read(&settings).unwrap(), binding.as_bytes());
+        let lib2 = plinth_runtime::Library::open(d.path().join("library-readable")).unwrap();
+        let reports = lib2.import_with_projectors(&src, &[model_id], false, &sink).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].model_dir.join("Q4.gguf").is_file());
+        drop(held);
+        assert_eq!(fix_snapshot_tree_for_test(lib.root()), library_before);
+        assert_eq!(std::fs::read(&projector).unwrap(), b"projector bytes");
+    }
 }

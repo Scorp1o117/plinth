@@ -130,6 +130,11 @@ impl Library {
     pub(crate) fn remove_folder_locked(
         &self, folder: &Path, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
+        // Both explicit removal and replacing imports arrive here with the settings
+        // lock already held. Validate the exact destination under that lock before
+        // any planning, lock acquisition or deletion: an ancestor reparse point or a
+        // destination outside the models root must keep every original file intact.
+        let _validated = self.validate_model_folder_path(folder)?;
         binding_recovery::refuse_delete(folder)?;
         binding_recovery::test_hooks::run_after_recovery_check(folder);
         let plan = self.removal_plan_for(folder, delete_sources)?;
@@ -249,29 +254,7 @@ impl Library {
         found.sort();
         match found.len() {
             0 => Err(Error::ModelNotFound(id.to_string())),
-            1 => {
-                let folder = found.remove(0);
-                let mut path = self.models_dir();
-                let rel = folder.strip_prefix(&path).expect("model directory is below models");
-                for part in std::iter::once(None).chain(rel.components().map(Some)) {
-                    if let Some(part) = part {
-                        let name = part.as_os_str().to_string_lossy();
-                        if name.ends_with(['.', ' ']) {
-                            return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
-                        }
-                        path.push(part);
-                    }
-                    if !plain_directory(&path)? {
-                        return Err(Error::InvalidRequest(format!("refusing to remove a redirected model folder: {}", path.display())));
-                    }
-                }
-                let models = self.models_dir();
-                let actual_models = fs::canonicalize(&models).at(&models)?;
-                let actual_folder = fs::canonicalize(&folder).at(&folder)?;
-                let relative = actual_folder.strip_prefix(&actual_models)
-                    .map_err(|_| Error::InvalidRequest("the selected model folder is outside the library".into()))?;
-                Ok(models.join(relative))
-            }
+            1 => self.validate_model_folder_path(&found.remove(0)),
             _ => {
                 let list: Vec<String> = found.iter().map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).collect();
                 Err(Error::InvalidRequest(format!(
@@ -281,6 +264,45 @@ impl Library {
                 )))
             }
         }
+    }
+
+    /// Validate one exact folder below `models/` before removal or replacement.
+    /// Every component must be a plain directory (no symlink/junction/reparse point),
+    /// names may not end in a dot or space, and the canonical destination must stay
+    /// below the canonical models root. Any uncertain I/O result is returned as an
+    /// error so callers preserve the original files.
+    pub(crate) fn validate_model_folder_path(&self, folder: &Path) -> Result<PathBuf> {
+        let models = self.models_dir();
+        let rel = folder.strip_prefix(&models).map_err(|_| {
+            Error::InvalidRequest(format!("the selected model folder is outside the library: {}", folder.display()))
+        })?;
+        if rel.as_os_str().is_empty() {
+            return Err(Error::InvalidRequest(format!("{} is not a model folder below models", folder.display())));
+        }
+        let mut path = models.clone();
+        for part in std::iter::once(None).chain(rel.components().map(Some)) {
+            if let Some(part) = part {
+                if !matches!(part, std::path::Component::Normal(_)) {
+                    return Err(Error::InvalidRequest(format!("unsafe model folder path: {}", folder.display())));
+                }
+                let name = part.as_os_str().to_string_lossy();
+                if name.ends_with(['.', ' ']) {
+                    return Err(Error::InvalidRequest(format!("unsafe model folder name: {name:?}")));
+                }
+                path.push(part);
+            }
+            if !plain_directory(&path)? {
+                return Err(Error::InvalidRequest(format!(
+                    "refusing to remove or replace a redirected model folder: {}",
+                    path.display()
+                )));
+            }
+        }
+        let actual_models = fs::canonicalize(&models).at(&models)?;
+        let actual_folder = fs::canonicalize(folder).at(folder)?;
+        let relative = actual_folder.strip_prefix(&actual_models)
+            .map_err(|_| Error::InvalidRequest("the selected model folder is outside the library".into()))?;
+        Ok(models.join(relative))
     }
 
     /// The manifest ids a folder's files can be referenced under: the manifest's own id, and the downloader's

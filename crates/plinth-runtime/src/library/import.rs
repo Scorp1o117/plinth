@@ -189,13 +189,21 @@ impl Library {
         // The id is already a model in the library: the same files are fine (the record is refreshed, issue #145), and
         // other files are refused unless this caller is the person who chose to replace them.
         match self.existing_model(target)? {
-            Existing::None | Existing::Same => Ok(()),
+            Existing::None => Ok(()),
+            Existing::Same => {
+                let model_dir = self.model_dir("local", &target.repo, "imported")?;
+                self.validate_model_folder_path(&model_dir)?;
+                Ok(())
+            }
             Existing::Different(_) if target.projector_only => Err(Error::InvalidRequest(format!(
                 "cannot replace the existing parent projector entry {} with different files: projector-only imports are never replaced automatically because other models may still be bound to it; nothing was changed. Keep the existing projector and choose a different projector, or remove the old entry manually after moving any needed copy outside the library.",
                 target.id
             ))),
             Existing::Different(_) if on == OnConflict::Replace => {
                 let model_dir = self.model_dir("local", &target.repo, "imported")?;
+                // Validate every replacement destination during preflight, under the
+                // same settings locks, before any target in the batch is imported.
+                self.validate_model_folder_path(&model_dir)?;
                 binding_recovery::refuse_delete(&model_dir)
             }
             Existing::Different(conflict) => Err(conflict.into_error(target)),
@@ -219,7 +227,13 @@ impl Library {
             Existing::None => {}
             // The same model, picked again (a folder that was moved, renamed, or imported by an older Plinth, issue
             // #145): nothing is hashed again and the manifest stays as it is; the record is written and links repaired.
-            Existing::Same => return self.refresh_import(cas, target, &model_dir, sink),
+            Existing::Same => {
+                // Never refresh links/sidecar through an ancestor junction or a
+                // destination outside the library either; validation runs under
+                // the settings lock held by the import caller.
+                let _validated = self.validate_model_folder_path(&model_dir)?;
+                return self.refresh_import(cas, target, &model_dir, sink);
+            }
             Existing::Different(conflict) => {
                 if on == OnConflict::Refuse {
                     return Err(conflict.into_error(target));
@@ -862,6 +876,21 @@ impl ImportCandidate {
     }
 }
 
+/// An optional parent projector candidate that could not be inspected or
+/// content-hashed during the projector-aware scan. It is reported separately so
+/// readable models remain importable; selecting its stale id is rejected explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnavailableProjector {
+    /// Folder relative to the scanned root, forward slashes; empty for the root itself.
+    pub rel: String,
+    /// The folder's own name.
+    pub folder: String,
+    /// The projector files the candidate would have contained, relative to its folder.
+    pub files: Vec<String>,
+    /// File-specific reason (for example an unreadable file or its I/O error).
+    pub reason: String,
+}
+
 /// What [`scan_import`] found: the models a folder holds, each one a candidate to import.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportScan {
@@ -870,6 +899,9 @@ pub struct ImportScan {
     pub files_scanned: usize,
     /// Retained for clients of the preview. An incomplete scan now returns an error.
     pub depth_limited: bool,
+    /// Optional parent projectors that could not be hashed; readable models stay available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unavailable_projectors: Vec<UnavailableProjector>,
 }
 
 impl ImportScan {
@@ -885,6 +917,17 @@ impl ImportScan {
             } else {
                 let mut matches = self.candidates.iter().filter(|c| c.matches(k));
                 let Some(first) = matches.next() else {
+                    let key = normalized.to_ascii_lowercase();
+                    if let Some(projector) = self.unavailable_projectors.iter().find(|projector| {
+                        let prefix = format!("local/{}-projectors", projector.folder).to_ascii_lowercase();
+                        key == prefix || key.strip_prefix(&prefix).is_some_and(|tail| tail.starts_with('-'))
+                    }) {
+                        return Err(Error::InvalidRequest(format!(
+                            "the optional parent projector {k:?} in {} is unavailable: {}; readable models remain selectable without it; choose a different companion or fix access and re-check",
+                            if projector.rel.is_empty() { "." } else { &projector.rel },
+                            projector.reason
+                        )));
+                    }
                     let have: Vec<&str> = self.candidates.iter().map(|c| c.id.as_str()).collect();
                     return Err(Error::InvalidRequest(format!("no model {k:?} in this folder; it holds {}", have.join(", "))));
                 };
@@ -1019,7 +1062,7 @@ fn projector_identity_suffix(dir: &Path, files: &[String]) -> Result<String> {
 }
 
 fn scan_candidates(src: &Path, max_files: usize, include_projectors: bool) -> Result<(ImportScan, usize)> {
-    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files, include_projectors, projectors: vec![] };
+    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files, include_projectors, projectors: vec![], unavailable_projectors: vec![] };
     walk_models(src, src, "", 0, None, &mut st)?;
     for candidate in &mut st.candidates {
         candidate.files.sort();
@@ -1035,9 +1078,21 @@ fn scan_candidates(src: &Path, max_files: usize, include_projectors: bool) -> Re
     }
     let models = candidates.len();
     let mut taken: BTreeSet<_> = candidates.iter().map(|c| c.id.to_ascii_lowercase()).collect();
+    let mut unavailable_projectors = std::mem::take(&mut st.unavailable_projectors);
     for mut c in st.projectors {
         let dir = if c.rel.is_empty() { src.to_path_buf() } else { src.join(c.rel.replace('/', std::path::MAIN_SEPARATOR_STR)) };
-        let identity = projector_identity_suffix(&dir, &c.files)?;
+        let identity = match projector_identity_suffix(&dir, &c.files) {
+            Ok(identity) => identity,
+            Err(e) => {
+                unavailable_projectors.push(UnavailableProjector {
+                    rel: c.rel,
+                    folder: c.folder,
+                    files: c.files,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+        };
         let base = format!("local/{}-projectors-{identity}", c.folder);
         c.id = base.clone();
         let mut suffix = 1;
@@ -1047,12 +1102,13 @@ fn scan_candidates(src: &Path, max_files: usize, include_projectors: bool) -> Re
         }
         candidates.push(c);
     }
-    Ok((ImportScan { candidates, files_scanned: st.files, depth_limited: false }, models))
+    Ok((ImportScan { candidates, files_scanned: st.files, depth_limited: false, unavailable_projectors }, models))
 }
 
 struct Scan {
     include_projectors: bool,
     projectors: Vec<ImportCandidate>,
+    unavailable_projectors: Vec<UnavailableProjector>,
     candidates: Vec<ImportCandidate>,
     files: usize,
     dirs: usize,
@@ -1295,25 +1351,46 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
     // Only unowned GGUF projectors directly above model subtrees qualify.
     // Never claim adjacent documents, links or a standalone companion folder.
     if st.include_projectors && owner.is_none() && st.candidates.len() > before_children {
-        let mut assets = Vec::new();
-        let mut bytes = 0;
-        for file in files {
-            let path = dir.join(&file);
-            if file.to_ascii_lowercase().ends_with(".gguf")
-                && crate::gguf_peek::file_role(&path) == plinth_core::native::PackRole::Vision
-                && !crate::gguf_peek::is_adapter(&path)
-            {
-                bytes += fs::metadata(&path).at(&path)?.len();
-                assets.push(file);
-            }
-        }
-        if !assets.is_empty() {
+        let candidate_files: Vec<String> = files
+            .into_iter()
+            .filter(|file| {
+                let path = dir.join(file);
+                file.to_ascii_lowercase().ends_with(".gguf")
+                    && crate::gguf_peek::file_role(&path) == plinth_core::native::PackRole::Vision
+                    && !crate::gguf_peek::is_adapter(&path)
+            })
+            .collect();
+        if !candidate_files.is_empty() {
             let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("shared");
-            st.projectors.push(ImportCandidate {
-                rel: rel.to_string(), folder: folder.to_string(), id: String::new(),
-                format: ModelFormat::Gguf, family: String::new(),
-                file_count: assets.len(), files: assets, bytes, warnings: Vec::new(),
-            });
+            let mut assets = Vec::new();
+            let mut bytes = 0;
+            let mut failure = None;
+            for file in &candidate_files {
+                let path = dir.join(file);
+                match fs::metadata(&path) {
+                    Ok(meta) => {
+                        bytes += meta.len();
+                        assets.push(file.clone());
+                    }
+                    Err(e) => {
+                        failure.get_or_insert_with(|| format!("cannot inspect {}: {e}", path.display()));
+                    }
+                }
+            }
+            if let Some(reason) = failure {
+                st.unavailable_projectors.push(UnavailableProjector {
+                    rel: rel.to_string(),
+                    folder: folder.to_string(),
+                    files: candidate_files,
+                    reason,
+                });
+            } else {
+                st.projectors.push(ImportCandidate {
+                    rel: rel.to_string(), folder: folder.to_string(), id: String::new(),
+                    format: ModelFormat::Gguf, family: String::new(),
+                    file_count: assets.len(), files: assets, bytes, warnings: Vec::new(),
+                });
+            }
         }
     }
     Ok(())
@@ -2630,9 +2707,210 @@ mod tests {
         // and the same choice replaces it
         assert!(lib.import_folder_replacing(&b, &sink).is_ok());
     }
+
+    #[cfg(any(windows, unix))]
+    fn fix_make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            use std::process::Command;
+            let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(win(link))
+                .arg(win(target))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    fn fix_remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_dir(link);
+    }
+
+    #[cfg(unix)]
+    fn fix_remove_dir_link(link: &Path) {
+        let _ = std::fs::remove_file(link);
+    }
+
+    #[cfg(any(windows, unix))]
+    fn fix_snapshot_tree(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else if path.is_file() {
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.insert(rel, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[cfg(windows)]
+    struct FixUnreadable {
+        _file: std::fs::File,
+    }
+
+    #[cfg(windows)]
+    fn fix_hold_unreadable(path: &Path) -> FixUnreadable {
+        use std::os::windows::fs::OpenOptionsExt;
+        FixUnreadable {
+            _file: std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(path)
+                .unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    struct FixUnreadable {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    #[cfg(unix)]
+    impl Drop for FixUnreadable {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    #[cfg(unix)]
+    fn fix_hold_unreadable(path: &Path) -> FixUnreadable {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        FixUnreadable { path: path.to_path_buf(), mode }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn replacement_refuses_a_redirected_repository_and_preserves_external_files() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = crate::progress::NullSink;
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let old_src = d.path().join("old-source/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let old = lib.import_folder(&old_src, &sink).unwrap();
+        let repo_dir = old.model_dir.parent().unwrap().to_path_buf();
+        let outside = d.path().join("outside-library/Model");
+        fs::create_dir_all(outside.parent().unwrap()).unwrap();
+        fs::rename(&repo_dir, &outside).unwrap();
+        assert!(fix_make_dir_link(&repo_dir, &outside), "this test needs a directory junction/symlink");
+        write(&outside.join("imported/sentinel.txt"), b"external sentinel bytes");
+        let before = fix_snapshot_tree(&outside);
+        let new_src = d.path().join("new-source/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+
+        let error = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(error, Error::InvalidRequest(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains("redirected") || message.contains("outside the library"), "{message}");
+        assert_eq!(fix_snapshot_tree(&outside), before, "redirected repository and sentinel must be untouched");
+        assert!(outside.join("imported/sentinel.txt").is_file());
+        assert_eq!(fs::read(&new_src.join("new-Q8_0.gguf")).unwrap(), b"new model bytes");
+
+        // A batch replacement validates every destination before importing any other target.
+        let batch_src = d.path().join("batch-source");
+        write(&batch_src.join("Model/new-Q8_0.gguf"), b"new model bytes");
+        write(&batch_src.join("Other/Q4.gguf"), b"other readable model bytes");
+        let batch_error = lib
+            .import_selected_replacing(&batch_src, &["local/Other".into(), "local/Model".into()], &sink)
+            .unwrap_err();
+        assert!(matches!(batch_error, Error::InvalidRequest(_)), "{batch_error}");
+        assert_eq!(fix_snapshot_tree(&outside), before, "batch replacement must not touch the redirected repository");
+        assert!(!lib.models_dir().join("local/Other").exists(), "no earlier target may be imported before a refused replacement");
+        fix_remove_dir_link(&repo_dir);
+
+        // Normal library path still replaces and leaves the source untouched.
+        let d2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::open(d2.path().join("library")).unwrap();
+        let old2_src = d2.path().join("old/Model");
+        write(&old2_src.join("old.gguf"), b"old normal");
+        lib2.import_folder(&old2_src, &sink).unwrap();
+        let new2_src = d2.path().join("new/Model");
+        write(&new2_src.join("new.gguf"), b"new normal");
+        let replaced = lib2.import_folder_replacing(&new2_src, &sink).unwrap();
+        assert!(replaced.model_dir.join("new.gguf").is_file());
+        assert!(!replaced.model_dir.join("old.gguf").exists());
+        assert_eq!(fs::read(old2_src.join("old.gguf")).unwrap(), b"old normal");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn unreadable_optional_parent_projector_keeps_models_and_refuses_stale_selection() {
+        let d = tempfile::tempdir().unwrap();
+        let sink = crate::progress::NullSink;
+        let src = d.path().join("Collection");
+        write(&src.join("Model/Q4.gguf"), b"readable model bytes");
+        let projector = src.join("mmproj-F16.gguf");
+        write(&projector, b"projector bytes");
+        let (readable_scan, models) = scan_import_with_projectors(&src).unwrap();
+        assert_eq!(models, 1);
+        assert_eq!(readable_scan.candidates.len(), 2);
+        let model_id = readable_scan.candidates[0].id.clone();
+        let old_projector = readable_scan.candidates[1].id.clone();
+
+        // Seed a library and an existing explicit binding to the old projector id.
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let imported = lib.import_with_projectors(&src, &[model_id.clone(), old_projector.clone()], false, &sink).unwrap();
+        assert_eq!(imported.len(), 2);
+        let settings = imported[0].model_dir.join("plinth.model.json");
+        let binding = format!(
+            "{{\"schema\":1,\"models\":{{\"Q4.gguf\":{{\"mmproj\":{{\"mode\":\"file\",\"file\":\"{}/imported/mmproj-F16.gguf\"}}}}}}}}",
+            old_projector
+        );
+        write(&settings, binding.as_bytes());
+        let library_before = fix_snapshot_tree(lib.root());
+
+        let held = fix_hold_unreadable(&projector);
+        let (scan, models) = scan_import_with_projectors(&src).unwrap();
+        assert_eq!(models, 1, "readable model must survive an unreadable optional projector");
+        assert_eq!(scan.ids(), [model_id.clone()]);
+        let unavailable = scan.unavailable_projectors.iter().find(|p| p.files == ["mmproj-F16.gguf"]).expect("unavailable projector reason");
+        assert!(!unavailable.reason.is_empty());
+        let stale = lib
+            .import_with_projectors(&src, &[model_id.clone(), old_projector.clone()], true, &sink)
+            .unwrap_err();
+        assert!(matches!(stale, Error::InvalidRequest(_)), "{stale}");
+        let stale_message = stale.to_string();
+        assert!(stale_message.contains("optional parent projector") && stale_message.contains("unavailable"), "{stale_message}");
+        assert_eq!(fs::read(&settings).unwrap(), binding.as_bytes(), "stale selection must not change the existing binding");
+
+        // With the same unreadable optional projector, importing only the readable model still works.
+        let lib2 = Library::open(d.path().join("library-readable")).unwrap();
+        let reports = lib2.import_with_projectors(&src, &[model_id.clone()], false, &sink).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].model_dir.join("Q4.gguf").is_file());
+
+        drop(held);
+        assert_eq!(fix_snapshot_tree(lib.root()), library_before, "stale selection must not import or rebind");
+        assert_eq!(fs::read(&projector).unwrap(), b"projector bytes");
+    }
+
 }
 
-/// Importing a chosen model from a folder on another volume, with a linker that never links: its files are hashed
+// Importing a chosen model from a folder on another volume, with a linker that never links: its files are hashed
 /// and referenced in place, the folder keeps them, and the manifest is the one the scan named.
 #[cfg(test)]
 mod cross_volume_tests {
