@@ -137,6 +137,9 @@ impl<'a> Store<'a> {
             policy,
         })
     }
+    pub(crate) fn library_root(&self) -> &Path {
+        &self.library
+    }
     fn engines(&self) -> PathBuf {
         self.library.join("engines").join("strata")
     }

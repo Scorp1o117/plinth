@@ -17,6 +17,8 @@ use serde_json::Value;
 
 pub mod caps_shim;
 pub mod components;
+pub mod package_host;
+pub mod package_policy;
 pub mod packages;
 
 use crate::adapter::{EngineAdapter, Progress};
