@@ -377,6 +377,29 @@ class PrivateCatalogTest(unittest.TestCase):
         self.call("withdraw", "alice", SHARE)
         self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
 
+    def test_other_posix_user_cannot_use_owner_catalog_or_binding(self):
+        if not hasattr(os, "getuid"):
+            self.skipTest("POSIX owner ids are unavailable")
+        self.call("submit", "alice", SHA, data=RAW)
+        args = (self.b, self.engine, SHARE)
+        token = self.call("preview", *args)["confirmation"]
+        self.call("import", *args, "--confirm", token)
+        store = self.b / ".plinth-engine-bindings-v1"
+        for path in (self.store, self.store / "owner", self.store / "catalog",
+                     store, store / "owner", tool.binding.location(self.b)):
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        before = self.snapshot()
+        outsider = os.getuid() + 1
+        with patch.object(os, "getuid", return_value=outsider):
+            for action in (("fetch", SHARE), ("withdraw", "alice", SHARE)):
+                with self.assertRaisesRegex(ValueError, "conflict"):
+                    tool.main([self.store, *action])
+            with self.assertRaisesRegex(ValueError, "conflict"):
+                tool.binding.check(self.b, SHA, self.engine)
+        self.assertEqual(self.snapshot(), before)
+        self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+
     def test_conflicts_and_tampered_storage_are_preserved(self):
         self.call("submit", "alice", SHA, data=RAW)
         path = self.store / "catalog"
