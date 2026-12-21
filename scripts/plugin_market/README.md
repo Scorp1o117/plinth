@@ -38,10 +38,9 @@ local = market.offline(original_bytes)
 Use `private_catalog.py` with an **absolute, unused** directory path in a
 private local parent. Only `init` creates it. Choose a filesystem with stable
 file identities, hard links, locking and atomic replacement. Use a separate
-test profile and inert file outside the catalog. In a POSIX shell, set
-`DIR`, `PROFILE` and `FILE` first. Each line runs a new process.
+test profile and inert file outside the catalog.
 使用私有本地目录下尚不存在的绝对路径作为 `DIR`。只有显式初始化才创建目录。
-另选目录外的测试配置目录和无执行用途的普通文件作为 `PROFILE`、`FILE`。
+测试配置目录和不执行的普通文件均放在目录外。
 
 Initialization prepares a private sibling and requires exclusive directory
 rename (Windows, Linux renameat2 or macOS renamex_np). If publication fails,
@@ -51,31 +50,120 @@ path if the destination is occupied.
 初始化在同级私有目录内完成，要求系统支持无覆盖重命名。发布失败后，若目标仍不存在，
 排除故障即可原路径重试。保留旧残件或归属不明的暂存文件供检查，目标被占用时另选路径。
 
+### From an author template to a rollback / 从作者模板到回滚
+
+Use a fresh interactive Bash shell on Linux at the repository root. Run one block at
+a time and stop on error. Alice and Bob are two private directories under
+**one OS account**. Nothing is uploaded. Import binds an inert file and does
+not authorize execution. Keep the temporary paths and preview output private.
+在仓库根目录打开新的 Linux Bash 终端，逐段执行，遇错即停。Alice 和 Bob 是
+**同一系统用户**下的两个独立配置目录。投稿仅写入本地模拟目录。导入只绑定示例
+文本文件，不授权运行。请勿外传临时路径和预览输出。
+
 ```sh
+WORK=$(mktemp -d "/tmp/Firefly demo.XXXXXXXX")
+DIR="${WORK:?}/private catalog"
+ALICE="$WORK/Alice profile"
+BOB="$WORK/Bob profile"
+mkdir "$ALICE" "$BOB"
+FILE="$BOB/inert file"
+printf '%s\n' 'demo only' > "$FILE"
 market() { python3 -IBS scripts/plugin_market/private_catalog.py "$DIR" "$@"; }
+author() { python3 -IBS tools/engine-package/author.py "$@"; }
+binding() { python3 -IBS tools/engine-package/binding.py "$@"; }
 market init
-SHA256=0158f62eb1f3a003d5d24c978be691bff8c136e31328135272aff00ba3f43e81
-market submit alice "$SHA256" < tools/engine-package/firefly.json
-market search firefly
-market preview "$PROFILE" "$FILE" alice/firefly-demo@1.0.0
-market withdraw alice alice/firefly-demo@1.0.0
+author template > "$ALICE/draft.json"
+author check < "$ALICE/draft.json"
 ```
 
-Before withdrawal, `market fetch alice/firefly-demo@1.0.0` emits the exact
-exported bytes. For import after explicit consent, use the same arguments
-as preview with `market import` and append `--confirm "$TOKEN"`. Use
-`- "$SHA256"` and redirect the original bytes on both calls for offline input.
-After withdrawal both routes reject the old confirmation. The version stays
-reserved. Existing bindings, selected files and offline copies remain intact.
-撤回前可用 `fetch` 获取原包。明确确认后才能用相同参数和确认值导入。
-同一目录撤回后，分享与离线入口均拒绝旧确认，版本仍保留，已有引用和文件不受影响。
-
-To compare an update or rollback, supply the **current** profile, selected file
-and bound package digest, then the exact target share in this catalog.
+Export both versions from the [author tool](../../tools/engine-package/README.md).
+Only the package version changes. Hash the exact output, including any whitespace.
+用作者工具从同一模板导出两版，仅修改包版本。对导出原件计算摘要，保留所有空白字符。
 
 ```sh
-market compare "$PROFILE" "$FILE" "$CURRENT_SHA256" alice/firefly-demo@2.0.0
+export_version() {
+  python3 -IBS -c 'import json, sys
+draft = json.load(sys.stdin)
+draft["version"] = sys.argv[1]
+print(json.dumps({"package": draft, "local": {}}))' "$1" < "$ALICE/draft.json" |
+    author export > "$ALICE/$1.json"
+}
+export_version 1.0.0
+export_version 2.0.0
+H1=$(sha256sum < "$ALICE/1.0.0.json" | cut -d ' ' -f 1)
+H2=$(sha256sum < "$ALICE/2.0.0.json" | cut -d ' ' -f 1)
+market submit alice "$H1" < "$ALICE/1.0.0.json"
+market search firefly
 ```
+
+Give Bob the exact `share` returned by submission. Bob opens the same catalog.
+Check the fetched copy against Alice's digest. For each import below, review
+the source, version, digest, parameters, profile and file. Only if you agree,
+paste the full `confirmation` value without quotes at the prompt. Enter a
+blank line to cancel and stop. Repeat the preview after any change.
+将投稿返回的完整 `share` 交给 Bob，在同一目录获取并对照 Alice 的摘要。每次导入前
+核对来源、版本、摘要、参数、配置及文件。仅在同意时按提示粘贴本次预览的完整
+`confirmation` 值，不含引号。直接回车取消并停止后续步骤。输入有变化须重新预览。
+
+```sh
+V1=alice/firefly-demo@1.0.0
+V2=alice/firefly-demo@2.0.0
+market fetch "$V1" > "$BOB/offline copy.json"
+printf '%s  %s\n' "$H1" "$BOB/offline copy.json" | sha256sum -c -
+review_import() (
+  market preview "$BOB" "$FILE" "$1" || return 1
+  printf '%s' 'Paste confirmation or press Enter to cancel / 粘贴确认值或回车取消 > '
+  IFS= read -r reply && test -n "$reply" &&
+    market import "$BOB" "$FILE" "$1" --confirm "$reply"
+)
+review_import "$V1" && binding check "$BOB" "$H1" "$FILE"
+```
+
+**Update / 更新** — Compare the current v1 digest with the pinned v2 share.
+The comparison cannot authorize import. Check v2 before retiring v1.
+用当前 v1 摘要与指定的 v2 分享标识比较。比较不产生授权。先确认 v2 引用有效，再决定是否解绑 v1。
+
+```sh
+market submit alice "$H2" < "$ALICE/2.0.0.json"
+market compare "$BOB" "$FILE" "$H1" "$V2"
+review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
+```
+
+Only if v2 is bound and you agree to remove Bob's v1 reference, run this
+separate step. For the rollback example, complete this step first.
+仅在 v2 绑定成功且同意移除 Bob 的 v1 引用时执行。下方回滚示例以此步已完成为前提。
+
+```sh
+binding revoke "$BOB" "$H1" --confirm
+```
+
+**Rollback / 回滚** — Alice can withdraw v2. This blocks new imports from
+this catalog and invalidates old previews. Bob's v2 binding survives.
+Compare from v2 back to active v1, then review and confirm v1 again.
+Alice 可撤回 v2，阻止在本目录新导入并使旧预览失效。Bob 已有的 v2 绑定保留。
+从 v2 比较到仍可获取的 v1，再次预览并确认 v1。
+
+```sh
+market withdraw alice "$V2"
+binding check "$BOB" "$H2" "$FILE"
+market compare "$BOB" "$FILE" "$H2" "$V1"
+review_import "$V1" && binding check "$BOB" "$H1" "$FILE"
+```
+
+Only after checking v1, separately consent to removing the v2 reference.
+The switch is not atomic. Stopping between steps can leave both references.
+Neither revocation nor withdrawal deletes the exported packages, offline copy
+or selected file. Reuse the same catalog for withdrawal checks.
+确认 v1 绑定有效后，另行同意才解绑 v2。切换分步进行，中途停止可能保留两个引用。
+解绑和撤回都不会删除导出包、离线副本或所选文件。检查撤回须使用同一目录。
+
+```sh
+binding revoke "$BOB" "$H2" --confirm
+```
+
+For offline input, replace the share in both `market preview` and `market import`
+with `- "$H1"` and redirect `< "$BOB/offline copy.json"` into each command.
+离线入口须在预览和导入两步都用 `- "$H1"` 替换分享标识，并分别重定向同一份离线原件。
 
 `change` compares IDs, versions and bytes without sorting version labels.
 `current.source` is unknown. An exact `catalog_match` reports only this catalog's
