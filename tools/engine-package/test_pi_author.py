@@ -1,0 +1,154 @@
+"""Offline CLI tests for the local Pi author entry; synthetic files only."""
+
+from hashlib import sha256
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+TOOL = Path(__file__).with_name("pi_author.py")
+AUTHOR = Path(__file__).with_name("author.py")
+BINDING = Path(__file__).with_name("binding.py")
+ADAPTER = {
+    "id": "synthetic-adapter",
+    "version": "2.3.4",
+    "name": "Synthetic Adapter",
+    "executable": "bin/synthetic-adapter",
+    "args": ["-m", "{model}", "--port", "{port}"],
+    "formats": ["gguf"],
+}
+PARAMS = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+          "port": 9300, "format": "basalt_pack"}
+
+
+def cli(script, *args, data=b"", cwd=None, invalid=False):
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+    result = subprocess.run([sys.executable, "-I", "-B", str(script), *args],
+                            input=raw, capture_output=True, check=False, cwd=cwd)
+    if invalid:
+        if (result.returncode != 2 or result.stdout or not result.stderr
+                or b"PRIVATE" in result.stderr or b"Traceback" in result.stderr):
+            raise AssertionError("unexpected error output")
+        return
+    result.check_returncode()
+    return result.stdout
+
+
+class PiAuthor(unittest.TestCase):
+    def test_describe_adapts_template_for_existing_consumer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            result = json.loads(cli(TOOL, "describe", data={"overrides": ADAPTER},
+                                    cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("describe", True, False, False))
+            package = result["package"]
+            self.assertEqual((package["id"], package["version"], package["name"]),
+                             (ADAPTER["id"], ADAPTER["version"], ADAPTER["name"]))
+            self.assertEqual((package["kind"], package["schemaVersion"]),
+                             ("engine", 1))
+            engine = package["engine"]
+            self.assertEqual((engine["engine_id"], engine["executable"],
+                              engine["args"], engine["formats"]),
+                             (ADAPTER["id"], ADAPTER["executable"],
+                              ADAPTER["args"], ADAPTER["formats"]))
+            self.assertEqual((engine["schema"], engine["contract"]),
+                             (1, "plinth.engine/v1"))
+            self.assertEqual(result["description"], engine)
+            pec = cli(AUTHOR, "pec", data=package)
+            self.assertEqual(json.loads(pec), result["description"])
+            self.assertEqual(result["description_sha256"], sha256(pec).hexdigest())
+            exported = cli(AUTHOR, "export", data={"package": package, "local": {}})
+            self.assertEqual(result["package_sha256"], sha256(exported).hexdigest())
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            template = json.loads(cli(TOOL, "describe", cwd=cwd))
+            self.assertEqual(template["package"], json.loads(cli(AUTHOR, "template")))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_preview_normal_flow_reuses_author_and_binding_without_writes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            request = {"overrides": ADAPTER, "profile": PARAMS,
+                       "private_profile": str(profile), "selected_file": str(engine)}
+            result = json.loads(cli(TOOL, "preview", data=request, cwd=cwd))
+            self.assertEqual((result["action"], result["cancelled"],
+                              result["writes_nothing"], result["authorized"],
+                              result["executed"]),
+                             ("preview", False, True, False, False))
+            package = result["package"]
+            author_view = json.loads(cli(AUTHOR, "preview", data={
+                "package": package, "profile": PARAMS}, cwd=cwd))
+            self.assertEqual(result["preview"], author_view)
+            self.assertFalse(result["preview"]["declared"])
+            self.assertEqual((result["preview"]["trust"], result["preview"]["support"]),
+                             ("external", "unknown"))
+
+            exported = cli(AUTHOR, "export", data={"package": package, "local": {}},
+                           cwd=cwd)
+            digest = sha256(exported).hexdigest()
+            binding_view = json.loads(cli(
+                BINDING, "preview", str(profile), digest, str(engine),
+                data=exported, cwd=cwd))
+            self.assertEqual(result["binding"], binding_view)
+            self.assertEqual(result["binding"]["sha256"], digest)
+            self.assertEqual((result["binding"]["trust"], result["binding"]["support"]),
+                             ("external", "unknown"))
+            self.assertNotIn("start_confirmation", result["binding"])
+            self.assertNotIn("start_confirmation", result)
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
+            simple = json.loads(cli(TOOL, "preview", data={
+                "overrides": ADAPTER, "profile": PARAMS}, cwd=cwd))
+            self.assertNotIn("binding", simple)
+            self.assertEqual(simple["preview"], author_view)
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_cancel_is_explicit_and_changes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            cli(TOOL, "preview", data={
+                "overrides": ADAPTER, "profile": PARAMS,
+                "private_profile": str(profile), "selected_file": str(engine)},
+                cwd=cwd)
+            result = json.loads(cli(TOOL, "cancel", cwd=cwd))
+            self.assertEqual(result, {"action": "cancel", "cancelled": True,
+                                      "writes_nothing": True, "authorized": False,
+                                      "executed": False})
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
+    def test_invalid_or_mismatched_requests_are_not_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            cli(TOOL, "unknown", invalid=True, cwd=cwd)
+            cli(TOOL, "describe", data={"overrides": {"author": "PRIVATE"}},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data={"overrides": ADAPTER, "profile": PARAMS,
+                                       "private_profile": "PRIVATE"}, invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data={"profile": dict(PARAMS, port=True)},
+                invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
