@@ -277,4 +277,55 @@ mod tests {
             assert!(Description::import(&SAMPLE.replace(pair, "")).is_err());
         }
     }
+
+    #[test]
+    fn declared_unknown_and_changed_observed_capabilities_stay_separate() {
+        let file = Description::import(SAMPLE).unwrap();
+        let mut observed = Capabilities::unknown();
+
+        // A declaration beside an answered-but-unknown build stays a declaration and never blocks.
+        let unknown = file.preview(ModelFormat::BasaltPack, Some(&observed));
+        assert!(unknown.declared);
+        assert!(matches!(&unknown.support, Support::Unknown { .. }));
+        assert!(!unknown.support.blocks());
+        assert!(!unknown.trust.loadable());
+
+        // Independent observed support can confirm the declared format, including for the unlisted question.
+        observed.model_formats = FormatSupport::Known {
+            formats: vec![ModelFormat::BasaltPack],
+        };
+        let matching = file.preview(ModelFormat::BasaltPack, Some(&observed));
+        assert!(matching.declared);
+        assert_eq!(&matching.support, &Support::Yes);
+        assert!(!matching.trust.loadable());
+        let unlisted = file.preview(ModelFormat::Gguf, Some(&observed));
+        assert!(!unlisted.declared);
+        assert!(unlisted.support.blocks());
+        assert!(matches!(&unlisted.support, Support::No { .. }));
+
+        // Changing the observed build evidence re-evaluates the same description; earlier previews stay as they were.
+        observed.model_formats = FormatSupport::Known {
+            formats: vec![ModelFormat::Gguf],
+        };
+        let conflict = file.preview(ModelFormat::BasaltPack, Some(&observed));
+        assert!(conflict.declared);
+        assert!(conflict.support.blocks());
+        assert_eq!(&matching.support, &Support::Yes);
+        assert!(!matching.support.blocks());
+
+        // A move back to unknown or a fresh import keeps unknown separate from a proven no, and carries no observed support.
+        observed.model_formats = FormatSupport::Unknown {
+            why: "the replacement build could not be asked".into(),
+        };
+        let moved_back = file.preview(ModelFormat::BasaltPack, Some(&observed));
+        assert!(moved_back.declared);
+        assert!(matches!(&moved_back.support, Support::Unknown { .. }));
+        assert!(!moved_back.support.blocks());
+        let fresh = Description::import(&file.export().unwrap()).unwrap();
+        let fresh_preview = fresh.preview(ModelFormat::BasaltPack, None);
+        assert!(fresh_preview.declared);
+        assert!(matches!(&fresh_preview.support, Support::Unknown { .. }));
+        assert!(!fresh_preview.support.blocks());
+        assert!(!fresh_preview.trust.loadable());
+    }
 }
