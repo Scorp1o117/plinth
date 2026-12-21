@@ -165,6 +165,10 @@ impl<'a> Store<'a> {
     /// Read only the requested child. Do not scan another library or rewrite
     /// its active.json. The host also verifies the full existing engine record.
     pub fn open(&self, root: &Path) -> Result<Installed> {
+        self.open_for_target(root, (std::env::consts::OS, std::env::consts::ARCH))
+    }
+
+    pub(super) fn open_for_target(&self, root: &Path, target: (&str, &str)) -> Result<Installed> {
         require(
             root.parent() == Some(self.engines().as_path()),
             "foreign build directory",
@@ -223,6 +227,10 @@ impl<'a> Store<'a> {
                 .ok_or_else(|| invalid("missing engine folder"))?;
             let platform = if entry.ends_with(".exe") {
                 "windows-x86_64"
+            } else if referenced && target == ("linux", "aarch64") {
+                // The host target, never the writable registration or manifest,
+                // determines which Linux architecture a reference must match.
+                "linux-aarch64"
             } else {
                 "linux-x86_64"
             };

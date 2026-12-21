@@ -804,11 +804,16 @@ mod referenced {
     }
 
     fn fixture(lib: &Path, external: &Path) -> Host {
-        let root = lib.join("engines/strata/0.1.83-cuda13");
-        let exe = external.join("strata.exe");
-        write(external, &manifest(external, "", "fixture"));
+        registered(lib, external, manifest(external, "", "fixture"))
+    }
+
+    fn registered(lib: &Path, external: &Path, component: Value) -> Host {
+        let version = component["version"].as_str().unwrap();
+        let root = lib.join(format!("engines/strata/{version}-cuda13"));
+        let exe = external.join(component["entrypoint"].as_str().unwrap());
+        write(external, &component);
         file(&root, "engine.json", &serde_json::to_vec(&json!({
-            "engine":"strata", "version":"0.1.83", "backend":"cuda13",
+            "engine":"strata", "version":version, "backend":"cuda13",
             "mode":"referenced", "server_exe":exe, "imported_from":external,
             "bin_dir":external.to_string_lossy().replace('\\', "/"), "manifest":false
         })).unwrap());
@@ -825,6 +830,82 @@ mod referenced {
             rewrite_record: Cell::new(false),
             allow_local_import: false,
         }
+    }
+
+    fn linux_fixture(lib: &Path, external: &Path, platform: &str) -> Host {
+        let entry = file(external, "strata", b"synthetic");
+        registered(lib, external, json!({
+            "schema_version": 2, "id": "strata-engine", "build_id": "fixture",
+            "backend": "cuda", "variant": "cuda13", "archs": ["sm_89"],
+            "platform": platform, "version": "0.1.75.1", "entrypoint": "strata",
+            "files": [entry]
+        }))
+    }
+
+    #[test]
+    fn linux_target_arm64_reference() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let host = linux_fixture(lib.path(), ext.path(), "linux-aarch64");
+        let store = Store::new(lib.path(), &host).unwrap();
+        let row = store.open_for_target(&host.root, ("linux", "aarch64")).unwrap();
+        assert_eq!(row.key.track.platform.as_deref(), Some("linux-aarch64"));
+        assert_eq!(row.key.version, "0.1.75.1");
+        assert_eq!(Path::new(&row.entry), host.exe);
+        assert!(row.legacy && row.source.is_none());
+        assert_eq!(host.inspections.get(), 2);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(store.inventory().unwrap().rows, [row]);
+    }
+
+    #[test]
+    fn linux_target_rejects_other_architecture() {
+        for (target, declared) in [("aarch64", "linux-x86_64"), ("x86_64", "linux-aarch64")] {
+            let lib = tempdir().unwrap();
+            let ext = tempdir().unwrap();
+            let host = linux_fixture(lib.path(), ext.path(), declared);
+            let store = Store::new(lib.path(), &host).unwrap();
+            let err = store.open_for_target(&host.root, ("linux", target)).unwrap_err();
+            assert_eq!(err.to_string(), "schema, platform or archs mismatch");
+            assert_eq!(host.inspections.get(), 1);
+        }
+    }
+
+    #[test]
+    fn linux_target_x86_control_and_native_inventory() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let host = linux_fixture(lib.path(), ext.path(), "linux-x86_64");
+        let store = Store::new(lib.path(), &host).unwrap();
+        let row = store.open_for_target(&host.root, ("linux", "x86_64")).unwrap();
+        assert_eq!(row.key.track.platform.as_deref(), Some("linux-x86_64"));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        assert_eq!(store.inventory().unwrap().rows, [row]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_target_arm64_denied_before_read() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let host = linux_fixture(lib.path(), ext.path(), "linux-aarch64");
+        let witnesses = [ext.path().join(inspect::MANIFEST), host.exe.clone()].map(|path| {
+            let file = File::options().write(true).open(path).unwrap();
+            file.set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH)).unwrap();
+            file
+        });
+        let default = FakeHost::default();
+        let store = Store::new(lib.path(), &default).unwrap();
+        let target = ("linux", "aarch64");
+        assert_eq!(store.open_for_target(&host.root, target).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied);
+        let touched = || witnesses.each_ref().map(|w| {
+            w.metadata().unwrap().accessed().unwrap() != std::time::UNIX_EPOCH
+        });
+        assert_eq!(touched(), [false, false]);
+        Store::new(lib.path(), &host).unwrap().open_for_target(&host.root, target).unwrap();
+        // A noatime mount may not record even successful reads.
+        println!("ARM64 access denied=[false,false] approved={:?}", touched());
     }
 
     #[test]
@@ -999,8 +1080,16 @@ mod referenced {
             host.pins.insert(p.clone(), (role, File::open(p).unwrap()));
         }
         let row = Store::new(lib.path(), &host).unwrap().open(&host.root).unwrap();
-        assert_eq!(row.key.track.platform.as_deref(), Some("linux-x86_64"));
+        let native = if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+            "linux-aarch64"
+        } else {
+            "linux-x86_64"
+        };
+        assert_eq!(row.key.track.platform.as_deref(), Some(native));
         assert_eq!(Path::new(&row.entry), host.exe);
+        let arm = Store::new(lib.path(), &host).unwrap()
+            .open_for_target(&host.root, ("linux", "aarch64")).unwrap();
+        assert_eq!(arm.key.track.platform.as_deref(), Some("linux-aarch64"));
         host.pins.remove(&ext.path().join("libcudart.so.13.1"));
         assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
     }
