@@ -177,6 +177,99 @@ class PrivateCatalogTest(unittest.TestCase):
         self.call("import", *args, "--confirm", token, reject=True)
         self.assertEqual(list(self.b.iterdir()), [])
 
+    def test_confirm_update_withdraw_and_explicit_rollback(self):
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        digest = sha256(newer).hexdigest()
+        self.call("submit", "alice", SHA, data=RAW)
+        alice = (self.a, self.engine, SHARE)
+        first = (self.b, self.engine, SHARE)
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+        for args in (alice, first):
+            token = self.call("preview", *args)["confirmation"]
+            self.call("import", *args, reject=True)
+            self.assertEqual(list(args[0].iterdir()), [])
+            self.assertEqual(self.call("import", *args, "--confirm", token)["sha256"], SHA)
+
+        entry = self.call("submit", "alice", digest, data=newer)
+        copy = self.b / "offline.json"
+        copy.write_bytes(self.call("fetch", entry["share"]))
+        self.assertEqual(copy.read_bytes(), newer)
+        selected = self.b / "selected-v2"
+        selected.write_bytes(b"inert v2")
+        second = (self.b, selected, entry["share"])
+        self.call("import", *second, reject=True)
+        self.call("import", *second, "--confirm", token, reject=True)
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.b, digest, selected)
+        update = self.call("preview", *second)["confirmation"]
+        self.assertTrue(self.call("import", *second, "--confirm", update)["bound"])
+        self.assertEqual(tool.binding.check(self.b, digest, selected)["version"], "2.0.0")
+        # Retire the old reference only after the new one is usable.
+        with self.assertRaises(ValueError):
+            tool.link.revoke(self.b, SHA)
+        self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+        tool.link.revoke(self.b, SHA, confirmed=True)
+
+        # Alice has no v2 binding that could mask a stale confirmation failure.
+        pending = (self.a, self.engine, entry["share"])
+        stale = self.call("preview", *pending)["confirmation"]
+        self.call("withdraw", "alice", entry["share"])
+        error = self.call("import", *pending, "--confirm", stale, reject=True)
+        self.assertIn(b"withdrawn", error)
+        self.assertTrue(tool.binding.check(self.b, digest, selected)["bound"])
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+
+        self.call("import", *first, reject=True)
+        self.call("import", *first, "--confirm", update, reject=True)
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.b, SHA, self.engine)
+        rollback = self.call("preview", *first)["confirmation"]
+        self.call("import", *first, "--confirm", rollback)
+        self.assertEqual(tool.binding.check(self.b, SHA, self.engine)["version"], "1.0.0")
+        self.assertTrue(tool.binding.check(self.b, digest, selected)["bound"])
+        tool.link.revoke(self.b, digest, confirmed=True)
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.b, digest, selected)
+        for profile in (self.a, self.b):
+            self.assertTrue(tool.binding.check(profile, SHA, self.engine)["bound"])
+        self.assertEqual(copy.read_bytes(), newer)
+        self.assertEqual(selected.read_bytes(), b"inert v2")
+        self.assertEqual(self.engine.read_bytes(), b"synthetic")
+
+    def test_same_name_from_another_catalog_cannot_replace_a_binding(self):
+        self.call("submit", "alice", SHA, data=RAW)
+        original = (self.b, self.engine, SHARE)
+        token = self.call("preview", *original)["confirmation"]
+        self.call("import", *original, "--confirm", token)
+        other = self.b / "different-file"
+        other.write_bytes(b"inert alternative")
+        # Keep the profile and selected file fixed when changing the source.
+        previous = self.call("preview", self.b, other, SHARE)["confirmation"]
+        for name, raw in (("identical", RAW), ("different", RAW + b" ")):
+            with self.subTest(name=name):
+                self.store = self.store.with_name(name)
+                self.call("init")
+                digest = sha256(raw).hexdigest()
+                entry = self.call("submit", "bob", digest, data=raw)
+                args = (self.b, other, entry["share"])
+                view = self.call("preview", *args)
+                self.assertEqual(view["package"]["author"], "bob")
+                self.assertFalse(view["package"]["verified"])
+                error = self.call("import", *args, "--confirm", previous, reject=True)
+                self.assertIn(b"preview changed", error)
+                if digest != SHA:
+                    with self.assertRaisesRegex(ValueError, "no active binding"):
+                        tool.binding.check(self.b, digest, other)
+                result = self.call("import", *args, "--confirm", view["confirmation"],
+                                   reject=digest == SHA)
+                if digest == SHA:
+                    self.assertIn(b"revoke the existing binding first", result)
+                else:
+                    self.assertEqual(tool.binding.check(self.b, digest, other)["trust"], "external")
+                self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+                self.assertEqual(self.engine.read_bytes(), b"synthetic")
+                self.assertEqual(other.read_bytes(), b"inert alternative")
+
     def test_concurrent_writers_and_held_lock(self):
         with tool.locked(self.store):
             error = self.call("submit", "alice", SHA, data=RAW, reject=True)
