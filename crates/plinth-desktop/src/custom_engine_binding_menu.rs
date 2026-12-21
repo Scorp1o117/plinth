@@ -150,8 +150,16 @@ fn confirm_from_pec(
     pec_path: &Path,
 ) -> Result<HostBindingSummary, HostFlowError> {
     // Re-read the selected PEC file at the single confirmation so a changed description is
-    // detected and requires reselection instead of using the original text.
-    let pec = read_selected_pec(pec_path)?;
+    // detected and requires reselection instead of using the original text. A failed reread is
+    // still a confirmation attempt and must consume/release this window generation's pending
+    // plan; `invalidate` is generation-aware so an old callback cannot clear newer window state.
+    let pec = match read_selected_pec(pec_path) {
+        Ok(pec) => pec,
+        Err(error) => {
+            let _ = session.invalidate(window);
+            return Err(error);
+        }
+    };
     session
         .confirm(window, handle, &pec, format)
         .map_err(map_host_error)
@@ -550,6 +558,7 @@ mod desktop {
         }) {
             Ok(summary) => summary,
             Err(error) => {
+                invalidate_session(&owner, &host_window);
                 show_error(&registry, &token, &window, error);
                 return;
             }
@@ -910,6 +919,117 @@ mod tests {
             begin_from_pec(&mut session, &stale, ModelFormat::Gguf, &fixture.pec).unwrap_err(),
             HostFlowError::WindowUnavailable
         );
+    }
+
+    #[test]
+    fn pec_reread_failures_consume_pending_plan_and_reselect_works() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let window = host_window();
+        let mut session = HostBindingSession::new("main");
+        let too_large = format!(
+            "{}{}",
+            PEC,
+            " ".repeat(MAX_PEC_BYTES + 1 - PEC.len())
+        );
+
+        let mut assert_consumes = |expected: HostFlowError, mutate: &dyn Fn(&Path)| {
+            let ticket =
+                begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+            let offer =
+                complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+            mutate(&fixture.pec);
+            assert_eq!(
+                confirm_from_pec(
+                    &mut session,
+                    &window,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec
+                )
+                .unwrap_err(),
+                expected,
+                "reread failure must be reported"
+            );
+            assert!(
+                session.offer(&window).is_none(),
+                "reread failure must consume and release the pending plan"
+            );
+            // Restoring the original file must not revive the old confirmation ticket.
+            std::fs::write(&fixture.pec, PEC).unwrap();
+            assert_eq!(
+                confirm_from_pec(
+                    &mut session,
+                    &window,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec
+                )
+                .unwrap_err(),
+                HostFlowError::Binding,
+                "old ticket must remain unusable after the file is restored"
+            );
+            assert!(session.offer(&window).is_none());
+            // A fresh explicit selection is still valid after the failed attempt.
+            let ticket =
+                begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+            let fresh =
+                complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+            assert!(confirm_from_pec(
+                &mut session,
+                &window,
+                fresh.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .is_ok());
+        };
+
+        assert_consumes(HostFlowError::PecRead, &|path| {
+            std::fs::remove_file(path).unwrap();
+        });
+        assert_consumes(HostFlowError::PecTooLarge, &|path| {
+            std::fs::write(path, &too_large).unwrap();
+        });
+        assert_consumes(HostFlowError::PecInvalid, &|path| {
+            std::fs::write(path, [0x7b, 0xff, 0xfe, 0x7d]).unwrap();
+        });
+    }
+
+    #[test]
+    fn stale_window_reread_failure_cannot_clear_newer_plan() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut session = HostBindingSession::new("main");
+        let new_window = HostWindow::new("main", 2);
+        let ticket =
+            begin_from_pec(&mut session, &new_window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer =
+            complete_from_executable(&mut session, &new_window, ticket, &fixture.exe).unwrap();
+        let stale_window = HostWindow::new("main", 1);
+        let missing = fixture._dir.path().join("PRIVATE-MISSING");
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &stale_window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &missing
+            )
+            .unwrap_err(),
+            HostFlowError::PecRead
+        );
+        assert!(
+            session.offer(&new_window).is_some(),
+            "an old callback's failed reread must not clear the newer window's plan"
+        );
+        assert!(confirm_from_pec(
+            &mut session,
+            &new_window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec
+        )
+        .is_ok());
+        assert!(session.offer(&new_window).is_none());
     }
 
     #[test]
