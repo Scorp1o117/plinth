@@ -2198,6 +2198,7 @@ mod tests {
 
     #[test]
     fn in_place_removal_creates_no_lock_sidecar_and_preserves_a_user_file_with_that_name() {
+        let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         use plinth_runtime::progress::NullSink;
         struct NoLinks;
         impl plinth_core::cas::Linker for NoLinks {
@@ -2365,6 +2366,7 @@ mod tests {
     #[cfg(any(windows, unix))]
     #[test]
     fn fix_replacement_refuses_redirected_repository_and_normal_path_still_replaces() {
+        let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let write = |p: &Path, b: &[u8]| {
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, b).unwrap();
