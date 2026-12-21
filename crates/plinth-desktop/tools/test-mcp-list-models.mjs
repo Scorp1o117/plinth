@@ -1,6 +1,6 @@
 // Run with node crates/plinth-desktop/tools/test-mcp-list-models.mjs
 import assert from 'node:assert/strict';
-import { createModelDiscovery, listModelsTool } from '../lib/mcp-list-models.mjs';
+import { createConfiguredModelDiscovery, createModelDiscovery, listModelsTool } from '../lib/mcp-list-models.mjs';
 
 const secret = 'PRIVATE_CANARY';
 const name = 'plinth_list_models';
@@ -121,3 +121,58 @@ denied();
 const hidden = ['file:/private', 'unix:/socket', 'host:9', 'host:80 ', 'config/key.pem', 'fe80:1:2:3:4:5:6:7', 'host.localdomain/api',
   'fd00::1', 'dir/../private', 'weights.gguf ', 'custom:1234', 'C:relative'];
 check(hidden.map(id => ({ id })), hidden, []);
+
+// Host handoff starts before asynchronous snapshot acquisition.
+{
+  const host = createConfiguredModelDiscovery();
+  const consent = generation => ({ ...local, generation });
+  const hidden = () => {
+    assert.deepEqual(host.handle(list).result.tools, []);
+    assert.equal(host.handle({ ...call, params: { name, _meta: forged } }).error.code, -32001);
+  };
+  const visible = input => {
+    const result = host.handle(call).result;
+    const expected = { models: [{ id: shared, input_modalities: [input] }] };
+    assert.deepEqual(result.structuredContent, expected);
+    assert.deepEqual(JSON.parse(result.content[0].text), expected);
+    assert.ok(!JSON.stringify(result).includes(secret));
+  };
+  const unapproved = host.beginConfiguration('A', 'local');
+  assert.equal(host.acceptSnapshot(unapproved, snapshotFor('text'))(local), false);
+  hidden();
+  const first = host.beginConfiguration('A', 'local');
+  const firstGrant = consent(first);
+  assert.equal(host.acceptSnapshot(first, snapshotFor('text'))(firstGrant), true);
+  visible('text');
+  const other = host.beginConfiguration('B', 'local');
+  hidden();
+  assert.equal(host.acceptSnapshot(other, snapshotFor('image'))(firstGrant), false);
+  hidden();
+  const pending = host.beginConfiguration('A', 'local');
+  const lateApproval = host.acceptSnapshot(pending, snapshotFor('audio'));
+  host.revoke();
+  hidden();
+  const old = host.beginConfiguration('A', 'local');
+  host.revoke();
+  assert.equal(host.acceptSnapshot(old, snapshotFor('audio')), null);
+  const current = host.beginConfiguration('A', 'local');
+  assert.equal(host.acceptSnapshot({ ...current }, snapshotFor('text')), null);
+  assert.equal(host.acceptSnapshot(old, snapshotFor('audio')), null);
+  const approve = host.acceptSnapshot(current, snapshotFor('image'));
+  hidden();
+  assert.equal(lateApproval(consent(pending)), false);
+  assert.equal(approve(consent(current)), true);
+  assert.equal(host.acceptSnapshot(old, snapshotFor('text')), null);
+  assert.equal(host.acceptSnapshot(current, snapshotFor('audio')), null);
+  visible('image');
+  host.revoke();
+  hidden();
+  const rebound = host.beginConfiguration('A', 'local');
+  assert.equal(host.acceptSnapshot(rebound, snapshotFor('video'))(consent(current)), false);
+  hidden();
+  const fresh = host.beginConfiguration('B', 'local');
+  assert.equal(host.acceptSnapshot(fresh, snapshotFor('audio'))(consent(fresh)), true);
+  visible('audio');
+  assert.throws(() => host.beginConfiguration(' ', 'local'), TypeError);
+  hidden();
+}

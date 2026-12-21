@@ -103,3 +103,40 @@ export function createModelDiscovery() {
   }
   return { selectSource, revoke, handle: request => dispatch(request, result) };
 }
+
+// Trusted host only. Start a fresh generation BEFORE acquiring each snapshot,
+// including refresh, profile switch, rebind and rollback. Revoke immediately
+// on loss of consent. Catalog visibility and binding status never grant access.
+// Carry the same object through acquisition and the explicit approval prompt.
+// Only handle crosses the client boundary.
+export function createConfiguredModelDiscovery() {
+  let generation;
+  let session = createModelDiscovery();
+  let awaitingSnapshot = false;
+
+  function revoke() {
+    session.revoke();
+    session = createModelDiscovery();
+    generation = undefined;
+    awaitingSnapshot = false;
+  }
+
+  function beginConfiguration(profile, source) {
+    revoke();
+    if (![profile, source].every(value => typeof value === 'string' && value.trim())) {
+      throw new TypeError('Invalid discovery configuration');
+    }
+    generation = Object.freeze({ profile, source });
+    awaitingSnapshot = true;
+    return generation;
+  }
+
+  function acceptSnapshot(ticket, snapshot) {
+    if (!awaitingSnapshot || ticket !== generation) return null;
+    awaitingSnapshot = false;
+    const approve = session.selectSource(ticket.source, snapshot);
+    return grant => approve(grant?.generation === ticket ? grant : undefined);
+  }
+
+  return { beginConfiguration, acceptSnapshot, revoke, handle: request => session.handle(request) };
+}
