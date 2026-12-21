@@ -10,7 +10,7 @@
 #   - No `cargo fmt --check`. The tree is not rustfmt-clean today, so the gate would fail every
 #     pull request for reasons unrelated to the change. A formatting pass belongs in its own
 #     pull request, not in a CI file.
-#   - No clippy, no `--workspace`, no desktop/Tauri build, no installer and no release job. The
+#   - No clippy, no `--workspace`, no desktop app bundle, no installer and no release job. The
 #     desktop crate pulls in ~500 crates and a Tauri build needs more than a unit test does.
 #     It is `cargo check`ed (type-checked, not built or run) in its own step, because main once
 #     stopped compiling it (the sha2 0.11 bump) and nothing here noticed.
@@ -51,6 +51,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          # Compare the PR merge tree with its first parent without an API token.
+          fetch-depth: 2
 
       - name: Install Rust (stable, default host toolchain)
         uses: dtolnay/rust-toolchain@stable
@@ -125,6 +128,42 @@ jobs:
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles
         run: cargo check -p plinth-desktop
+
+      # Keep the production check above. Only related PRs also link the desktop
+      # library test harness. No GUI, OS credentials or live service in these tests.
+      - name: Check BYOK model listing and tickets on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync } = require('node:child_process')
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml', 'crates/plinth-desktop/src/real/byok.rs',
+            'crates/plinth-desktop/src/real/byok'], { encoding: 'utf8' })
+          if (!changed) {
+            console.log('No BYOK or CI changes')
+            process.exit(0)
+          }
+
+          const tests = [
+            'tests::one_explicit_bodyless_get_uses_only_the_saved_slot',
+            'tests::no_transport_after_denial_expiry_cancel_delete_or_rotation',
+            'tests::wait_releases_both_locks_and_late_rows_are_discarded',
+            'tests::provider_failures_redirects_and_secret_echoes_are_opaque',
+            'tests::timeout_drops_pending_transport_without_a_second_attempt',
+            'tickets::tests::only_originating_main_window_can_consume_once',
+            'tickets::tests::expired_cancelled_superseded_and_closed_tickets_never_prompt',
+            'tickets::tests::denial_or_changed_native_readback_consumes_the_ticket',
+            'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
+            'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
+          ].map(name => 'real::byok::turn::https::models::' + name)
+          const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
+            '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
+          console.log(output)
+          const lines = new Set(output.split(/\r?\n/))
+          for (const name of tests) {
+            if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          }
 
       # Issue #36, point 3: no language string of the installer may still contain a placeholder.
       # Without a rendered installer (nothing is built here) it reads the template's own strings;
