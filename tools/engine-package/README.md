@@ -92,6 +92,49 @@ and touches nothing. Starting an import or launch remains a separate explicit
 user decision outside this entry. Run `python3 -IBS test_pi_author.py -v` for
 the isolated fixture tests.
 
+## Optional explicitly loaded Pi author extension
+
+`tools/engine-package/pi/plinth-author-extension.js` is an optional minimal Pi
+extension for the local author flow. It is deliberately not placed in
+`.pi/extensions` or `~/.pi/agent/extensions`, so it is never auto-discovered;
+do not install it globally or change Pi settings for it. Load it explicitly
+for one session with:
+
+```sh
+pi -e ./tools/engine-package/pi/plinth-author-extension.js
+```
+
+It registers one `plinth_author` tool with only the `describe`, `preview` and
+`cancel` actions, mapping them to the existing `pi_author.py` entry. It uses
+Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
+fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
+fixed `../pi_author.py` script path resolved from the extension module itself,
+and fixed working directory; model input cannot name the command, script, cwd,
+or any local file. The child gets only a minimal environment allowlist (PATH
+and platform runtime/locale variables, never host tokens or the full
+environment), the bounded JSON request goes only on stdin (16 KiB request cap),
+combined stdout+stderr is capped at 64 KiB, timeout is 15 s, and `cancel` opens
+no stdin pipe. Abort before spawn never starts a process; abort/timeout/output
+overflow kills the child, destroys its pipes, removes listeners and clears its
+timer. Nonzero child exits and malformed outputs produce fixed sanitized
+errors without child stderr, model values, paths or tracebacks. Model
+`profile.build`/`profile.model` are display labels only and are never opened;
+`private_profile` and `selected_file` are neither in the schema nor accepted,
+so model input cannot select a local read path. It has no import, bind, launch,
+install, upload or authorization action.
+
+The extension is offline-simulated with the recorded tool interface and the
+real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:
+
+```sh
+node tools/engine-package/pi/offline_simulation.mjs
+```
+
+This simulation is not a Pi runtime or extension load test; the actual explicit
+`pi -e` load remains an unverified host boundary. The unittest wrapper
+`test_pi_extension.py` runs the same offline simulation during normal test
+discovery when Node is available (and skips when it is absent).
+
 ## Wire format and PEC
 
 `firefly.json` is a complete v1 package. Its six fields are required.
