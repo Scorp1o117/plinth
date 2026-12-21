@@ -6,6 +6,8 @@ use std::future::{poll_fn, Future};
 use std::task::Poll;
 use std::time::Duration;
 
+mod models;
+
 const LIMIT: usize = 1024 * 1024;
 
 fn builder() -> reqwest::ClientBuilder {
