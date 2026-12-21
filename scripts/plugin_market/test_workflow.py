@@ -179,6 +179,135 @@ class TwoProfileWorkflowTest(unittest.TestCase):
             self.assertEqual(offline.read_bytes(), raw1)
             self.assertEqual(offline2.read_bytes(), raw2)
 
+    def test_cross_publisher_same_id_version_source_boundary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            catalog = root / "private catalog"
+            receiver = root / "Receiver profile"
+            receiver.mkdir()
+            self.assertEqual(list(receiver.iterdir()), [])
+            inert_content = b"inert receiver selection"
+            inert = root / "inert file"
+            inert.write_bytes(inert_content)
+            params = {"build": str(root / "build"),
+                      "model": str(root / "model.gguf"),
+                      "format": "basalt_pack", "port": 9012,
+                      "context": 4096, "gpu_layers": 0}
+            params_arg = json.dumps(params)
+            draft = json.loads(self.ok(AUTHOR, "template").stdout)
+            raw_alice = self.ok(AUTHOR, "export", data=json.dumps({
+                "package": draft, "local": {}}).encode()).stdout
+            digest_alice = sha256(raw_alice).hexdigest()
+            # Same public PEC declarations, different raw bytes/digest.
+            raw_bob_same = raw_alice + bytes([10])
+            digest_bob_same = sha256(raw_bob_same).hexdigest()
+            self.assertEqual(self.json_ok(AUTHOR, "check", data=raw_bob_same),
+                             {"valid": True})
+            # Same ID/version, different public PEC declaration.
+            bob_pkg = json.loads(json.dumps(draft))
+            bob_pkg["name"] = "Community Firefly"
+            bob_pkg["engine"] = dict(bob_pkg["engine"], executable="bin/community-firefly")
+            raw_bob_diff = self.ok(AUTHOR, "export", data=json.dumps({
+                "package": bob_pkg, "local": {}}).encode()).stdout
+            digest_bob_diff = sha256(raw_bob_diff).hexdigest()
+            self.assertNotEqual(raw_bob_diff, raw_alice)
+            attempts = (("same-declarations", raw_bob_same, digest_bob_same),
+                        ("different-declarations", raw_bob_diff, digest_bob_diff))
+
+            self.json_ok(MARKET, catalog, "init")
+            alice_entry = self.json_ok(MARKET, catalog, "submit", "alice",
+                                       digest_alice, data=raw_alice)
+            share_alice = alice_entry["share"]
+            self.assertEqual(share_alice, "alice/firefly-demo@1.0.0")
+            bob_share = "bob/firefly-demo@1.0.0"
+            catalog_path = catalog / "catalog"
+            before = catalog_path.read_bytes()
+            for label, raw, digest in attempts:
+                with self.subTest(bob_submit=label):
+                    failed = self.rejected(MARKET, catalog, "submit", "bob", digest,
+                                           data=raw)
+                    self.assertIn(b"different owner", failed.stderr)
+                    self.assertEqual(catalog_path.read_bytes(), before)
+            self.assertEqual([entry["share"] for entry in
+                              self.json_ok(MARKET, catalog, "search", "firefly")],
+                             [share_alice])
+            self.assertEqual(self.json_ok(MARKET, catalog, "search", "bob"), [])
+            self.assertEqual(self.json_ok(MARKET, catalog, "search", "community"), [])
+
+            preview = self.json_ok(BROWSE, catalog, receiver, inert, params_arg,
+                                   "--json", "--query", "firefly",
+                                   data=(share_alice + chr(10)).encode())
+            self.assertEqual(preview["selection"]["share"], share_alice)
+            self.assertEqual(preview["source"], "catalog")
+            self.assertEqual(preview["preview"]["package"]["author"], "alice")
+            self.assertFalse(preview["preview"]["package"]["verified"])
+            self.assertEqual(preview["permissions"]["trust"], "external")
+            self.assertFalse(preview["permissions"]["verified"])
+            self.assertFalse(preview["permissions"]["execution_authorized"])
+            self.assertFalse(preview["binding_written"])
+            self.assertNotIn(bob_share, json.dumps(preview))
+            self.assertEqual(list(receiver.iterdir()), [])
+
+            empty = self.json_ok(BROWSE, catalog, receiver, inert, params_arg,
+                                 "--json", "--query", "bob", data=bytes([10]))
+            self.assertEqual(empty, {"status": "cancelled", "binding_written": False})
+
+            pec = self.ok(BROWSE, catalog, "--pec", "--query", "firefly",
+                          data=(share_alice + chr(10)).encode()).stdout
+            self.assertEqual(pec, self.ok(AUTHOR, "pec", data=raw_alice).stdout)
+            self.assertEqual(set(json.loads(pec)), PEC_KEYS)
+
+            for label, raw, digest in attempts:
+                with self.subTest(offline_bob=label):
+                    offline_failed = self.rejected(MARKET, catalog, "preview", receiver,
+                                                   inert, "-", digest, params_arg, data=raw)
+                    self.assertEqual(offline_failed.stdout, b"")
+                    self.assertIn(b"digest mismatch", offline_failed.stderr)
+                    self.assertEqual(catalog_path.read_bytes(), before)
+                    self.assertEqual(list(receiver.iterdir()), [])
+
+            unknown_old = self.rejected(BROWSE, catalog, "--json", "--compare-old",
+                                        bob_share,
+                                        data=(share_alice + chr(10)).encode())
+            self.assertEqual(unknown_old.stdout, b"")
+            self.assertIn(b"unknown old share", unknown_old.stderr)
+
+            same = self.json_ok(BROWSE, catalog, "--json", "--compare-old",
+                                share_alice, data=(share_alice + chr(10)).encode())
+            self.assertEqual(same["status"], "compared")
+            self.assertEqual(same["change"], "same-package")
+            self.assertEqual(same["declarations"]["changed"], {})
+            self.assertEqual((same["old"]["source"], same["new"]["source"]),
+                             ("catalog", "catalog"))
+            self.assertEqual((same["old"]["author"], same["new"]["author"]),
+                             ("alice", "alice"))
+            self.assertFalse(same["old"]["verified"])
+            self.assertFalse(same["new"]["verified"])
+            self.assertFalse(same["author_authenticated"])
+            self.assertNotIn("confirmation", same)
+            self.assertEqual(catalog_path.read_bytes(), before)
+            self.assertEqual(list(receiver.iterdir()), [])
+
+            token = preview["preview"]["confirmation"]
+            self.json_ok(MARKET, catalog, "withdraw", "alice", share_alice)
+            after_withdraw = catalog_path.read_bytes()
+            for label, raw, digest in attempts:
+                with self.subTest(bob_after_withdraw=label):
+                    failed = self.rejected(MARKET, catalog, "submit", "bob", digest,
+                                           data=raw)
+                    self.assertIn(b"different owner", failed.stderr)
+                    self.assertEqual(catalog_path.read_bytes(), after_withdraw)
+            import_failed = self.rejected(MARKET, catalog, "import", receiver, inert,
+                                          share_alice, params_arg, "--confirm", token)
+            self.assertEqual(import_failed.stdout, b"")
+            self.assertIn(b"withdrawn", import_failed.stderr)
+            self.assertEqual(catalog_path.read_bytes(), after_withdraw)
+            self.assertEqual(list(receiver.iterdir()), [])
+            self.assertEqual(self.json_ok(MARKET, catalog, "search", "firefly"), [])
+            self.rejected(MARKET, catalog, "fetch", bob_share)
+            self.rejected(MARKET, catalog, "fetch", share_alice)
+            self.assertEqual(inert.read_bytes(), inert_content)
+
 
 if __name__ == "__main__":
     unittest.main()

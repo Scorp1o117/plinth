@@ -42,6 +42,7 @@ BROWSE_REQUIRED = (
 
 WORKFLOW_REQUIRED = (
     "TwoProfileWorkflowTest.test_author_share_browse_pec_import_update_rollback",
+    "TwoProfileWorkflowTest.test_cross_publisher_same_id_version_source_boundary",
 )
 
 
