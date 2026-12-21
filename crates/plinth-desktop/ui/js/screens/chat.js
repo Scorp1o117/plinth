@@ -18,6 +18,7 @@ const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
+  dropParked();
   if (local()) return;
   forgetTurn();
   target.invalidate();
@@ -170,6 +171,25 @@ function spaceHtml() {
 
 // External drafts and answers never enter local chat history or settings.
 let external = { text: '' };
+// Unsent text from an idle verified preview, parked only across a Chat panel navigation
+// in this window. It holds no ticket or reply and must re-verify the same profile.
+// Text whose outcome may already have left the app (or is unknown) keeps its existing
+// warning instead of returning as an unsent draft. Cancel-before-handoff, stale and
+// unverified results are definitely unsent and return without a possible-delivery warning.
+const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
+let parked = null;
+let parkedEpoch = 0;
+function dropParked() {
+  parked = null;
+  parkedEpoch++;
+}
+function cautionStatus(status) {
+  return MAYBE_SENT.has(status) ? status : null;
+}
+function sameParked(state, draft) {
+  return !!draft && state.kind === 'verified' &&
+    state.keyRef === draft.keyRef && state.baseUrl === draft.baseUrl && state.model === draft.model;
+}
 function forgetTurn() {
   const old = external;
   external = { text: '' };
@@ -177,6 +197,15 @@ function forgetTurn() {
 }
 
 export function destroy() {
+  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
+  // or unknown outcome also keeps its warning across navigation.
+  if (target.state.kind === 'verified') {
+    parked = !external.busy && external.text ? {
+      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+      status: cautionStatus(external.status),
+    } : null;
+    parkedEpoch++;
+  }
   forgetTurn();
   if (!local()) el()?.replaceChildren?.();
   target.local();
@@ -354,6 +383,7 @@ export function stopChat() {
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
   destroy();
+  dropParked();
   stopChat();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
   draft = '';
@@ -537,18 +567,38 @@ export async function summarize() {
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
-    // A verified recheck requires the same keyRef, URL and model in preview().
-    // Retire the ticket immediately. Only text can survive this exact recheck.
-    const draft = target.state.kind === 'verified' && !external.busy ? external.text : '';
+    // A verified recheck or a return from navigation requires the same keyRef, URL and model
+    // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
+    let draft = null;
+    if (target.state.kind === 'verified' && !external.busy) {
+      draft = external.text ? {
+        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+        status: cautionStatus(external.status),
+      } : null;
+      parked = draft;
+      parkedEpoch++;
+    } else if (local()) {
+      draft = parked;
+    } else {
+      dropParked();
+    }
+    const revision = parkedEpoch;
     forgetTurn();
     const cleared = external;
     const pending = target.preview();
     render();
     await pending;
-    if (external === cleared && target.state.kind === 'verified') external.text = draft;
+    if (external !== cleared) return;
+    if (parkedEpoch === revision) {
+      if (sameParked(target.state, draft)) {
+        external.text = draft.text;
+        if (draft.status) external.status = draft.status;
+      }
+      dropParked();
+    }
     if (!local() && el() && !el().hidden) render();
   },
-  'chat-local'() { destroy(); render(); },
+  'chat-local'() { destroy(); dropParked(); render(); },
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;
