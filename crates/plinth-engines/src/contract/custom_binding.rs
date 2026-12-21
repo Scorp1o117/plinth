@@ -769,6 +769,11 @@ mod tests {
         assert!(error.requires_reselect());
         assert!(error.to_string().contains("select"));
         assert!(plan.summary().is_none());
+        assert_eq!(
+            plan.confirm(DESC_A, ModelFormat::Gguf, &token).unwrap_err(),
+            BindingError::Consumed,
+            "a changed file cannot be retried with the same plan"
+        );
 
         // A same-bytes replacement with a new file identity still invalidates the selection.
         let replacement = fixture._dir.path().join("replacement");
@@ -835,6 +840,80 @@ mod tests {
         assert!(error.to_string().contains("select"));
         assert!(plan.summary().is_none());
         assert_eq!(fixture.bytes(), b"inert");
+    }
+
+    #[test]
+    fn synthetic_reparse_and_remote_placeholder_are_rejected_on_every_platform() {
+        use plinth_runtime::cache_guard::{test_hooks, SyntheticReparse};
+        const REPARSE_ATTRIBUTE: u32 = 0x400;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
+        const TAG_SYMLINK: u32 = 0xA000_000C;
+        const TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const TAG_CLOUD: u32 = 0x9000_001A;
+        fn with_rule<R>(
+            path: &Path,
+            rule: SyntheticReparse,
+            action: impl FnOnce() -> R,
+        ) -> R {
+            let target = path.to_path_buf();
+            test_hooks::with_rule(move |p| (p == target).then_some(rule), action)
+        }
+
+        let fixture = Fixture::new("PRIVATE-SELECTED-EXEC-A", b"inert-fixture");
+        let mut plan = LocalBindingPlan::plan(DESC_A, ModelFormat::Gguf, &fixture.path, None)
+            .unwrap();
+        let token = token_of(&plan);
+        for (rule, label) in [
+            (
+                SyntheticReparse::TagWithAttributes {
+                    tag: TAG_SYMLINK,
+                    attributes: REPARSE_ATTRIBUTE,
+                },
+                "symlink reparse tag",
+            ),
+            (
+                SyntheticReparse::TagWithAttributes {
+                    tag: TAG_MOUNT_POINT,
+                    attributes: REPARSE_ATTRIBUTE,
+                },
+                "junction reparse tag",
+            ),
+            (
+                SyntheticReparse::TagWithAttributes {
+                    tag: TAG_CLOUD,
+                    attributes: REPARSE_ATTRIBUTE | RECALL_ON_DATA_ACCESS,
+                },
+                "remote cloud placeholder",
+            ),
+            (SyntheticReparse::Unreadable, "unreadable reparse tag"),
+        ] {
+            let error = with_rule(&fixture.path, rule, || {
+                LocalBindingPlan::plan(DESC_A, ModelFormat::Gguf, &fixture.path, None)
+                    .expect_err("a protected path must not be selected")
+            });
+            assert_eq!(error, BindingError::InvalidSelection, "{label}");
+            let mut fresh = LocalBindingPlan::plan(DESC_A, ModelFormat::Gguf, &fixture.path, None)
+                .unwrap();
+            let fresh_token = token_of(&fresh);
+            let error = with_rule(&fixture.path, rule, || {
+                fresh
+                    .confirm(DESC_A, ModelFormat::Gguf, &fresh_token)
+                    .unwrap_err()
+            });
+            assert_eq!(error, BindingError::FileChanged, "{label}");
+            assert!(fresh.summary().is_none(), "{label}: plan consumed");
+        }
+        let error = with_rule(
+            &fixture.path,
+            SyntheticReparse::TagWithAttributes {
+                tag: TAG_SYMLINK,
+                attributes: REPARSE_ATTRIBUTE,
+            },
+            || plan.confirm(DESC_A, ModelFormat::Gguf, &token).unwrap_err(),
+        );
+        assert_eq!(error, BindingError::FileChanged);
+        assert!(plan.summary().is_none());
+        assert_eq!(fixture.bytes(), b"inert-fixture");
     }
 
     #[cfg(unix)]
@@ -932,6 +1011,22 @@ mod tests {
         assert_eq!(plan.summary().unwrap().support, BindingSupport::Yes);
         let token = token_of(&plan);
         assert!(plan.confirm(DESC_A, ModelFormat::Gguf, &token).is_ok());
+
+        let mut unknown_with_text = Capabilities::unknown();
+        unknown_with_text.model_formats = FormatSupport::Unknown {
+            why: "PRIVATE-CAPABILITY-DIAGNOSTIC".into(),
+        };
+        let plan = LocalBindingPlan::plan(
+            DESC_A,
+            ModelFormat::Gguf,
+            &fixture.path,
+            Some(&unknown_with_text),
+        )
+        .unwrap();
+        assert_eq!(plan.summary().unwrap().support, BindingSupport::Unknown);
+        assert!(!format!("{plan:?} | {:?}", plan.summary().unwrap())
+            .to_lowercase()
+            .contains("private"));
 
         let mut no = Capabilities::unknown();
         no.model_formats = FormatSupport::Known { formats: vec![ModelFormat::BasaltPack] };
