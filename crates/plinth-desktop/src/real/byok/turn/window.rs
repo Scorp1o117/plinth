@@ -1,14 +1,18 @@
 //! A native window handle can be reused. The host retains a distinct owner and
 //! cancellation generation for each WebView, never a renderer-supplied identity.
 use super::{Result, Session, STALE};
-use std::borrow::Borrow;
+#[allow(unused_imports)]
+pub(crate) use super::https::models::tickets::HostTickets;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-pub(super) struct Window {
+#[derive(Clone)]
+pub(crate) struct Window {
     pub(super) hwnd: NonZeroUsize,
-    destroyed: AtomicBool,
+    // Shared with every Ticket holder for this exact window. Its Arc identity is
+    // the owner identity; it is never derived from a label or HWND.
+    destroyed: Arc<AtomicBool>,
 }
 
 impl Window {
@@ -18,25 +22,35 @@ impl Window {
         }
         Ok(Self {
             hwnd: NonZeroUsize::new(hwnd).ok_or(STALE)?,
-            destroyed: AtomicBool::new(false),
+            destroyed: Arc::new(AtomicBool::new(false)),
         })
     }
 
     pub(super) fn destroyed(&self) -> bool {
         self.destroyed.load(Ordering::Acquire)
     }
+
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.destroyed, &other.destroyed)
+    }
+
+    // Returns true only for the first destroy. Repeated Destroyed callbacks must
+    // not invalidate again.
+    fn mark_destroyed(&self) -> bool {
+        !self.destroyed.swap(true, Ordering::AcqRel)
+    }
 }
 
-pub(super) struct Main<S> {
+pub(crate) struct Main {
     pub(super) owner: Window,
-    pub(super) session: S,
+    pub(super) session: Arc<Session>,
 }
 
-impl<S: Borrow<Session>> Main<S> {
+impl Main {
     // The old callback must never revoke a replacement, even for the same HWND.
     pub(super) fn destroy(&self) {
-        if !self.owner.destroyed.swap(true, Ordering::AcqRel) {
-            let _ = self.session.borrow().invalidate();
+        if self.owner.mark_destroyed() {
+            let _ = self.session.invalidate();
         }
     }
 
@@ -45,7 +59,7 @@ impl<S: Borrow<Session>> Main<S> {
         webview: &str,
         window: &str,
         hwnd: usize,
-        session: impl FnOnce() -> S,
+        session: impl FnOnce() -> Arc<Session>,
     ) -> Result<Arc<Self>> {
         if webview != "main" {
             return Err(STALE);
@@ -79,7 +93,7 @@ pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlug
                 view.label(),
                 window.label(),
                 hwnd,
-                Session::new,
+                || Arc::new(Session::new()),
             ) {
                 window.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Destroyed) {

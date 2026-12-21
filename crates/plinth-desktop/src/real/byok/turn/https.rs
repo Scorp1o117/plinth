@@ -6,7 +6,7 @@ use std::future::{poll_fn, Future};
 use std::task::Poll;
 use std::time::Duration;
 
-mod models;
+pub(super) mod models;
 
 const LIMIT: usize = 1024 * 1024;
 
