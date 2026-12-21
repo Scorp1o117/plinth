@@ -1,0 +1,1052 @@
+//! Native host-menu entry for a read-only local custom-engine binding check.
+//!
+//! The entry lives only in the native tray/host menu; it never asks the frontend for a path,
+//! never emits an event, and never adds an IPC command, permission, persistence, registration,
+//! authorization, execution or launch path. The host opens two native file pickers parented to
+//! the real main window, reads the chosen PEC description with a 16 KiB + 1 strict UTF-8 bound,
+//! uses `HostBindingSession` for the read-only binding check and one explicit recheck, and shows
+//! only a redacted safe summary with a native Cancel/confirm dialog.
+//!
+//! The pure lifecycle/flow core below is compiled by the isolated synthetic-fixture tests.
+//! The `desktop` module (Tauri 2 native menu/dialog hooks) is excluded from `cfg(test)` so unit
+//! tests do not need Tauri; the real desktop build compiles and checks it in future CI/builds.
+//! Only the main webview is accepted; each webview creation gets a fresh monotonic generation
+//! and the owner token is compared by Arc identity on window destruction, so a late result from
+//! an old same-label window can never attach to or mutate the new window. Modal dialogs run on a
+//! blocking worker without holding the registry or session lock.
+
+use std::io::Read;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use plinth_engines::contract::custom_binding::BindingSupport;
+use plinth_engines::contract::custom_binding_host::{
+    HostBindingError, HostBindingOffer, HostBindingSession, HostBindingSummary, HostWindow,
+    SelectionTicket,
+};
+use plinth_engines::contract::ModelFormat;
+use plinth_runtime::cache_guard::open_local_cache_content;
+
+const MAX_PEC_BYTES: usize = 16 * 1024;
+
+const MENU_ID_PREFIX: &str = "custom-engine-binding:";
+pub(crate) const MENU_ID_GGUF: &str = "custom-engine-binding:gguf";
+pub(crate) const MENU_ID_STRATA_PACK: &str = "custom-engine-binding:strata_pack";
+pub(crate) const MENU_ID_BASALT_PACK: &str = "custom-engine-binding:basalt_pack";
+pub(crate) const MENU_ID_SHERPA_ONNX: &str = "custom-engine-binding:sherpa_onnx";
+pub(crate) const SUBMENU_ID: &str = "custom-engine-binding-menu";
+
+pub(crate) fn format_from_menu_id(id: &str) -> Option<ModelFormat> {
+    if !id.starts_with(MENU_ID_PREFIX) {
+        return None;
+    }
+    match id {
+        MENU_ID_GGUF => Some(ModelFormat::Gguf),
+        MENU_ID_STRATA_PACK => Some(ModelFormat::StrataPack),
+        MENU_ID_BASALT_PACK => Some(ModelFormat::BasaltPack),
+        MENU_ID_SHERPA_ONNX => Some(ModelFormat::SherpaOnnx),
+        _ => None,
+    }
+}
+
+pub(crate) fn menu_id_for(format: ModelFormat) -> &'static str {
+    match format {
+        ModelFormat::Gguf => MENU_ID_GGUF,
+        ModelFormat::StrataPack => MENU_ID_STRATA_PACK,
+        ModelFormat::BasaltPack => MENU_ID_BASALT_PACK,
+        ModelFormat::SherpaOnnx => MENU_ID_SHERPA_ONNX,
+    }
+}
+
+/// Fixed host-flow errors. No variant carries a path, filename, window label, description or
+/// argument, so dialogs/debug output cannot echo them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostFlowError {
+    WindowUnavailable,
+    PecRead,
+    PecTooLarge,
+    PecInvalid,
+    UnsupportedFormat,
+    Binding,
+}
+
+impl HostFlowError {
+    /// Fixed i18n catalog key for this error. The English/Chinese text is static.
+    pub(crate) fn message_key(self) -> &'static str {
+        match self {
+            Self::WindowUnavailable => "host_binding.error_window",
+            Self::PecRead => "host_binding.error_pec_read",
+            Self::PecTooLarge => "host_binding.error_pec_too_large",
+            Self::PecInvalid => "host_binding.error_pec_invalid",
+            Self::UnsupportedFormat => "host_binding.error_unsupported",
+            Self::Binding => "host_binding.error_binding",
+        }
+    }
+}
+
+fn map_host_error(error: HostBindingError) -> HostFlowError {
+    match error {
+        HostBindingError::WrongWindow | HostBindingError::StaleWindow => {
+            HostFlowError::WindowUnavailable
+        }
+        HostBindingError::Binding(
+            plinth_engines::contract::custom_binding::BindingError::InvalidDescription,
+        ) => HostFlowError::PecInvalid,
+        HostBindingError::Binding(
+            plinth_engines::contract::custom_binding::BindingError::UnsupportedFormat,
+        ) => HostFlowError::UnsupportedFormat,
+        HostBindingError::Binding(_)
+        | HostBindingError::StaleSelection
+        | HostBindingError::NoPendingSelection
+        | HostBindingError::Cancelled => HostFlowError::Binding,
+    }
+}
+
+/// Read the explicitly host-selected PEC description directly, bounded to 16 KiB + 1 bytes and
+/// strict UTF-8, through the existing local-file safety guard. No path is returned in errors.
+fn read_selected_pec(path: &Path) -> Result<String, HostFlowError> {
+    let file = open_local_cache_content(path).ok_or(HostFlowError::PecRead)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_PEC_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| HostFlowError::PecRead)?;
+    if bytes.len() > MAX_PEC_BYTES {
+        return Err(HostFlowError::PecTooLarge);
+    }
+    String::from_utf8(bytes).map_err(|_| HostFlowError::PecInvalid)
+}
+
+/// Host-side deterministic flow steps used by the native menu worker and by synthetic tests.
+/// None of these functions opens a dialog or writes a file.
+fn begin_from_pec(
+    session: &mut HostBindingSession,
+    window: &HostWindow,
+    format: ModelFormat,
+    pec_path: &Path,
+) -> Result<SelectionTicket, HostFlowError> {
+    let pec = read_selected_pec(pec_path)?;
+    session
+        .begin_selection(window, &pec, format, None)
+        .map_err(map_host_error)
+}
+
+fn complete_from_executable(
+    session: &mut HostBindingSession,
+    window: &HostWindow,
+    ticket: SelectionTicket,
+    executable_path: &Path,
+) -> Result<HostBindingOffer, HostFlowError> {
+    session
+        .complete_selection(window, ticket, Some(executable_path))
+        .map_err(map_host_error)
+}
+
+fn confirm_from_pec(
+    session: &mut HostBindingSession,
+    window: &HostWindow,
+    handle: plinth_engines::contract::custom_binding_host::PlanHandle,
+    format: ModelFormat,
+    pec_path: &Path,
+) -> Result<HostBindingSummary, HostFlowError> {
+    // Re-read the selected PEC file at the single confirmation so a changed description is
+    // detected and requires reselection instead of using the original text. A failed reread is
+    // still a confirmation attempt and must consume/release this window generation's pending
+    // plan; `invalidate` is generation-aware so an old callback cannot clear newer window state.
+    let pec = match read_selected_pec(pec_path) {
+        Ok(pec) => pec,
+        Err(error) => {
+            let _ = session.invalidate(window);
+            return Err(error);
+        }
+    };
+    session
+        .confirm(window, handle, &pec, format)
+        .map_err(map_host_error)
+}
+
+/// A generation/identity token for one window incarnation. Clones share the Arc.
+#[derive(Clone)]
+pub(crate) struct OwnerToken {
+    generation: u64,
+    alive: Arc<AtomicBool>,
+}
+
+impl OwnerToken {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.generation == other.generation && Arc::ptr_eq(&self.alive, &other.alive)
+    }
+}
+
+/// Pure host-window lifecycle core. Every open/reopen of the main webview increments the
+/// generation and invalidates the previous token; closing an old token by Arc identity can never
+/// clear a replacement. No locks are held by callers while modal dialogs run.
+pub(crate) struct LifecycleCore<T> {
+    next_generation: u64,
+    current: Option<(OwnerToken, Arc<T>)>,
+}
+
+impl<T> LifecycleCore<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            next_generation: 0,
+            current: None,
+        }
+    }
+
+    pub(crate) fn open<F>(&mut self, make: F) -> (OwnerToken, Arc<T>, Option<Arc<T>>)
+    where
+        F: FnOnce(OwnerToken) -> T,
+    {
+        let replaced = self.current.take().map(|(old_token, old_owner)| {
+            old_token.alive.store(false, Ordering::Release);
+            old_owner
+        });
+        self.next_generation = self.next_generation.saturating_add(1);
+        let token = OwnerToken {
+            generation: self.next_generation,
+            alive: Arc::new(AtomicBool::new(true)),
+        };
+        let owner = Arc::new(make(token.clone()));
+        self.current = Some((token.clone(), owner.clone()));
+        (token, owner, replaced)
+    }
+
+    pub(crate) fn close(&mut self, token: &OwnerToken) -> Option<Arc<T>> {
+        token.alive.store(false, Ordering::Release);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|(current, _)| current.same(token))
+        {
+            self.current.take().map(|(_, owner)| owner)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_current(&self, token: &OwnerToken) -> bool {
+        token.is_alive()
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|(current, _)| current.same(token))
+    }
+
+    pub(crate) fn current(&self) -> Option<(OwnerToken, Arc<T>)> {
+        self.current
+            .as_ref()
+            .filter(|(token, _)| token.is_alive())
+            .map(|(token, owner)| (token.clone(), owner.clone()))
+    }
+}
+
+#[cfg(not(test))]
+mod desktop {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use tauri::menu::{IsMenuItem, MenuItem, Submenu};
+    use tauri::plugin::{Builder as PluginBuilder, TauriPlugin};
+    use tauri::{AppHandle, Manager, Runtime, Window, WindowEvent};
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+    struct HostOwner<R: Runtime> {
+        generation: u64,
+        window: Window<R>,
+        session: Mutex<HostBindingSession>,
+        busy: AtomicBool,
+    }
+
+    struct HostRegistry<R: Runtime> {
+        lifecycle: Mutex<LifecycleCore<HostOwner<R>>>,
+    }
+
+    impl<R: Runtime> HostRegistry<R> {
+        fn new() -> Self {
+            Self {
+                lifecycle: Mutex::new(LifecycleCore::new()),
+            }
+        }
+
+        fn attach(
+            &self,
+            window: Window<R>,
+        ) -> (OwnerToken, Arc<HostOwner<R>>, Option<Arc<HostOwner<R>>>) {
+            let mut core = lock(&self.lifecycle);
+            core.open(|token| HostOwner {
+                generation: token.generation(),
+                window,
+                session: Mutex::new(HostBindingSession::new("main")),
+                busy: AtomicBool::new(false),
+            })
+        }
+
+        fn retire(&self, old: Arc<HostOwner<R>>) {
+            let host_window = HostWindow::new("main", old.generation);
+            let mut session = lock(&old.session);
+            let _ = session.cancel(&host_window);
+        }
+
+        fn detach(&self, token: &OwnerToken) {
+            let removed = lock(&self.lifecycle).close(token);
+            if let Some(old) = removed {
+                self.retire(old);
+            }
+        }
+
+        fn is_current(&self, token: &OwnerToken) -> bool {
+            lock(&self.lifecycle).is_current(token)
+        }
+
+        fn current(&self) -> Option<(OwnerToken, Arc<HostOwner<R>>)> {
+            lock(&self.lifecycle).current()
+        }
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct BusyGuard<R: Runtime>(Arc<HostOwner<R>>);
+
+    impl<R: Runtime> Drop for BusyGuard<R> {
+        fn drop(&mut self) {
+            self.0.busy.store(false, Ordering::Release);
+        }
+    }
+
+    fn with_session<R: Runtime, T>(
+        owner: &HostOwner<R>,
+        action: impl FnOnce(&mut HostBindingSession) -> T,
+    ) -> T {
+        let mut session = lock(&owner.session);
+        action(&mut session)
+    }
+
+    fn invalidate_session<R: Runtime>(owner: &HostOwner<R>, host_window: &HostWindow) {
+        let mut session = lock(&owner.session);
+        let _ = session.invalidate(host_window);
+    }
+
+    fn format_label(format: ModelFormat) -> String {
+        let key = match format {
+            ModelFormat::Gguf => "engines.custom_preview_format_gguf",
+            ModelFormat::StrataPack => "engines.custom_preview_format_strata_pack",
+            ModelFormat::BasaltPack => "engines.custom_preview_format_basalt_pack",
+            ModelFormat::SherpaOnnx => "engines.custom_preview_format_sherpa_onnx",
+        };
+        crate::i18n::tr(key, &[])
+    }
+
+    fn summary_body(summary: &HostBindingSummary) -> String {
+        let declared_key = if summary.declared {
+            "engines.custom_preview_declared_yes"
+        } else {
+            "engines.custom_preview_declared_no"
+        };
+        let support_key = match summary.support {
+            BindingSupport::Yes => "engines.custom_preview_support_other",
+            BindingSupport::No => "engines.custom_preview_support_other",
+            BindingSupport::Unknown => "engines.custom_preview_support_unknown",
+        };
+        let file_line = crate::i18n::tr(
+            "host_binding.summary_file",
+            &[
+                ("size", serde_json::json!(summary.selected_file_size)),
+                ("hash", serde_json::json!(summary.selected_file_sha256)),
+            ],
+        );
+        let description_line = crate::i18n::tr(
+            "host_binding.summary_description",
+            &[("hash", serde_json::json!(summary.description_sha256))],
+        );
+        [
+            format!(
+                "{}: {}",
+                crate::i18n::tr("engines.custom_preview_result_format", &[]),
+                format_label(summary.format)
+            ),
+            format!(
+                "{}: {}",
+                crate::i18n::tr("engines.custom_preview_declared", &[]),
+                crate::i18n::tr(declared_key, &[])
+            ),
+            format!(
+                "{}: {}",
+                crate::i18n::tr("engines.custom_preview_support", &[]),
+                crate::i18n::tr(support_key, &[])
+            ),
+            file_line,
+            description_line,
+            crate::i18n::tr("host_binding.summary_note", &[]),
+        ]
+        .join("\n")
+    }
+
+    fn confirmed_summary_body(summary: &HostBindingSummary) -> String {
+        format!(
+            "{}\n{}",
+            summary_body(summary),
+            crate::i18n::tr("host_binding.confirmed_note", &[])
+        )
+    }
+
+    fn pick_file<R: Runtime>(
+        window: &Window<R>,
+        title: String,
+        filter: Option<(&str, &[&str])>,
+    ) -> Option<PathBuf> {
+        let mut builder = window.dialog().file().set_title(title).set_parent(window);
+        if let Some((name, extensions)) = filter {
+            builder = builder.add_filter(name.to_string(), extensions);
+        }
+        builder.blocking_pick_file()?.into_path().ok()
+    }
+
+    fn ask_confirm<R: Runtime>(
+        window: &Window<R>,
+        title: &str,
+        body: &str,
+        confirm_label: &str,
+        cancel_label: &str,
+    ) -> bool {
+        window
+            .dialog()
+            .message(body.to_string())
+            .title(title.to_string())
+            .kind(MessageDialogKind::Info)
+            .parent(window)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                confirm_label.to_string(),
+                cancel_label.to_string(),
+            ))
+            .blocking_show()
+    }
+
+    fn show_info<R: Runtime>(
+        window: &Window<R>,
+        title: &str,
+        body: &str,
+        close_label: &str,
+        error: bool,
+    ) {
+        let kind = if error {
+            MessageDialogKind::Error
+        } else {
+            MessageDialogKind::Info
+        };
+        let _ = window
+            .dialog()
+            .message(body.to_string())
+            .title(title.to_string())
+            .kind(kind)
+            .parent(window)
+            .buttons(MessageDialogButtons::OkCustom(close_label.to_string()))
+            .blocking_show();
+    }
+
+    fn show_error<R: Runtime>(
+        registry: &HostRegistry<R>,
+        token: &OwnerToken,
+        window: &Window<R>,
+        error: HostFlowError,
+    ) {
+        if !registry.is_current(token) {
+            return;
+        }
+        show_info(
+            window,
+            &crate::i18n::tr("host_binding.error_title", &[]),
+            &crate::i18n::tr(error.message_key(), &[]),
+            &crate::i18n::tr("host_binding.close", &[]),
+            true,
+        );
+    }
+
+    fn run_flow<R: Runtime>(
+        registry: Arc<HostRegistry<R>>,
+        token: OwnerToken,
+        owner: Arc<HostOwner<R>>,
+        format: ModelFormat,
+    ) {
+        if !registry.is_current(&token) {
+            return;
+        }
+        let window = owner.window.clone();
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let host_window = HostWindow::new("main", token.generation());
+
+        let pec_filter = crate::i18n::tr("engines.custom_preview_description_label", &[]);
+        let Some(pec_path) = pick_file(
+            &window,
+            crate::i18n::tr("host_binding.pick_pec_title", &[]),
+            Some((pec_filter.as_str(), &["json"])),
+        ) else {
+            return;
+        };
+        if !registry.is_current(&token) {
+            return;
+        }
+        let ticket = match with_session(&owner, |session| {
+            begin_from_pec(session, &host_window, format, &pec_path)
+        }) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                show_error(&registry, &token, &window, error);
+                return;
+            }
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let Some(executable_path) = pick_file(
+            &window,
+            crate::i18n::tr("host_binding.pick_executable_title", &[]),
+            None,
+        ) else {
+            invalidate_session(&owner, &host_window);
+            return;
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let offer = match with_session(&owner, |session| {
+            complete_from_executable(session, &host_window, ticket, &executable_path)
+        }) {
+            Ok(offer) => offer,
+            Err(error) => {
+                show_error(&registry, &token, &window, error);
+                return;
+            }
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let confirmed = ask_confirm(
+            &window,
+            &crate::i18n::tr("host_binding.summary_title", &[]),
+            &summary_body(&offer.summary),
+            &crate::i18n::tr("host_binding.confirm", &[]),
+            &crate::i18n::tr("common.cancel", &[]),
+        );
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        if !confirmed {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let confirmed_summary = match with_session(&owner, |session| {
+            confirm_from_pec(session, &host_window, offer.handle, format, &pec_path)
+        }) {
+            Ok(summary) => summary,
+            Err(error) => {
+                invalidate_session(&owner, &host_window);
+                show_error(&registry, &token, &window, error);
+                return;
+            }
+        };
+        if !registry.is_current(&token) {
+            return;
+        }
+        show_info(
+            &window,
+            &crate::i18n::tr("host_binding.confirmed_title", &[]),
+            &confirmed_summary_body(&confirmed_summary),
+            &crate::i18n::tr("host_binding.close", &[]),
+            false,
+        );
+    }
+
+    pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
+        let registry = Arc::new(HostRegistry::<R>::new());
+        let setup_registry = registry.clone();
+        let ready_registry = registry.clone();
+        PluginBuilder::<R>::new("custom-engine-binding-menu")
+            .setup(move |app, _| {
+                let _ = app.manage(setup_registry.clone());
+                Ok(())
+            })
+            .on_webview_ready(move |view| {
+                if view.label() != "main" {
+                    return;
+                }
+                let window = view.window();
+                let (token, _owner, replaced) = ready_registry.attach(window.clone());
+                if let Some(old) = replaced {
+                    ready_registry.retire(old);
+                }
+                let destroy_registry = ready_registry.clone();
+                window.on_window_event(move |event| {
+                    if matches!(event, WindowEvent::Destroyed) {
+                        destroy_registry.detach(&token);
+                    }
+                });
+            })
+            .build()
+    }
+
+    pub(crate) fn tray_submenu<R: Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Submenu<R>> {
+        fn item<R: Runtime, M: Manager<R>>(
+            app: &M,
+            format: ModelFormat,
+        ) -> tauri::Result<MenuItem<R>> {
+            MenuItem::with_id(
+                app,
+                menu_id_for(format),
+                format_label(format),
+                true,
+                None::<&str>,
+            )
+        }
+        let gguf = item(app, ModelFormat::Gguf)?;
+        let strata = item(app, ModelFormat::StrataPack)?;
+        let basalt = item(app, ModelFormat::BasaltPack)?;
+        let sherpa = item(app, ModelFormat::SherpaOnnx)?;
+        let items: [&dyn IsMenuItem<R>; 4] = [&gguf, &strata, &basalt, &sherpa];
+        Submenu::with_id_and_items(
+            app,
+            SUBMENU_ID,
+            crate::i18n::tr("tray.custom_engine_bind", &[]),
+            true,
+            &items,
+        )
+    }
+
+    pub(crate) fn start_from_menu<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
+        let Some(format) = format_from_menu_id(menu_id) else {
+            return;
+        };
+        let Some(state) = app.try_state::<Arc<HostRegistry<R>>>() else {
+            return;
+        };
+        let registry = state.inner().clone();
+        let Some((token, owner)) = registry.current() else {
+            return;
+        };
+        if owner
+            .busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let guard = BusyGuard(owner.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            run_flow(registry, token, owner, format);
+        });
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) use desktop::{plugin, start_from_menu, tray_submenu};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEC: &str = r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"host-menu-fixture","executable":"bin/PRIVATE-REL-EXEC","args":["--model","{model}","--port","{port}"],"formats":["gguf"]}"#;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        pec: std::path::PathBuf,
+        exe: std::path::PathBuf,
+    }
+
+    impl Fixture {
+        fn new(pec: &str, exe: &[u8]) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let pec_path = dir.path().join("PRIVATE-PEC-DESC.json");
+            let exe_path = dir.path().join("PRIVATE-EXECUTABLE");
+            std::fs::write(&pec_path, pec).unwrap();
+            std::fs::write(&exe_path, exe).unwrap();
+            Self {
+                _dir: dir,
+                pec: pec_path,
+                exe: exe_path,
+            }
+        }
+
+        fn exe_bytes(&self) -> Vec<u8> {
+            std::fs::read(&self.exe).unwrap()
+        }
+    }
+
+    fn host_window() -> HostWindow {
+        HostWindow::new("main", 1)
+    }
+
+    #[test]
+    fn lifecycle_core_tracks_generation_and_same_label_reopen() {
+        let mut core: LifecycleCore<u64> = LifecycleCore::new();
+        let (t1, o1, old) = core.open(|token| token.generation() * 10);
+        assert!(old.is_none());
+        assert_eq!(t1.generation(), 1);
+        assert_eq!(*o1, 10u64);
+        assert!(core.is_current(&t1));
+        assert!(core.current().is_some());
+
+        let (t2, o2, old) = core.open(|token| token.generation() * 10);
+        assert_eq!(t2.generation(), 2);
+        assert_eq!(*o2, 20u64);
+        assert_eq!(old.as_ref().map(|o| **o), Some(10u64));
+        assert!(!t1.is_alive());
+        assert!(!core.is_current(&t1));
+        assert!(core.is_current(&t2));
+        // A late Destroyed callback for the old same-label incarnation cannot clear the new one.
+        assert!(core.close(&t1).is_none());
+        assert!(core.is_current(&t2));
+        assert_eq!(core.current().unwrap().0.generation(), 2);
+        // Closing the current token retires exactly it and increments on the next open.
+        assert_eq!(core.close(&t2).map(|o| *o), Some(20u64));
+        assert!(!core.is_current(&t2));
+        let (t3, o3, old) = core.open(|token| token.generation() * 10);
+        assert_eq!(t3.generation(), 3);
+        assert_eq!(*o3, 30u64);
+        assert!(old.is_none());
+        assert!(!core.is_current(&t1) && core.is_current(&t3));
+    }
+
+    #[test]
+    fn synthetic_host_flow_reads_selected_pec_and_rechecks_once_safely() {
+        let fixture = Fixture::new(PEC, b"inert-executable-fixture");
+        let before = fixture.exe_bytes();
+        assert_eq!(read_selected_pec(&fixture.pec).unwrap(), PEC);
+        let mut session = HostBindingSession::new("main");
+        let window = host_window();
+        let ticket =
+            begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+        assert_eq!(offer.summary.format, ModelFormat::Gguf);
+        assert!(offer.summary.declared);
+        assert_eq!(offer.summary.support, BindingSupport::Unknown);
+        assert!(offer.summary.trust_external);
+        assert!(!offer.summary.loadable);
+        assert!(!offer.summary.registered);
+        assert!(!offer.summary.authorized);
+        assert!(!offer.summary.executed);
+        assert!(!offer.summary.started);
+        assert_eq!(offer.summary.description_sha256.len(), 64);
+        assert_eq!(offer.summary.selected_file_sha256.len(), 64);
+        assert_eq!(offer.summary.selected_file_size, before.len() as u64);
+        let debug = format!("{offer:?} {:?}", offer.summary);
+        for raw in [
+            fixture.pec.to_string_lossy().as_ref(),
+            fixture.exe.to_string_lossy().as_ref(),
+            "PRIVATE-PEC-DESC",
+            "PRIVATE-EXECUTABLE",
+            "PRIVATE-REL-EXEC",
+            "host-menu-fixture",
+            "--model",
+            "{model}",
+        ] {
+            assert!(
+                !debug.to_lowercase().contains("private"),
+                "path/private leaked: {debug}"
+            );
+            assert!(!debug.contains(raw), "raw content leaked ({raw}): {debug}");
+        }
+        let confirmed = confirm_from_pec(
+            &mut session,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+        )
+        .unwrap();
+        assert_eq!(confirmed, offer.summary);
+        assert_eq!(fixture.exe_bytes(), before);
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .unwrap_err(),
+            HostFlowError::Binding,
+            "single confirmation cannot be reused"
+        );
+    }
+
+    #[test]
+    fn pec_reader_enforces_bounds_utf8_and_fixed_errors() {
+        let fixture = Fixture::new(PEC, b"inert");
+        let too_large = format!("{}{}", PEC, " ".repeat(MAX_PEC_BYTES + 1 - PEC.len()));
+        assert_eq!(too_large.len(), MAX_PEC_BYTES + 1);
+        std::fs::write(&fixture.pec, too_large).unwrap();
+        assert_eq!(
+            read_selected_pec(&fixture.pec),
+            Err(HostFlowError::PecTooLarge)
+        );
+        std::fs::write(&fixture.pec, [0x7b, 0xff, 0xfe, 0x7d]).unwrap();
+        assert_eq!(
+            read_selected_pec(&fixture.pec),
+            Err(HostFlowError::PecInvalid)
+        );
+        let missing = fixture._dir.path().join("PRIVATE-MISSING");
+        assert_eq!(read_selected_pec(&missing), Err(HostFlowError::PecRead));
+        assert_eq!(format_from_menu_id("other"), None);
+        assert!(!HostFlowError::PecRead.message_key().contains("PRIVATE"));
+        assert!(!HostFlowError::Binding.message_key().contains("PRIVATE"));
+        let all = [
+            HostFlowError::WindowUnavailable,
+            HostFlowError::PecRead,
+            HostFlowError::PecTooLarge,
+            HostFlowError::PecInvalid,
+            HostFlowError::UnsupportedFormat,
+            HostFlowError::Binding,
+        ];
+        for error in all {
+            let text = format!("{error:?} | {}", error.message_key());
+            assert!(
+                text.starts_with("host_binding.") || text.contains("host_binding."),
+                "{text}"
+            );
+            assert!(!text.to_lowercase().contains("private"), "{text}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = fixture._dir.path().join("PRIVATE-TARGET.json");
+            std::fs::write(&target, PEC).unwrap();
+            let link = fixture._dir.path().join("PRIVATE-LINK.json");
+            symlink(&target, &link).unwrap();
+            assert_eq!(read_selected_pec(&link), Err(HostFlowError::PecRead));
+        }
+    }
+
+    #[test]
+    fn changed_pec_or_executable_and_cancel_require_reselect() {
+        let fixture = Fixture::new(PEC, b"inert-one");
+        let window = host_window();
+        let mut session = HostBindingSession::new("main");
+        let ticket =
+            begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+        // Editing/replacing the selected PEC file before confirmation consumes the plan.
+        std::fs::write(
+            &fixture.pec,
+            PEC.replace("host-menu-fixture", "changed-host-fixture"),
+        )
+        .unwrap();
+        let error = confirm_from_pec(
+            &mut session,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+        )
+        .unwrap_err();
+        assert_eq!(error, HostFlowError::Binding);
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .unwrap_err(),
+            HostFlowError::Binding
+        );
+        // Fresh flow, executable changes before confirm: detected by the file recheck.
+        std::fs::write(&fixture.pec, PEC).unwrap();
+        let ticket =
+            begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+        std::fs::write(&fixture.exe, b"inert-two").unwrap();
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .unwrap_err(),
+            HostFlowError::Binding
+        );
+        // Cancel/invalidate drops a pending plan; a fresh explicit flow then succeeds.
+        let ticket =
+            begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+        session.invalidate(&window).unwrap();
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .unwrap_err(),
+            HostFlowError::Binding
+        );
+        let ticket =
+            begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+        assert!(confirm_from_pec(
+            &mut session,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec
+        )
+        .is_ok());
+        // A stale window generation cannot use the session.
+        let stale = HostWindow::new("main", 0);
+        assert_eq!(
+            begin_from_pec(&mut session, &stale, ModelFormat::Gguf, &fixture.pec).unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+    }
+
+    #[test]
+    fn pec_reread_failures_consume_pending_plan_and_reselect_works() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let window = host_window();
+        let mut session = HostBindingSession::new("main");
+        let too_large = format!(
+            "{}{}",
+            PEC,
+            " ".repeat(MAX_PEC_BYTES + 1 - PEC.len())
+        );
+
+        let mut assert_consumes = |expected: HostFlowError, mutate: &dyn Fn(&Path)| {
+            let ticket =
+                begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+            let offer =
+                complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+            mutate(&fixture.pec);
+            assert_eq!(
+                confirm_from_pec(
+                    &mut session,
+                    &window,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec
+                )
+                .unwrap_err(),
+                expected,
+                "reread failure must be reported"
+            );
+            assert!(
+                session.offer(&window).is_none(),
+                "reread failure must consume and release the pending plan"
+            );
+            // Restoring the original file must not revive the old confirmation ticket.
+            std::fs::write(&fixture.pec, PEC).unwrap();
+            assert_eq!(
+                confirm_from_pec(
+                    &mut session,
+                    &window,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec
+                )
+                .unwrap_err(),
+                HostFlowError::Binding,
+                "old ticket must remain unusable after the file is restored"
+            );
+            assert!(session.offer(&window).is_none());
+            // A fresh explicit selection is still valid after the failed attempt.
+            let ticket =
+                begin_from_pec(&mut session, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+            let fresh =
+                complete_from_executable(&mut session, &window, ticket, &fixture.exe).unwrap();
+            assert!(confirm_from_pec(
+                &mut session,
+                &window,
+                fresh.handle,
+                ModelFormat::Gguf,
+                &fixture.pec
+            )
+            .is_ok());
+        };
+
+        assert_consumes(HostFlowError::PecRead, &|path| {
+            std::fs::remove_file(path).unwrap();
+        });
+        assert_consumes(HostFlowError::PecTooLarge, &|path| {
+            std::fs::write(path, &too_large).unwrap();
+        });
+        assert_consumes(HostFlowError::PecInvalid, &|path| {
+            std::fs::write(path, [0x7b, 0xff, 0xfe, 0x7d]).unwrap();
+        });
+    }
+
+    #[test]
+    fn stale_window_reread_failure_cannot_clear_newer_plan() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut session = HostBindingSession::new("main");
+        let new_window = HostWindow::new("main", 2);
+        let ticket =
+            begin_from_pec(&mut session, &new_window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer =
+            complete_from_executable(&mut session, &new_window, ticket, &fixture.exe).unwrap();
+        let stale_window = HostWindow::new("main", 1);
+        let missing = fixture._dir.path().join("PRIVATE-MISSING");
+        assert_eq!(
+            confirm_from_pec(
+                &mut session,
+                &stale_window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &missing
+            )
+            .unwrap_err(),
+            HostFlowError::PecRead
+        );
+        assert!(
+            session.offer(&new_window).is_some(),
+            "an old callback's failed reread must not clear the newer window's plan"
+        );
+        assert!(confirm_from_pec(
+            &mut session,
+            &new_window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec
+        )
+        .is_ok());
+        assert!(session.offer(&new_window).is_none());
+    }
+
+    #[test]
+    fn menu_ids_and_error_keys_are_stable_and_fixed() {
+        for (format, id) in [
+            (ModelFormat::Gguf, MENU_ID_GGUF),
+            (ModelFormat::StrataPack, MENU_ID_STRATA_PACK),
+            (ModelFormat::BasaltPack, MENU_ID_BASALT_PACK),
+            (ModelFormat::SherpaOnnx, MENU_ID_SHERPA_ONNX),
+        ] {
+            assert_eq!(format_from_menu_id(id), Some(format));
+            assert_eq!(menu_id_for(format), id);
+        }
+        assert_eq!(format_from_menu_id("custom-engine-binding-unknown"), None);
+        assert_eq!(format_from_menu_id("show"), None);
+        assert_eq!(format_from_menu_id("quit"), None);
+        assert!(MENU_ID_GGUF.starts_with("custom-engine-binding:"));
+        assert_eq!(SUBMENU_ID, "custom-engine-binding-menu");
+    }
+}

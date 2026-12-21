@@ -75,6 +75,43 @@ printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-
 python3 -IBS tools/engine-package/pi_author.py pec
 ```
 
+`export` takes the same optional `overrides` and returns the copyable public
+package text in `text`: byte-identical to `author.py export` with an empty
+`local` object, at most 16 KiB UTF-8, with only the six package envelope fields
+(`id`, `version`, `name`, `kind`, `schemaVersion`, `engine`) and no local
+settings, private paths, hashes or wrapper. It is intentionally separate from
+`pec`: `pec` is the engine description for the desktop preview, while `export`
+is the full public package for a catalog submission. It accepts no local or
+path input, writes no file, and never submits, uploads, binds or authorizes.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py export
+```
+
+`verify` reads one JSON request object `{"package_text":"<received public
+package JSON text>"}` on stdin; the **entire UTF-8 request including the JSON
+envelope and all JSON escaping** must be at most 16 KiB. `package_text` must be
+the full six-envelope-field public package text (not a PEC description, file
+path, command or private field). It reuses the strict `author.py` package
+validation and returns the validated six-field PEC description text in `text`
+(byte-identical to `author.py pec` for that package), with fixed no-echo
+errors on invalid, PEC-only, private-field or oversized input. It reads no file
+or path, writes no file, and never installs, submits, binds, authorizes or
+executes.
+
+```sh
+python3 -IBS -c 'import json,sys; print(json.dumps({"package_text": sys.stdin.read()}))' \
+  < received-package.json |
+  python3 -IBS tools/engine-package/pi_author.py verify
+```
+
+Because JSON escaping and the envelope count against the 16 KiB request limit,
+some valid public packages whose text is close to 16 KiB may not fit in this
+Pi request. Do not raise the limit; for such a package use the existing offline
+`python3 -IBS tools/engine-package/author.py pec < received-public-package.json`
+entry to validate the package text and print the same PEC description.
+
 `preview` takes the same optional `overrides`, a local author `profile` (the
 same fields as `author.py preview`), and optionally both `private_profile` and
 `selected_file` for the existing local binding preview. It returns the private
@@ -117,8 +154,9 @@ for one session with:
 pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
-It registers one `plinth_author` tool with the `describe`, `preview`, `pec`
-and `cancel` actions, mapping them to the existing `pi_author.py` entry. It uses
+It registers one `plinth_author` tool with the `describe`, `preview`, `pec`,
+`export`, `verify` and `cancel` actions, mapping them to the existing
+`pi_author.py` entry. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
@@ -154,6 +192,56 @@ never reads model-selected paths, writes no file, and creates no binding,
 authorization or execution. `describe` remains available for structured
 inspection (`package`, `description`, digests and boundary flags); use `pec` for
 the directly copyable text.
+
+### Share a public package for a catalog submission
+
+Call `plinth_author` with `action:"export"` and optional public `overrides`;
+the returned content text is the exact public package bytes (identical to
+`author.py export` with `local:{}`), not the engine description and not a JSON
+wrapper. It contains exactly the six closed package envelope fields `id`,
+`version`, `name`, `kind`, `schemaVersion` and `engine`, is at most 16 KiB
+UTF-8 and has no trailing newline, local settings, private path, digest or log
+line:
+
+```json
+{"action":"export","overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}
+```
+
+This is deliberately separate from `pec` (the six-field PEC description for
+the Engines desktop preview). To share the package, the user must explicitly
+review the public fields, manually save the returned text unchanged to a file,
+derive its SHA-256 independently (including exact bytes/whitespace), and pass
+it to a chosen catalog submission workflow only if they decide to; for example
+`scripts/plugin_market/private_catalog.py DIR submit AUTHOR SHA256` reads raw
+package bytes from stdin. The tool never writes that file, hashes it, uploads,
+submits, binds, authorizes or executes anything, accepts no file/path/local
+input, and keeps `cancel` as a separate no-side-effect action.
+
+### Verify a received public package and get desktop PEC text
+
+Call `plinth_author` with `action:"verify"` and `package_text`: the exact
+public package JSON text received from another person. Only `action` and
+`package_text` are accepted; the text must be a full six-envelope-field
+package (not a PEC description, not a file path, command or private field).
+The tool checks the **entire UTF-8 request** `{"action":"verify",
+"package_text":"..."}` including JSON escaping and envelope against the
+existing 16 KiB limit before spawning; `pi_author.py` enforces the same limit
+on its request stdin. The tool reuses the same strict `author.py` validation
+and returns the validated six-field PEC description text as copyable content
+(byte-identical to `author.py pec` for that package), ready to paste into the
+Engines page custom engine preview for a read-only local check. Rejected or
+oversized input returns a fixed sanitized error with no echo of the received
+text; the output never mixes received untrusted names or instructions into the
+validated PEC fields. It reads no local file or path, writes nothing and never
+installs, submits, uploads, binds, authorizes or executes.
+
+If escaping and envelope make a valid package's verify request exceed 16 KiB,
+do not raise the limit: use the existing offline `python3 -IBS
+tools/engine-package/author.py pec < received-public-package.json` entry for
+that saved public package (it reads the package from stdin and prints the same
+PEC text without the Pi tool reading a path). Keep `verify` (received full
+package -> desktop PEC), `export` (template/overrides -> public package), and
+`pec` (template/overrides -> PEC) distinct.
 
 The extension is offline-simulated with the recorded tool interface and the
 real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:
@@ -249,5 +337,27 @@ protect a profile from its owner. A caller such as Pi must wait for explicit
 user consent before importing or revoking. The check is a point-in-time
 comparison. It neither establishes executable provenance nor checks catalog
 withdrawals. No engine is installed, launched, trusted or uploaded.
+
+### Unbinding, start authorization and uninstall are separate
+
+`binding.py revoke` is an unbind: it clears only the active local reference for
+one profile and one package SHA-256, retains that profile's stored public
+package bytes, leaves other bindings in that profile and every other profile
+unchanged, and never copies, modifies, moves or deletes the user's selected
+file. It is not an authorization to start and not an uninstall; no engine is
+installed, so this folder has no uninstall command. Any host removal of
+installed artifacts is a separate host operation and must not delete the
+user's original files.
+
+A start authorization is separate from a binding. `first_launch.FirstLaunch`
+keeps only one in-memory pending ticket per host session; `request` previews a
+bound reference and returns that single-use `start_confirmation`, and
+`confirm` consumes it for one checked handoff after explicit user consent. An
+import confirmation, another session's ticket, a stale ticket, or a ticket
+whose binding was revoked or changed is rejected; revoke followed by an
+identical rebind still does not revive the old ticket. Discard the host session
+(or replace its pending request) to cancel a pending authorization. One
+profile's unbind does not alter another profile's binding, files or pending
+ticket. These local tools run no engine and perform no real authorization.
 
 Run `python3 -IBS test_binding.py -v` for the isolated fixture tests.

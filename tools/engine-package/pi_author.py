@@ -17,7 +17,7 @@ if __name__ == "__main__":
 author = import_module("tools.engine-package.author")
 binding = import_module("tools.engine-package.binding")
 
-ACTIONS = ("describe", "preview", "pec", "cancel")
+ACTIONS = ("describe", "preview", "pec", "export", "verify", "cancel")
 OVERRIDES = {"id", "version", "name", "executable", "args", "formats"}
 BOUNDARY = {"writes_nothing": True, "authorized": False, "executed": False}
 
@@ -65,6 +65,31 @@ def pec(request):
     return dict(BOUNDARY, action="pec", text=text, bytes=len(raw))
 
 
+def export(request):
+    author.require(type(request) is dict and set(request) <= {"overrides"},
+                   "missing or unexpected fields")
+    package = adaptation(request.get("overrides", {}))
+    # Reuse author.py export: only the validated public package is serialized;
+    # local settings are always empty and never accepted from this entry.
+    exported = author.run("export", author.encode({"package": package, "local": {}}))
+    text = author.encode(exported).decode("utf-8")
+    raw = text.encode("utf-8")
+    author.require(len(raw) <= author.LIMIT, "package exceeds 16 KiB")
+    return dict(BOUNDARY, action="export", text=text, bytes=len(raw))
+
+
+def verify(request):
+    author.fields(request, "package_text")
+    author.require(isinstance(request["package_text"], str), "expected package text")
+    raw = request["package_text"].encode("utf-8")
+    author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
+    package = author.decode(raw)
+    pec = author.encode(author.validate(package))
+    author.require(len(pec) <= author.LIMIT, "PEC description exceeds 16 KiB")
+    return dict(BOUNDARY, action="verify", text=pec.decode("utf-8"),
+                bytes=len(pec))
+
+
 def preview(request):
     allowed = {"overrides", "profile", "private_profile", "selected_file"}
     author.require(type(request) is dict and "profile" in request
@@ -93,21 +118,25 @@ def cancel():
 
 
 def run(action, raw):
-    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|cancel")
+    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
     if action == "cancel":
         return cancel()
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
-    request = {} if action in ("describe", "pec") and not raw.strip() else author.decode(raw)
+    request = {} if action in ("describe", "pec", "export") and not raw.strip() else author.decode(raw)
     if action == "describe":
         return describe(request)
     if action == "pec":
         return pec(request)
+    if action == "export":
+        return export(request)
+    if action == "verify":
+        return verify(request)
     return preview(request)
 
 
 if __name__ == "__main__":
     try:
-        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|cancel")
+        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")

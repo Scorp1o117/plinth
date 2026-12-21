@@ -191,6 +191,9 @@ directory. The standalone demo below has no access to this history.
 伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
 
 Run `python3 -IBS scripts/plugin_market/test_private_catalog.py -v`.
+Run the two-profile end-to-end author → share → browse/PEC → confirm import → update/rollback regression with
+`python -IBS scripts/plugin_market/test_workflow.py -v`.
+用 `python -IBS scripts/plugin_market/test_workflow.py -v` 运行双配置作者投稿/分享、浏览与 PEC、确认导入、更新回滚端到端回归。
 
 ## Preview a share or offline package / 预览分享或离线包
 
@@ -239,6 +242,40 @@ permissions, or runs an engine.
 ```sh
 python -IBS scripts/plugin_market/browse.py "$DIR" "$PROFILE" "$FILE" '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}'
 ```
+
+Use `--query QUERY` (or `--query=QUERY`) to filter the initial list with the
+existing catalog search: a case-insensitive substring over the share key
+(`author/id@version`) and public name (v1 packages have no separate description
+field). Numbers refer only to the filtered snapshot and remain bound to those
+entries during the lock/revalidation step; an empty filter result cancels safely,
+and withdrawal, cancel and `--pec` behavior are unchanged.
+用 `--query QUERY`（或 `--query=QUERY`）复用现有目录搜索按分享键
+（`author/id@version`）与公开名称做不区分大小写子串筛选（v1 包没有独立描述字段）；
+编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
+`--pec` 纯输出行为不变。
+
+### Compare the selected version with an old share / 与显式旧版分享比较
+
+Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
+share from the same catalog after selecting the new version; `browse.py DIR
+--compare-old OLD_SHARE [--json]` needs no profile/file, and the full existing
+form validates local inputs internally without printing them. The read-only
+result reuses the existing compare classification and same-snapshot lock
+revalidation, and shows old/new source, version, withdrawn status and public PEC
+declaration changes (`schema/contract/engine_id/executable/args/formats`); it
+never prints private preview parameters, local paths, or a confirmation token,
+and writes no binding, authorization, installation, rollback or automatic
+change. Unknown old shares and option conflicts are rejected explicitly; old
+withdrawn/cross-package/invalid cases follow existing compare policy and never
+silently swap packages. Default output and `--pec` pure output are unchanged;
+`--pec` with `--compare-old` is a conflict.
+用 `--compare-old OLD_SHARE`（别名 `--compare OLD_SHARE`）在选定新版本后与同一目录中
+显式旧版比较；`browse.py DIR --compare-old OLD_SHARE [--json]` 不需要配置/文件，完整原有
+形式仅在内部校验本地输入且不输出。只读结果复用既有比较分类与同快照重取锁复核，展示旧/新
+来源、版本、撤回状态与公开 PEC 声明变化（`schema/contract/engine_id/executable/args/formats`），
+不展示私有预览参数、本机路径或确认票，不写绑定/授权、不安装、不回滚、不自动变更；未知旧版
+与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
+`--pec` 与 `--compare-old` 冲突。
 
 Enter a listed number or exact share. A blank line, `q` or `cancel` stops
 without showing a preview or writing anything. `--json` emits the structured

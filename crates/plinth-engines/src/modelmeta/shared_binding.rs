@@ -2390,6 +2390,7 @@ mod tests {
 
     #[test]
     fn remove_preserves_shared_binding_recovery_data() {
+        let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         use plinth_runtime::progress::NullSink;
         for (case, retained) in [("pending", false), ("retained", true)] {
             let temp = tempfile::tempdir().unwrap();
@@ -2437,6 +2438,7 @@ mod tests {
 
     #[test]
     fn replace_import_preserves_shared_binding_recovery_data() {
+        let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         use plinth_runtime::progress::NullSink;
         for (case, retained) in [("pending", false), ("retained", true)] {
             let temp = tempfile::tempdir().unwrap();

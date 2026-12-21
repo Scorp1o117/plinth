@@ -196,6 +196,8 @@ pub fn run() {
     let setup_state = app_state.clone();
     let window_state = app_state.clone();
     let builder = tauri::Builder::default();
+    #[cfg(not(test))]
+    let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
     #[cfg(all(windows, not(test)))]
     let builder = builder
         .plugin(byok::listing_lifecycle())
