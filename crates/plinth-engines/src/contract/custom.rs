@@ -313,13 +313,17 @@ mod tests {
         assert!(preview.declared);
         assert!(matches!(preview.support, Support::Unknown { .. }));
 
-        let minimal = Description::import(
-            r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"third-party","executable":"bin/run","args":["--model","{model}","--port","{port}"],"formats":[]}"#,
-        )
-        .unwrap();
-        let minimal = minimal.preview(ModelFormat::Gguf, None);
-        assert_eq!(minimal.slots(), vec!["model", "port"]);
-        assert_eq!(minimal.fixed_args(), 2);
+        // Shared with tools/engine-package/test_author.py so Python and Rust
+        // consume one reordered synthetic description without duplicating JSON.
+        let shared_text = include_str!("../../tests/fixtures/preview-slots.json");
+        let shared = Description::import(shared_text).unwrap();
+        assert_eq!(Description::import(&format!("{shared_text}\n")).unwrap(), shared);
+        assert_eq!(Description::import(&format!("{shared_text}\r\n")).unwrap(), shared);
+        let shared = shared.preview(ModelFormat::Gguf, None);
+        let mut shared_slots = shared.slots();
+        shared_slots.sort_unstable();
+        assert_eq!(shared_slots, vec!["loopback", "model", "port"]);
+        assert_eq!(shared.fixed_args(), 3);
 
         // Defensive summary on arbitrary args: empty, duplicate and unknown tokens do not panic or leak values.
         fn make_preview<'a>(key: &'a EngineKey, exe: &'a str, args: &'a [String]) -> Preview<'a> {
