@@ -71,6 +71,7 @@ export const api = {
   engineScanList: () => call('engine_scan_list'),
   engineScanAdd: (path) => call('engine_scan_add', { path }),
   engineScanRemove: (path) => call('engine_scan_remove', { path }),
+  enginePreviewDescription: (description, format) => call('engine_preview_description', { description, format }),
   engineUseFound: (engine, root, pick_sample = false, health_only = false) => call('engine_use_found', { engine, root, pick_sample, health_only }),
   engineInstall: (engine, confirm = false) => call('engine_install', { engine, confirm }),
   engineInstallPlan: (engine) => call('engine_install_plan', { engine }),

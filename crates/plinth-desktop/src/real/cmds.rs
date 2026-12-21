@@ -392,6 +392,11 @@ pub fn engine_scan_remove(app: A<'_>, req: PathReq) -> R<Value> {
     engine::engine_scan_remove(app.inner(), &req.path)
 }
 
+#[tauri::command]
+pub fn engine_preview_description(req: crate::custom_engine_preview::CustomEnginePreviewReq) -> R<Value> {
+    crate::custom_engine_preview::preview_description(req).map_err(|error| error.to_string())
+}
+
 #[derive(Deserialize)]
 pub struct UseFoundReq {
     #[serde(default)]

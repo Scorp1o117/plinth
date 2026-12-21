@@ -226,6 +226,7 @@ pub fn run() {
             cmds::engine_scan_add,
             cmds::engine_scan_remove,
             cmds::engine_use_found,
+            cmds::engine_preview_description,
             cmds::engine_install,
             cmds::engine_install_plan,
             engupd::engine_updates_check,
