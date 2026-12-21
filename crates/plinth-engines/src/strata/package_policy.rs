@@ -17,10 +17,11 @@ use super::packages::{
 };
 use crate::{
     download::sha256_file,
-    engine_manifest::{self, TrustedManifest},
+    engine_manifest::{self, Doc, TrustedManifest},
     types::EngineId,
     update::{other::TargetFile, ChecksumTrust},
 };
+use plinth_runtime::budget::Budget;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -57,6 +58,19 @@ pub trait PackageHost {
     fn recheck(&self, package: &Installed) -> Result<()>;
     fn control_support(&self, package: &Installed, control: &Installed) -> Result<Option<String>>;
     fn smoke(&self, selection: &Activation) -> Result<()>;
+
+    /// Library root for scratch proof extractions; hosts without one keep the
+    /// platform temporary directory. Only the library root can be charged and
+    /// refunded against the library's disk budget by path.
+    fn library_root(&self) -> Option<&Path> {
+        None
+    }
+
+    /// Optional disk budget inherited from the installation updater. A host
+    /// without one does not invent a limit.
+    fn budget(&self) -> Option<Budget> {
+        None
+    }
 }
 
 /// A local archive whose path, size and SHA-256 matched both the existing
@@ -113,7 +127,8 @@ impl StagedPackage {
 /// proofs. Official installation and explicit local import are separate
 /// serialized operations; a proof never becomes a blanket authorization.
 pub struct SignedPackagePolicy<'a> {
-    manifest: &'a TrustedManifest,
+    doc: Doc,
+    sequence: u64,
     host: &'a dyn PackageHost,
     official: Mutex<HashMap<Key, VerifiedArchive>>,
     local: Mutex<HashSet<Key>>,
@@ -129,11 +144,11 @@ impl<'a> SignedPackagePolicy<'a> {
     /// this adapter refuses an older document but does not persist or advance
     /// that watermark itself.
     pub fn new(
-        manifest: &'a TrustedManifest,
+        manifest: &TrustedManifest,
         accepted_sequence: u64,
         host: &'a dyn PackageHost,
     ) -> Result<Self> {
-        let doc = manifest.doc();
+        let doc = manifest.doc().clone();
         require(
             doc.schema == engine_manifest::SCHEMA,
             "unsupported signed engine manifest schema",
@@ -143,7 +158,35 @@ impl<'a> SignedPackagePolicy<'a> {
             "signed engine manifest is older than the accepted sequence",
         )?;
         Ok(Self {
-            manifest,
+            sequence: doc.sequence,
+            doc,
+            host,
+            official: Mutex::new(HashMap::new()),
+            local: Mutex::new(HashSet::new()),
+            official_operation: Mutex::new(()),
+            local_operation: Mutex::new(()),
+        })
+    }
+
+    /// Test-only construction with an already parsed document. Production
+    /// callers still need the opaque [`TrustedManifest`] through [`Self::new`].
+    #[cfg(test)]
+    pub(crate) fn for_test_doc(
+        doc: Doc,
+        accepted_sequence: u64,
+        host: &'a dyn PackageHost,
+    ) -> Result<Self> {
+        require(
+            doc.schema == engine_manifest::SCHEMA,
+            "unsupported signed engine manifest schema",
+        )?;
+        require(
+            doc.sequence >= accepted_sequence,
+            "signed engine manifest is older than the accepted sequence",
+        )?;
+        Ok(Self {
+            sequence: doc.sequence,
+            doc,
             host,
             official: Mutex::new(HashMap::new()),
             local: Mutex::new(HashSet::new()),
@@ -153,11 +196,11 @@ impl<'a> SignedPackagePolicy<'a> {
     }
 
     pub fn manifest_sequence(&self) -> u64 {
-        self.manifest.sequence()
+        self.sequence
     }
 
     fn signed_entry(&self, asset: &Asset) -> Result<()> {
-        let versions = self.manifest.doc().versions(EngineId::Strata);
+        let versions = self.doc.versions(EngineId::Strata);
         let matching: Vec<_> = versions
             .iter()
             .filter(|version| {
@@ -237,11 +280,18 @@ impl<'a> SignedPackagePolicy<'a> {
                 super::package_host::verify_directory_matches(candidate.root(), &expected)?;
             }
             _ => {
-                let scratch = tempfile::Builder::new()
-                    .prefix(".strata-archive-proof-")
-                    .tempdir()?;
-                let contents =
-                    super::package_host::archive_contents(&asset, archive.path(), scratch.path())?;
+                let budget = self.host.budget();
+                let scratch_parent = self
+                    .host
+                    .library_root()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(std::env::temp_dir);
+                let contents = super::package_host::archive_contents(
+                    &asset,
+                    archive.path(),
+                    &scratch_parent,
+                    budget.as_ref(),
+                )?;
                 let derived = contents
                     .candidate
                     .ok_or_else(|| invalid("verified archive has no component identity"))?;
@@ -363,7 +413,13 @@ impl<'a> SignedPackagePolicy<'a> {
         // The signed manifest lists only the archive digest for Control. Derive
         // the complete file table from the verified archive itself instead of
         // trusting caller-supplied facts or a later writable receipt.
-        let expected = super::package_host::archive_files(&asset, archive, store.library_root())?;
+        let budget = self.host.budget();
+        let expected = super::package_host::archive_files(
+            &asset,
+            archive,
+            store.library_root(),
+            budget.as_ref(),
+        )?;
         require(
             super::package_host::canonical_files(files)? == expected,
             "supplied Control file table differs from the verified archive",

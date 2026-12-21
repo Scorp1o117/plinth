@@ -5,11 +5,15 @@ use crate::{
     strata::packages::{catalog, Choice, Feed, Policy, Producer, State, Track},
     Library,
 };
+use plinth_runtime::budget::Budget;
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Arc,
+use std::{
+    io::Write as _,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
 };
 use tempfile::tempdir;
 
@@ -588,6 +592,7 @@ fn synthetic_host(library: &Path, doc: Doc, accepted_sequence: u64) -> VerifiedP
             sequence,
             accepted_sequence,
         }),
+        budget: None,
     }
 }
 
@@ -844,4 +849,453 @@ fn manifest_freshness_boundaries_match_install_rules_with_controlled_time() {
         manifest_freshness_at(&library, &doc, doc.sequence + 1, expiry).unwrap(),
         doc.sequence + 1
     );
+}
+
+struct SyntheticArchivePackage {
+    asset: Asset,
+    target: TargetFile,
+    archive: Vec<u8>,
+    unpacked_bytes: u64,
+    entry: SyntheticEntry,
+}
+
+fn synthetic_archive_package(
+    payload: &[u8],
+    version: &str,
+    build: &str,
+    tag: &str,
+) -> SyntheticArchivePackage {
+    let source = tempdir().unwrap();
+    let root = source.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("strata.exe"), payload).unwrap();
+    let exe_sha = crate::download::sha256_file(&root.join("strata.exe")).unwrap();
+    let manifest = json!({
+        "schema_version": 2,
+        "id": "strata-engine",
+        "name": "strata-engine",
+        "shape": "",
+        "build_id": build,
+        "backend": "cuda",
+        "variant": "cuda13",
+        "archs": ["sm_89"],
+        "platform": "windows-x86_64",
+        "version": version,
+        "entrypoint": "strata.exe",
+        "features": ["strata_on_main"],
+        "files": [{"path": "strata.exe", "bytes": payload.len(), "sha256": exe_sha}]
+    });
+    fs::write(
+        root.join("engine-component.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let candidate = crate::strata::packages::inspect(&root, "windows-x86_64").unwrap();
+    let unpacked_bytes: u64 = candidate.files().iter().map(|file| file.bytes).sum();
+    let name = format!("strata-engine-{version}-windows-x86_64-cuda-cuda13.zip");
+    let archive_path = source.path().join(&name);
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for file in candidate.files() {
+            writer.start_file(&file.path, options).unwrap();
+            writer
+                .write_all(&fs::read(root.join(&file.path)).unwrap())
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let archive = fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive));
+    let source = Producer {
+        tag: tag.into(),
+        name: name.clone(),
+        url: format!(
+            "https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"
+        ),
+        size: archive.len() as u64,
+        sha256: archive_sha.clone(),
+    };
+    let asset = Asset {
+        key: candidate.key().clone(),
+        source,
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec!["sm_89".into()],
+    };
+    let target = TargetFile {
+        name: name.clone(),
+        url: asset.source.url.clone(),
+        size: asset.source.size,
+        sha256: Some(archive_sha.clone()),
+        trust: ChecksumTrust::SignedManifest,
+    };
+    let entry = SyntheticEntry {
+        version: version.into(),
+        tag: tag.into(),
+        name,
+        size: asset.source.size,
+        sha256: archive_sha,
+    };
+    SyntheticArchivePackage {
+        asset,
+        target,
+        archive,
+        unpacked_bytes,
+        entry,
+    }
+}
+
+fn synthetic_control_archive_package(
+    payload: &[u8],
+    version: &str,
+    tag: &str,
+) -> SyntheticArchivePackage {
+    let source = tempdir().unwrap();
+    let root = source.path().join("control");
+    let bundle = serde_json::to_vec(&json!({
+        "component": "strata-control",
+        "version": version,
+        "platform": "windows-x86_64"
+    }))
+    .unwrap();
+    let entries: Vec<(&str, Vec<u8>)> = vec![
+        ("BUNDLE.json", bundle),
+        ("strata.py", b"print('synthetic')".to_vec()),
+        ("serve/server.py", b"synthetic".to_vec()),
+        ("python/python.exe", payload.to_vec()),
+    ];
+    let mut files = Vec::new();
+    for (path, bytes) in &entries {
+        let target = root.join(path);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, bytes).unwrap();
+        files.push(FileEntry {
+            path: (*path).into(),
+            bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let unpacked_bytes: u64 = files.iter().map(|file| file.bytes).sum();
+    let digest = hex::encode(Sha256::digest(serde_json::to_vec(&files).unwrap()));
+    let key = Key {
+        track: Track {
+            kind: Kind::Control,
+            platform: Some("windows-x86_64".into()),
+            backends: vec![],
+            variant: String::new(),
+        },
+        version: version.into(),
+        build_id: digest.clone(),
+        fingerprint: digest,
+    };
+    let name = format!("strata-control-{version}.zip");
+    let archive_path = source.path().join(&name);
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for (path, bytes) in &entries {
+            writer.start_file(*path, options).unwrap();
+            writer.write_all(bytes).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let archive = fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive));
+    let source = Producer {
+        tag: tag.into(),
+        name: name.clone(),
+        url: format!(
+            "https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"
+        ),
+        size: archive.len() as u64,
+        sha256: archive_sha.clone(),
+    };
+    let asset = Asset {
+        key,
+        source,
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec![],
+    };
+    let target = TargetFile {
+        name: name.clone(),
+        url: asset.source.url.clone(),
+        size: asset.source.size,
+        sha256: Some(archive_sha.clone()),
+        trust: ChecksumTrust::SignedManifest,
+    };
+    let entry = SyntheticEntry {
+        version: version.into(),
+        tag: tag.into(),
+        name,
+        size: asset.source.size,
+        sha256: archive_sha,
+    };
+    SyntheticArchivePackage {
+        asset,
+        target,
+        archive,
+        unpacked_bytes,
+        entry,
+    }
+}
+
+struct ArchiveDownloader {
+    bytes: Vec<u8>,
+    budget: Option<Budget>,
+    calls: AtomicUsize,
+}
+
+impl Downloader for ArchiveDownloader {
+    fn download(&self, req: &DownloadRequest, _: &dyn Progress) -> crate::Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let len = self.bytes.len() as u64;
+        if let Some(budget) = &self.budget {
+            let tally = budget.begin("download verified Strata archive", len)?;
+            fs::write(&req.dest, &self.bytes).map_err(|source| crate::Error::Io {
+                path: req.dest.clone(),
+                source,
+            })?;
+            tally.charge_path(&req.dest, len)?;
+            tally.wrote(len)?;
+            tally.finish()?;
+            return Ok(());
+        }
+        fs::write(&req.dest, &self.bytes).map_err(|source| crate::Error::Io {
+            path: req.dest.clone(),
+            source,
+        })?;
+        Ok(())
+    }
+}
+
+fn install_archive_package(
+    library: &Path,
+    doc: &Doc,
+    package: &SyntheticArchivePackage,
+    budget: Option<Budget>,
+    sink: &dyn Progress,
+    charge_download: bool,
+) -> (Result<Installed>, Arc<ArchiveDownloader>) {
+    let downloader = Arc::new(ArchiveDownloader {
+        bytes: package.archive.clone(),
+        budget: if charge_download { budget.clone() } else { None },
+        calls: AtomicUsize::new(0),
+    });
+    let updater = Updater::new(Library::new(library), &[], None)
+        .unwrap()
+        .with_downloader(downloader.clone())
+        .with_budget(budget.clone());
+    let host = synthetic_host(library, doc.clone(), 0).with_budget(budget.clone());
+    let policy = SignedPackagePolicy::for_test_doc(doc.clone(), 0, &host).unwrap();
+    let store = Store::new(library, &policy).unwrap();
+    let result = install_verified_prepared(
+        &updater,
+        &host,
+        &policy,
+        &store,
+        &package.asset,
+        &package.target,
+        sink,
+        budget,
+    );
+    (result, downloader)
+}
+
+fn no_proof_or_stage_leftovers(library: &Path) {
+    for entry in fs::read_dir(library).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with(".strata-package-")
+                && !name.starts_with(".strata-archive-proof-"),
+            "unexpected staging leftover: {name}"
+        );
+    }
+}
+
+#[test]
+fn budget_peak_counts_retained_archive_and_verification_unpack() {
+    for charge_download in [true, false] {
+        let synthetic = setup_synthetic_library();
+        let (_, pointer) = activate_saved_selection(&synthetic);
+        let library = synthetic.lib.path();
+        let package = synthetic_archive_package(
+            b"budget peak engine payload",
+            "0.1.77",
+            "build-peak",
+            "v0.2.30",
+        );
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let archive_bytes = package.asset.source.size;
+        let unpacked_bytes = package.unpacked_bytes;
+        let peak = archive_bytes + 2 * unpacked_bytes;
+
+        let exact = Budget::new(library, peak);
+        let (result, downloader) =
+            install_archive_package(library, &doc, &package, Some(exact.clone()), &NoProgress, charge_download);
+        let installed = result.unwrap();
+        assert_eq!(installed.key, package.asset.key);
+        assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exact.used().unwrap(), archive_bytes + unpacked_bytes);
+        assert_eq!(active_pointer_bytes(library), pointer);
+        assert!(library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .join(&package.asset.source.name)
+            .is_file());
+        assert!(library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .is_file());
+        no_proof_or_stage_leftovers(library);
+
+        let synthetic = setup_synthetic_library();
+        let (_, pointer) = activate_saved_selection(&synthetic);
+        let library = synthetic.lib.path();
+        let package = synthetic_archive_package(
+            b"budget peak engine payload",
+            "0.1.77",
+            "build-peak",
+            "v0.2.30",
+        );
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let insufficient = Budget::new(library, peak - 1);
+        let (result, _) =
+            install_archive_package(library, &doc, &package, Some(insufficient.clone()), &NoProgress, charge_download);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Disk budget"), "{error}");
+        assert_eq!(insufficient.used().unwrap(), 0);
+        assert_eq!(active_pointer_bytes(library), pointer);
+        assert!(!library.join("engines/strata").join(package.asset.key.directory()).exists());
+        assert!(!library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .exists());
+        assert!(!library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .exists());
+        no_proof_or_stage_leftovers(library);
+    }
+}
+
+struct ExternalUseOnProgress {
+    budget: Budget,
+    fired: AtomicBool,
+}
+
+impl Progress for ExternalUseOnProgress {
+    fn event(&self, _: crate::adapter::ProgressEvent) {
+        if self.fired.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let path = self.budget.ledger_path();
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        ledger["used_bytes"] = json!(self.budget.limit() + 1);
+        fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn budget_overflow_fails_install_and_preserves_old_selection() {
+    let synthetic = setup_synthetic_library();
+    let (_, pointer) = activate_saved_selection(&synthetic);
+    let library = synthetic.lib.path();
+    let payload = vec![7u8; 2_500_000];
+    let package = synthetic_archive_package(&payload, "0.1.77", "build-overflow", "v0.2.30");
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let limit = package.asset.source.size + 2 * package.unpacked_bytes;
+    let budget = Budget::new(library, limit);
+    let sink = ExternalUseOnProgress {
+        budget: budget.clone(),
+        fired: AtomicBool::new(false),
+    };
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget),
+        &sink,
+        true,
+    );
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("Disk budget"), "{error}");
+    assert_eq!(active_pointer_bytes(library), pointer);
+    assert!(!library.join("engines/strata").join(package.asset.key.directory()).exists());
+    assert!(!library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .exists());
+    assert!(!library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .exists());
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn selection_recheck_enforces_verification_unpack_budget_without_changing_old_selection() {
+    let library = tempdir().unwrap();
+    let lib = library.path();
+    let first = synthetic_control_archive_package(b"small payload", "0.1.77", "v0.2.30");
+    let second = synthetic_control_archive_package(&vec![3u8; 4096], "0.1.78", "v0.2.30");
+    assert!(first.unpacked_bytes < second.unpacked_bytes);
+    let entries = vec![first.entry.clone(), second.entry.clone()];
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &entries);
+    let (installed_first, _) = install_archive_package(lib, &doc, &first, None, &NoProgress, false);
+    let first_installed = installed_first.unwrap();
+    let (installed_second, _) = install_archive_package(lib, &doc, &second, None, &NoProgress, false);
+    let second_installed = installed_second.unwrap();
+
+    let host = synthetic_host(lib, doc.clone(), 0);
+    let policy = SignedPackagePolicy::for_test_doc(doc.clone(), 0, &host).unwrap();
+    let store = Store::new(lib, &policy).unwrap();
+    let saved = policy
+        .select(&store, &first_installed.key, None)
+        .unwrap();
+    assert_eq!(
+        saved.active.as_ref().map(|a| a.package.root.clone()),
+        Some(first_installed.root.clone())
+    );
+    let pointer = active_pointer_bytes(lib);
+
+    let low_budget = Budget::new(lib, second.unpacked_bytes - 1);
+    let low_host = synthetic_host(lib, doc.clone(), 0).with_budget(Some(low_budget.clone()));
+    let low_policy = SignedPackagePolicy::for_test_doc(doc.clone(), 0, &low_host).unwrap();
+    let low_store = Store::new(lib, &low_policy).unwrap();
+    let inventory = low_store.inventory().unwrap();
+    assert_eq!(inventory.rows.len(), 1);
+    assert!(inventory
+        .rejected
+        .iter()
+        .any(|(_, reason)| reason.contains("Disk budget")));
+    assert!(low_policy
+        .select(&low_store, &second_installed.key, None)
+        .is_err());
+    assert_eq!(low_budget.used().unwrap(), 0);
+    assert_eq!(low_store.state(&first_installed.key.track).unwrap(), saved);
+    assert_eq!(active_pointer_bytes(lib), pointer);
+
+    let exact_budget = Budget::new(lib, second.unpacked_bytes);
+    let exact_host = synthetic_host(lib, doc.clone(), 0).with_budget(Some(exact_budget.clone()));
+    let exact_policy = SignedPackagePolicy::for_test_doc(doc.clone(), 0, &exact_host).unwrap();
+    let exact_store = Store::new(lib, &exact_policy).unwrap();
+    let selected = exact_policy
+        .select(&exact_store, &second_installed.key, None)
+        .unwrap();
+    assert_eq!(
+        selected.active.as_ref().map(|a| a.package.root.clone()),
+        Some(second_installed.root.clone())
+    );
+    assert_eq!(exact_budget.used().unwrap(), 0);
+    no_proof_or_stage_leftovers(lib);
 }

@@ -31,12 +31,13 @@ use crate::{
     types::EngineId,
     update::{other::TargetFile, ChecksumTrust, Updater},
 };
+use plinth_runtime::budget::{Budget, Deleted};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -227,6 +228,7 @@ pub(super) fn archive_contents(
     asset: &Asset,
     archive: &Path,
     scratch_parent: &Path,
+    budget: Option<&Budget>,
 ) -> Result<ArchiveContents> {
     plain_path(archive)?;
     plain_path(scratch_parent)?;
@@ -239,49 +241,68 @@ pub(super) fn archive_contents(
         .tempdir_in(scratch_parent)?;
     plain_path(scratch.path())?;
     let unpacked = scratch.path().join("unpacked");
-    extract_archive(asset, archive, &unpacked, &NoProgress, None)?;
+    let written = extract_archive(asset, archive, &unpacked, &NoProgress, budget)?;
     plain_path(&unpacked)?;
-    match &asset.key.track.kind {
-        Kind::Control => {
-            let actual = actual_files(&unpacked, false)?;
-            let files = canonical_files(&actual)?;
-            check_control_metadata(&unpacked, &files, &asset.key)?;
-            Ok(ArchiveContents {
-                files,
-                candidate: None,
-            })
+    let result = (|| -> Result<ArchiveContents> {
+        match &asset.key.track.kind {
+            Kind::Control => {
+                let actual = actual_files(&unpacked, false)?;
+                let files = canonical_files(&actual)?;
+                check_control_metadata(&unpacked, &files, &asset.key)?;
+                Ok(ArchiveContents {
+                    files,
+                    candidate: None,
+                })
+            }
+            Kind::Drafter { .. } => {
+                let inspected = super::packages::inspect_drafter(&unpacked, asset)?;
+                let files = verify_files(&unpacked, inspected.files())?;
+                Ok(ArchiveContents {
+                    files,
+                    candidate: Some(inspected),
+                })
+            }
+            _ => {
+                let platform = asset
+                    .key
+                    .track
+                    .platform
+                    .as_deref()
+                    .ok_or_else(|| invalid("executable package has no platform"))?;
+                let inspected = super::packages::inspect(&unpacked, platform)?;
+                let files = verify_files(&unpacked, inspected.files())?;
+                Ok(ArchiveContents {
+                    files,
+                    candidate: Some(inspected),
+                })
+            }
         }
-        Kind::Drafter { .. } => {
-            let inspected = super::packages::inspect_drafter(&unpacked, asset)?;
-            let files = verify_files(&unpacked, inspected.files())?;
-            Ok(ArchiveContents {
-                files,
-                candidate: Some(inspected),
-            })
-        }
-        _ => {
-            let platform = asset
-                .key
-                .track
-                .platform
-                .as_deref()
-                .ok_or_else(|| invalid("executable package has no platform"))?;
-            let inspected = super::packages::inspect(&unpacked, platform)?;
-            let files = verify_files(&unpacked, inspected.files())?;
-            Ok(ArchiveContents {
-                files,
-                candidate: Some(inspected),
-            })
+    })();
+    let closed = scratch.close();
+    if closed.is_ok() && written > 0 {
+        if let Some(budget) = budget {
+            budget
+                .give_back_deleted(
+                    &[Deleted {
+                        path: unpacked,
+                        freed: written,
+                    }],
+                    "verification unpack",
+                )
+                .map_err(|error| crate_error(error.into()))?;
         }
     }
+    closed?;
+    result
 }
 
 pub(super) fn archive_files(
     asset: &Asset,
     archive: &Path,
     scratch_parent: &Path,
+    budget: Option<&Budget>,
 ) -> Result<Vec<FileEntry>> {
-    Ok(archive_contents(asset, archive, scratch_parent)?.files)
+    Ok(archive_contents(asset, archive, scratch_parent, budget)?.files)
 }
 
 pub(super) fn verify_directory_matches(root: &Path, expected: &[FileEntry]) -> Result<()> {
@@ -415,6 +436,7 @@ struct VerificationRecord {
 pub struct VerifiedPackageHost {
     library: PathBuf,
     manifest: Option<ManifestState>,
+    budget: Option<Budget>,
 }
 
 impl VerifiedPackageHost {
@@ -426,9 +448,13 @@ impl VerifiedPackageHost {
             library.is_dir(),
             "library root must be an existing directory",
         )?;
+        let budget = crate::Library::new(library.to_path_buf())
+            .budget()
+            .map_err(crate_error)?;
         Ok(Self {
             library: library.to_path_buf(),
             manifest: Some(ManifestState::from_trusted(manifest, accepted_sequence)?),
+            budget,
         })
     }
 
@@ -441,7 +467,8 @@ impl VerifiedPackageHost {
                 problem.sentence()
             ))
         })?;
-        Self::new(library, &trusted, accepted_sequence)
+        let budget = updater.budget().map_err(crate_error)?;
+        Ok(Self::new(library, &trusted, accepted_sequence)?.with_budget(budget))
     }
 
     /// Create a host with no current trusted manifest. This exists so a caller
@@ -454,10 +481,19 @@ impl VerifiedPackageHost {
             library.is_dir(),
             "library root must be an existing directory",
         )?;
+        let budget = crate::Library::new(library.to_path_buf())
+            .budget()
+            .map_err(crate_error)?;
         Ok(Self {
             library: library.to_path_buf(),
             manifest: None,
+            budget,
         })
+    }
+
+    pub(crate) fn with_budget(mut self, budget: Option<Budget>) -> Self {
+        self.budget = budget;
+        self
     }
 
     pub fn library(&self) -> &Path {
@@ -607,7 +643,8 @@ impl PackageHost for VerifiedPackageHost {
         let expected = match &package.key.track.kind {
             Kind::Control => {
                 let archive = self.require_verified_archive(asset)?;
-                let contents = archive_contents(asset, &archive, &self.library)?;
+                let contents =
+                    archive_contents(asset, &archive, &self.library, self.budget.as_ref())?;
                 check_control_metadata(&package.root, &contents.files, &package.key)?;
                 require(package.entry == "strata.py", "incorrect Control entrypoint")?;
                 require(
@@ -627,7 +664,8 @@ impl PackageHost for VerifiedPackageHost {
             }
             _ => {
                 let archive = self.require_verified_archive(asset)?;
-                let contents = archive_contents(asset, &archive, &self.library)?;
+                let contents =
+                    archive_contents(asset, &archive, &self.library, self.budget.as_ref())?;
                 let candidate = contents
                     .candidate
                     .ok_or_else(|| invalid("verified archive has no component identity"))?;
@@ -695,6 +733,14 @@ impl PackageHost for VerifiedPackageHost {
         }
         Ok(())
     }
+
+    fn library_root(&self) -> Option<&Path> {
+        Some(&self.library)
+    }
+
+    fn budget(&self) -> Option<Budget> {
+        self.budget.clone()
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -737,14 +783,104 @@ fn restore_record(host: &VerifiedPackageHost, key: &Key, previous: Option<Vec<u8
     }
 }
 
-/// Store the verified release archive under the library before publishing the
-/// package. Returns `true` when this call created the archive path (so a later
-/// failure can remove it again).
+struct RetainedArchive {
+    path: PathBuf,
+    created: bool,
+}
+
+fn refund_deleted(
+    budget: Option<&Budget>,
+    path: &Path,
+    freed: u64,
+    what: &str,
+) -> Result<()> {
+    if let Some(budget) = budget {
+        if freed > 0 {
+            budget
+                .give_back_deleted(
+                    &[Deleted {
+                        path: path.to_path_buf(),
+                        freed,
+                    }],
+                    what,
+                )
+                .map_err(|error| crate_error(error.into()))?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_retained_archive(asset: &Asset, retained: &RetainedArchive, budget: Option<&Budget>) {
+    if !retained.created {
+        return;
+    }
+    let removed = match fs::remove_file(&retained.path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => false,
+    };
+    if removed {
+        let _ = refund_deleted(
+            budget,
+            &retained.path,
+            asset.source.size,
+            "removed failed installation's retained Strata archive",
+        );
+    }
+    if let Some(parent) = retained.path.parent() {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+fn tree_file_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                dirs.push(path);
+            } else if metadata.is_file() {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
+}
+
+fn cleanup_stage(stage: tempfile::TempDir, budget: Option<&Budget>) {
+    let path = stage.path().to_path_buf();
+    let freed = tree_file_bytes(&path);
+    if stage.close().is_ok() && freed > 0 {
+        if let Some(budget) = budget {
+            let _ = budget.give_back_deleted(
+                &[Deleted {
+                    path,
+                    freed,
+                }],
+                "removed failed verified Strata staging",
+            );
+        }
+    }
+}
+
+/// Move the verified release archive under the library before publishing the
+/// package. Existing retained archives are verified without replacing them.
+/// The download charge follows the archive; a downloader that did not charge
+/// it is charged once at the retained path instead. The returned `created`
+/// flag lets a failed install remove and refund a newly retained archive.
 fn persist_verified_archive(
     host: &VerifiedPackageHost,
     asset: &Asset,
     archive: &Path,
-) -> Result<bool> {
+    budget: Option<&Budget>,
+) -> Result<RetainedArchive> {
     verify_archive_file(asset, archive)?;
     let path = host.verification_archive_path(&asset.key, &asset.source.name);
     let parent = path
@@ -758,31 +894,122 @@ fn persist_verified_archive(
                 "verified archive store holds a different or damaged archive: {error}"
             ))
         })?;
-        return Ok(false);
+        // The staged download is a duplicate of the retained archive. Remove
+        // it now and return its charge so it does not count as retained bytes.
+        plain_path(archive)?;
+        fs::remove_file(archive)?;
+        refund_deleted(
+            budget,
+            archive,
+            asset.source.size,
+            "removed duplicate staged Strata archive",
+        )?;
+        return Ok(RetainedArchive {
+            path,
+            created: false,
+        });
     }
     fs::create_dir_all(parent)?;
     plain_path(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    let mut source = File::open(archive)?;
-    io::copy(&mut source, temp.as_file_mut())?;
-    temp.as_file_mut().sync_all()?;
-    temp.persist(&path)
-        .map_err(|error| io::Error::new(error.error.kind(), error.error.to_string()))?;
+    plain_path(archive)?;
+    let size = asset.source.size;
+    let mut moved_charge = 0u64;
+    if let Some(budget) = budget {
+        moved_charge = budget
+            .rename_charged(archive, &path)
+            .map_err(|error| crate_error(error.into()))?;
+    }
+    if moved_charge > 0 {
+        if let Err(error) = fs::rename(archive, &path) {
+            if let Some(budget) = budget {
+                let _ = budget.rename_charged(&path, archive);
+            }
+            return Err(error.into());
+        }
+    } else {
+        fs::rename(archive, &path)?;
+        if let Some(budget) = budget {
+            let charge = (|| -> std::result::Result<(), plinth_runtime::budget::BudgetError> {
+                let tally = budget.begin("retain verified Strata archive", size)?;
+                if let Err(error) = tally.wrote(size) {
+                    tally.refund();
+                    return Err(error);
+                }
+                if let Err(error) = tally.charge_path(&path, size) {
+                    tally.refund();
+                    return Err(error);
+                }
+                if let Err(error) = tally.finish() {
+                    tally.refund();
+                    return Err(error);
+                }
+                Ok(())
+            })();
+            if let Err(error) = charge {
+                let _ = fs::rename(&path, archive);
+                let _ = budget.give_back_deleted(
+                    &[Deleted {
+                        path: path.clone(),
+                        freed: size,
+                    }],
+                    "rolled back retained Strata archive charge",
+                );
+                return Err(crate_error(error.into()));
+            }
+        }
+    }
     if let Err(error) = verify_archive_file(asset, &path) {
         let _ = fs::remove_file(&path);
+        let _ = refund_deleted(
+            budget,
+            &path,
+            size,
+            "removed unverified retained Strata archive",
+        );
         let _ = fs::remove_dir(parent);
         return Err(invalid(format!(
             "persisted verified archive failed its digest recheck: {error}"
         )));
     }
-    Ok(true)
+    Ok(RetainedArchive {
+        path,
+        created: true,
+    })
 }
 
-fn remove_persisted_archive(host: &VerifiedPackageHost, key: &Key, archive_name: &str) {
-    let path = host.verification_archive_path(key, archive_name);
-    let _ = fs::remove_file(&path);
-    if let Some(parent) = path.parent() {
-        let _ = fs::remove_dir(parent);
+struct InstallRollback<'a> {
+    host: &'a VerifiedPackageHost,
+    asset: &'a Asset,
+    budget: Option<Budget>,
+    stage: Option<tempfile::TempDir>,
+    retained: Option<RetainedArchive>,
+    previous_record: Option<Vec<u8>>,
+    record_touched: bool,
+    committed: bool,
+}
+
+impl InstallRollback<'_> {
+    fn rollback(&mut self) -> Result<()> {
+        if let Some(retained) = self.retained.take() {
+            remove_retained_archive(self.asset, &retained, self.budget.as_ref());
+        }
+        let mut restore_result = Ok(());
+        if self.record_touched {
+            self.record_touched = false;
+            restore_result = restore_record(self.host, &self.asset.key, self.previous_record.take());
+        }
+        if let Some(stage) = self.stage.take() {
+            cleanup_stage(stage, self.budget.as_ref());
+        }
+        restore_result
+    }
+}
+
+impl Drop for InstallRollback<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = self.rollback();
+        }
     }
 }
 
@@ -854,19 +1081,55 @@ fn extract_archive(
     archive: &Path,
     dest: &Path,
     sink: &dyn Progress,
-    budget: Option<&plinth_runtime::budget::Budget>,
-) -> Result<()> {
+    budget: Option<&Budget>,
+) -> Result<u64> {
     plain_path(dest)?;
     fs::create_dir(dest)?;
     plain_path(dest)?;
     if matches!(asset.key.track.kind, Kind::Drafter { .. }) {
         let path = dest.join(&asset.source.name);
-        fs::copy(archive, &path)?;
-        return Ok(());
+        let size = fs::metadata(archive)?.len();
+        if let Some(budget) = budget {
+            let tally = budget
+                .begin("unpack verified Strata drafter", size)
+                .map_err(|error| crate_error(error.into()))?;
+            let result = (|| -> Result<u64> {
+                let mut source = File::open(archive)?;
+                let mut output = File::create(&path)?;
+                let mut buffer = [0u8; 64 * 1024];
+                let mut total = 0u64;
+                loop {
+                    let read = source.read(&mut buffer)?;
+                    if read == 0 {
+                        break;
+                    }
+                    output.write_all(&buffer[..read])?;
+                    total = total.saturating_add(read as u64);
+                    tally
+                        .wrote(read as u64)
+                        .map_err(|error| crate_error(error.into()))?;
+                }
+                output.sync_all()?;
+                tally
+                    .charge_path(&path, total)
+                    .map_err(|error| crate_error(error.into()))?;
+                tally
+                    .finish()
+                    .map_err(|error| crate_error(error.into()))?;
+                Ok(total)
+            })();
+            if result.is_err() {
+                tally.refund();
+                let _ = fs::remove_file(&path);
+            }
+            return result;
+        }
+        let copied = fs::copy(archive, &path)?;
+        return Ok(copied);
     }
     let name = asset.source.name.as_str();
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
-        extract::extract_tar_gz(
+        let written = extract::extract_tar_gz(
             archive,
             dest,
             "unpack verified Strata package",
@@ -874,10 +1137,10 @@ fn extract_archive(
             budget,
         )
         .map_err(crate_error)?;
-        return Ok(());
+        return Ok(written);
     }
     if name.ends_with(".zip") {
-        extract::extract_zip(
+        let written = extract::extract_zip(
             archive,
             dest,
             &|entry| Some(PathBuf::from(entry)),
@@ -886,7 +1149,7 @@ fn extract_archive(
             budget,
         )
         .map_err(crate_error)?;
-        return Ok(());
+        return Ok(written);
     }
     Err(invalid("unsupported verified package archive format"))
 }
@@ -942,16 +1205,32 @@ pub fn install_verified_package(
         .trusted_manifest()
         .map_err(|e| unavailable(&e.sentence()))?;
     let sequence = current_sequence(lib, &manifest)?;
-    let host = &VerifiedPackageHost::new(lib.root(), &manifest, sequence)?;
+    let budget = updater.budget().map_err(crate_error)?;
+    let host = &VerifiedPackageHost::new(lib.root(), &manifest, sequence)?
+        .with_budget(budget.clone());
     let policy = &SignedPackagePolicy::new(&manifest, sequence, host)?;
     let store = &Store::new(lib.root(), policy)?;
+    install_verified_prepared(updater, host, policy, store, asset, target, sink, budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_verified_prepared(
+    updater: &Updater,
+    host: &VerifiedPackageHost,
+    policy: &SignedPackagePolicy<'_>,
+    store: &Store<'_>,
+    asset: &Asset,
+    target: &TargetFile,
+    sink: &dyn Progress,
+    budget: Option<Budget>,
+) -> Result<Installed> {
     check_target(host.current_manifest()?, asset, target)?;
 
     // Serialize the record-and-publish step for this exact package key. The
     // existing store also locks its destination, so other writers are covered
     // even when they do not use this installer.
     let _install_lock = install_lock(host.library(), &asset.key)?;
-    current_sequence(lib, &manifest)?;
+    host.current_manifest()?;
 
     let destination = store.destination(&asset.key);
     if exists(&destination)? {
@@ -968,7 +1247,7 @@ pub fn install_verified_package(
             existing.source.as_ref() == Some(asset),
             "another release already occupies this package destination; refusing to replace it",
         )?;
-        current_sequence(lib, &manifest)?;
+        host.current_manifest()?;
         return Ok(existing);
     }
 
@@ -976,15 +1255,25 @@ pub fn install_verified_package(
         .prefix(".strata-package-")
         .tempdir_in(host.library())?;
     plain_path(stage.path())?;
-    let archive = stage.path().join(&asset.source.name);
+    let mut guard = InstallRollback {
+        host,
+        asset,
+        budget: budget.clone(),
+        stage: Some(stage),
+        retained: None,
+        previous_record: None,
+        record_touched: false,
+        committed: false,
+    };
+    let stage_path = guard.stage.as_ref().expect("staging dir").path().to_path_buf();
+    let archive = stage_path.join(&asset.source.name);
     plain_path(&archive)?;
     updater
         .fetch_release_file(target, &archive, sink)
         .map_err(crate_error)?;
     verify_archive_file(asset, &archive)?;
 
-    let unpacked = stage.path().join("unpacked");
-    let budget = updater.budget().map_err(crate_error)?;
+    let unpacked = stage_path.join("unpacked");
     extract_archive(asset, &archive, &unpacked, sink, budget.as_ref())?;
     plain_path(&unpacked)?;
 
@@ -1028,7 +1317,7 @@ pub fn install_verified_package(
         }
     };
 
-    current_sequence(lib, &manifest)?;
+    let sequence = host.current_manifest()?.sequence;
     let record = VerificationRecord {
         schema: RECORD_SCHEMA,
         key: asset.key.clone(),
@@ -1036,14 +1325,14 @@ pub fn install_verified_package(
         archive_name: asset.source.name.clone(),
         archive_size: asset.source.size,
         archive_sha256: asset.source.sha256.clone(),
-        manifest_sequence: manifest.sequence(),
+        manifest_sequence: sequence,
         files,
     };
     let record_path = host.verification_record_path(&asset.key);
     if exists(&record_path)? {
         plain_path(&record_path)?;
     }
-    let previous_record = match fs::read(&record_path) {
+    guard.previous_record = match fs::read(&record_path) {
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
@@ -1052,17 +1341,18 @@ pub fn install_verified_package(
     // the writable package receipt) and then the fact record before publishing
     // the package. A concurrent open of the new destination can recheck it,
     // and a failed write leaves neither a half-installed package nor a record.
-    let archive_created = if needs_verified_archive(&asset.key.track.kind) {
-        persist_verified_archive(host, asset, &archive)?
-    } else {
-        false
-    };
-    if let Err(error) = persist_record(host, &record) {
-        if archive_created {
-            remove_persisted_archive(host, &asset.key, &asset.source.name);
+    let archive_path = if needs_verified_archive(&asset.key.track.kind) {
+        let retained = persist_verified_archive(host, asset, &archive, budget.as_ref())?;
+        let path = retained.path.clone();
+        if retained.created {
+            guard.retained = Some(retained);
         }
-        return Err(error);
-    }
+        path
+    } else {
+        archive.clone()
+    };
+    persist_record(host, &record)?;
+    guard.record_touched = true;
 
     // Route every staging error after persistence through the same rollback.
     let publish = || match &asset.key.track.kind {
@@ -1070,36 +1360,50 @@ pub fn install_verified_package(
             store,
             asset.clone(),
             target,
-            &archive,
+            &archive_path,
             &unpacked,
             &record.files,
         ),
         _ => {
             let inspected = candidate.ok_or_else(|| invalid("missing inspected package"))?;
-            let staged = policy.stage(asset.clone(), target, &archive, inspected)?;
+            let staged = policy.stage(asset.clone(), target, &archive_path, inspected)?;
             policy.install(store, staged)
         }
     };
-    match publish() {
-        Ok(installed) => {
-            require(
-                installed.key == asset.key,
-                "installed package identity differs from the signed release",
-            )?;
-            Ok(installed)
-        }
+    let installed = match publish() {
+        Ok(installed) => installed,
         Err(error) => {
-            if archive_created {
-                remove_persisted_archive(host, &asset.key, &asset.source.name);
-            }
-            if let Err(restore) = restore_record(host, &asset.key, previous_record) {
+            if let Err(restore) = guard.rollback() {
                 return Err(invalid(format!(
                     "{error}; additionally the verification record could not be restored: {restore}"
                 )));
             }
-            Err(error)
+            return Err(error);
         }
+    };
+    if let Err(error) = require(
+        installed.key == asset.key,
+        "installed package identity differs from the signed release",
+    ) {
+        if let Err(restore) = guard.rollback() {
+            return Err(invalid(format!(
+                "{error}; additionally the verification record could not be restored: {restore}"
+            )));
+        }
+        return Err(error);
     }
+    if !needs_verified_archive(&asset.key.track.kind)
+        && fs::remove_file(&archive).is_ok()
+    {
+        let _ = refund_deleted(
+            budget.as_ref(),
+            &archive,
+            asset.source.size,
+            "removed staged Strata drafter archive",
+        );
+    }
+    guard.committed = true;
+    Ok(installed)
 }
 
 /// Stable hash helper for diagnostics only; it carries no trust decision.
