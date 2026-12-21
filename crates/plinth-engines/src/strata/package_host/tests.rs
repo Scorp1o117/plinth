@@ -2918,6 +2918,15 @@ fn worker_hook_paths(_library: &Path, destination: &Path) -> (PathBuf, PathBuf, 
     )
 }
 
+fn pause_forever_at(marker: PathBuf) -> impl FnOnce() + 'static {
+    move || {
+        fs::write(&marker, b"paused").unwrap();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
 fn worker_run_install() -> std::result::Result<String, String> {
     let (library, package) = worker_package_and_library();
     let limit: u64 = env_string("PLINTH_PH_LIMIT").parse().map_err(|e| format!("limit: {e}"))?;
@@ -2933,20 +2942,29 @@ fn worker_run_install() -> std::result::Result<String, String> {
     }
     if let Ok(hook) = std::env::var("PLINTH_PH_HOOK") {
         let (marker, release, destination) = worker_hook_paths(&library, &destination);
-        set_after_payload_claim_hook(move || {
-            fs::write(&marker, b"claimed").unwrap();
-            match hook.as_str() {
-                "pause_forever" => loop {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                },
-                "pause_then_sabotage_dest" => {
+        match hook.as_str() {
+            "pause_forever" => set_after_payload_claim_hook(pause_forever_at(marker)),
+            "pause_after_retained_claim" => {
+                set_after_retained_claim_hook(pause_forever_at(marker))
+            }
+            "pause_after_retained_move" => set_after_retained_move_hook(pause_forever_at(marker)),
+            "pause_after_record" => set_after_record_hook(pause_forever_at(marker)),
+            "pause_after_store_hardlinks" => {
+                crate::strata::packages::set_after_store_hardlinks_hook(pause_forever_at(marker))
+            }
+            "pause_after_recovery_cleanup" => {
+                set_after_recovery_cleanup_hook(pause_forever_at(marker))
+            }
+            "pause_then_sabotage_dest" => {
+                set_after_payload_claim_hook(move || {
+                    fs::write(&marker, b"claimed").unwrap();
                     wait_for_path(&release, "hook release");
                     fs::create_dir_all(&destination).unwrap();
                     fs::write(destination.join("user-kept.txt"), b"replacement kept").unwrap();
-                }
-                other => panic!("unknown hook mode {other}"),
+                });
             }
-        });
+            other => panic!("unknown hook mode {other}"),
+        }
     }
     let _ = result;
     let (install, downloader) = install_archive_package(
@@ -4119,4 +4137,404 @@ fn unknown_destination_claim_without_staging_preserves_occupancy_and_diagnostic(
     assert_eq!(after.claims().unwrap(), vec![foreign_claim]);
     assert_eq!(after.used().unwrap(), used_before);
     assert_eq!(after.charged_paths().unwrap(), charged_before);
+}
+
+fn launch_hook_install(
+    library: &Path,
+    spec: PackageSpec,
+    label: &str,
+    hook: &str,
+    limit: u64,
+) -> std::process::Child {
+    let marker = library.join(format!("{label}-marker"));
+    let result = library.join(format!("{label}-result.txt"));
+    let log = library.join(format!("{label}.log"));
+    let release = library.join(format!("{label}-release"));
+    let mut envs = worker_install_envs(library, spec, &result, true, limit);
+    envs.extend([
+        ("PLINTH_PH_HOOK", hook.to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", release.display().to_string()),
+    ]);
+    let child = spawn_package_host_worker(&envs, &log);
+    wait_for_path(&marker, label);
+    child
+}
+
+fn kill_hook_child(mut child: std::process::Child) {
+    child.kill().unwrap();
+    assert!(!child.wait().unwrap().success());
+}
+
+fn retry_install_direct(
+    library: &Path,
+    spec: PackageSpec,
+    label: &str,
+    limit: u64,
+) -> (std::process::ExitStatus, String) {
+    let result = library.join(format!("{label}-result.txt"));
+    let log = library.join(format!("{label}.log"));
+    let envs = worker_install_envs(library, spec, &result, true, limit);
+    let mut child = spawn_package_host_worker(&envs, &log);
+    wait_worker_result(&mut child, &result, &log)
+}
+
+fn store_staging_dirs(library: &Path) -> Vec<PathBuf> {
+    let locks = library.join(".locks");
+    let Ok(entries) = fs::read_dir(&locks) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            (name.starts_with(".strata-") && entry.path().is_dir()).then(|| entry.path())
+        })
+        .collect()
+}
+
+#[test]
+fn real_install_process_killed_after_retained_claim_retries_directly() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "retained claim phase inert payload",
+        version: "0.1.77",
+        build: "build-retain-claim-phase",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let limit = archive_bytes + 3 * unpacked + 32_768;
+    let child = launch_hook_install(
+        &library,
+        spec,
+        "retain-claim",
+        "pause_after_retained_claim",
+        limit,
+    );
+    kill_hook_child(child);
+    assert!(!destination.exists());
+    assert!(!retained.exists());
+    assert!(!record.exists());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    assert!(stages[0].join("unpacked").is_dir());
+    assert!(stages[0].join(&package.asset.source.name).is_file());
+    let budget = Budget::new(&library, 2_000_000);
+    let retained_key = budget_path_key(&library, &retained).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 1, "claims: {claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(claims[0].bytes(), archive_bytes);
+    assert!(claims[0].from_key().starts_with(".strata-package-"));
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    let dead = budget.dead_records().unwrap();
+    assert!(dead.count >= 1, "missing retained target must be reported: {dead:?}");
+    drop(budget);
+
+    let (status, text) = retry_install_direct(&library, spec, "retain-claim-retry", limit);
+    assert!(status.success());
+    let root = parse_install_root(&text);
+    assert_eq!(root, destination);
+    assert_eq!(parse_install_calls(&text), 1, "{text}");
+    assert!(destination.join(RECEIPT_FILE).is_file());
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(&library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 2);
+    no_proof_or_stage_leftovers(&library);
+}
+
+#[test]
+fn real_install_process_killed_after_retained_move_before_record_retries_directly() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "retained move before record inert payload",
+        version: "0.1.77",
+        build: "build-retained-move-phase",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let limit = archive_bytes + 3 * unpacked + 32_768;
+    let child = launch_hook_install(
+        &library,
+        spec,
+        "retained-move",
+        "pause_after_retained_move",
+        limit,
+    );
+    kill_hook_child(child);
+    assert!(!destination.exists());
+    assert!(!record.exists());
+    assert!(retained.is_file());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    assert!(stages[0].join("unpacked").is_dir());
+    assert!(!stages[0].join(&package.asset.source.name).exists());
+    let budget = Budget::new(&library, 2_000_000);
+    let retained_key = budget_path_key(&library, &retained).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 1, "claims: {claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(claims[0].bytes(), archive_bytes);
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    drop(budget);
+
+    let (status, text) = retry_install_direct(&library, spec, "retained-move-retry", limit);
+    assert!(status.success());
+    let root = parse_install_root(&text);
+    assert_eq!(root, destination);
+    assert_eq!(parse_install_calls(&text), 1, "{text}");
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(&library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 2);
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    no_proof_or_stage_leftovers(&library);
+}
+
+#[test]
+fn real_install_process_killed_after_record_before_payload_claim_retries_directly() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "record phase before payload claim inert payload",
+        version: "0.1.77",
+        build: "build-record-phase",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let limit = archive_bytes + 3 * unpacked + 32_768;
+    let child = launch_hook_install(
+        &library,
+        spec,
+        "record-phase",
+        "pause_after_record",
+        limit,
+    );
+    kill_hook_child(child);
+    assert!(!destination.exists());
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    let budget = Budget::new(&library, 2_000_000);
+    let retained_key = budget_path_key(&library, &retained).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 1, "claims: {claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    drop(budget);
+
+    let (status, text) = retry_install_direct(&library, spec, "record-phase-retry", limit);
+    assert!(status.success());
+    let root = parse_install_root(&text);
+    assert_eq!(root, destination);
+    assert_eq!(parse_install_calls(&text), 1, "{text}");
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(&library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 2);
+    no_proof_or_stage_leftovers(&library);
+}
+
+#[test]
+fn real_install_process_killed_with_store_hardlinks_retains_surviving_charge() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "store hardlink survival inert payload",
+        version: "0.1.77",
+        build: "build-store-links-phase",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let limit = archive_bytes + 4 * unpacked + 65_536;
+    let child = launch_hook_install(
+        &library,
+        spec,
+        "store-links",
+        "pause_after_store_hardlinks",
+        limit,
+    );
+    kill_hook_child(child);
+    assert!(!destination.exists());
+    assert!(retained.is_file());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    let old_stage = stages[0].clone();
+    let old_exe = old_stage.join("unpacked").join("strata.exe");
+    assert!(old_exe.is_file());
+    let store_stages = store_staging_dirs(&library);
+    assert!(!store_stages.is_empty(), "expected store staging hardlink dir");
+    let linked_store = store_stages
+        .iter()
+        .find(|dir| dir.join("package").join("strata.exe").is_file())
+        .expect("store staging package hardlink");
+    assert!(
+        plinth_runtime::link_count(&old_exe).unwrap_or(0) >= 2,
+        "payload file should have a surviving hard link"
+    );
+    let budget = Budget::new(&library, 2_000_000);
+    let destination_key = budget_path_key(&library, &destination).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 2, "claims: {claims:?}");
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    let dead = budget.dead_records().unwrap();
+    assert_eq!(dead.count, 1, "unpublished destination charge should be visible");
+    assert_eq!(dead.bytes, unpacked);
+    assert!(budget
+        .charged_paths()
+        .unwrap()
+        .iter()
+        .any(|(key, bytes)| key == &destination_key && *bytes == unpacked));
+    drop(budget);
+
+    let (status, text) = retry_install_direct(&library, spec, "store-links-retry", limit);
+    assert!(status.success(), "retry failed: {text}");
+    let root = parse_install_root(&text);
+    assert_eq!(root, destination);
+    assert_eq!(parse_install_calls(&text), 1, "{text}");
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(&library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(
+        final_budget.used().unwrap(),
+        archive_bytes + 2 * unpacked,
+        "surviving old hardlinked payload must remain charged"
+    );
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 3);
+    assert!(old_exe.is_file(), "old hardlinked payload must be preserved");
+    assert!(linked_store.is_dir(), "store staging must not be deleted");
+    assert!(destination.join(RECEIPT_FILE).is_file());
+    assert_eq!(package_staging_dirs(&library), vec![old_stage]);
+}
+
+#[test]
+fn real_install_recovery_killed_twice_then_retries_directly() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "double interruption recovery inert payload",
+        version: "0.1.77",
+        build: "build-double-kill",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let limit = archive_bytes + 4 * unpacked + 65_536;
+    let child_a = launch_hook_install(&library, spec, "double-a", "pause_forever", limit);
+    kill_hook_child(child_a);
+    assert!(!destination.exists());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages after first kill: {stages:?}");
+
+    let marker_b = library.join("double-b-marker");
+    let result_b = library.join("double-b-result.txt");
+    let log_b = library.join("double-b.log");
+    let release_b = library.join("double-b-release");
+    let mut envs_b = worker_install_envs(&library, spec, &result_b, true, limit);
+    envs_b.extend([
+        ("PLINTH_PH_HOOK", "pause_after_recovery_cleanup".to_string()),
+        ("PLINTH_PH_MARKER", marker_b.display().to_string()),
+        ("PLINTH_PH_RELEASE", release_b.display().to_string()),
+    ]);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    wait_for_path(&marker_b, "recovery second interruption marker");
+    child_b.kill().unwrap();
+    assert!(!child_b.wait().unwrap().success());
+    assert!(!result_b.exists());
+    assert!(!destination.exists());
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    assert!(package_staging_dirs(&library).is_empty());
+    let after_b = Budget::new(&library, 2_000_000);
+    let retained_key = budget_path_key(&library, &retained).unwrap();
+    let claims = after_b.claims().unwrap();
+    assert_eq!(claims.len(), 1, "claims after second kill: {claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(claims[0].bytes(), archive_bytes);
+    assert_eq!(after_b.used().unwrap(), archive_bytes);
+    assert_eq!(after_b.dead_records().unwrap().count, 0);
+    drop(after_b);
+
+    let (status, text) = retry_install_direct(&library, spec, "double-c", limit);
+    assert!(status.success(), "third retry failed: {text}");
+    let root = parse_install_root(&text);
+    assert_eq!(root, destination);
+    assert_eq!(parse_install_calls(&text), 1, "{text}");
+    assert!(destination.join(RECEIPT_FILE).is_file());
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(&library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 2);
+    no_proof_or_stage_leftovers(&library);
 }

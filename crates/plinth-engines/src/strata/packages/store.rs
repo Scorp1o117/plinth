@@ -35,6 +35,35 @@ fn run_after_publish_rename_hook() {
     });
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_STORE_HARDLINKS_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_store_hardlinks_hook(hook: impl FnOnce() + 'static) {
+    AFTER_STORE_HARDLINKS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_after_store_hardlinks_hook() {
+    AFTER_STORE_HARDLINKS_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn run_after_store_hardlinks_hook() {
+    #[cfg(test)]
+    AFTER_STORE_HARDLINKS_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 /// Reason recorded when a library-local registration points at a Strata installation kept outside
 /// the library. The record is only a registration; it is not authorization to read those files.
 pub const BLOCKED_REFERENCE_REASON: &str = "external Strata registration is preserved but blocked: the in-library package slice does not read, trust or authorize library-external objects, and the existing cross-volume import path is unchanged; host object authorization remains a separate unresolved requirement";
@@ -391,6 +420,7 @@ impl<'a> Store<'a> {
             fs::hard_link(c.src.join(&f.path), dst)?;
         }
         inspect::check_files(&package, &c.files)?;
+        run_after_store_hardlinks_hook();
         let mut staged = c.clone();
         staged.src = package.clone();
         if let Some(a) = asset {

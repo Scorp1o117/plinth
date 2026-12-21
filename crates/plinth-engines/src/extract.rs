@@ -14,6 +14,9 @@ use plinth_runtime::budget::{Budget, Tally};
 use crate::adapter::{Progress, ProgressEvent};
 use crate::error::{Error, IoContext, Result};
 
+#[cfg(test)]
+static TAR_SIZING_PASSES: AtomicU64 = AtomicU64::new(0);
+
 /// Counts the bytes read from the archive, for progress.
 struct Counting<R> {
     inner: R,
@@ -25,6 +28,23 @@ impl<R: Read> Read for Counting<R> {
         let k = self.inner.read(buf)?;
         self.n.fetch_add(k as u64, Ordering::Relaxed);
         Ok(k)
+    }
+}
+
+struct CancelRead<'a, R> {
+    inner: R,
+    sink: &'a dyn Progress,
+}
+
+impl<R: Read> Read for CancelRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.sink.cancelled() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "cancelled",
+            ));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -349,33 +369,65 @@ fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Pro
     let bad = |reason: String| Error::Archive { archive: archive.to_path_buf(), reason };
     let size = std::fs::metadata(archive).at(archive)?.len();
     // Account for the regular file payload the extractor will actually write,
-    // not the inflated tar stream's headers and padding. The mapping rules
-    // mirror the extraction loop below: skipped/dir/link entries write no
-    // metered bytes, while each mapped regular file reports exactly its size.
-    let planned = {
-        let file = File::open(archive).at(archive)?;
-        let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
-        let mut planned = 0u64;
-        for entry in tar.entries().map_err(|e| bad(e.to_string()))? {
-            let mut entry = entry.map_err(|e| bad(e.to_string()))?;
-            let kind = entry.header().entry_type();
-            if !kind.is_file() {
-                continue;
-            }
-            let path = entry.path().map_err(|e| bad(e.to_string()))?.into_owned();
-            if !safe_relative(&path) {
-                return Err(bad(format!("entry {} points outside the target folder", path.display())));
-            }
-            let Some(rel) = map(&path) else { continue };
-            if !safe_relative(&rel) {
-                return Err(bad(format!("entry {} maps to an unsafe path {}", path.display(), rel.display())));
-            }
-            planned = planned.saturating_add(entry.size());
-        }
-        planned
-    };
+    // not the inflated tar stream's headers and padding. Only a budgeted run
+    // needs this sizing pass; without a budget it would be an unused extra
+    // decompression that cannot be cancelled.
     let tally: Option<Tally> = match budget {
-        Some(b) => Some(b.begin(task, planned)?),
+        Some(b) => {
+            #[cfg(test)]
+            TAR_SIZING_PASSES.fetch_add(1, Ordering::SeqCst);
+            if sink.cancelled() {
+                return Err(Error::Cancelled);
+            }
+            let planned = {
+                let file = File::open(archive).at(archive)?;
+                let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(
+                    CancelRead { inner: file, sink },
+                ));
+                let mut planned = 0u64;
+                let entries = match tar.entries() {
+                    Ok(entries) => entries,
+                    Err(error) => {
+                        if sink.cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        return Err(bad(error.to_string()));
+                    }
+                };
+                for entry in entries {
+                    let mut entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => {
+                            if sink.cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            return Err(bad(error.to_string()));
+                        }
+                    };
+                    if sink.cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let kind = entry.header().entry_type();
+                    if !kind.is_file() {
+                        continue;
+                    }
+                    let path = entry.path().map_err(|e| bad(e.to_string()))?.into_owned();
+                    if !safe_relative(&path) {
+                        return Err(bad(format!("entry {} points outside the target folder", path.display())));
+                    }
+                    let Some(rel) = map(&path) else { continue };
+                    if !safe_relative(&rel) {
+                        return Err(bad(format!("entry {} maps to an unsafe path {}", path.display(), rel.display())));
+                    }
+                    planned = planned.saturating_add(entry.size());
+                }
+                if sink.cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                planned
+            };
+            Some(b.begin(task, planned)?)
+        }
         None => None,
     };
     let result = (|| -> Result<u64> {
@@ -1116,4 +1168,61 @@ mod tests {
         assert!(matches!(err, Error::Cancelled), "expected cancellation, got {err:?}");
         assert!(elapsed < Duration::from_millis(800), "cancellation waited for the full retry limit: {elapsed:?}");
     }
+
+    struct CancelOnSizing {
+        calls: std::sync::atomic::AtomicU64,
+    }
+
+    impl Progress for CancelOnSizing {
+        fn event(&self, _: ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) >= 1
+        }
+    }
+
+    #[test]
+    fn tar_gz_sizing_pass_runs_only_with_budget_and_is_cancellable() {
+        let t = tempfile::tempdir().unwrap();
+        let tgz = t.path().join("sizing.tar.gz");
+        make_tgz(&tgz, |b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "payload.bin", &[7u8; 64][..]).unwrap();
+        });
+
+        let before_none = TAR_SIZING_PASSES.load(Ordering::SeqCst);
+        let out_none = t.path().join("out-none");
+        extract_tar_gz(&tgz, &out_none, "unpack", &NoProgress, None).unwrap();
+        assert_eq!(
+            TAR_SIZING_PASSES.load(Ordering::SeqCst),
+            before_none,
+            "budget-less tar extraction must not run a sizing decompression pass"
+        );
+
+        let lib_cancel = t.path().join("lib-cancel");
+        std::fs::create_dir_all(&lib_cancel).unwrap();
+        let budget_cancel = Budget::new(&lib_cancel, 10_000);
+        let before_cancel = TAR_SIZING_PASSES.load(Ordering::SeqCst);
+        let sink = CancelOnSizing {
+            calls: std::sync::atomic::AtomicU64::new(0),
+        };
+        let out_cancel = t.path().join("out-cancel");
+        let err = extract_tar_gz(&tgz, &out_cancel, "unpack", &sink, Some(&budget_cancel)).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "expected cancellation during sizing, got {err:?}");
+        assert_eq!(TAR_SIZING_PASSES.load(Ordering::SeqCst), before_cancel + 1);
+        assert!(!out_cancel.exists(), "cancellation during sizing must happen before extraction writes files");
+        assert_eq!(budget_cancel.used().unwrap(), 0);
+
+        let lib_ok = t.path().join("lib-ok");
+        std::fs::create_dir_all(&lib_ok).unwrap();
+        let budget_ok = Budget::new(&lib_ok, 10_000);
+        let before_ok = TAR_SIZING_PASSES.load(Ordering::SeqCst);
+        let out_ok = t.path().join("out-ok");
+        extract_tar_gz(&tgz, &out_ok, "unpack", &NoProgress, Some(&budget_ok)).unwrap();
+        assert_eq!(TAR_SIZING_PASSES.load(Ordering::SeqCst), before_ok + 1);
+        assert_eq!(std::fs::read(out_ok.join("payload.bin")).unwrap(), vec![7u8; 64]);
+    }
+
 }
