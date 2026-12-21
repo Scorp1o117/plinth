@@ -1,7 +1,8 @@
-// Read-only preview of a pasted custom engine PEC description, opened from the Engines page.
+// Read-only preview of a pasted or chosen custom engine PEC description, opened from the Engines page.
 // This module owns only the dialog state and display; the backend command wraps the existing
-// inert contract::custom Description::import/preview. It never installs, persists, authorizes,
-// executes, opens a referenced file or uses the network.
+// inert contract::custom Description::import/preview. A local file is read only through the
+// browser file input (bounded to 16 KiB + 1 bytes, strict UTF-8) into the same textarea, with
+// no native file-picker command, permission, upload, storage, installation or execution.
 import { $, esc, ico, openDlg, closeDlg, applyVars } from './util.js';
 import { api } from './api.js';
 import { t } from './i18n.js';
@@ -32,6 +33,9 @@ function resultHtml() {
   if (!state) return '';
   if (state.error) {
     return `<div class="notice caution">${ico('warning')}<div class="grow"><p class="t-item">${esc(state.error)}</p></div></div>`;
+  }
+  if (state.reading) {
+    return `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('engines.custom_preview_reading_file'))}</p></div></div>`;
   }
   if (state.busy) {
     return `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('engines.custom_preview_checking'))}</p></div></div>`;
@@ -76,7 +80,12 @@ function html() {
     <div class="field">
       <label for="custom-engine-description">${esc(t('engines.custom_preview_description_label'))}</label>
       <textarea class="input mono" id="custom-engine-description" rows="10" spellcheck="false" autocomplete="off" aria-describedby="custom-engine-hint">${esc(state.description)}</textarea>
+      <div class="chips">
+        <input type="file" id="custom-engine-file" hidden accept=".json,application/json">
+        <button class="btn btn-outline sm" type="button" data-action="custom-engine-pick">${ico('folder', true)}${esc(t('engines.custom_preview_choose_file'))}</button>
+      </div>
       <p class="t-meta" id="custom-engine-hint">${esc(t('engines.custom_preview_description_hint'))}</p>
+      <p class="t-meta">${esc(t('engines.custom_preview_file_hint'))}</p>
     </div>
     <div class="field">
       <label for="custom-engine-format">${esc(t('engines.custom_preview_format_label'))}</label>
@@ -85,7 +94,7 @@ function html() {
     <div id="custom-engine-result" role="${role}" aria-live="${live}">${resultHtml()}</div>
     <div class="foot">
       <button class="btn btn-ghost" type="button" data-action="custom-engine-cancel">${esc(t('common.cancel'))}</button>
-      <button class="btn btn-primary" type="button" id="custom-engine-go" data-action="custom-engine-preview" ${state.busy ? 'aria-disabled="true"' : ''}>${ico('search', true)}${esc(t('engines.custom_preview_check'))}</button>
+      <button class="btn btn-primary" type="button" id="custom-engine-go" data-action="custom-engine-preview" ${state.busy || state.reading ? 'aria-disabled="true"' : ''}>${ico('search', true)}${esc(t('engines.custom_preview_check'))}</button>
     </div>
   </div>`;
 }
@@ -100,7 +109,7 @@ function patch() {
   }
   const go = $('#custom-engine-go');
   if (go) {
-    if (state.busy) go.setAttribute('aria-disabled', 'true');
+    if (state.busy || state.reading) go.setAttribute('aria-disabled', 'true');
     else if (go.removeAttribute) go.removeAttribute('aria-disabled');
     else go.setAttribute('aria-disabled', 'false');
   }
@@ -115,25 +124,32 @@ function draw() {
   $('#custom-engine-description')?.focus();
 }
 
-/** Clear a shown result and any in-flight result, without touching the input. */
+/** Clear a shown result and any in-flight result or file read, without touching the input. */
 function invalidate() {
   if (!state) return;
   state.revision++;
   state.result = null;
   state.error = '';
   state.busy = false;
+  state.reading = false;
+}
+
+function syncDescription(text) {
+  const box = $('#custom-engine-description');
+  if (box) box.value = text;
 }
 
 export function openPreview() {
-  state = { description: '', format: 'gguf', result: null, error: '', busy: false, revision: 0 };
+  state = { description: '', format: 'gguf', result: null, error: '', busy: false, reading: false, revision: 0 };
   draw();
+  syncDescription('');
   const result = $('#custom-engine-result');
   if (result) result.innerHTML = '';
 }
 
 export async function preview() {
   const current = state;
-  if (!current || current.busy) return;
+  if (!current || current.busy || current.reading) return;
   if (!current.description.trim()) {
     current.error = t('engines.custom_preview_missing');
     current.result = null;
@@ -182,9 +198,70 @@ export function onInput(e) {
   patch();
 }
 
+async function chooseFile(file) {
+  const current = state;
+  if (!current) return;
+  const rev = ++current.revision;
+  current.description = '';
+  current.result = null;
+  current.error = '';
+  current.busy = false;
+  current.reading = true;
+  syncDescription('');
+  patch();
+  let bytes;
+  try {
+    if (!file || typeof file.slice !== 'function') throw new Error('unreadable');
+    const buffer = await file.slice(0, MAX_DESCRIPTION_BYTES + 1).arrayBuffer();
+    bytes = new Uint8Array(buffer);
+  } catch {
+    if (state !== current || rev !== current.revision) return;
+    current.reading = false;
+    current.error = t('engines.custom_preview_file_read_failed');
+    patch();
+    return;
+  }
+  if (state !== current || rev !== current.revision) return;
+  if (bytes.length > MAX_DESCRIPTION_BYTES) {
+    current.reading = false;
+    current.error = t('engines.custom_preview_file_too_large');
+    patch();
+    return;
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    if (state !== current || rev !== current.revision) return;
+    current.reading = false;
+    current.error = t('engines.custom_preview_file_invalid_utf8');
+    patch();
+    return;
+  }
+  if (state !== current || rev !== current.revision) return;
+  current.description = text;
+  current.reading = false;
+  current.result = null;
+  current.error = '';
+  current.revision++;
+  syncDescription(text);
+  patch();
+  $('#custom-engine-description')?.focus();
+}
+
 export function onChange(e) {
   const el = e?.target;
-  if (!state || !el || el.id !== 'custom-engine-format') return;
+  if (!state || !el) return;
+  if (el.id === 'custom-engine-file') {
+    const file = el.files && el.files[0] ? el.files[0] : null;
+    // Clear the picker value so choosing the same file again still fires change.
+    if (typeof el.value === 'string') {
+      try { el.value = ''; } catch { /* ignore */ }
+    }
+    if (file) void chooseFile(file);
+    return;
+  }
+  if (el.id !== 'custom-engine-format') return;
   const value = typeof el.value === 'string' ? el.value : '';
   if (!FORMATS.includes(value) || value === state.format) return;
   state.format = value;
@@ -215,6 +292,7 @@ if (typeof document !== 'undefined') {
 
 export const actions = {
   'custom-engine-open'() { openPreview(); },
+  'custom-engine-pick'() { const input = $('#custom-engine-file'); if (input) input.click(); },
   async 'custom-engine-preview'() { await preview(); },
   'custom-engine-cancel'() { cancel(); },
 };

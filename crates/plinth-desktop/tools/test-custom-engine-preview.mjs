@@ -52,12 +52,13 @@ const focusNode = (id) => ({
   getAttribute(k) { return this.attrs[k] ?? null; },
   removeAttribute(k) { delete this.attrs[k]; },
   focus() { this.focused = true; this.ownerDocument.activeElement = this; },
+  click() { this.clicks = (this.clicks || 0) + 1; },
   classList: { add() {}, remove() {}, contains: () => false },
   querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
   append() {}, remove() {}, addEventListener() {}, animate: () => ({ finished: Promise.resolve(), cancel() {} }),
 });
 const nodes = new Map();
-for (const id of ['custom-engine-description', 'custom-engine-format', 'custom-engine-result', 'custom-engine-go']) {
+for (const id of ['custom-engine-description', 'custom-engine-format', 'custom-engine-result', 'custom-engine-go', 'custom-engine-file']) {
   const n = focusNode(id);
   n.ownerDocument = null;
   nodes.set(id, n);
@@ -143,15 +144,55 @@ function setup(lang = 'en') {
   nodes.get('custom-engine-result').innerHTML = '';
   nodes.get('custom-engine-go').attrs = {};
   nodes.get('custom-engine-description').focused = false;
+  nodes.get('custom-engine-description').value = '';
+  const fileInput = nodes.get('custom-engine-file');
+  fileInput.files = [];
+  fileInput.value = '';
+  fileInput.clicks = 0;
+  fileInput.attrs = {};
   document.activeElement = { id: '' };
 }
 
 const open = () => engines.actions['custom-engine-open']();
-const type = (value) => engines.onInput({ target: { id: 'custom-engine-description', value } });
+const type = (value) => {
+  nodes.get('custom-engine-description').value = value;
+  engines.onInput({ target: { id: 'custom-engine-description', value } });
+};
 const choose = (value) => engines.onChange({ target: { id: 'custom-engine-format', value } });
 const resultHtml = () => nodes.get('custom-engine-result').innerHTML;
 const reqs = () => calls.filter((c) => c.cmd === 'engine_preview_description');
 const tick = () => Promise.resolve();
+const settle = async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); };
+
+function fakeFile(value, { name = 'C:\\PRIVATE\\secret.json', size, auto = true } = {}) {
+  const data = typeof value === 'string' ? new TextEncoder().encode(value) : value;
+  const slices = [];
+  const pending = deferred();
+  const file = {
+    name,
+    size: size ?? data.length,
+    slice(start, end) {
+      const stop = Math.min(end ?? data.length, data.length);
+      const part = data.slice(start, stop);
+      slices.push({ start, end, bytes: part });
+      return { arrayBuffer: () => (auto ? Promise.resolve(part.buffer) : pending.promise) };
+    },
+    arrayBuffer() { throw new Error('full-file read is not allowed'); },
+  };
+  return {
+    file,
+    slices,
+    resolve() { pending.resolve(slices[slices.length - 1].bytes.buffer); },
+    reject(err) { pending.reject(err); },
+  };
+}
+
+const pickFile = (entry) => {
+  const input = nodes.get('custom-engine-file');
+  input.files = [entry.file];
+  input.value = 'C:\\fakepath\\secret.json';
+  engines.onChange({ target: input });
+};
 
 const SAMPLE = '{"schema":1,"contract":"plinth.engine/v1","engine_id":"fixture-preview","executable":"bin/fixture","args":["--model","{model}","--port","{port}"],"formats":["gguf"]}';
 
@@ -163,6 +204,7 @@ test('the Engines page offers the explicit entry, and opening it does no backend
   assert.equal(typeof engines.actions['custom-engine-open'], 'function');
   assert.equal(typeof engines.actions['custom-engine-preview'], 'function');
   assert.equal(typeof engines.actions['custom-engine-cancel'], 'function');
+  assert.equal(typeof engines.actions['custom-engine-pick'], 'function');
   assert.equal(typeof engines.onChange, 'function');
   open();
   assert.equal(calls.length, 0, 'opening the dialog calls nothing');
@@ -174,6 +216,12 @@ test('the Engines page offers the explicit entry, and opening it does no backend
   assert.ok(dlg.innerHTML.includes(i18n.t('common.cancel')));
   assert.ok(dlg.innerHTML.includes('data-action="custom-engine-cancel"'));
   assert.ok(dlg.innerHTML.includes('data-action="custom-engine-preview"'));
+  assert.ok(dlg.innerHTML.includes('id="custom-engine-file"'));
+  assert.ok(dlg.innerHTML.includes('type="file"'));
+  assert.ok(dlg.innerHTML.includes('hidden accept=".json,application/json"'));
+  assert.ok(dlg.innerHTML.includes('data-action="custom-engine-pick"'));
+  assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_choose_file')));
+  assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_file_hint')));
   for (const format of ['gguf', 'strata_pack', 'basalt_pack', 'sherpa_onnx']) {
     assert.ok(dlg.innerHTML.includes(`value="${format}"`), `format option ${format}`);
   }
@@ -331,6 +379,204 @@ test('backend errors map to static messages and never display raw diagnostics or
   assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_invalid')));
 });
 
+test('choosing a local PEC file reads only the bounded slice and fills the paste field without echoing its name or path', async () => {
+  setup('en');
+  open();
+  assert.ok(dlg.innerHTML.includes('id="custom-engine-file"'));
+  assert.ok(dlg.innerHTML.includes('type="file"'));
+  assert.ok(dlg.innerHTML.includes('hidden accept=".json,application/json"'));
+  assert.ok(dlg.innerHTML.includes('data-action="custom-engine-pick"'));
+  assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_choose_file')));
+  assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_file_hint')));
+  engines.actions['custom-engine-pick']();
+  assert.equal(nodes.get('custom-engine-file').clicks, 1, 'the picker button explicitly clicks the hidden browser file input');
+  assert.equal(calls.length, 0, 'opening the browser picker calls no IPC');
+  const picked = fakeFile(SAMPLE, { name: 'C:\\PRIVATE\\secret-pec.json' });
+  pickFile(picked);
+  assert.equal(nodes.get('custom-engine-file').value, '', 'the input value resets so the same file can be chosen again');
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')));
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(nodes.get('custom-engine-go').getAttribute('aria-disabled'), 'true');
+  await settle();
+  assert.deepEqual(picked.slices.map((s) => [s.start, s.end]), [[0, custom.MAX_DESCRIPTION_BYTES + 1]]);
+  assert.equal(nodes.get('custom-engine-description').value, SAMPLE);
+  assert.equal(resultHtml(), '');
+  assert.equal(nodes.get('custom-engine-description').focused, true);
+  assert.ok(!dlg.innerHTML.includes('PRIVATE') && !resultHtml().includes('PRIVATE'), 'the chosen file name and path are not rendered');
+  assert.equal(calls.length, 0, 'loading the file does not call the backend by itself');
+  answers.engine_preview_description = { format: 'gguf', declared: true, support: 'unknown', unknown: true, slots: ['model', 'port'], fixed_args: 2 };
+  await engines.actions['custom-engine-preview']();
+  assert.deepEqual(reqs(), [{ cmd: 'engine_preview_description', req: { description: SAMPLE, format: 'gguf' } }]);
+  assert.ok(!resultHtml().includes('PRIVATE'));
+});
+
+test('chosen files are capped at 16KiB+1 bytes, strict UTF-8, with no full-file read', async () => {
+  setup('en');
+  open();
+  const tooLarge = fakeFile('a'.repeat(custom.MAX_DESCRIPTION_BYTES + 1), { name: 'C:\\PRIVATE\\large.json' });
+  pickFile(tooLarge);
+  await settle();
+  assert.deepEqual(tooLarge.slices.map((s) => [s.start, s.end]), [[0, custom.MAX_DESCRIPTION_BYTES + 1]]);
+  assert.equal(tooLarge.slices[0].bytes.length, custom.MAX_DESCRIPTION_BYTES + 1);
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_too_large')));
+  assert.ok(!resultHtml().includes('PRIVATE') && !resultHtml().includes('large.json'));
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(nodes.get('custom-engine-result').getAttribute('role'), 'alert');
+  assert.equal(calls.length, 0);
+
+  const exact = SAMPLE + ' '.repeat(custom.MAX_DESCRIPTION_BYTES - new TextEncoder().encode(SAMPLE).length);
+  assert.equal(new TextEncoder().encode(exact).length, custom.MAX_DESCRIPTION_BYTES);
+  const exactFile = fakeFile(exact);
+  pickFile(exactFile);
+  await settle();
+  assert.deepEqual(exactFile.slices.map((s) => [s.start, s.end]), [[0, custom.MAX_DESCRIPTION_BYTES + 1]]);
+  assert.equal(nodes.get('custom-engine-description').value, exact);
+  assert.equal(resultHtml(), '');
+
+  const invalidUtf8 = fakeFile(new Uint8Array([0x7b, 0xff, 0xfe, 0x7d]), { name: 'C:\\PRIVATE\\bad-utf8.json' });
+  pickFile(invalidUtf8);
+  await settle();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_invalid_utf8')));
+  assert.ok(!resultHtml().includes('PRIVATE') && !resultHtml().includes('bad-utf8'));
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(calls.length, 0);
+
+  const unicode = SAMPLE.replace('bin/fixture', 'bin/引擎-é');
+  const unicodeFile = fakeFile(unicode);
+  pickFile(unicodeFile);
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, unicode);
+  assert.equal(resultHtml(), '');
+
+  const throwing = fakeFile('ignored');
+  throwing.file.slice = () => { throw new Error('PRIVATE slice error'); };
+  pickFile(throwing);
+  await settle();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_read_failed')));
+  assert.ok(!resultHtml().includes('PRIVATE') && !resultHtml().includes('slice error'));
+  const noSlice = { file: { name: 'C:\\PRIVATE\\missing-slice.json' } };
+  pickFile(noSlice);
+  await settle();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_read_failed')));
+  assert.ok(!resultHtml().includes('PRIVATE'));
+});
+
+test('cancelling the picker keeps the old preview, while read failure clears it with a static message', async () => {
+  setup('en');
+  open();
+  answers.engine_preview_description = { format: 'gguf', declared: true, support: 'unknown', unknown: true, slots: ['model', 'port'], fixed_args: 2 };
+  type(SAMPLE);
+  await engines.actions['custom-engine-preview']();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')));
+  const input = nodes.get('custom-engine-file');
+  input.files = [];
+  input.value = 'C:\\fakepath\\old.json';
+  engines.onChange({ target: input });
+  await settle();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')), 'cancelling the picker does not clear the current preview');
+  assert.equal(nodes.get('custom-engine-description').value, SAMPLE);
+  assert.equal(input.value, '');
+  assert.equal(reqs().length, 1);
+
+  const failed = fakeFile('ignored', { auto: false, name: 'C:\\PRIVATE\\unreadable.json' });
+  pickFile(failed);
+  assert.equal(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')), false, 'a new selection clears the old result immediately');
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')));
+  failed.reject(new Error('PRIVATE read error at C:\\PRIVATE\\unreadable.json'));
+  await settle();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_read_failed')));
+  assert.ok(!resultHtml().includes('PRIVATE') && !resultHtml().includes('unreadable'));
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(nodes.get('custom-engine-go').getAttribute('aria-disabled'), null);
+  assert.equal(reqs().length, 1);
+});
+
+test('reselecting, editing, cancelling or reopening ignores late file read callbacks', async () => {
+  setup('en');
+  open();
+  answers.engine_preview_description = { format: 'gguf', declared: true, support: 'unknown', unknown: true, slots: ['model', 'port'], fixed_args: 2 };
+  type(SAMPLE);
+  await engines.actions['custom-engine-preview']();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')));
+  const before = reqs().length;
+  const first = fakeFile('{"first":true}', { auto: false });
+  pickFile(first);
+  assert.equal(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')), false, 'selecting a new file clears the old preview result');
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')));
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  await engines.actions['custom-engine-preview']();
+  assert.equal(reqs().length, before, 'preview is not sent while the chosen file is still being read');
+
+  const second = fakeFile('{"second":true}', { auto: false });
+  pickFile(second);
+  first.resolve();
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, '', 'a late first read cannot fill the field after reselecting');
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')));
+  second.resolve();
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, '{"second":true}');
+  assert.equal(resultHtml(), '');
+  assert.equal(nodes.get('custom-engine-go').getAttribute('aria-disabled'), null);
+
+  const third = fakeFile('{"third":true}', { auto: false });
+  pickFile(third);
+  nodes.get('custom-engine-description').value = 'manual';
+  type('manual');
+  assert.equal(resultHtml(), '');
+  third.resolve();
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, 'manual');
+  assert.equal(resultHtml(), '');
+  answers.engine_preview_description = { format: 'gguf', declared: false, support: 'unknown', unknown: true, slots: ['model', 'port'], fixed_args: 2 };
+  await engines.actions['custom-engine-preview']();
+  assert.equal(reqs().at(-1).req.description, 'manual', 'a late file read cannot replace the edited text');
+
+  const fourth = fakeFile('{"fourth":true}', { auto: false });
+  pickFile(fourth);
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')));
+  engines.actions['custom-engine-cancel']();
+  assert.equal(dlg.open, false);
+  fourth.resolve();
+  await settle();
+  assert.equal(resultHtml(), '');
+  open();
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(resultHtml(), '');
+  await engines.actions['custom-engine-preview']();
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_missing')));
+
+  const fifth = fakeFile('{"fifth":true}', { auto: false });
+  pickFile(fifth);
+  engines.actions['custom-engine-cancel']();
+  open();
+  const afterReopen = reqs().length;
+  fifth.resolve();
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, '');
+  assert.equal(resultHtml(), '');
+  assert.equal(reqs().length, afterReopen, 'a late read after reopen cannot issue or restore anything');
+});
+
+test('a selected file is treated as one description and a whole authoring package is not unwrapped', async () => {
+  setup('en');
+  open();
+  const whole = JSON.stringify({
+    id: 'firefly-demo', version: '1.0.0', name: 'Firefly Demo', kind: 'engine', schemaVersion: 1,
+    engine: { schema: 1, contract: 'plinth.engine/v1', engine_id: 'firefly-demo', executable: 'bin/firefly', args: ['--model', '{model}', '--port', '{port}'], formats: [] },
+  });
+  const picked = fakeFile(whole);
+  pickFile(picked);
+  await settle();
+  assert.equal(nodes.get('custom-engine-description').value, whole);
+  assert.equal(resultHtml(), '');
+  answers.engine_preview_description = new Error('custom_engine_description_invalid');
+  await engines.actions['custom-engine-preview']();
+  assert.deepEqual(reqs().at(-1).req, { description: whole, format: 'gguf' });
+  assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_invalid')));
+  assert.ok(!resultHtml().includes('firefly') && !resultHtml().includes('engine_id'));
+});
+
 test('both languages render their own entry, dialog and result labels', async () => {
   for (const lang of ['en', 'zh-CN']) {
     setup(lang);
@@ -339,6 +585,8 @@ test('both languages render their own entry, dialog and result labels', async ()
     open();
     assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_title')), lang);
     assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_description_label')), lang);
+    assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_choose_file')), lang);
+    assert.ok(dlg.innerHTML.includes(i18n.t('engines.custom_preview_file_hint')), lang);
     assert.ok(dlg.innerHTML.includes(i18n.t('common.cancel')), lang);
     answers.engine_preview_description = { format: 'gguf', declared: true, support: 'unknown', unknown: true, slots: ['model', 'port'], fixed_args: 2 };
     type(SAMPLE);
@@ -346,12 +594,17 @@ test('both languages render their own entry, dialog and result labels', async ()
     assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_declared_yes')), lang);
     assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_support_unknown')), lang);
     assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_fixed_args')), lang);
+    const big = fakeFile('x'.repeat(custom.MAX_DESCRIPTION_BYTES + 1));
+    pickFile(big);
+    assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_reading_file')), lang);
+    await settle();
+    assert.ok(resultHtml().includes(i18n.t('engines.custom_preview_file_too_large')), lang);
   }
 });
 
 test('the preview key set exists in both catalogs, and the route is wired through the isolated modules only', () => {
   const keys = Object.keys(en).filter((k) => k.startsWith('engines.custom_preview_')).sort();
-  assert.equal(keys.length, 29);
+  assert.equal(keys.length, 35);
   assert.deepEqual(keys, Object.keys(zh).filter((k) => k.startsWith('engines.custom_preview_')).sort());
   for (const k of keys) assert.ok(zh[k], k);
   const read = (p) => readFileSync(path.join(here, '..', p), 'utf8');
@@ -369,6 +622,12 @@ test('the preview key set exists in both catalogs, and the route is wired throug
   assert.match(moduleSrc, /Description::import/);
   assert.match(moduleSrc, /\.preview\(format, None\)/);
   assert.ok(!/std::fs|std::net|reqwest|tokio::/.test(moduleSrc), 'the preview bridge has no file, network or task surface');
+  const previewUi = read('ui/js/custom-engine-preview.js');
+  assert.ok(previewUi.includes('type="file"'));
+  assert.ok(previewUi.includes('accept=".json,application/json"'));
+  assert.ok(previewUi.includes('file.slice(0, MAX_DESCRIPTION_BYTES + 1)'));
+  assert.ok(previewUi.includes("new TextDecoder('utf-8', { fatal: true })"));
+  assert.ok(!/pick_folder|pick_ple_file|pickOfficialPackage|showOpenFilePicker/.test(previewUi), 'no native file picker or IPC file permission was added');
   const chat = read('ui/js/screens/chat.js');
   assert.ok(!chat.includes('custom-engine-preview') && !chat.includes('engine_preview_description'), 'the 530 chat screen stays separate');
 });
