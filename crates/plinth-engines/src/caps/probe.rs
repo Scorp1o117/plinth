@@ -288,12 +288,6 @@ pub fn features_cached(build: &InstalledBuild, now: &Now, runner: &Runner) -> Fe
     cached_features(&build.server_exe, now, || ask_features(build, runner))
 }
 
-#[cfg(unix)]
-fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
-    let version = if now.manifest_sha256.is_some() { None } else { file_version(exe, now) };
-    cached_features_with_version(exe, now, version, ask)
-}
-
 #[cfg(not(any(unix, windows)))]
 fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
     match seen_key(exe, now) {
@@ -302,39 +296,40 @@ fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Fea
     }
 }
 
-#[cfg(windows)]
-fn windows_unavailable_features() -> Features {
+#[cfg(any(unix, windows))]
+fn unavailable_features() -> Features {
     Features::CannotBeAsked("the executable's file identity is unavailable or it is not a regular file".into())
 }
 
-/// Windows checks the complete manifest-less key again before returning a cached value or writing a new one. Sampling
-/// and ask/run outside the map lock; only lookup/insert takes it. A changed, missing, Protected or unconfirmable object
-/// discards the result and uses the unavailable fallback without retrying the probe or hash.
-#[cfg(windows)]
-fn windows_key_matches(exe: &Path, now: &Now, key: &SeenKey) -> bool {
+/// Unix and Windows check the complete manifest-less key again before returning a cached value or writing a new one.
+/// Sampling and ask/run stay outside the map lock; only lookup/insert holds it. A changed, missing or unconfirmable
+/// object discards the result and uses the unavailable fallback without retrying. Two metadata samples cannot rule out
+/// an ABA replacement between them or a change after the final sample.
+#[cfg(any(unix, windows))]
+fn key_matches(exe: &Path, now: &Now, key: &SeenKey) -> bool {
     cache_key(exe, now, file_version(exe, now)).as_ref() == Some(key)
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 fn cached_features(exe: &Path, now: &Now, ask: impl FnOnce() -> Features) -> Features {
     if now.manifest_sha256.is_some() {
-        let Some(key) = cache_key(exe, now, None) else { return windows_unavailable_features(); };
+        let Some(key) = cache_key(exe, now, None) else { return unavailable_features(); };
         return cached_features_by_key(key, ask);
     }
     let key = cache_key(exe, now, file_version(exe, now));
     cached_features_checked(exe, now, key, ask)
 }
 
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 fn cached_features_checked(exe: &Path, now: &Now, key: Option<SeenKey>, ask: impl FnOnce() -> Features) -> Features {
-    let Some(key) = key else { return windows_unavailable_features(); };
+    let Some(key) = key else { return unavailable_features(); };
     let hit = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.features.clone()));
     if let Some(f) = hit {
-        return if windows_key_matches(exe, now, &key) { f } else { windows_unavailable_features() };
+        return if key_matches(exe, now, &key) { f } else { unavailable_features() };
     }
     let f = ask();
-    if !windows_key_matches(exe, now, &key) {
-        return windows_unavailable_features();
+    if !key_matches(exe, now, &key) {
+        return unavailable_features();
     }
     if let Ok(mut m) = seen().lock() {
         m.entry(key).or_default().features = Some(f.clone());
@@ -342,7 +337,7 @@ fn cached_features_checked(exe: &Path, now: &Now, key: Option<SeenKey>, ask: imp
     f
 }
 
-#[cfg(any(unix, all(test, windows)))]
+#[cfg(all(test, any(unix, windows)))]
 fn cached_features_with_version(exe: &Path, now: &Now, version: Option<FileVersion>, ask: impl FnOnce() -> Features) -> Features {
     let Some(key) = cache_key(exe, now, version) else {
         return Features::CannotBeAsked("the executable's file identity is unavailable or it is not a regular file".into());
@@ -371,18 +366,18 @@ fn missing_identity_sha256(build: &InstalledBuild, now: &Now, notes: &mut Vec<St
     now.sha256(build, notes)
 }
 
-#[cfg(windows)]
-fn windows_sha256_cached_with(exe: &Path, now: &Now, key: Option<SeenKey>, compute: impl FnOnce() -> String) -> String {
+#[cfg(any(unix, windows))]
+fn sha256_cached_with(exe: &Path, now: &Now, key: Option<SeenKey>, compute: impl FnOnce() -> String) -> String {
     let Some(key) = key else { return String::new(); };
     let hit = seen().lock().ok().and_then(|m| m.get(&key).and_then(|s| s.sha256.clone()));
     if let Some(s) = hit {
-        return if windows_key_matches(exe, now, &key) { s } else { String::new() };
+        return if key_matches(exe, now, &key) { s } else { String::new() };
     }
     let s = compute();
     if s.is_empty() {
         return s;
     }
-    if !windows_key_matches(exe, now, &key) {
+    if !key_matches(exe, now, &key) {
         return String::new();
     }
     if let Ok(mut m) = seen().lock() {
@@ -394,22 +389,19 @@ fn windows_sha256_cached_with(exe: &Path, now: &Now, key: Option<SeenKey>, compu
 /// The exe's SHA-256 for a plan that has no record: the manifest's, else the file hashed once per process and exe (the table of measured
 /// builds is keyed by it, and it is only needed when the engine did not answer for itself). On Unix and Windows an executable
 /// whose identity cannot be sampled yields an empty digest instead of being opened or reusing another identity's answer; others keep mainline.
-#[cfg(windows)]
+#[cfg(any(unix, windows))]
 pub fn sha256_cached(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>) -> String {
     if let Some(s) = &now.manifest_sha256 {
         return s.clone();
     }
-    let key = cache_key(&build.server_exe, now, file_version(&build.server_exe, now));
-    if key.is_none() {
+    let Some(key) = seen_key(&build.server_exe, now) else {
         return missing_identity_sha256(build, now, notes);
-    }
-    windows_sha256_cached_with(&build.server_exe, now, key, || now.sha256(build, notes))
+    };
+    sha256_cached_with(&build.server_exe, now, Some(key), || now.sha256(build, notes))
 }
 
-/// The exe's SHA-256 for a plan that has no record: the manifest's, else the file hashed once per process and exe (the table of measured
-/// builds is keyed by it, and it is only needed when the engine did not answer for itself). On Unix an executable
-/// whose identity cannot be sampled yields an empty digest instead of being opened or reusing another identity's answer; others keep mainline.
-#[cfg(not(windows))]
+/// Other platforms keep the mainline path/size/mtime/manifest cache without the extra metadata snapshot or recheck.
+#[cfg(not(any(unix, windows)))]
 pub fn sha256_cached(build: &InstalledBuild, now: &Now, notes: &mut Vec<String>) -> String {
     if let Some(s) = &now.manifest_sha256 {
         return s.clone();
@@ -939,6 +931,13 @@ fn negative_features() -> Features {
 }
 
 #[cfg(all(test, unix))]
+fn replace_unix_same_metadata(target: &Path, bytes: &[u8]) {
+    let next = target.with_file_name("inert.next");
+    write_fixed(&next, bytes);
+    std::fs::rename(&next, target).unwrap();
+}
+
+#[cfg(all(test, unix))]
 fn preview_state(lib: &Library, build: &InstalledBuild) -> Tri {
     super::fact_of(lib, build, Cap::NativeVision, super::Mode::Preview).state
 }
@@ -1183,6 +1182,185 @@ fn manifestless_preview_bypasses_cache_when_metadata_is_unreadable() {
     assert_eq!(preview, Tri::Unknown);
 }
 
+#[cfg(unix)]
+#[test]
+fn unix_recheck_discards_features_changed_during_ask_or_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    assert!(now.manifest_sha256.is_none());
+    let seeded = cached_features(&build.server_exe, &now, negative_features);
+    assert!(matches!(seeded, Features::Answered { .. }));
+    assert!(matches!(
+        cached_features(&build.server_exe, &now, || panic!("unchanged executable must hit the cache")),
+        Features::Answered { .. }
+    ));
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let build2 = synthetic_manifestless_build(tmp2.path());
+    write_fixed(&build2.server_exe, b"aaaa");
+    let now2 = Now::of(&build2, &mut vec![]).unwrap();
+    let ask_key = seen_key(&build2.server_exe, &now2).expect("ask key");
+    let target2 = build2.server_exe.clone();
+    let asked = cached_features(&build2.server_exe, &now2, move || {
+        replace_unix_same_metadata(&target2, b"bbbb");
+        negative_features()
+    });
+    assert!(matches!(asked, Features::CannotBeAsked(_)), "changed-during-ask result must be discarded");
+    {
+        let map = seen().lock().unwrap();
+        assert!(map.get(&ask_key).and_then(|s| s.features.clone()).is_none(), "changed-during-ask answer must not pollute old key");
+    }
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let build3 = synthetic_manifestless_build(tmp3.path());
+    write_fixed(&build3.server_exe, b"aaaa");
+    let now3 = Now::of(&build3, &mut vec![]).unwrap();
+    let missing_key = seen_key(&build3.server_exe, &now3).expect("missing key");
+    let target3 = build3.server_exe.clone();
+    let missing = cached_features(&build3.server_exe, &now3, move || {
+        std::fs::remove_file(&target3).unwrap();
+        negative_features()
+    });
+    assert!(matches!(missing, Features::CannotBeAsked(_)), "missing-during-ask result must be discarded");
+    {
+        let map = seen().lock().unwrap();
+        assert!(map.get(&missing_key).and_then(|s| s.features.clone()).is_none(), "missing-during-ask result must not pollute old key");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_recheck_discards_sha256_changed_during_hash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    let mut notes = Vec::new();
+    let seeded = sha256_cached(&build, &now, &mut notes);
+    assert_eq!(seeded, plinth_core::hash::sha256_bytes(b"aaaa"));
+    assert!(notes.is_empty());
+    let mut notes = Vec::new();
+    assert_eq!(sha256_cached(&build, &now, &mut notes), seeded, "unchanged executable must hit the digest cache");
+    assert!(notes.is_empty());
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let build2 = synthetic_manifestless_build(tmp2.path());
+    write_fixed(&build2.server_exe, b"aaaa");
+    let now2 = Now::of(&build2, &mut vec![]).unwrap();
+    let hash_key = seen_key(&build2.server_exe, &now2).expect("hash key");
+    let target2 = build2.server_exe.clone();
+    let changed = sha256_cached_with(&build2.server_exe, &now2, Some(hash_key.clone()), move || {
+        replace_unix_same_metadata(&target2, b"bbbb");
+        plinth_core::hash::sha256_bytes(b"bbbb")
+    });
+    assert!(changed.is_empty(), "changed-during-hash digest must be discarded");
+    {
+        let map = seen().lock().unwrap();
+        assert!(map.get(&hash_key).and_then(|s| s.sha256.clone()).is_none(), "changed-during-hash digest must not pollute old key");
+    }
+
+    let tmp3 = tempfile::tempdir().unwrap();
+    let build3 = synthetic_manifestless_build(tmp3.path());
+    write_fixed(&build3.server_exe, b"aaaa");
+    let now3 = Now::of(&build3, &mut vec![]).unwrap();
+    let missing_key = seen_key(&build3.server_exe, &now3).expect("missing key");
+    let target3 = build3.server_exe.clone();
+    let missing = sha256_cached_with(&build3.server_exe, &now3, Some(missing_key.clone()), move || {
+        std::fs::remove_file(&target3).unwrap();
+        plinth_core::hash::sha256_bytes(b"bbbb")
+    });
+    assert!(missing.is_empty(), "missing-during-hash digest must be discarded");
+    {
+        let map = seen().lock().unwrap();
+        assert!(map.get(&missing_key).and_then(|s| s.sha256.clone()).is_none(), "missing-during-hash digest must not pollute old key");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_recheck_discards_stale_features_hit_without_polluting_old_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    let old_key = seen_key(&build.server_exe, &now).expect("old key");
+    let seeded = cached_features(&build.server_exe, &now, negative_features);
+    assert!(matches!(seeded, Features::Answered { .. }));
+    assert!(matches!(
+        cached_features(&build.server_exe, &now, || panic!("stable unchanged file must hit after recheck")),
+        Features::Answered { .. }
+    ));
+    replace_unix_same_metadata(&build.server_exe, b"bbbb");
+    let stale_hit = cached_features_checked(&build.server_exe, &now, Some(old_key.clone()), || panic!("stale hit must not ask"));
+    assert!(matches!(stale_hit, Features::CannotBeAsked(_)), "changed object must discard cached hit instead of returning the old value");
+    {
+        let map = seen().lock().unwrap();
+        assert!(
+            matches!(map.get(&old_key).and_then(|s| s.features.clone()), Some(Features::Answered { .. })),
+            "old key keeps its original value and is not overwritten by a changed-object hit"
+        );
+    }
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let build2 = synthetic_manifestless_build(tmp2.path());
+    write_fixed(&build2.server_exe, b"aaaa");
+    let now2 = Now::of(&build2, &mut vec![]).unwrap();
+    let missing_key = seen_key(&build2.server_exe, &now2).expect("missing hit key");
+    cached_features(&build2.server_exe, &now2, negative_features);
+    std::fs::remove_file(&build2.server_exe).unwrap();
+    let disappeared_hit = cached_features_checked(&build2.server_exe, &now2, Some(missing_key.clone()), || panic!("disappeared hit must not ask"));
+    assert!(matches!(disappeared_hit, Features::CannotBeAsked(_)), "missing object must discard cached hit instead of returning the old value");
+    {
+        let map = seen().lock().unwrap();
+        assert!(
+            matches!(map.get(&missing_key).and_then(|s| s.features.clone()), Some(Features::Answered { .. })),
+            "old key keeps its original value and is not overwritten by a missing-object hit"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_recheck_discards_stale_sha256_hit_without_polluting_old_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let build = synthetic_manifestless_build(tmp.path());
+    write_fixed(&build.server_exe, b"aaaa");
+    let now = Now::of(&build, &mut vec![]).unwrap();
+    let old_key = seen_key(&build.server_exe, &now).expect("old key");
+    let mut notes = Vec::new();
+    let seeded = sha256_cached(&build, &now, &mut notes);
+    assert!(notes.is_empty());
+    assert_eq!(seeded, plinth_core::hash::sha256_bytes(b"aaaa"));
+    let mut notes = Vec::new();
+    assert_eq!(sha256_cached(&build, &now, &mut notes), seeded, "stable unchanged digest must hit after recheck");
+    assert!(notes.is_empty());
+    replace_unix_same_metadata(&build.server_exe, b"bbbb");
+    let stale_hit = sha256_cached_with(&build.server_exe, &now, Some(old_key.clone()), || panic!("stale digest hit must not hash"));
+    assert!(stale_hit.is_empty(), "changed object must discard cached digest hit instead of returning the old value");
+    {
+        let map = seen().lock().unwrap();
+        assert_eq!(map.get(&old_key).and_then(|s| s.sha256.clone()), Some(seeded.clone()), "old key keeps its original digest and is not overwritten");
+    }
+
+    let tmp2 = tempfile::tempdir().unwrap();
+    let build2 = synthetic_manifestless_build(tmp2.path());
+    write_fixed(&build2.server_exe, b"aaaa");
+    let now2 = Now::of(&build2, &mut vec![]).unwrap();
+    let missing_key = seen_key(&build2.server_exe, &now2).expect("missing hit key");
+    let mut notes = Vec::new();
+    let seeded2 = sha256_cached(&build2, &now2, &mut notes);
+    assert!(notes.is_empty());
+    std::fs::remove_file(&build2.server_exe).unwrap();
+    let disappeared_hit = sha256_cached_with(&build2.server_exe, &now2, Some(missing_key.clone()), || panic!("disappeared digest hit must not hash"));
+    assert!(disappeared_hit.is_empty(), "missing object must discard cached digest hit instead of returning the old value");
+    {
+        let map = seen().lock().unwrap();
+        assert_eq!(map.get(&missing_key).and_then(|s| s.sha256.clone()), Some(seeded2), "old key keeps its original digest and is not overwritten by a missing-object hit");
+    }
+}
+
 #[cfg(all(test, windows))]
 fn synthetic_windows_build(root: &Path) -> InstalledBuild {
     use crate::types::{Backend, BuildRef, InstallMode};
@@ -1390,7 +1568,7 @@ fn windows_recheck_discards_sha256_changed_during_hash_or_after_hit() {
     assert!(notes.is_empty());
 
     replace_windows_same_metadata(&build.server_exe, b"bbbb");
-    let stale_hit = windows_sha256_cached_with(&build.server_exe, &now, Some(old_key.clone()), || panic!("stale digest hit must not hash"));
+    let stale_hit = sha256_cached_with(&build.server_exe, &now, Some(old_key.clone()), || panic!("stale digest hit must not hash"));
     assert!(stale_hit.is_empty(), "changed object must discard cached digest hit instead of returning the old value");
     {
         let map = seen().lock().unwrap();
@@ -1403,7 +1581,7 @@ fn windows_recheck_discards_sha256_changed_during_hash_or_after_hit() {
     let now2 = Now::of(&build2, &mut vec![]).unwrap();
     let hash_key = seen_key(&build2.server_exe, &now2).expect("hash key");
     let target2 = build2.server_exe.clone();
-    let changed = windows_sha256_cached_with(&build2.server_exe, &now2, Some(hash_key.clone()), move || {
+    let changed = sha256_cached_with(&build2.server_exe, &now2, Some(hash_key.clone()), move || {
         replace_windows_same_metadata(&target2, b"bbbb");
         plinth_core::hash::sha256_bytes(b"bbbb")
     });
