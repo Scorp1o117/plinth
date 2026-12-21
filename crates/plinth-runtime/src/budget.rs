@@ -57,7 +57,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex, OnceLock,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +118,55 @@ impl plinth_core::msg::HasCode for BudgetError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChargeClaim {
+    token: String,
+    from: String,
+    to: String,
+    bytes: u64,
+}
+
+impl ChargeClaim {
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+    pub fn from_key(&self) -> &str {
+        &self.from
+    }
+    pub fn to_key(&self) -> &str {
+        &self.to
+    }
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// Refusal reasons for atomic charged-path ownership claims. A reversal never
+/// falls back to guessing ownership from a path or an equal byte count.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ChargeClaimError {
+    #[error(transparent)]
+    Budget(#[from] BudgetError),
+
+    #[error("charge transfer source and target are the same ledger key: {key}")]
+    SamePath { key: String },
+
+    #[error("charge target {key} already has a ledger record ({bytes} bytes); refusing to overwrite it")]
+    TargetOccupied { key: String, bytes: u64 },
+
+    #[error("charge source {key} is outside the library ledger or has no charge record")]
+    SourceMissing { key: String },
+
+    #[error("charge source {key} has {found} bytes, expected {expected}")]
+    SourceMismatch { key: String, expected: u64, found: u64 },
+
+    #[error("charge claim {token} is missing or no longer owns its ledger record")]
+    ClaimLost { token: String },
+
+    #[error("cannot reverse charge claim {token}: staging key {key} already has a ledger record ({bytes} bytes)")]
+    ReverseTargetOccupied { token: String, key: String, bytes: u64 },
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Ledger {
     #[serde(default)]
@@ -129,6 +181,36 @@ struct Ledger {
     /// The last steps that wrote something, newest last. For humans.
     #[serde(default)]
     log: Vec<LogEntry>,
+    /// Unique ownership records for charged paths transferred under the
+    /// ledger lock. Old readers ignore the optional field; old writers drop it
+    /// on their next write, which makes new reversals fail safely as
+    /// `ClaimLost` rather than moving or refunding a guessed record.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    claims: BTreeMap<String, ChargeClaim>,
+}
+
+fn next_claim_token() -> String {
+    static NEXT_CLAIM: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{}-{nanos:x}-{:x}",
+        std::process::id(),
+        NEXT_CLAIM.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn invalidate_claims_for_keys(ledger: &mut Ledger, keys: &[&str]) {
+    if ledger.claims.is_empty() {
+        return;
+    }
+    ledger.claims.retain(|_, claim| {
+        !keys
+            .iter()
+            .any(|key| *key == claim.from || *key == claim.to)
+    });
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -149,6 +231,10 @@ fn is_zero(n: &u64) -> bool {
 /// `used_bytes`). A run that was resumed from a part file written before the ledger existed can report more bytes for a file than
 /// the ledger ever charged for it; the record then stays under, which costs a refund and never room.
 fn add_charges(l: &mut Ledger, charges: &BTreeMap<String, u64>) {
+    if !charges.is_empty() {
+        let keys: Vec<&str> = charges.keys().map(String::as_str).collect();
+        invalidate_claims_for_keys(l, &keys);
+    }
     for (path, bytes) in charges {
         let already = l.charged.get(path).copied().unwrap_or(0);
         let others = l.charged.values().fold(0u64, |a, b| a.saturating_add(*b)).saturating_sub(already);
@@ -248,10 +334,146 @@ impl Budget {
         }
         self.with_ledger(true, |l| {
             let Some(bytes) = l.charged.remove(&from_key) else { return (0, false) };
+            invalidate_claims_for_keys(l, &[from_key.as_str(), to_key.as_str()]);
             l.charged.remove(&to_key);
             l.charged.insert(to_key.clone(), bytes);
             (bytes, true)
         })
+    }
+
+    /// Atomically move a charged record from `from` to `to` only when `to`
+    /// has no ledger record and `from` holds exactly `expected_bytes`, adding a
+    /// unique ownership claim in the same locked ledger write. A pre-existing
+    /// or concurrent target is never overwritten; a missing/partial source
+    /// leaves the ledger untouched.
+    pub fn claim_charge_transfer(
+        &self,
+        from: &Path,
+        to: &Path,
+        expected_bytes: u64,
+    ) -> Result<ChargeClaim, ChargeClaimError> {
+        let from_key = self.key_of(from).ok_or_else(|| ChargeClaimError::SourceMissing {
+            key: from.display().to_string(),
+        })?;
+        let to_key = self.key_of(to).ok_or_else(|| ChargeClaimError::SourceMissing {
+            key: to.display().to_string(),
+        })?;
+        if from_key == to_key {
+            return Err(ChargeClaimError::SamePath { key: from_key });
+        }
+        if !self.path.exists() {
+            return Err(ChargeClaimError::SourceMissing { key: from_key });
+        }
+        let token = next_claim_token();
+        let result = self.with_ledger(true, |l| {
+            if let Some(&existing) = l.charged.get(&to_key) {
+                return (
+                    Err(ChargeClaimError::TargetOccupied {
+                        key: to_key.clone(),
+                        bytes: existing,
+                    }),
+                    false,
+                );
+            }
+            let Some(&found) = l.charged.get(&from_key) else {
+                return (
+                    Err(ChargeClaimError::SourceMissing {
+                        key: from_key.clone(),
+                    }),
+                    false,
+                );
+            };
+            if found != expected_bytes {
+                return (
+                    Err(ChargeClaimError::SourceMismatch {
+                        key: from_key.clone(),
+                        expected: expected_bytes,
+                        found,
+                    }),
+                    false,
+                );
+            }
+            let claim = ChargeClaim {
+                token: token.clone(),
+                from: from_key.clone(),
+                to: to_key.clone(),
+                bytes: found,
+            };
+            l.charged.remove(&from_key);
+            l.charged.insert(to_key.clone(), found);
+            l.claims.insert(token.clone(), claim.clone());
+            (Ok(claim), true)
+        })?;
+        result
+    }
+
+    /// Atomically reverse one exact ownership claim: the persisted claim must
+    /// still match token/source/target/bytes and the current target charge must
+    /// still be that exact record, and the staging key must be free. Otherwise
+    /// nothing is changed and a diagnostic error is returned.
+    pub fn reverse_charge_claim(&self, claim: &ChargeClaim) -> Result<(), ChargeClaimError> {
+        if !self.path.exists() {
+            return Err(ChargeClaimError::ClaimLost {
+                token: claim.token.clone(),
+            });
+        }
+        let result = self.with_ledger(true, |l| {
+            let owns = l.claims.get(&claim.token) == Some(claim)
+                && l.charged.get(&claim.to) == Some(&claim.bytes);
+            if !owns {
+                return (
+                    Err(ChargeClaimError::ClaimLost {
+                        token: claim.token.clone(),
+                    }),
+                    false,
+                );
+            }
+            if let Some(&existing) = l.charged.get(&claim.from) {
+                return (
+                    Err(ChargeClaimError::ReverseTargetOccupied {
+                        token: claim.token.clone(),
+                        key: claim.from.clone(),
+                        bytes: existing,
+                    }),
+                    false,
+                );
+            }
+            l.claims.remove(&claim.token);
+            l.charged.remove(&claim.to);
+            l.charged.insert(claim.from.clone(), claim.bytes);
+            (Ok(()), true)
+        })?;
+        result
+    }
+
+    /// Remove the ownership marker after a package is published, keeping the
+    /// destination charge. A missing/invalid claim is reported, never ignored.
+    pub fn commit_charge_claim(&self, claim: &ChargeClaim) -> Result<(), ChargeClaimError> {
+        if !self.path.exists() {
+            return Err(ChargeClaimError::ClaimLost {
+                token: claim.token.clone(),
+            });
+        }
+        let result = self.with_ledger(true, |l| {
+            let owns = l.claims.get(&claim.token) == Some(claim)
+                && l.charged.get(&claim.to) == Some(&claim.bytes);
+            if !owns {
+                return (
+                    Err(ChargeClaimError::ClaimLost {
+                        token: claim.token.clone(),
+                    }),
+                    false,
+                );
+            }
+            l.claims.remove(&claim.token);
+            (Ok(()), true)
+        })?;
+        result
+    }
+
+    /// Persisted claims for explicit crash recovery and diagnostics.
+    pub fn claims(&self) -> Result<Vec<ChargeClaim>, BudgetError> {
+        self.with_ledger(false, |l| (l.claims.values().cloned().collect(), false))
     }
 
     /// The library root the charged paths are relative to (the folder the ledger sits in).
@@ -300,6 +522,7 @@ impl Budget {
         self.with_ledger(true, |l| {
             let mut refund = Refund::default();
             let mut charged_total = l.charged.values().fold(0u64, |a, b| a.saturating_add(*b));
+            let mut changed_keys: Vec<String> = Vec::new();
             for (key, d) in &keys {
                 let prefix = format!("{key}/");
                 let matched: Vec<(String, u64)> = l
@@ -329,6 +552,9 @@ impl Budget {
                     let off = bytes.min(left);
                     left -= off;
                     let after = bytes - off;
+                    if off > 0 {
+                        changed_keys.push(path.clone());
+                    }
                     if after == 0 {
                         l.charged.remove(&path);
                         refund.paths.push(path);
@@ -336,6 +562,10 @@ impl Budget {
                         l.charged.insert(path, after);
                     }
                 }
+            }
+            if !changed_keys.is_empty() {
+                let refs: Vec<&str> = changed_keys.iter().map(String::as_str).collect();
+                invalidate_claims_for_keys(l, &refs);
             }
             if refund.bytes == 0 {
                 return (refund, false);
@@ -635,6 +865,8 @@ impl Tally {
         st.unflushed_charged.clear();
         if flushed > 0 || !applied.is_empty() {
             if let Ok(used) = self.budget.with_ledger(true, |l| {
+                let keys: Vec<&str> = applied.keys().map(String::as_str).collect();
+                invalidate_claims_for_keys(l, &keys);
                 l.used_bytes = l.used_bytes.saturating_sub(flushed);
                 for (path, bytes) in &applied {
                     let left = l.charged.get(path).copied().unwrap_or(0).saturating_sub(*bytes);
@@ -1036,4 +1268,747 @@ mod tests {
         }
         assert_eq!(b.used().unwrap(), 4000);
     }
+
+    fn charge_test_path(budget: &Budget, path: &Path, bytes: u64) {
+        let tally = budget.begin("test charge path", bytes).unwrap();
+        tally.wrote(bytes).unwrap();
+        tally.charge_path(path, bytes).unwrap();
+        tally.finish().unwrap();
+    }
+
+    fn wait_for_file(path: &Path) {
+        for _ in 0..3000 {
+            if path.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("timed out waiting for {}", path.display());
+    }
+
+    fn spawn_claim_worker(mode: &str, envs: &[(&str, String)]) -> std::process::Child {
+        let exe = std::env::current_exe().unwrap();
+        let mut command = std::process::Command::new(exe);
+        command
+            .args(["--ignored", "--nocapture", "claim_process_worker"])
+            .env("PLINTH_CLAIM_WORKER", mode)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        for (key, value) in envs {
+            command.env(key, value);
+        }
+        command.spawn().unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn claim_process_worker() {
+        let mode = match std::env::var("PLINTH_CLAIM_WORKER") {
+            Ok(value) => value,
+            Err(_) => return,
+        };
+        let library = PathBuf::from(std::env::var("PLINTH_CLAIM_LIB").unwrap());
+        let limit: u64 = std::env::var("PLINTH_CLAIM_LIMIT")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let result_file = PathBuf::from(std::env::var("PLINTH_CLAIM_RESULT").unwrap());
+        let budget = Budget::new(&library, limit);
+        match mode.as_str() {
+            "claim" => {
+                let barrier = PathBuf::from(std::env::var("PLINTH_CLAIM_BARRIER").unwrap());
+                wait_for_file(&barrier);
+                let from = PathBuf::from(std::env::var("PLINTH_CLAIM_FROM").unwrap());
+                let to = PathBuf::from(std::env::var("PLINTH_CLAIM_TO").unwrap());
+                let bytes: u64 = std::env::var("PLINTH_CLAIM_BYTES")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let outcome = match budget.claim_charge_transfer(&from, &to, bytes) {
+                    Ok(claim) => format!("ok {}", claim.token()),
+                    Err(error) => format!("err {error:?}"),
+                };
+                std::fs::write(result_file, outcome).unwrap();
+            }
+            "claim_wait" => {
+                let from = PathBuf::from(std::env::var("PLINTH_CLAIM_FROM").unwrap());
+                let to = PathBuf::from(std::env::var("PLINTH_CLAIM_TO").unwrap());
+                let bytes: u64 = std::env::var("PLINTH_CLAIM_BYTES")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let claim = budget.claim_charge_transfer(&from, &to, bytes).unwrap();
+                std::fs::write(&result_file, format!("claimed {}", claim.token())).unwrap();
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            "reverse" => {
+                let outcome = match budget.claims().unwrap().first() {
+                    Some(claim) => match budget.reverse_charge_claim(claim) {
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => format!("err {error:?}"),
+                    },
+                    None => "none".to_string(),
+                };
+                std::fs::write(result_file, outcome).unwrap();
+            }
+            "commit" => {
+                let outcome = match budget.claims().unwrap().first() {
+                    Some(claim) => match budget.commit_charge_claim(claim) {
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => format!("err {error:?}"),
+                    },
+                    None => "none".to_string(),
+                };
+                std::fs::write(result_file, outcome).unwrap();
+            }
+            other => panic!("unknown claim worker mode {other}"),
+        }
+    }
+
+    #[test]
+    fn charge_claims_roundtrip_with_legacy_ledger_and_refuse_occupied_target() {
+        let d = lib();
+        let library = d.path();
+        let stage = library.join("stage/payload");
+        let dest = library.join("installed/root");
+        let legacy = serde_json::json!({
+            "version": 1,
+            "used_bytes": 300,
+            "charged": {"stage/payload": 300},
+            "log": [{"what": "legacy", "bytes": 300, "at_unix": 1}]
+        });
+        let ledger = library.join(FILE_NAME);
+        std::fs::write(&ledger, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        let budget = Budget::new(library, 10_000);
+        assert_eq!(budget.used().unwrap(), 300);
+        assert!(budget.claims().unwrap().is_empty());
+        let claim = budget.claim_charge_transfer(&stage, &dest, 300).unwrap();
+        assert_eq!(budget.claims().unwrap(), vec![claim.clone()]);
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("installed/root".to_string(), 300)]
+        );
+        assert_eq!(budget.used().unwrap(), 300);
+
+        // Simulate an old reader/writer: it parses the new JSON, keeps the old
+        // fields, and writes the ledger without the optional claims field.
+        let mut new_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert!(new_value.get("claims").is_some());
+        new_value.as_object_mut().unwrap().remove("claims");
+        let old_text = serde_json::to_vec_pretty(&new_value).unwrap();
+        std::fs::write(&ledger, &old_text).unwrap();
+
+        let reopened = Budget::new(library, 10_000);
+        assert!(reopened.claims().unwrap().is_empty());
+        assert_eq!(reopened.used().unwrap(), 300);
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![("installed/root".to_string(), 300)]
+        );
+        assert_eq!(
+            reopened.reverse_charge_claim(&claim),
+            Err(ChargeClaimError::ClaimLost {
+                token: claim.token.clone()
+            })
+        );
+        assert_eq!(
+            reopened.commit_charge_claim(&claim),
+            Err(ChargeClaimError::ClaimLost {
+                token: claim.token.clone()
+            })
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), old_text);
+        assert_eq!(reopened.used().unwrap(), 300);
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![("installed/root".to_string(), 300)]
+        );
+
+        // A pre-existing charged target is refused atomically and untouched.
+        let occupied = serde_json::json!({
+            "version": 1,
+            "used_bytes": 800,
+            "charged": {"stage2": 400, "occupied-dest": 400},
+            "log": []
+        });
+        std::fs::write(&ledger, serde_json::to_vec_pretty(&occupied).unwrap()).unwrap();
+        let before = std::fs::read(&ledger).unwrap();
+        let with_occupied = Budget::new(library, 10_000);
+        assert_eq!(
+            with_occupied.claim_charge_transfer(
+                &library.join("stage2"),
+                &library.join("occupied-dest"),
+                400
+            ),
+            Err(ChargeClaimError::TargetOccupied {
+                key: "occupied-dest".into(),
+                bytes: 400
+            })
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        assert_eq!(
+            with_occupied.charged_paths().unwrap(),
+            vec![
+                ("occupied-dest".to_string(), 400),
+                ("stage2".to_string(), 400)
+            ]
+        );
+        assert_eq!(with_occupied.used().unwrap(), 800);
+    }
+
+    #[test]
+    fn claim_reversal_requires_ownership_and_rejects_same_amount_replacement() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 10_000);
+        let stage = library.join("stage");
+        let dest = library.join("dest");
+        let other = library.join("other");
+        charge_test_path(&budget, &stage, 500);
+        let claim = budget.claim_charge_transfer(&stage, &dest, 500).unwrap();
+        assert_eq!(budget.claims().unwrap(), vec![claim.clone()]);
+        assert_eq!(budget.charged_paths().unwrap(), vec![("dest".to_string(), 500)]);
+
+        let tampered = [
+            ChargeClaim {
+                token: "wrong-token".into(),
+                ..claim.clone()
+            },
+            ChargeClaim {
+                from: "other".into(),
+                ..claim.clone()
+            },
+            ChargeClaim {
+                to: "other-dest".into(),
+                ..claim.clone()
+            },
+            ChargeClaim {
+                bytes: 499,
+                ..claim.clone()
+            },
+        ];
+        let before = std::fs::read(library.join(FILE_NAME)).unwrap();
+        for bad in tampered {
+            assert!(matches!(
+                budget.reverse_charge_claim(&bad),
+                Err(ChargeClaimError::ClaimLost { .. })
+            ));
+            assert!(matches!(
+                budget.commit_charge_claim(&bad),
+                Err(ChargeClaimError::ClaimLost { .. })
+            ));
+            assert_eq!(budget.used().unwrap(), 500);
+            assert_eq!(
+                budget.charged_paths().unwrap(),
+                vec![("dest".to_string(), 500)]
+            );
+            assert_eq!(budget.claims().unwrap(), vec![claim.clone()]);
+            assert_eq!(std::fs::read(library.join(FILE_NAME)).unwrap(), before);
+        }
+
+        // A concurrent writer replaces dest with the same amount through the
+        // existing rename_charged API. Its caller-visible return/charged
+        // semantics stay unchanged, while the affected claim is invalidated.
+        charge_test_path(&budget, &other, 500);
+        assert_eq!(budget.used().unwrap(), 1000);
+        assert_eq!(budget.rename_charged(&other, &dest).unwrap(), 500);
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("dest".to_string(), 500)]
+        );
+        assert!(budget.claims().unwrap().is_empty());
+        let after_replace = std::fs::read(library.join(FILE_NAME)).unwrap();
+        assert_eq!(
+            budget.reverse_charge_claim(&claim),
+            Err(ChargeClaimError::ClaimLost {
+                token: claim.token.clone()
+            })
+        );
+        assert_eq!(
+            std::fs::read(library.join(FILE_NAME)).unwrap(),
+            after_replace
+        );
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("dest".to_string(), 500)]
+        );
+        let refund = budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: dest.clone(),
+                    freed: 500,
+                }],
+                "cleanup replacement",
+            )
+            .unwrap();
+        assert_eq!(refund.bytes, 500);
+        let repeated = budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: dest.clone(),
+                    freed: 500,
+                }],
+                "repeat cleanup",
+            )
+            .unwrap();
+        assert_eq!(repeated.bytes, 0);
+        assert!(budget.claims().unwrap().is_empty());
+    }
+
+    #[test]
+    fn claim_reverse_target_and_ledger_failures_are_diagnosable_and_preserve_evidence() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 10_000);
+        let stage = library.join("stage");
+        let dest = library.join("dest");
+        let ledger = library.join(FILE_NAME);
+        charge_test_path(&budget, &stage, 700);
+        let claim = budget.claim_charge_transfer(&stage, &dest, 700).unwrap();
+
+        // Simulate stale/foreign charged record at staging while claim remains.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        value["charged"]["stage"] = serde_json::json!(50);
+        std::fs::write(&ledger, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let before = std::fs::read(&ledger).unwrap();
+        assert_eq!(
+            budget.reverse_charge_claim(&claim),
+            Err(ChargeClaimError::ReverseTargetOccupied {
+                token: claim.token.clone(),
+                key: "stage".into(),
+                bytes: 50
+            })
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        assert_eq!(budget.claims().unwrap(), vec![claim.clone()]);
+
+        // Restore a clean claim, then sabotage the ledger path itself: reversal
+        // must fail with a diagnostic and leave the backup evidence intact.
+        let d2 = lib();
+        let library2 = d2.path();
+        let ledger2 = library2.join(FILE_NAME);
+        let budget2 = Budget::new(library2, 10_000);
+        let stage2 = library2.join("stage");
+        let dest2 = library2.join("dest");
+        charge_test_path(&budget2, &stage2, 700);
+        let claim2 = budget2.claim_charge_transfer(&stage2, &dest2, 700).unwrap();
+        let backup = library2.join("ledger.backup");
+        std::fs::rename(&ledger2, &backup).unwrap();
+        let backup_bytes = std::fs::read(&backup).unwrap();
+        std::fs::create_dir(&ledger2).unwrap();
+        let failed = Budget::new(library2, 10_000)
+            .reverse_charge_claim(&claim2)
+            .unwrap_err();
+        assert!(matches!(failed, ChargeClaimError::Budget(BudgetError::Ledger { .. })), "{failed}");
+        assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+        std::fs::remove_dir(&ledger2).unwrap();
+        std::fs::rename(&backup, &ledger2).unwrap();
+        budget2.reverse_charge_claim(&claim2).unwrap();
+        assert!(budget2.claims().unwrap().is_empty());
+        assert_eq!(
+            budget2.charged_paths().unwrap(),
+            vec![("stage".to_string(), 700)]
+        );
+
+        // A corrupted/truncated ledger returns Ledger errors and keeps bytes.
+        let broken = b"{broken";
+        std::fs::write(&ledger, broken).unwrap();
+        let corrupt_budget = Budget::new(library, 10_000);
+        assert!(matches!(
+            corrupt_budget.claim_charge_transfer(&stage, &dest, 700),
+            Err(ChargeClaimError::Budget(BudgetError::Ledger { .. }))
+        ));
+        assert!(matches!(
+            corrupt_budget.reverse_charge_claim(&claim),
+            Err(ChargeClaimError::Budget(BudgetError::Ledger { .. }))
+        ));
+        assert!(matches!(
+            corrupt_budget.claims(),
+            Err(BudgetError::Ledger { .. })
+        ));
+        assert_eq!(std::fs::read(&ledger).unwrap(), broken);
+    }
+
+    #[test]
+    fn claim_success_cleanup_and_repeated_cycles_are_bounded() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 100_000);
+        for cycle in 0..70u64 {
+            let stage = library.join(format!("stage-{cycle}"));
+            let dest = library.join(format!("dest-{cycle}"));
+            charge_test_path(&budget, &stage, 100);
+            let claim = budget
+                .claim_charge_transfer(&stage, &dest, 100)
+                .unwrap();
+            budget.commit_charge_claim(&claim).unwrap();
+            assert!(budget.claims().unwrap().is_empty());
+            let refund = budget
+                .give_back_deleted(
+                    &[Deleted {
+                        path: dest.clone(),
+                        freed: 100,
+                    }],
+                    "test cleanup",
+                )
+                .unwrap();
+            assert_eq!(refund.bytes, 100);
+            assert_eq!(budget.used().unwrap(), 0);
+
+            charge_test_path(&budget, &stage, 100);
+            let claim = budget
+                .claim_charge_transfer(&stage, &dest, 100)
+                .unwrap();
+            budget.reverse_charge_claim(&claim).unwrap();
+            assert_eq!(
+                budget.charged_paths().unwrap(),
+                vec![(format!("stage-{cycle}"), 100)]
+            );
+            let refund = budget
+                .give_back_deleted(
+                    &[Deleted {
+                        path: stage.clone(),
+                        freed: 100,
+                    }],
+                    "test cleanup reverse",
+                )
+                .unwrap();
+            assert_eq!(refund.bytes, 100);
+            assert!(budget.claims().unwrap().is_empty());
+            assert_eq!(budget.used().unwrap(), 0);
+            assert!(budget.charged_paths().unwrap().is_empty());
+        }
+        let ledger = library.join(FILE_NAME);
+        let text = std::fs::read_to_string(&ledger).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(value.get("claims").is_none());
+        assert!(value["log"].as_array().unwrap().len() <= LOG_KEEP);
+        assert!(text.len() < 20_000, "ledger grew unexpectedly: {} bytes", text.len());
+        assert_eq!(
+            budget
+                .give_back_deleted(
+                    &[Deleted {
+                        path: library.join("not-charged"),
+                        freed: 1000
+                    }],
+                    "repeat cleanup"
+                )
+                .unwrap()
+                .bytes,
+            0
+        );
+        assert!(budget.claims().unwrap().is_empty());
+        assert_eq!(budget.used().unwrap(), 0);
+    }
+
+    #[test]
+    fn real_process_claims_compete_and_recover_after_kill() {
+        // Two real child processes race for the same target through the OS
+        // file lock on a persistent temp library.
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 100_000);
+        let src_a = library.join("src-a");
+        let src_b = library.join("src-b");
+        let dest = library.join("dest");
+        std::fs::write(&src_a, vec![1u8; 250]).unwrap();
+        std::fs::write(&src_b, vec![2u8; 250]).unwrap();
+        charge_test_path(&budget, &src_a, 250);
+        charge_test_path(&budget, &src_b, 250);
+        let results = library.join("results");
+        std::fs::create_dir_all(&results).unwrap();
+        let barrier = library.join("barrier");
+        let result_a = results.join("a.txt");
+        let result_b = results.join("b.txt");
+        let common = |result: &Path, from: &Path| -> Vec<(&'static str, String)> {
+            vec![
+                ("PLINTH_CLAIM_LIB", library.display().to_string()),
+                ("PLINTH_CLAIM_LIMIT", "100000".into()),
+                ("PLINTH_CLAIM_RESULT", result.display().to_string()),
+                ("PLINTH_CLAIM_BARRIER", barrier.display().to_string()),
+                ("PLINTH_CLAIM_FROM", from.display().to_string()),
+                ("PLINTH_CLAIM_TO", dest.display().to_string()),
+                ("PLINTH_CLAIM_BYTES", "250".into()),
+            ]
+        };
+        let env_a = common(&result_a, &src_a);
+        let env_b = common(&result_b, &src_b);
+        let mut child_a = spawn_claim_worker("claim", &env_a);
+        let mut child_b = spawn_claim_worker("claim", &env_b);
+        std::fs::write(&barrier, b"go").unwrap();
+        wait_for_file(&result_a);
+        wait_for_file(&result_b);
+        assert!(child_a.wait().unwrap().success());
+        assert!(child_b.wait().unwrap().success());
+        let out_a = std::fs::read_to_string(&result_a).unwrap();
+        let out_b = std::fs::read_to_string(&result_b).unwrap();
+        let outcomes = [out_a, out_b];
+        let successes: Vec<_> = outcomes
+            .iter()
+            .filter(|line| line.starts_with("ok "))
+            .collect();
+        let occupied: Vec<_> = outcomes
+            .iter()
+            .filter(|line| line.contains("TargetOccupied"))
+            .collect();
+        assert_eq!(successes.len(), 1, "{outcomes:?}");
+        assert_eq!(occupied.len(), 1, "{outcomes:?}");
+        let reopened = Budget::new(library, 100_000);
+        let claims = reopened.claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(successes[0].trim(), format!("ok {}", claims[0].token()));
+        assert_eq!(reopened.used().unwrap(), 500);
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![
+                ("dest".to_string(), 250),
+                (
+                    if claims[0].from_key() == "src-a" { "src-b" } else { "src-a" }.to_string(),
+                    250
+                )
+            ]
+        );
+        let reverse_result = results.join("reverse.txt");
+        let mut reverse_child = spawn_claim_worker(
+            "reverse",
+            &[
+                ("PLINTH_CLAIM_LIB", library.display().to_string()),
+                ("PLINTH_CLAIM_LIMIT", "100000".into()),
+                ("PLINTH_CLAIM_RESULT", reverse_result.display().to_string()),
+            ],
+        );
+        wait_for_file(&reverse_result);
+        assert!(reverse_child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&reverse_result).unwrap(), "ok");
+        let restored = Budget::new(library, 100_000);
+        assert!(restored.claims().unwrap().is_empty());
+        assert_eq!(restored.used().unwrap(), 500);
+        assert_eq!(
+            restored.charged_paths().unwrap(),
+            vec![
+                ("src-a".to_string(), 250),
+                ("src-b".to_string(), 250)
+            ]
+        );
+        std::fs::remove_file(&src_a).unwrap();
+        std::fs::remove_file(&src_b).unwrap();
+        assert_eq!(
+            restored
+                .give_back_deleted(
+                    &[
+                        Deleted { path: src_a.clone(), freed: 250 },
+                        Deleted { path: src_b.clone(), freed: 250 }
+                    ],
+                    "cleanup sources"
+                )
+                .unwrap()
+                .bytes,
+            500
+        );
+        assert_eq!(restored.used().unwrap(), 0);
+        assert!(restored.claims().unwrap().is_empty());
+
+        // Real abrupt kill after a claim: a fresh process reopens the ledger,
+        // sees the persisted claim, and recovers via an explicit reverse.
+        let d2 = lib();
+        let library2 = d2.path();
+        let budget2 = Budget::new(library2, 100_000);
+        let stage = library2.join("stage");
+        let dest2 = library2.join("installed/root");
+        std::fs::write(&stage, vec![3u8; 700]).unwrap();
+        charge_test_path(&budget2, &stage, 700);
+        let claimed_file = library2.join("claimed.txt");
+        let env_kill = [
+            ("PLINTH_CLAIM_LIB", library2.display().to_string()),
+            ("PLINTH_CLAIM_LIMIT", "100000".into()),
+            ("PLINTH_CLAIM_RESULT", claimed_file.display().to_string()),
+            ("PLINTH_CLAIM_FROM", stage.display().to_string()),
+            ("PLINTH_CLAIM_TO", dest2.display().to_string()),
+            ("PLINTH_CLAIM_BYTES", "700".into()),
+        ];
+        let mut killed = spawn_claim_worker("claim_wait", &env_kill);
+        wait_for_file(&claimed_file);
+        let claimed_text = std::fs::read_to_string(&claimed_file).unwrap();
+        assert!(claimed_text.starts_with("claimed "));
+        killed.kill().unwrap();
+        assert!(!killed.wait().unwrap().success());
+
+        let after_kill = Budget::new(library2, 100_000);
+        let claims = after_kill.claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claimed_text.trim(), format!("claimed {}", claims[0].token()));
+        assert_eq!(after_kill.used().unwrap(), 700);
+        assert_eq!(
+            after_kill.charged_paths().unwrap(),
+            vec![("installed/root".to_string(), 700)]
+        );
+        let recovery_result = library2.join("recovery.txt");
+        let mut recovery = spawn_claim_worker(
+            "reverse",
+            &[
+                ("PLINTH_CLAIM_LIB", library2.display().to_string()),
+                ("PLINTH_CLAIM_LIMIT", "100000".into()),
+                ("PLINTH_CLAIM_RESULT", recovery_result.display().to_string()),
+            ],
+        );
+        wait_for_file(&recovery_result);
+        assert!(recovery.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&recovery_result).unwrap(), "ok");
+        let recovered = Budget::new(library2, 100_000);
+        assert!(recovered.claims().unwrap().is_empty());
+        assert_eq!(
+            recovered.charged_paths().unwrap(),
+            vec![("stage".to_string(), 700)]
+        );
+        std::fs::remove_file(&stage).unwrap();
+        assert_eq!(
+            recovered
+                .give_back_deleted(
+                    &[Deleted { path: stage.clone(), freed: 700 }],
+                    "cleanup recovered staging"
+                )
+                .unwrap()
+                .bytes,
+            700
+        );
+        assert_eq!(recovered.used().unwrap(), 0);
+        assert!(recovered.claims().unwrap().is_empty());
+
+        // A second interrupted process that published the package is recovered
+        // by an explicit commit in a fresh process; deletion refunds once.
+        let d3 = lib();
+        let library3 = d3.path();
+        let budget3 = Budget::new(library3, 100_000);
+        let stage3 = library3.join("stage");
+        let installed3 = library3.join("installed/root");
+        std::fs::write(&stage3, vec![4u8; 300]).unwrap();
+        charge_test_path(&budget3, &stage3, 300);
+        let claimed3 = library3.join("claimed.txt");
+        let env_kill3 = [
+            ("PLINTH_CLAIM_LIB", library3.display().to_string()),
+            ("PLINTH_CLAIM_LIMIT", "100000".into()),
+            ("PLINTH_CLAIM_RESULT", claimed3.display().to_string()),
+            ("PLINTH_CLAIM_FROM", stage3.display().to_string()),
+            ("PLINTH_CLAIM_TO", installed3.display().to_string()),
+            ("PLINTH_CLAIM_BYTES", "300".into()),
+        ];
+        let mut killed3 = spawn_claim_worker("claim_wait", &env_kill3);
+        wait_for_file(&claimed3);
+        std::fs::create_dir_all(&installed3).unwrap();
+        std::fs::write(installed3.join("user.bin"), vec![5u8; 300]).unwrap();
+        killed3.kill().unwrap();
+        assert!(!killed3.wait().unwrap().success());
+        let recovery_commit = library3.join("commit.txt");
+        let mut committer = spawn_claim_worker(
+            "commit",
+            &[
+                ("PLINTH_CLAIM_LIB", library3.display().to_string()),
+                ("PLINTH_CLAIM_LIMIT", "100000".into()),
+                ("PLINTH_CLAIM_RESULT", recovery_commit.display().to_string()),
+            ],
+        );
+        wait_for_file(&recovery_commit);
+        assert!(committer.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&recovery_commit).unwrap(), "ok");
+        let committed = Budget::new(library3, 100_000);
+        assert!(committed.claims().unwrap().is_empty());
+        assert_eq!(
+            committed.charged_paths().unwrap(),
+            vec![("installed/root".to_string(), 300)]
+        );
+        std::fs::remove_dir_all(&installed3).unwrap();
+        assert_eq!(
+            committed
+                .give_back_deleted(
+                    &[Deleted { path: installed3.clone(), freed: 300 }],
+                    "cleanup committed install"
+                )
+                .unwrap()
+                .bytes,
+            300
+        );
+        assert_eq!(committed.used().unwrap(), 0);
+        assert_eq!(
+            committed
+                .give_back_deleted(
+                    &[Deleted { path: installed3.clone(), freed: 300 }],
+                    "repeat cleanup committed"
+                )
+                .unwrap()
+                .bytes,
+            0
+        );
+        assert!(committed.claims().unwrap().is_empty());
+    }
+
+
+    #[test]
+    fn claim_invalidated_by_charge_and_refund_mutations() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 10_000);
+        let stage = library.join("stage");
+        let dest = library.join("dest");
+        charge_test_path(&budget, &stage, 500);
+        let claim = budget.claim_charge_transfer(&stage, &dest, 500).unwrap();
+        charge_test_path(&budget, &dest, 10);
+        assert_eq!(budget.charged_paths().unwrap(), vec![("dest".to_string(), 510)]);
+        assert!(budget.claims().unwrap().is_empty());
+        let before = std::fs::read(library.join(FILE_NAME)).unwrap();
+        assert!(matches!(
+            budget.reverse_charge_claim(&claim),
+            Err(ChargeClaimError::ClaimLost { .. })
+        ));
+        assert_eq!(std::fs::read(library.join(FILE_NAME)).unwrap(), before);
+        assert_eq!(budget.used().unwrap(), 510);
+        assert_eq!(
+            budget
+                .give_back_deleted(
+                    &[Deleted { path: dest.clone(), freed: 510 }],
+                    "cleanup charged target"
+                )
+                .unwrap()
+                .bytes,
+            510
+        );
+        assert_eq!(budget.used().unwrap(), 0);
+
+        let d2 = lib();
+        let library2 = d2.path();
+        let budget2 = Budget::new(library2, 10_000);
+        let stage2 = library2.join("stage");
+        let dest2 = library2.join("dest");
+        charge_test_path(&budget2, &stage2, 400);
+        let claim2 = budget2.claim_charge_transfer(&stage2, &dest2, 400).unwrap();
+        let partial = budget2
+            .give_back_deleted(
+                &[Deleted { path: dest2.clone(), freed: 100 }],
+                "partial cleanup"
+            )
+            .unwrap();
+        assert_eq!(partial.bytes, 100);
+        assert!(budget2.claims().unwrap().is_empty());
+        assert!(matches!(
+            budget2.reverse_charge_claim(&claim2),
+            Err(ChargeClaimError::ClaimLost { .. })
+        ));
+        assert_eq!(
+            budget2.charged_paths().unwrap(),
+            vec![("dest".to_string(), 300)]
+        );
+        let rest = budget2
+            .give_back_deleted(
+                &[Deleted { path: dest2.clone(), freed: 300 }],
+                "finish cleanup"
+            )
+            .unwrap();
+        assert_eq!(rest.bytes, 300);
+        assert_eq!(budget2.used().unwrap(), 0);
+        assert!(budget2.claims().unwrap().is_empty());
+    }
+
 }
