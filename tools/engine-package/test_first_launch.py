@@ -141,6 +141,31 @@ class FirstLaunchTests(unittest.TestCase):
         self.assertEqual(len(self.starts), 1)
         self.assertTrue(self.starts[0].closed)
 
+    def test_failed_handoff_keeps_the_verified_stream_and_binding(self):
+        token = self.request()
+
+        def revoke():
+            return subprocess.run([sys.executable, "-IBS", str(HERE / "binding.py"),
+                                   "revoke", str(self.profile), DIGEST, "--confirm"],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+
+        with patch.object(binding, "fingerprint", wraps=binding.fingerprint) as fingerprint:
+            with self.assertRaisesRegex(RuntimeError, "simulated failure"):
+                with self.host.confirm(token, *self.args) as stream:
+                    # Reopening the same inode would pass a file identity check.
+                    selection = fingerprint.call_args.args[0]
+                    self.assertIs(stream, selection[1])
+                    self.assertTrue(binding._store_lock.locked())
+                    blocked = revoke()
+                    self.assertEqual(blocked.returncode, 1)
+                    self.assertIn(b"check the local file and private profile", blocked.stderr)
+                    self.assertEqual(stream.read(), b"data")
+                    raise RuntimeError("simulated failure")
+        self.assertTrue(stream.closed)
+        self.assertFalse(binding._store_lock.locked())
+        self.assertRaisesRegex(author.Invalid, "confirm this start", self.start, token)
+        self.assertEqual(revoke().returncode, 0)
+
     @unittest.skipUnless(os.name == "posix", "replace an open file")
     def test_borrowed_file_survives_path_swap_and_closes_on_error(self):
         token = self.request()
