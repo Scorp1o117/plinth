@@ -2380,7 +2380,15 @@ fn concurrent_same_amount_replacement_is_not_reversed_and_preserves_evidence() {
         b"concurrent destination user file"
     );
     assert!(!destination.join(RECEIPT_FILE).exists());
-    assert!(budget.claims().unwrap().is_empty());
+    let retained_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let retained_key = budget_path_key(library, &retained_path).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(claims[0].bytes(), archive_bytes);
     let destination_key = budget_path_key(library, &destination).unwrap();
     let charged = budget.charged_paths().unwrap();
     assert_eq!(
@@ -2474,17 +2482,33 @@ fn reverse_ledger_failure_reports_both_errors_and_preserves_recovery_state() {
     );
     assert!(!destination.join(RECEIPT_FILE).exists());
 
-    // Restore the backup ledger and verify the persisted claim/occupancy is
-    // explicit recoverable evidence that a fresh Budget can reverse.
+    // Restore the backup ledger and verify both persisted claims/occupancies
+    // are explicit recoverable evidence that a fresh Budget can reverse.
     fs::remove_dir(library.join(".budget.json")).unwrap();
     fs::rename(&backup, library.join(".budget.json")).unwrap();
     let reopened = Budget::new(library, budget.limit());
     let claims = reopened.claims().unwrap();
-    assert_eq!(claims.len(), 1);
+    assert_eq!(claims.len(), 2, "{claims:?}");
     let destination_key = budget_path_key(library, &destination).unwrap();
-    assert_eq!(claims[0].to_key(), destination_key);
-    assert_eq!(claims[0].bytes(), unpacked);
-    assert!(claims[0].from_key().starts_with(".strata-package-"));
+    let archive_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let retained_key = budget_path_key(library, &archive_path).unwrap();
+    let payload_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == destination_key)
+        .expect("payload claim")
+        .clone();
+    let retained_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == retained_key)
+        .expect("retained archive claim")
+        .clone();
+    assert_eq!(payload_claim.bytes(), unpacked);
+    assert!(payload_claim.from_key().starts_with(".strata-package-"));
+    assert_eq!(retained_claim.bytes(), package.asset.source.size);
+    assert!(retained_claim.from_key().starts_with(".strata-package-"));
     let charged = reopened.charged_paths().unwrap();
     assert_eq!(
         charged
@@ -2493,10 +2517,13 @@ fn reverse_ledger_failure_reports_both_errors_and_preserves_recovery_state() {
             .map(|(_, value)| *value),
         Some(unpacked)
     );
-    let archive_path = library
-        .join(".strata-verified-archives")
-        .join(package.asset.key.directory())
-        .join(&package.asset.source.name);
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &retained_key)
+            .map(|(_, value)| *value),
+        Some(package.asset.source.size)
+    );
     assert!(archive_path.is_file());
     let record_path = library
         .join(".strata-verifications")
@@ -2513,16 +2540,243 @@ fn reverse_ledger_failure_reports_both_errors_and_preserves_recovery_state() {
     assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
     assert_existing_and_user_intact(&existing);
 
-    reopened.reverse_charge_claim(&claims[0]).unwrap();
-    assert!(reopened.claims().unwrap().is_empty());
+    reopened.reverse_charge_claim(&payload_claim).unwrap();
     let charged_after = reopened.charged_paths().unwrap();
     assert_eq!(
         charged_after
             .iter()
-            .find(|(key, _)| key == claims[0].from_key())
+            .find(|(key, _)| key == payload_claim.from_key())
             .map(|(_, value)| *value),
         Some(unpacked),
         "recovered staging charge missing: {charged_after:?}"
     );
     assert!(!charged_after.iter().any(|(key, _)| key == &destination_key));
+    assert_eq!(
+        charged_after
+            .iter()
+            .find(|(key, _)| key == &retained_key)
+            .map(|(_, value)| *value),
+        Some(package.asset.source.size)
+    );
+    assert_eq!(reopened.claims().unwrap(), vec![retained_claim.clone()]);
+    reopened.reverse_charge_claim(&retained_claim).unwrap();
+    assert!(reopened.claims().unwrap().is_empty());
+    let charged_final = reopened.charged_paths().unwrap();
+    assert_eq!(
+        charged_final
+            .iter()
+            .find(|(key, _)| key == retained_claim.from_key())
+            .map(|(_, value)| *value),
+        Some(package.asset.source.size),
+        "recovered retained archive charge missing: {charged_final:?}"
+    );
+    assert!(!charged_final.iter().any(|(key, _)| key == &retained_key));
+}
+
+#[test]
+fn retained_archive_claim_refuses_precharged_target_and_preserves_record() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"retained archive occupied target",
+        "0.1.77",
+        "build-retained-target",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    let seeded = 321u64;
+    let budget = Budget::new(
+        library,
+        seeded + package.asset.source.size + 2 * package.unpacked_bytes + 4096,
+    );
+    let tally = budget.begin("seed retained target", seeded).unwrap();
+    tally.wrote(seeded).unwrap();
+    tally.charge_path(&retained, seeded).unwrap();
+    tally.finish().unwrap();
+    let before_used = budget.used().unwrap();
+    let before_charged = budget.charged_paths().unwrap();
+    assert_eq!(before_charged, vec![(retained_key.clone(), seeded)]);
+
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("could not claim retained archive charge"), "{text}");
+    assert!(text.contains("already has a ledger record"), "{text}");
+    assert!(text.contains("refusing to overwrite"), "{text}");
+    assert_eq!(budget.used().unwrap(), before_used);
+    assert_eq!(budget.charged_paths().unwrap(), before_charged);
+    assert!(budget.claims().unwrap().is_empty());
+    assert_eq!(budget.dead_records().unwrap().count, 1);
+    assert!(!retained.exists());
+    assert_existing_and_user_intact(&existing);
+    assert_no_new_package_artifacts(library, &package);
+}
+
+#[test]
+fn retained_archive_claim_reverses_on_rename_failure_without_refund_leak() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"retained archive rename failure",
+        "0.1.77",
+        "build-retained-rename-fail",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let hook_path = retained.clone();
+    set_after_archive_claim_hook(move || {
+        fs::create_dir(&hook_path).unwrap();
+    });
+    let budget = Budget::new(
+        library,
+        package.asset.source.size + 2 * package.unpacked_bytes + 4096,
+    );
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    clear_after_archive_claim_hook();
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("could not move verified archive"), "{text}");
+    assert!(!text.contains("could not reverse retained archive charge claim"), "{text}");
+    assert_eq!(budget.used().unwrap(), 0);
+    assert!(budget.charged_paths().unwrap().is_empty());
+    assert!(budget.claims().unwrap().is_empty());
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    assert!(retained.is_dir(), "hook directory should remain for cleanup");
+    fs::remove_dir(&retained).unwrap();
+    let parent = retained.parent().unwrap();
+    fs::remove_dir(parent).unwrap();
+    assert!(!parent.exists());
+    assert!(!library
+        .join("engines/strata")
+        .join(package.asset.key.directory())
+        .exists());
+    assert!(!library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .exists());
+    assert_existing_and_user_intact(&existing);
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn retained_archive_rollback_preserves_same_amount_replacement_and_evidence() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"retained archive replacement during rollback",
+        "0.1.77",
+        "build-retained-replacement",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let other = library.join("retained-replacement-charge");
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let budget = Budget::new(library, 2 * archive_bytes + 3 * unpacked + 8192);
+    let hook_budget = budget.clone();
+    let hook_retained = retained.clone();
+    let hook_other = other.clone();
+    let hook_destination = destination.clone();
+    set_after_payload_claim_hook(move || {
+        let tally = hook_budget
+            .begin("replace retained archive charge", archive_bytes)
+            .unwrap();
+        tally.wrote(archive_bytes).unwrap();
+        tally.charge_path(&hook_other, archive_bytes).unwrap();
+        tally.finish().unwrap();
+        assert_eq!(
+            hook_budget
+                .rename_charged(&hook_other, &hook_retained)
+                .unwrap(),
+            archive_bytes
+        );
+        fs::create_dir_all(&hook_destination).unwrap();
+        fs::write(
+            hook_destination.join("user-kept.txt"),
+            b"retained replacement user file",
+        )
+        .unwrap();
+    });
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    clear_after_payload_claim_hook();
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("rollback failed"), "{text}");
+    assert!(text.contains("could not reverse retained archive charge claim"), "{text}");
+    assert!(text.contains("no longer owns") || text.contains("ClaimLost"), "{text}");
+    assert!(text.contains("preserved staging evidence"), "{text}");
+    assert!(text.contains("preserved retained archive evidence"), "{text}");
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &retained_key)
+            .map(|(_, value)| *value),
+        Some(archive_bytes),
+        "replacement retained charge must stay: {charged:?}"
+    );
+    assert_eq!(
+        budget.used().unwrap(),
+        archive_bytes + unpacked + archive_bytes,
+        "failed rollback must not refund either live replacement or restored payload"
+    );
+    assert!(budget.claims().unwrap().is_empty());
+    assert!(retained.is_file());
+    assert!(library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .is_file());
+    assert_eq!(
+        fs::read(destination.join("user-kept.txt")).unwrap(),
+        b"retained replacement user file"
+    );
+    assert!(!destination.join(RECEIPT_FILE).exists());
+    let stage_paths: Vec<_> = fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
+    assert_existing_and_user_intact(&existing);
 }

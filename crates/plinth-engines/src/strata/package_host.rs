@@ -786,6 +786,8 @@ fn restore_record(host: &VerifiedPackageHost, key: &Key, previous: Option<Vec<u8
 struct RetainedArchive {
     path: PathBuf,
     created: bool,
+    claim: Option<ChargeClaim>,
+    staged_source: PathBuf,
 }
 
 fn refund_deleted(
@@ -814,6 +816,7 @@ fn remove_retained_archive(
     asset: &Asset,
     retained: &RetainedArchive,
     budget: Option<&Budget>,
+    refund_path: &Path,
 ) -> Result<()> {
     if !retained.created {
         return Ok(());
@@ -831,7 +834,7 @@ fn remove_retained_archive(
     if removed {
         refund_deleted(
             budget,
-            &retained.path,
+            refund_path,
             asset.source.size,
             "removed failed installation's retained Strata archive",
         )?;
@@ -1009,6 +1012,58 @@ fn run_after_payload_claim_hook() {
     });
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_ARCHIVE_CLAIM_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_after_archive_claim_hook(hook: impl FnOnce() + 'static) {
+    AFTER_ARCHIVE_CLAIM_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn clear_after_archive_claim_hook() {
+    AFTER_ARCHIVE_CLAIM_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn run_after_archive_claim_hook() {
+    #[cfg(test)]
+    AFTER_ARCHIVE_CLAIM_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+fn commit_retained_archive_claim(
+    retained: &mut Option<RetainedArchive>,
+    budget: Option<&Budget>,
+    published: &str,
+) -> Result<()> {
+    let Some(retained) = retained.as_mut() else { return Ok(()) };
+    let Some(claim) = retained.claim.clone() else { return Ok(()) };
+    let Some(budget) = budget else {
+        return Err(invalid("retained archive charge claim without a budget"));
+    };
+    match budget.commit_charge_claim(&claim) {
+        Ok(()) => {
+            retained.claim = None;
+            Ok(())
+        }
+        Err(error) => Err(invalid(format!(
+            "{published} but its retained archive charge claim {} at {} could not be committed: {error}",
+            claim.token(),
+            claim.to_key()
+        ))),
+    }
+}
+
 fn transfer_payload_claim(
     budget: &Budget,
     from: &Path,
@@ -1070,103 +1125,104 @@ fn persist_verified_archive(
         return Ok(RetainedArchive {
             path,
             created: false,
+            claim: None,
+            staged_source: archive.to_path_buf(),
         });
     }
-    fs::create_dir_all(parent)?;
-    plain_path(parent)?;
     plain_path(archive)?;
     let size = asset.source.size;
-    let mut moved_charge = 0u64;
-    if let Some(budget) = budget {
-        moved_charge = budget
-            .rename_charged(archive, &path)
-            .map_err(|error| crate_error(error.into()))?;
-    }
-    if moved_charge > 0 {
-        if let Err(error) = fs::rename(archive, &path) {
-            if let Some(budget) = budget {
-                if let Err(reverse) = budget.rename_charged(&path, archive) {
-                    return Err(invalid(format!(
-                        "could not move verified archive into the retained store: {error}; could not reverse its charge record from {} to {}: {reverse}",
+    // The staged archive was charged before extraction. Claim that exact
+    // record onto the still-uncharged retained path atomically; the claim is
+    // kept in InstallRollback so a failed install reverses only this
+    // operation's ownership and never refunds a replacement record.
+    let claim = if let Some(budget) = budget {
+        Some(
+            budget
+                .claim_charge_transfer(archive, &path, size)
+                .map_err(|error| {
+                    invalid(format!(
+                        "could not claim retained archive charge from {} to {} ({} bytes): {error}",
+                        archive.display(),
                         path.display(),
-                        archive.display()
-                    )));
-                }
-            }
-            return Err(error.into());
-        }
+                        size
+                    ))
+                })?,
+        )
     } else {
-        fs::rename(archive, &path)?;
-        if let Some(budget) = budget {
-            let charge = (|| -> std::result::Result<(), plinth_runtime::budget::BudgetError> {
-                let tally = budget.begin("retain verified Strata archive", size)?;
-                if let Err(error) = tally.wrote(size) {
-                    tally.refund();
-                    return Err(error);
-                }
-                if let Err(error) = tally.charge_path(&path, size) {
-                    tally.refund();
-                    return Err(error);
-                }
-                if let Err(error) = tally.finish() {
-                    tally.refund();
-                    return Err(error);
-                }
-                Ok(())
-            })();
-            if let Err(error) = charge {
-                let mut failures = Vec::new();
-                match fs::rename(&path, archive) {
-                    Ok(()) => {
-                        if let Err(refund_error) = budget.give_back_deleted(
-                            &[Deleted {
-                                path: path.clone(),
-                                freed: size,
-                            }],
-                            "rolled back retained Strata archive charge",
-                        ) {
-                            failures.push(format!(
-                                "could not refund retained archive charge: {refund_error}"
-                            ));
-                        }
-                    }
-                    Err(rename_error) => {
-                        failures.push(format!(
-                            "could not move retained archive back to staging {}: {rename_error}",
-                            archive.display()
-                        ));
-                    }
-                }
-                if failures.is_empty() {
-                    return Err(crate_error(error.into()));
-                }
+        None
+    };
+    if let Err(error) = fs::create_dir_all(parent) {
+        if let (Some(claim), Some(budget)) = (claim.as_ref(), budget) {
+            if let Err(reverse) = budget.reverse_charge_claim(claim) {
                 return Err(invalid(format!(
-                    "could not charge retained Strata archive: {error}; rollback issues: {}",
-                    failures.join("; ")
+                    "could not prepare retained archive directory {}: {error}; could not reverse retained archive charge claim {} from {} to {}: {reverse}",
+                    parent.display(),
+                    claim.token(),
+                    claim.from_key(),
+                    claim.to_key()
                 )));
             }
         }
+        return Err(error.into());
+    }
+    plain_path(parent)?;
+    run_after_archive_claim_hook();
+    if let Err(error) = fs::rename(archive, &path) {
+        if let (Some(claim), Some(budget)) = (claim.as_ref(), budget) {
+            if let Err(reverse) = budget.reverse_charge_claim(claim) {
+                return Err(invalid(format!(
+                    "could not move verified archive into the retained store: {error}; could not reverse retained archive charge claim {} from {} to {}: {reverse}",
+                    claim.token(),
+                    claim.from_key(),
+                    claim.to_key()
+                )));
+            }
+        }
+        return Err(invalid(format!(
+            "could not move verified archive into the retained store {}: {error}",
+            path.display()
+        )));
     }
     if let Err(error) = verify_archive_file(asset, &path) {
         let mut failures = Vec::new();
-        match fs::remove_file(&path) {
-            Ok(()) => {
-                if let Err(refund_error) = refund_deleted(
-                    budget,
-                    &path,
-                    size,
-                    "removed unverified retained Strata archive",
-                ) {
-                    failures.push(format!(
-                        "could not refund unverified retained archive charge: {refund_error}"
-                    ));
+        let removed = match fs::remove_file(&path) {
+            Ok(()) => true,
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => false,
+            Err(remove_error) => {
+                failures.push(format!(
+                    "could not remove unverified retained archive {}: {remove_error}",
+                    path.display()
+                ));
+                false
+            }
+        };
+        if removed {
+            if let (Some(claim), Some(budget)) = (claim.as_ref(), budget) {
+                match budget.reverse_charge_claim(claim) {
+                    Ok(()) => {
+                        if let Err(refund_error) = refund_deleted(
+                            Some(budget),
+                            archive,
+                            size,
+                            "removed unverified retained Strata archive",
+                        ) {
+                            failures.push(format!(
+                                "could not refund unverified retained archive charge: {refund_error}"
+                            ));
+                        }
+                    }
+                    Err(reverse_error) => failures.push(format!(
+                        "could not reverse retained archive charge claim {} after removing the unverified archive: {reverse_error}",
+                        claim.token()
+                    )),
                 }
             }
-            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
-            Err(remove_error) => failures.push(format!(
-                "could not remove unverified retained archive {}: {remove_error}",
-                path.display()
-            )),
+        } else if let Some(claim) = claim.as_ref() {
+            failures.push(format!(
+                "preserved retained archive charge claim {} at {}",
+                claim.token(),
+                claim.to_key()
+            ));
         }
         if let Err(remove_error) = fs::remove_dir(parent) {
             if remove_error.kind() != io::ErrorKind::NotFound
@@ -1191,6 +1247,8 @@ fn persist_verified_archive(
     Ok(RetainedArchive {
         path,
         created: true,
+        claim,
+        staged_source: archive.to_path_buf(),
     })
 }
 
@@ -1226,6 +1284,39 @@ impl InstallRollback<'_> {
                 }
             }
         }
+        let mut retained = self.retained.take();
+        let mut retained_refund_source: Option<PathBuf> = None;
+        if !preserve_evidence {
+            if let Some(item) = retained.as_mut() {
+                if item.created {
+                    if let Some(claim) = item.claim.clone() {
+                        if let Some(budget) = self.budget.as_ref() {
+                            match budget.reverse_charge_claim(&claim) {
+                                Ok(()) => {
+                                    item.claim = None;
+                                    retained_refund_source = Some(item.staged_source.clone());
+                                }
+                                Err(error) => {
+                                    preserve_evidence = true;
+                                    failures.push(format!(
+                                        "could not reverse retained archive charge claim {} (from {} to {}): {error}",
+                                        claim.token(),
+                                        claim.from_key(),
+                                        claim.to_key()
+                                    ));
+                                }
+                            }
+                        } else {
+                            preserve_evidence = true;
+                            failures.push(format!(
+                                "retained archive charge claim {} has no budget",
+                                claim.token()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if preserve_evidence {
             if let Some(stage) = self.stage.take() {
                 let path = stage.keep();
@@ -1234,7 +1325,7 @@ impl InstallRollback<'_> {
                     path.display()
                 ));
             }
-            if let Some(retained) = self.retained.take() {
+            if let Some(retained) = retained.take() {
                 failures.push(format!(
                     "preserved retained archive evidence at {}",
                     retained.path.display()
@@ -1243,11 +1334,26 @@ impl InstallRollback<'_> {
             // Leave the current verification record untouched as evidence.
             self.record_touched = false;
         } else {
-            if let Some(retained) = self.retained.take() {
-                if let Err(error) =
-                    remove_retained_archive(self.asset, &retained, self.budget.as_ref())
-                {
+            if let Some(retained) = retained.take() {
+                let refund_path = retained_refund_source
+                    .as_deref()
+                    .unwrap_or(&retained.path);
+                if let Err(error) = remove_retained_archive(
+                    self.asset,
+                    &retained,
+                    self.budget.as_ref(),
+                    refund_path,
+                ) {
                     failures.push(format!("could not roll back retained archive: {error}"));
+                    if let Some(stage) = self.stage.take() {
+                        let path = stage.keep();
+                        failures.push(format!(
+                            "preserved staging evidence at {}",
+                            path.display()
+                        ));
+                    }
+                    self.record_touched = false;
+                    return Err(invalid(failures.join("; ")));
                 }
             }
             if self.record_touched {
@@ -1730,6 +1836,14 @@ fn install_verified_prepared(
                     cleanup_stage(stage, Some(budget_ref))?;
                 }
             }
+            if let Err(error) = commit_retained_archive_claim(
+                &mut guard.retained,
+                budget.as_ref(),
+                "package was published to an existing alias target",
+            ) {
+                guard.committed = true;
+                return Err(error);
+            }
             guard.committed = true;
             return Ok(installed);
         }
@@ -1747,6 +1861,14 @@ fn install_verified_prepared(
                 )));
             }
             guard.charge_claim = None;
+        }
+        if let Err(error) = commit_retained_archive_claim(
+            &mut guard.retained,
+            budget.as_ref(),
+            "package was published",
+        ) {
+            guard.committed = true;
+            return Err(error);
         }
         guard.committed = true;
         if !needs_verified_archive(&asset.key.track.kind) {
