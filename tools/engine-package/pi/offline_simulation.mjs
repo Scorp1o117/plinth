@@ -1,0 +1,301 @@
+/**
+ * Offline simulation of the optional Pi extension's recorded interface.
+ *
+ * This is NOT a Pi runtime load: it imports only the extension module, supplies
+ * an in-process stub for pi.registerTool, and calls the real pi_author.py CLI
+ * with synthetic inputs. It does not touch the Orca environment, Pi settings,
+ * plugins, network, credentials or user files.
+ */
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import extension from "./plinth-author-extension.js";
+
+const AUTHOR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "author.py");
+const PYTHON = process.platform === "win32" ? "python" : "python3";
+
+const registered = new Map();
+const stub = {
+  registerTool(definition) {
+    assert.equal(typeof definition.name, "string");
+    assert.ok(!registered.has(definition.name), "tool registered twice");
+    registered.set(definition.name, definition);
+  },
+  on() { throw new Error("unexpected event subscription"); },
+  registerCommand() { throw new Error("unexpected command registration"); },
+  exec() { throw new Error("pi.exec must not be used by this offline simulation"); },
+};
+extension(stub);
+assert.deepEqual([...registered.keys()], ["plinth_author"]);
+const tool = registered.get("plinth_author");
+assert.equal(tool.parameters.additionalProperties, false);
+assert.ok(!("private_profile" in tool.parameters.properties));
+assert.ok(!("selected_file" in tool.parameters.properties));
+assert.deepEqual(tool.parameters.properties.action.enum,
+  ["describe", "preview", "pec", "export", "verify", "cancel"]);
+assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
+  ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
+assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
+assert.equal(tool.parameters.properties.profile.additionalProperties, false);
+const source = readFileSync(new URL("./plinth-author-extension.js", import.meta.url), "utf8");
+assert.ok(!/shell:\s*true/.test(source));
+assert.ok(!/(?:exec|execFile|execFileSync|execSync|fork)\s*\(/.test(source));
+assert.ok(/spawn\(PYTHON, \["-IBS", AUTHOR, action\]/.test(source));
+const envKeys = [...new Set([...source.matchAll(/process\.env\.([A-Za-z0-9_]+)/g)].map((m) => m[1]))].sort();
+assert.deepEqual(envKeys, ["PATH", "PATHEXT", "SystemRoot", "TEMP", "TMP", "WINDIR"]);
+
+const adapter = {
+  id: "synthetic-adapter",
+  version: "2.3.4",
+  name: "Synthetic Adapter",
+  executable: "bin/synthetic-adapter",
+  args: ["-m", "{model}", "--port", "{port}"],
+  formats: ["gguf"],
+};
+const profile = {
+  build: "/synthetic/build",
+  model: "/synthetic/model.gguf",
+  port: 9300,
+  format: "basalt_pack",
+};
+
+function parseSuccess(result) {
+  assert.ok(!result.isError, JSON.stringify(result));
+  assert.equal(result.content[0].type, "text");
+  return JSON.parse(result.content[0].text);
+}
+
+const root = mkdtempSync(join(tmpdir(), "plinth-pi-offline-"));
+try {
+  const sentinelDir = join(root, "PRIVATE-dir");
+  mkdirSync(sentinelDir);
+  const sentinel = join(sentinelDir, "PRIVATE-selected");
+  writeFileSync(sentinel, "inert data");
+  const before = {
+    root: readdirSync(root).sort(),
+    dir: readdirSync(sentinelDir).sort(),
+    bytes: readFileSync(sentinel, "utf8"),
+  };
+
+  const described = parseSuccess(await tool.execute(
+    "describe-1", { action: "describe", overrides: adapter }));
+  assert.equal(described.action, "describe");
+  assert.equal(described.writes_nothing, true);
+  assert.equal(described.authorized, false);
+  assert.equal(described.executed, false);
+  assert.equal(described.package.id, adapter.id);
+  assert.equal(described.description.engine_id, adapter.id);
+  assert.deepEqual(described.description.args, adapter.args);
+  assert.equal(described.description_sha256.length, 64);
+
+  const adapterUtf8 = { ...adapter, executable: "bin/合成" };
+  const describedUtf8 = parseSuccess(await tool.execute(
+    "describe-utf8", { action: "describe", overrides: adapterUtf8 }));
+  const pecResult = await tool.execute(
+    "pec-1", { action: "pec", overrides: adapterUtf8 });
+  assert.equal(pecResult.isError, undefined);
+  assert.equal(pecResult.content[0].type, "text");
+  const pecText = pecResult.content[0].text;
+  const pecBytes = Buffer.byteLength(pecText, "utf8");
+  assert.deepEqual(pecResult.details, {
+    action: "pec", bytes: pecBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(pecBytes <= 16 * 1024);
+  assert.ok(pecBytes > pecText.length);
+  assert.ok(!pecText.includes("PRIVATE") && !pecText.includes("/synthetic"));
+  const parsedPec = JSON.parse(pecText);
+  assert.deepEqual(Object.keys(parsedPec),
+    ["schema", "contract", "engine_id", "executable", "args", "formats"]);
+  assert.equal(parsedPec.engine_id, adapterUtf8.id);
+  assert.equal(parsedPec.executable, adapterUtf8.executable);
+  const authorPec = spawnSync(PYTHON, ["-I", "-B", AUTHOR, "pec"], {
+    input: JSON.stringify(describedUtf8.package), encoding: null, timeout: 15000,
+  });
+  assert.equal(authorPec.status, 0, String(authorPec.stderr));
+  assert.ok(Buffer.isBuffer(authorPec.stdout));
+  assert.ok(authorPec.stdout.equals(Buffer.from(pecText, "utf8")));
+  console.log("pec:", JSON.stringify({
+    action: pecResult.details.action, bytes: pecBytes,
+    matches_author_pec: true, keys: Object.keys(parsedPec),
+  }));
+
+  const exportResult = await tool.execute(
+    "export-1", { action: "export", overrides: adapterUtf8 });
+  assert.equal(exportResult.isError, undefined);
+  assert.equal(exportResult.content.length, 1);
+  assert.equal(exportResult.content[0].type, "text");
+  const exportText = exportResult.content[0].text;
+  const exportBytes = Buffer.byteLength(exportText, "utf8");
+  assert.deepEqual(exportResult.details, {
+    action: "export", bytes: exportBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(exportBytes <= 16 * 1024);
+  assert.ok(exportBytes > exportText.length);
+  assert.ok(!exportText.endsWith("\n"));
+  assert.ok(!exportText.includes("PRIVATE") && !exportText.includes("/synthetic"));
+  const parsedExport = JSON.parse(exportText);
+  assert.deepEqual(Object.keys(parsedExport),
+    ["id", "version", "name", "kind", "schemaVersion", "engine"]);
+  assert.equal(parsedExport.id, adapter.id);
+  assert.equal(parsedExport.engine.executable, adapterUtf8.executable);
+  const authorExport = spawnSync(PYTHON, ["-I", "-B", AUTHOR, "export"], {
+    input: JSON.stringify({ package: describedUtf8.package,
+      local: { build: "PRIVATE" } }), encoding: null, timeout: 15000,
+  });
+  assert.equal(authorExport.status, 0, String(authorExport.stderr));
+  assert.ok(Buffer.isBuffer(authorExport.stdout));
+  assert.ok(authorExport.stdout.equals(Buffer.from(exportText, "utf8")));
+  console.log("export:", JSON.stringify({
+    action: exportResult.details.action, bytes: exportBytes,
+    matches_author_export: true, keys: Object.keys(parsedExport),
+  }));
+
+  const verifyResult = await tool.execute(
+    "verify-1", { action: "verify", package_text: exportText });
+  assert.equal(verifyResult.isError, undefined);
+  assert.equal(verifyResult.content.length, 1);
+  assert.equal(verifyResult.content[0].type, "text");
+  const verifyText = verifyResult.content[0].text;
+  const verifyBytes = Buffer.byteLength(verifyText, "utf8");
+  assert.equal(verifyText, pecText);
+  assert.deepEqual(verifyResult.details, {
+    action: "verify", bytes: verifyBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(verifyBytes <= 16 * 1024);
+  assert.deepEqual(Object.keys(JSON.parse(verifyText)),
+    ["schema", "contract", "engine_id", "executable", "args", "formats"]);
+  assert.ok(!verifyText.includes("Synthetic Adapter"));
+  assert.ok(!verifyText.includes("PRIVATE") && !verifyText.includes("/synthetic"));
+  console.log("verify:", JSON.stringify({
+    action: verifyResult.details.action, bytes: verifyBytes,
+    matches_same_template_pec: true, keys: Object.keys(JSON.parse(verifyText)),
+  }));
+
+  const previewed = parseSuccess(await tool.execute(
+    "preview-1", { action: "preview", overrides: adapter, profile }));
+  assert.equal(previewed.action, "preview");
+  assert.equal(previewed.cancelled, false);
+  assert.equal(previewed.writes_nothing, true);
+  assert.equal(previewed.authorized, false);
+  assert.equal(previewed.executed, false);
+  assert.equal(previewed.preview.declared, false);
+  assert.equal(previewed.preview.trust, "external");
+  assert.equal(previewed.preview.support, "unknown");
+  assert.ok(!("binding" in previewed));
+  assert.ok(!("start_confirmation" in previewed));
+
+  const cancelled = parseSuccess(await tool.execute("cancel-1", { action: "cancel" }));
+  assert.deepEqual(cancelled, {
+    action: "cancel", cancelled: true, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+
+  const rejected = [
+    ["unknown action", { action: "import" }, "unknown action"],
+    ["private profile", {
+      action: "preview", overrides: adapter, profile,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["selected file", { action: "delete", selected_file: sentinel }, "unknown action"],
+    ["cancel extra", { action: "cancel", overrides: adapter }, "unexpected field"],
+    ["missing profile", { action: "preview", overrides: adapter }, "missing profile"],
+    ["command field", {
+      action: "describe", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["override extra", {
+      action: "describe", overrides: { ...adapter, author: "PRIVATE" },
+    }, "unexpected field"],
+    ["oversized override", {
+      action: "describe", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
+    }, "request exceeds 16 KiB"],
+    ["profile extra", {
+      action: "preview", overrides: adapter,
+      profile: { ...profile, selected_file: sentinel },
+    }, "unexpected field"],
+    ["profile command", {
+      action: "preview", overrides: adapter,
+      profile: { ...profile, env: { PATH: sentinelDir } },
+    }, "unexpected field"],
+    ["pec profile", {
+      action: "pec", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["pec private", {
+      action: "pec", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["pec command", {
+      action: "pec", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["export profile", {
+      action: "export", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["export private", {
+      action: "export", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["export local", {
+      action: "export", overrides: adapter, local: { build: "PRIVATE" },
+    }, "unexpected field"],
+    ["export command", {
+      action: "export", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["oversized export", {
+      action: "export", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
+    }, "request exceeds 16 KiB"],
+    ["verify profile", {
+      action: "verify", package_text: exportText, profile,
+    }, "unexpected field"],
+    ["verify private", {
+      action: "verify", package_text: exportText,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["verify command", {
+      action: "verify", package_text: exportText, command: "PRIVATE",
+    }, "unexpected field"],
+    ["verify oversized", {
+      action: "verify", package_text: " ".repeat(16 * 1024 + 1),
+    }, "request exceeds 16 KiB"],
+    ["verify pec text", {
+      action: "verify", package_text: pecText,
+    }, "local author tool refused the request"],
+    ["verify non-text", {
+      action: "verify", package_text: {},
+    }, "expected package text"],
+  ];
+  for (const [name, params, expected] of rejected) {
+    const result = await tool.execute(name, params);
+    assert.equal(result.isError, true, name);
+    assert.equal(result.details.error, expected, name);
+    assert.ok(!result.content[0].text.includes("PRIVATE"), name);
+  }
+
+  const refused = await tool.execute("refused-1", {
+    action: "preview", overrides: adapter, profile: { ...profile, port: true },
+  });
+  assert.equal(refused.isError, true);
+  assert.equal(refused.details.error, "local author tool refused the request");
+  assert.ok(!refused.content[0].text.includes("PRIVATE"));
+  assert.ok(!refused.content[0].text.includes("Traceback"));
+  assert.ok(!refused.content[0].text.includes("true"));
+
+  const aborted = await tool.execute(
+    "abort-1", { action: "cancel" }, AbortSignal.abort());
+  assert.equal(aborted.isError, true);
+  assert.equal(aborted.details.error, "local author tool cancelled");
+
+  assert.deepEqual(readdirSync(root).sort(), before.root);
+  assert.deepEqual(readdirSync(sentinelDir).sort(), before.dir);
+  assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
+  console.log("offline simulation (no Pi runtime, no plugin load): ok");
+  console.log("registered tools:", [...registered.keys()].join(","));
+  console.log(`describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+} finally {
+  rmSync(root, { recursive: true, force: true });
+}

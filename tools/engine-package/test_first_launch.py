@@ -196,6 +196,86 @@ class FirstLaunchTests(unittest.TestCase):
             self.assertRaises(author.Invalid, self.start, self.request(), *args)
         self.assertEqual(self.starts, [])
 
+    def test_two_profiles_unbind_keeps_other_files_and_invalidates_old_ticket(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile_a, profile_b = root / "config-a", root / "config-b"
+            profile_a.mkdir()
+            profile_b.mkdir()
+            self.assertEqual(list(profile_a.iterdir()), [])
+            self.assertEqual(list(profile_b.iterdir()), [])
+            file_a, file_b = root / "inert-a", root / "inert-b"
+            bytes_a, bytes_b = b"inert A, never run", b"inert B, never run"
+            file_a.write_bytes(bytes_a)
+            file_b.write_bytes(bytes_b)
+            info_a, info_b = file_a.stat(), file_b.stat()
+
+            bind(profile_a, file_a)
+            bind(profile_b, file_b)
+            self.assertTrue(binding.check(profile_a, DIGEST, file_a)["bound"])
+            self.assertTrue(binding.check(profile_b, DIGEST, file_b)["bound"])
+            # Each profile binds the same public package to its own inert file.
+            self.assertRaisesRegex(author.Invalid, "binding changed or stale",
+                                   binding.check, profile_a, DIGEST, file_b)
+            self.assertRaisesRegex(author.Invalid, "binding changed or stale",
+                                   binding.check, profile_b, DIGEST, file_a)
+            args_a = profile_a, DIGEST, file_a, DEFINITION
+            args_b = profile_b, DIGEST, file_b, DEFINITION
+            host_a = launch.FirstLaunch()
+            ticket_a = host_a.request(*args_a)["start_confirmation"]
+            host_b = launch.FirstLaunch()
+            ticket_b = host_b.request(*args_b)["start_confirmation"]
+            stale = launch.FirstLaunch()
+            stale_ticket = stale.request(*args_a)["start_confirmation"]
+
+            # revoke is an unbind of one profile only: retain stored public
+            # bytes, the other profile and both original inert files.
+            self.assertFalse(binding.revoke(profile_a, DIGEST)["bound"])
+            self.assertRaisesRegex(author.Invalid, "no active binding",
+                                   binding.check, profile_a, DIGEST, file_a)
+            self.assertTrue(binding.check(profile_b, DIGEST, file_b)["bound"])
+            with binding.database(binding.location(profile_a), "check") as db:
+                self.assertEqual(db.execute("SELECT raw, binding FROM packages").fetchall(),
+                                 [(RAW, None)])
+            with binding.database(binding.location(profile_b), "check") as db:
+                rows = db.execute("SELECT raw, binding FROM packages").fetchall()
+            self.assertEqual([row[0] for row in rows], [RAW])
+            self.assertIsNotNone(rows[0][1])
+            self.assertEqual(file_a.read_bytes(), bytes_a)
+            self.assertEqual(file_b.read_bytes(), bytes_b)
+            self.assertEqual((file_a.stat().st_dev, file_a.stat().st_ino,
+                              file_a.stat().st_size, file_a.stat().st_mtime_ns),
+                             (info_a.st_dev, info_a.st_ino, info_a.st_size,
+                              info_a.st_mtime_ns))
+            self.assertEqual((file_b.stat().st_dev, file_b.stat().st_ino,
+                              file_b.stat().st_size, file_b.stat().st_mtime_ns),
+                             (info_b.st_dev, info_b.st_ino, info_b.st_size,
+                              info_b.st_mtime_ns))
+
+            # A pending start ticket is an authorization for one host session,
+            # separate from the binding: revoke rejects it, and an identical
+            # rebind cannot revive the old ticket.
+            starts = []
+            with self.assertRaisesRegex(author.Invalid, "no active binding"):
+                with host_a.confirm(ticket_a, *args_a):
+                    starts.append("revoked")
+            bind(profile_a, file_a)
+            with self.assertRaisesRegex(author.Invalid,
+                                        "selection or instance changed; request a new start"):
+                with stale.confirm(stale_ticket, *args_a):
+                    starts.append("stale")
+            # The other profile's binding, file and pending ticket are intact.
+            with host_b.confirm(ticket_b, *args_b) as stream:
+                self.assertEqual(stream.read(), bytes_b)
+                starts.append("other")
+            with self.assertRaisesRegex(author.Invalid, "confirm this start"):
+                with host_b.confirm(ticket_b, *args_b):
+                    starts.append("reused")
+            self.assertEqual(starts, ["other"])
+            self.assertTrue(binding.check(profile_b, DIGEST, file_b)["bound"])
+            self.assertEqual(file_a.read_bytes(), bytes_a)
+            self.assertEqual(file_b.read_bytes(), bytes_b)
+
     def test_tampered_stored_package(self):
         token = self.request()
         with binding.database(binding.location(self.profile), "import") as conn:

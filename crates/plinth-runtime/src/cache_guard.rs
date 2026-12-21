@@ -386,21 +386,41 @@ fn open_metadata_handle(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-fn inspect_real(path: &Path) -> CacheEntry {
+fn file_basic_change_time(file: &File) -> Option<i64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+    let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns the live metadata handle for the call, and `info` is a valid out parameter.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileBasicInfo,
+            &mut info as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some(info.ChangeTime)
+}
+
+/// Shared Windows inspector. `read_change_time` is false for the existing classification path so its behavior and
+/// handle usage stay identical; the narrow snapshot reads ChangeTime on the same already-open handle.
+#[cfg(windows)]
+fn inspect_windows_real(path: &Path, read_change_time: bool) -> (CacheEntry, Option<i64>) {
     let file = match open_metadata_handle(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return CacheEntry::missing(),
-        Err(_) => return CacheEntry::protected(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (CacheEntry::missing(), None),
+        Err(_) => return (CacheEntry::protected(), None),
     };
     let meta = match file.metadata() {
         Ok(meta) => meta,
-        Err(_) => return CacheEntry::protected(),
+        Err(_) => return (CacheEntry::protected(), None),
     };
     if meta.file_type().is_symlink() {
-        return CacheEntry::protected();
+        return (CacheEntry::protected(), None);
     }
     let Some((attributes, tag)) = file_attribute_tag(&file) else {
-        return CacheEntry::protected();
+        return (CacheEntry::protected(), None);
     };
     let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         if !is_cloud_files_tag(tag) || reparse_point_is_link(attributes, tag) {
@@ -416,7 +436,35 @@ fn inspect_real(path: &Path) -> CacheEntry {
         CacheFileKind::Protected
     };
     let kind = if matches!(kind, CacheFileKind::Protected) || meta.is_file() { kind } else { CacheFileKind::Protected };
-    CacheEntry { kind, identity: file_identity(&file), len: meta.len(), modified: meta.modified().ok() }
+    let change_time = if read_change_time { file_basic_change_time(&file) } else { None };
+    (CacheEntry { kind, identity: file_identity(&file), len: meta.len(), modified: meta.modified().ok() }, change_time)
+}
+
+#[cfg(windows)]
+fn inspect_real(path: &Path) -> CacheEntry {
+    inspect_windows_real(path, false).0
+}
+
+/// A metadata-only snapshot from one attributes-only, no-recall Windows handle. `change_time` is
+/// `FILE_BASIC_INFO.ChangeTime` in Win32 ticks; only equality should be used for cache-key purposes. Classification,
+/// reparse policy, handle sharing and no-recall behavior are reused unchanged; no content is opened and the path is
+/// not reopened.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+pub struct MetadataSnapshot {
+    pub kind: CacheFileKind,
+    pub identity: Option<FileIdentity>,
+    pub change_time: Option<i64>,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Narrow runtime metadata snapshot for a future Windows manifest-less cache-key decision. It does not change
+/// `cache_file_kind`/`inspect_real` classification, and no production caller is wired to it.
+#[cfg(windows)]
+pub fn metadata_snapshot(path: &Path) -> MetadataSnapshot {
+    let (entry, change_time) = inspect_windows_real(path, true);
+    MetadataSnapshot { kind: entry.kind, identity: entry.identity, change_time, len: entry.len, modified: entry.modified }
 }
 
 #[cfg(not(windows))]
@@ -1079,5 +1127,127 @@ mod tests {
         assert!(err2.raw_os_error().is_some(), "{err2:?}");
         assert_eq!(std::fs::read(&dst2).unwrap(), b"keep", "an existing target is never overwritten");
         assert_eq!(std::fs::read(&src).unwrap(), b"new");
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileBasicInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO};
+
+    fn write_with_mtime(path: &Path, bytes: &[u8], mtime: SystemTime) {
+        let mut file = std::fs::File::create(path).unwrap();
+        std::io::Write::write_all(&mut file, bytes).unwrap();
+        file.set_modified(mtime).unwrap();
+    }
+
+    /// Reads FileBasicInfo.ChangeTime from an already-open metadata handle, through the same existing
+    /// attributes-only/no-recall handle used by the cache guard. No second open and no content read.
+    fn change_time_from_handle(file: &File) -> Option<i64> {
+        let mut info: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as HANDLE,
+                FileBasicInfo,
+                &mut info as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            )
+        };
+        (ok != 0).then_some(info.ChangeTime)
+    }
+
+    #[test]
+    fn metadata_handle_identity_keeps_unchanged_and_separates_same_length_mtime_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inert");
+        let next = dir.path().join("next");
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        write_with_mtime(&target, b"aaaa", mtime);
+
+        // Keep the old object open across creation and rename of the replacement so Windows cannot
+        // recycle its file index for the new file; open through the production metadata-only handle.
+        let old_handle = open_metadata_handle(&target).expect("attributes-only metadata handle for old file");
+        let old_identity = file_identity(&old_handle).expect("file identity from old metadata handle");
+        let first = inspect_cache_entry_inner(&target, None);
+        let again = inspect_cache_entry_inner(&target, None);
+        assert_eq!(first.kind, CacheFileKind::Local);
+        assert_eq!(first.identity, Some(old_identity));
+        assert_eq!(again.identity, first.identity, "an unchanged file keeps the same identity");
+        assert_eq!(file_identity(&old_handle).expect("retained old handle identity"), old_identity);
+        let old_change = change_time_from_handle(&old_handle);
+        assert!(old_change.is_some(), "the same metadata handle must expose ChangeTime");
+
+        let before = std::fs::metadata(&target).unwrap();
+        write_with_mtime(&next, b"bbbb", mtime);
+        let next_meta = std::fs::metadata(&next).unwrap();
+        assert_eq!((next_meta.len(), next_meta.modified().unwrap()), (before.len(), before.modified().unwrap()));
+        std::fs::rename(&next, &target).expect("replace target while the old object is retained by its metadata handle");
+        let after = std::fs::metadata(&target).unwrap();
+        assert_eq!((after.len(), after.modified().unwrap()), (before.len(), before.modified().unwrap()));
+
+        // The old handle still names the retained old object; the replacement at the same path gets
+        // a distinct identity even with equal length and restored mtime.
+        assert_eq!(file_identity(&old_handle).expect("old handle stays valid"), old_identity);
+        let new_handle = open_metadata_handle(&target).expect("attributes-only metadata handle for replacement");
+        let new_identity = file_identity(&new_handle).expect("file identity from replacement metadata handle");
+        assert_ne!(old_identity, new_identity, "equal-length, same-mtime replacement must have a different identity while the old object is retained");
+        let new_entry = inspect_cache_entry_inner(&target, None);
+        assert_eq!(new_entry.kind, CacheFileKind::Local);
+        assert_eq!(new_entry.identity, Some(new_identity));
+        let new_change = change_time_from_handle(&new_handle);
+        assert!(new_change.is_some(), "the same replacement metadata handle must expose ChangeTime; its value may share a coarse tick");
+        assert!(old_handle.metadata().is_ok(), "the retained old object remains readable through its metadata handle");
+    }
+
+    #[test]
+    fn metadata_snapshot_reads_identity_and_change_time_and_preserves_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inert");
+        let next = dir.path().join("next");
+        let mtime = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        write_with_mtime(&target, b"aaaa", mtime);
+
+        let old_handle = open_metadata_handle(&target).expect("attributes-only metadata handle for old file");
+        let old_identity = file_identity(&old_handle).expect("file identity from old metadata handle");
+        let before = metadata_snapshot(&target);
+        let again = metadata_snapshot(&target);
+        let entry = inspect_cache_entry_inner(&target, None);
+        assert_eq!(before.kind, CacheFileKind::Local);
+        assert_eq!(before.identity, Some(old_identity));
+        assert!(before.change_time.is_some(), "metadata snapshot must read ChangeTime from the same handle");
+        assert_eq!(again.identity, before.identity, "unchanged file keeps the same snapshot identity");
+        assert_eq!(again.change_time, before.change_time, "unchanged file keeps the same ChangeTime");
+        assert_eq!((again.len, again.modified), (before.len, before.modified));
+        assert_eq!(entry.kind, before.kind);
+        assert_eq!(entry.identity, before.identity);
+        assert_eq!(entry.len, before.len);
+        assert_eq!(entry.modified, before.modified);
+        let old_meta = std::fs::metadata(&target).unwrap();
+        assert_eq!(before.len, old_meta.len());
+        assert_eq!(before.modified.unwrap(), old_meta.modified().unwrap());
+
+        write_with_mtime(&next, b"bbbb", mtime);
+        let next_meta = std::fs::metadata(&next).unwrap();
+        assert_eq!((next_meta.len(), next_meta.modified().unwrap()), (old_meta.len(), old_meta.modified().unwrap()));
+        std::fs::rename(&next, &target).expect("replace target while the old object is retained by its metadata handle");
+        let after_meta = std::fs::metadata(&target).unwrap();
+        assert_eq!((after_meta.len(), after_meta.modified().unwrap()), (old_meta.len(), old_meta.modified().unwrap()));
+        assert_eq!(file_identity(&old_handle).expect("old handle stays valid"), old_identity);
+        let after = metadata_snapshot(&target);
+        assert_eq!(after.kind, CacheFileKind::Local);
+        assert!(after.identity.is_some(), "replacement metadata snapshot must still expose an identity");
+        assert_ne!(after.identity, before.identity, "equal-length same-mtime replacement has a different snapshot identity");
+        assert!(after.change_time.is_some(), "same handle must expose ChangeTime after replacement; no fixed-tick inequality is assumed");
+        assert_eq!((after.len, after.modified), (before.len, before.modified));
+
+        let directory = metadata_snapshot(dir.path());
+        assert_eq!(directory.kind, CacheFileKind::Protected, "existing classification for a directory is unchanged");
+        let missing = metadata_snapshot(&dir.path().join("missing"));
+        assert_eq!(missing.kind, CacheFileKind::Missing);
+        assert_eq!(missing.identity, None);
+        assert_eq!(missing.change_time, None);
+        assert!(old_handle.metadata().is_ok());
     }
 }

@@ -38,10 +38,9 @@ local = market.offline(original_bytes)
 Use `private_catalog.py` with an **absolute, unused** directory path in a
 private local parent. Only `init` creates it. Choose a filesystem with stable
 file identities, hard links, locking and atomic replacement. Use a separate
-test profile and inert file outside the catalog. In a POSIX shell, set
-`DIR`, `PROFILE` and `FILE` first. Each line runs a new process.
+test profile and inert file outside the catalog.
 使用私有本地目录下尚不存在的绝对路径作为 `DIR`。只有显式初始化才创建目录。
-另选目录外的测试配置目录和无执行用途的普通文件作为 `PROFILE`、`FILE`。
+测试配置目录和不执行的普通文件均放在目录外。
 
 Initialization prepares a private sibling and requires exclusive directory
 rename (Windows, Linux renameat2 or macOS renamex_np). If publication fails,
@@ -51,31 +50,120 @@ path if the destination is occupied.
 初始化在同级私有目录内完成，要求系统支持无覆盖重命名。发布失败后，若目标仍不存在，
 排除故障即可原路径重试。保留旧残件或归属不明的暂存文件供检查，目标被占用时另选路径。
 
+### From an author template to a rollback / 从作者模板到回滚
+
+Use a fresh interactive Bash shell on Linux at the repository root. Run one block at
+a time and stop on error. Alice and Bob are two private directories under
+**one OS account**. Nothing is uploaded. Import binds an inert file and does
+not authorize execution. Keep the temporary paths and preview output private.
+在仓库根目录打开新的 Linux Bash 终端，逐段执行，遇错即停。Alice 和 Bob 是
+**同一系统用户**下的两个独立配置目录。投稿仅写入本地模拟目录。导入只绑定示例
+文本文件，不授权运行。请勿外传临时路径和预览输出。
+
 ```sh
+WORK=$(mktemp -d "/tmp/Firefly demo.XXXXXXXX")
+DIR="${WORK:?}/private catalog"
+ALICE="$WORK/Alice profile"
+BOB="$WORK/Bob profile"
+mkdir "$ALICE" "$BOB"
+FILE="$BOB/inert file"
+printf '%s\n' 'demo only' > "$FILE"
 market() { python3 -IBS scripts/plugin_market/private_catalog.py "$DIR" "$@"; }
+author() { python3 -IBS tools/engine-package/author.py "$@"; }
+binding() { python3 -IBS tools/engine-package/binding.py "$@"; }
 market init
-SHA256=0158f62eb1f3a003d5d24c978be691bff8c136e31328135272aff00ba3f43e81
-market submit alice "$SHA256" < tools/engine-package/firefly.json
-market search firefly
-market preview "$PROFILE" "$FILE" alice/firefly-demo@1.0.0
-market withdraw alice alice/firefly-demo@1.0.0
+author template > "$ALICE/draft.json"
+author check < "$ALICE/draft.json"
 ```
 
-Before withdrawal, `market fetch alice/firefly-demo@1.0.0` emits the exact
-exported bytes. For import after explicit consent, use the same arguments
-as preview with `market import` and append `--confirm "$TOKEN"`. Use
-`- "$SHA256"` and redirect the original bytes on both calls for offline input.
-After withdrawal both routes reject the old confirmation. The version stays
-reserved. Existing bindings, selected files and offline copies remain intact.
-撤回前可用 `fetch` 获取原包。明确确认后才能用相同参数和确认值导入。
-同一目录撤回后，分享与离线入口均拒绝旧确认，版本仍保留，已有引用和文件不受影响。
-
-To compare an update or rollback, supply the **current** profile, selected file
-and bound package digest, then the exact target share in this catalog.
+Export both versions from the [author tool](../../tools/engine-package/README.md).
+Only the package version changes. Hash the exact output, including any whitespace.
+用作者工具从同一模板导出两版，仅修改包版本。对导出原件计算摘要，保留所有空白字符。
 
 ```sh
-market compare "$PROFILE" "$FILE" "$CURRENT_SHA256" alice/firefly-demo@2.0.0
+export_version() {
+  python3 -IBS -c 'import json, sys
+draft = json.load(sys.stdin)
+draft["version"] = sys.argv[1]
+print(json.dumps({"package": draft, "local": {}}))' "$1" < "$ALICE/draft.json" |
+    author export > "$ALICE/$1.json"
+}
+export_version 1.0.0
+export_version 2.0.0
+H1=$(sha256sum < "$ALICE/1.0.0.json" | cut -d ' ' -f 1)
+H2=$(sha256sum < "$ALICE/2.0.0.json" | cut -d ' ' -f 1)
+market submit alice "$H1" < "$ALICE/1.0.0.json"
+market search firefly
 ```
+
+Give Bob the exact `share` returned by submission. Bob opens the same catalog.
+Check the fetched copy against Alice's digest. For each import below, review
+the source, version, digest, parameters, profile and file. Only if you agree,
+paste the full `confirmation` value without quotes at the prompt. Enter a
+blank line to cancel and stop. Repeat the preview after any change.
+将投稿返回的完整 `share` 交给 Bob，在同一目录获取并对照 Alice 的摘要。每次导入前
+核对来源、版本、摘要、参数、配置及文件。仅在同意时按提示粘贴本次预览的完整
+`confirmation` 值，不含引号。直接回车取消并停止后续步骤。输入有变化须重新预览。
+
+```sh
+V1=alice/firefly-demo@1.0.0
+V2=alice/firefly-demo@2.0.0
+market fetch "$V1" > "$BOB/offline copy.json"
+printf '%s  %s\n' "$H1" "$BOB/offline copy.json" | sha256sum -c -
+review_import() (
+  market preview "$BOB" "$FILE" "$1" || return 1
+  printf '%s' 'Paste confirmation or press Enter to cancel / 粘贴确认值或回车取消 > '
+  IFS= read -r reply && test -n "$reply" &&
+    market import "$BOB" "$FILE" "$1" --confirm "$reply"
+)
+review_import "$V1" && binding check "$BOB" "$H1" "$FILE"
+```
+
+**Update / 更新** — Compare the current v1 digest with the pinned v2 share.
+The comparison cannot authorize import. Check v2 before retiring v1.
+用当前 v1 摘要与指定的 v2 分享标识比较。比较不产生授权。先确认 v2 引用有效，再决定是否解绑 v1。
+
+```sh
+market submit alice "$H2" < "$ALICE/2.0.0.json"
+market compare "$BOB" "$FILE" "$H1" "$V2"
+review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
+```
+
+Only if v2 is bound and you agree to remove Bob's v1 reference, run this
+separate step. For the rollback example, complete this step first.
+仅在 v2 绑定成功且同意移除 Bob 的 v1 引用时执行。下方回滚示例以此步已完成为前提。
+
+```sh
+binding revoke "$BOB" "$H1" --confirm
+```
+
+**Rollback / 回滚** — Alice can withdraw v2. This blocks new imports from
+this catalog and invalidates old previews. Bob's v2 binding survives.
+Compare from v2 back to active v1, then review and confirm v1 again.
+Alice 可撤回 v2，阻止在本目录新导入并使旧预览失效。Bob 已有的 v2 绑定保留。
+从 v2 比较到仍可获取的 v1，再次预览并确认 v1。
+
+```sh
+market withdraw alice "$V2"
+binding check "$BOB" "$H2" "$FILE"
+market compare "$BOB" "$FILE" "$H2" "$V1"
+review_import "$V1" && binding check "$BOB" "$H1" "$FILE"
+```
+
+Only after checking v1, separately consent to removing the v2 reference.
+The switch is not atomic. Stopping between steps can leave both references.
+Neither revocation nor withdrawal deletes the exported packages, offline copy
+or selected file. Reuse the same catalog for withdrawal checks.
+确认 v1 绑定有效后，另行同意才解绑 v2。切换分步进行，中途停止可能保留两个引用。
+解绑和撤回都不会删除导出包、离线副本或所选文件。检查撤回须使用同一目录。
+
+```sh
+binding revoke "$BOB" "$H2" --confirm
+```
+
+For offline input, replace the share in both `market preview` and `market import`
+with `- "$H1"` and redirect `< "$BOB/offline copy.json"` into each command.
+离线入口须在预览和导入两步都用 `- "$H1"` 替换分享标识，并分别重定向同一份离线原件。
 
 `change` compares IDs, versions and bytes without sorting version labels.
 `current.source` is unknown. An exact `catalog_match` reports only this catalog's
@@ -91,15 +179,21 @@ Import and removal still require separate consent.
 只能查看变更。比较保留旧绑定，不生成确认值，导入和解绑仍需分别同意。
 
 Commands lock this catalog through the entire operation, including binding
-commit. Retry a busy command. Preserve a conflicting or damaged directory for
+commit; the interactive browser holds the lock only to list a snapshot and again
+to revalidate and preview after the selection, not while waiting for input.
+Retry a busy command. Preserve a conflicting or damaged directory for
 inspection. The checksum detects accidental damage, not forgery or rollback
 by its owner. Actor names simulate users under one OS account. No authentication,
 network or cross-catalog withdrawal service is provided. Always reopen the same
 directory. The standalone demo below has no access to this history.
+交互浏览器仅在列出快照和选择后重新校验、预览时持锁，等待输入时不持锁。
 占用时请重试。冲突或损坏时请保留现场。作者名仅模拟身份，校验不能防范目录所有者
 伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
 
 Run `python3 -IBS scripts/plugin_market/test_private_catalog.py -v`.
+Run the two-profile end-to-end author → share → browse/PEC → confirm import → update/rollback regression with
+`python -IBS scripts/plugin_market/test_workflow.py -v`.
+用 `python -IBS scripts/plugin_market/test_workflow.py -v` 运行双配置作者投稿/分享、浏览与 PEC、确认导入、更新回滚端到端回归。
 
 ## Preview a share or offline package / 预览分享或离线包
 
@@ -134,6 +228,118 @@ The author is simulated and `verified` stays false. Nothing is installed or run.
 
 Run the cross-module tests / 运行跨模块测试
 `python -IBS scripts/plugin_market/test_preview.py -v`.
+
+## Browse a private catalog before import / 导入前浏览私有目录
+
+Browse an existing private catalog directory, choose an active package, show its
+source, version, permissions and a read-only pre-import preview without writing
+a binding. The browser reuses the private catalog lock/restore and the preview
+confirmation from `link.py`; it never downloads, installs, trusts, changes
+permissions, or runs an engine.
+打开已有的私有目录，选择可用包，显示来源、版本、权限及只读的导入前预览；不会写入绑定，
+也不会下载、安装、写入信任、修改权限或运行引擎。
+
+```sh
+python -IBS scripts/plugin_market/browse.py "$DIR" "$PROFILE" "$FILE" '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}'
+```
+
+Use `--query QUERY` (or `--query=QUERY`) to filter the initial list with the
+existing catalog search: a case-insensitive substring over the share key
+(`author/id@version`) and public name (v1 packages have no separate description
+field). Numbers refer only to the filtered snapshot and remain bound to those
+entries during the lock/revalidation step; an empty filter result cancels safely,
+and withdrawal, cancel and `--pec` behavior are unchanged.
+用 `--query QUERY`（或 `--query=QUERY`）复用现有目录搜索按分享键
+（`author/id@version`）与公开名称做不区分大小写子串筛选（v1 包没有独立描述字段）；
+编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
+`--pec` 纯输出行为不变。
+
+### Compare the selected version with an old share / 与显式旧版分享比较
+
+Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
+share from the same catalog after selecting the new version; `browse.py DIR
+--compare-old OLD_SHARE [--json]` needs no profile/file, and the full existing
+form validates local inputs internally without printing them. The read-only
+result reuses the existing compare classification and same-snapshot lock
+revalidation, and shows old/new source, version, withdrawn status and public PEC
+declaration changes (`schema/contract/engine_id/executable/args/formats`); it
+never prints private preview parameters, local paths, or a confirmation token,
+and writes no binding, authorization, installation, rollback or automatic
+change. Unknown old shares and option conflicts are rejected explicitly; old
+withdrawn/cross-package/invalid cases follow existing compare policy and never
+silently swap packages. Default output and `--pec` pure output are unchanged;
+`--pec` with `--compare-old` is a conflict.
+用 `--compare-old OLD_SHARE`（别名 `--compare OLD_SHARE`）在选定新版本后与同一目录中
+显式旧版比较；`browse.py DIR --compare-old OLD_SHARE [--json]` 不需要配置/文件，完整原有
+形式仅在内部校验本地输入且不输出。只读结果复用既有比较分类与同快照重取锁复核，展示旧/新
+来源、版本、撤回状态与公开 PEC 声明变化（`schema/contract/engine_id/executable/args/formats`），
+不展示私有预览参数、本机路径或确认票，不写绑定/授权、不安装、不回滚、不自动变更；未知旧版
+与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
+`--pec` 与 `--compare-old` 冲突。
+
+Enter a listed number or exact share. A blank line, `q` or `cancel` stops
+without showing a preview or writing anything. `--json` emits the structured
+result on stdout and keeps the menu and prompt on stderr. The permissions block
+reports the effective authorization boundary because v1 packages declare no OS
+permission scopes: trust is external, verified is false, execution/installation/
+network/trust/permission writes are not granted, and a later import still needs
+its own explicit confirmation. Unavailable catalogs, withdrawn/unknown choices,
+missing profiles or files exit 1 with `unavailable:` and leave inputs untouched.
+输入列表编号或完整分享标识；空行、`q` 或 `cancel` 会取消且不显示预览、不写任何文件。
+`--json` 在标准输出给出结构化结果，菜单和提示留在标准错误。v1 包没有系统权限字段，
+权限块显示实际授权边界：trust 为 external、verified 为 false，不授予执行、安装、联网、
+信任写入或权限修改，之后导入仍需单独明确确认。目录不可用、目标已撤回或未知、配置或
+文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。配置目录和所选文件须位于目录外；
+预览会显示所选本地路径，请保持输出私密。复用目录锁和恢复只读取目录并持有锁，可能更新访问时间，
+但不改目录内容、权限位、修改时间、配置目录或绑定存储。
+
+The browser releases the catalog lock while waiting for input, so another
+command can add or withdraw entries without waiting for the menu. After a choice
+it reacquires the lock and rechecks the catalog identity, the originally listed
+entry (including source, name, version and digest) and its withdrawal status.
+A number stays bound to the entry shown at listing time; a withdrawn, changed or
+unavailable selection is rejected with an `unavailable:` message asking to
+refresh and choose again, never silently switching to a same-name entry. A
+corrupted snapshot is rejected by the normal catalog validation before
+revalidation; a validly rewritten same-share entry with changed name, digest or
+key fields is rejected by the revalidation with that refresh message. A
+cancelled choice does not revalidate or write anything.
+浏览器等待输入时释放目录锁，其他命令可新增或撤回条目；选择后会重新取锁核对目录标识、
+原先列出条目（含来源、名称、版本、摘要）及撤回状态。编号始终绑定列出时的条目；已撤回、
+已变化或不可用的选择会以 `unavailable:` 拒绝并提示刷新重选，绝不静默换成同名条目；
+损坏的快照先由正常目录校验拒绝，合法重写同 share 但改动名称、摘要或关键字段时由条目复核
+以同一刷新提示拒绝；取消不回查也不写入任何文件。
+
+### Emit only a public PEC template / 只输出可公开 PEC 模板
+
+Use `--pec` to emit only the selected package's validated public PEC description
+(`schema`, `contract`, `engine_id`, `executable`, `args`, `formats` with the
+original `{model}`/`{port}` placeholders) as one compact UTF-8 JSON value on
+stdout, with no trailing newline, menu, path, profile, binding, confirmation
+token, resolved local parameter, or extra hint. Prompts/menu stay on stderr.
+`browse.py DIR --pec` needs only the catalog and an explicit selection; the
+existing full form `browse.py DIR PROFILE FILE [PARAMS_JSON] --pec` also
+validates those local inputs through the preview path without printing them.
+Cancellation prints no stdout bytes and exits 0; withdrawn, changed, invalid,
+non-exportable, or malformed inputs print no stdout bytes and exit 1. The
+selected raw package is validated and converted by the existing author `pec`
+format, so the result matches the desktop custom-engine description input
+(closed six-field object, at most 16 KiB, UTF-8). Default output and `--json` are
+unchanged; `--pec` cannot be combined with `--json`; no file, binding, import or
+authorization is written.
+`--pec` 仅在用户明确选择后把已校验的公开 PEC 模板（保留 `{model}`、`{port}` 等占位符）
+以紧凑 UTF-8 JSON 写到标准输出，不带结尾换行、菜单、路径、配置、绑定、确认 token、
+已解析本机参数或额外提示；菜单/提示留在标准错误。只给目录与 `--pec` 即可，也兼容原有
+完整参数形式并在内部校验本地输入但不输出。取消时标准输出为空且退出 0；撤回、变化、非法、
+不可导出或畸形输入时标准输出为空且退出 1。默认输出与 `--json` 不变，且不可与 `--pec` 同用；
+不落盘、不导入、不写授权。
+
+Keep the chosen profile and file outside the catalog directory; the preview shows
+the chosen local paths, so keep its output private. Reusing the catalog lock and
+restore only takes the lock and reads catalog data: it may advance access times,
+but does not change catalog contents, modes, mtimes, profile or binding storage.
+
+Run the browser tests / 运行浏览测试 `python -IBS scripts/plugin_market/test_browse.py -v`.
 
 ## Confirm a local reference / 确认本机引用
 

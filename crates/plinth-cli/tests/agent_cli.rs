@@ -1,6 +1,7 @@
 //! What an agent or a script relies on: every command prints one JSON object with `"schema": 1` under
-//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and the only command that reads
-//! stdin is `library remove`, which asks one yes/no question and refuses without a terminal.
+//! `--json`, a failure is one JSON object on stderr, the exit codes follow one table, and the only commands that read
+//! stdin are `library remove`, which asks one yes/no question and refuses without a terminal, and `engine preview --stdin`,
+//! which reads one bounded custom engine description on non-interactive input.
 //!
 //! Every test uses a private library folder under `target/tmp` (on the same drive as the repository) and
 //! never starts a model, downloads or converts anything.
@@ -1136,9 +1137,11 @@ fn no_command_waits_for_stdin() {
 }
 
 #[test]
-fn only_the_removal_confirmation_reads_a_line() {
+fn only_the_removal_confirmation_and_bounded_preview_read_stdin() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut confirmations = 0;
+    let mut previews = 0;
+    let mut preview_terminal_guard = false;
     for e in std::fs::read_dir(&src).unwrap().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
         let text = std::fs::read_to_string(e.path()).unwrap();
@@ -1146,6 +1149,9 @@ fn only_the_removal_confirmation_reads_a_line() {
             let code = l.split("//").next().unwrap();
             // asking whether there is a terminal does not read anything
             if code.contains("stdin().is_terminal()") {
+                if name == "engine_preview.rs" {
+                    preview_terminal_guard = true;
+                }
                 continue;
             }
             // the one question: `library remove` without --yes, which refuses when there is no terminal
@@ -1153,10 +1159,17 @@ fn only_the_removal_confirmation_reads_a_line() {
                 confirmations += 1;
                 continue;
             }
+            // the one bounded description: `engine preview --stdin`, without a library, config or engine discovery
+            if name == "engine_preview.rs" && code.contains("stdin()") {
+                previews += 1;
+                continue;
+            }
             assert!(!code.contains("stdin()") && !code.contains("read_line"), "{}:{} reads stdin: {l}", e.path().display(), n + 1);
         }
     }
     assert_eq!(confirmations, 1, "only the removal confirmation reads a line, and only once");
+    assert_eq!(previews, 1, "only engine preview reads bounded stdin, and only once");
+    assert!(preview_terminal_guard, "engine preview must refuse a terminal standard input before reading");
 }
 
 /// The engine folders are the desktop app's own setting: adding one records it there, adding it again (spelled another way)

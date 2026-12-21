@@ -37,6 +37,7 @@ mod prepare;
 mod qeng;
 mod remote;
 mod settings;
+mod shared_bindings;
 mod state;
 mod download_history;
 mod storage;
@@ -195,6 +196,8 @@ pub fn run() {
     let setup_state = app_state.clone();
     let window_state = app_state.clone();
     let builder = tauri::Builder::default();
+    #[cfg(not(test))]
+    let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
     #[cfg(all(windows, not(test)))]
     let builder = builder.plugin(byok::listing_lifecycle());
     let built = builder
@@ -228,6 +231,7 @@ pub fn run() {
             cmds::engine_scan_add,
             cmds::engine_scan_remove,
             cmds::engine_use_found,
+            cmds::engine_preview_description,
             cmds::engine_install,
             cmds::engine_install_plan,
             engupd::engine_updates_check,

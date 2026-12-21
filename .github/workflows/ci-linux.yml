@@ -72,6 +72,11 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
 
+      - name: Engine preview CLI tests (no engine, model, network or real user folders, Linux)
+        run: |
+          cargo test -p plinth-cli --test engine_preview
+          cargo test -p plinth-cli --test agent_cli only_the_removal_confirmation_and_bounded_preview_read_stdin
+
       # The same file the Windows job runs, for the same reason and with the same "no engine, no model
       # bytes, no port, no GPU" shape: the adapters are built in-process over a temp library. `--lib`
       # above skips it because it lives in `tests/`, not because it needs a runner feature.

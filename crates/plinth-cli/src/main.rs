@@ -5,6 +5,7 @@
 mod cache_cmds;
 mod defaults;
 mod engine_caps;
+mod engine_preview;
 mod engine_update;
 mod engines;
 mod hub;
@@ -40,7 +41,7 @@ benchmark and monitor them. Built to be driven by people, scripts and AI agents 
 Every command takes --json (or set PLINTH_JSON=1): the result is then one JSON object on stdout with \"schema\": 1; \
 commands that stay up (run, serve, gateway, quickstart, metrics live) print one JSON object per line, each with an \
 \"event\" name. With --json a failure prints {\"schema\":1,\"error\":{\"code\",\"params\",\"message\"}} on stderr. \
-No command reads standard input. Commands that write a lot (download, engine install, engine update, engine prepare) \
+No command reads standard input except `library remove`'s terminal confirmation and `engine preview --stdin`, which reads one bounded description on non-interactive input. Commands that write a lot (download, engine install, engine update, engine prepare) \
 have --dry-run and keep the disk guards (PLINTH_MAX_NEW_BYTES, free space, no automatic conversion).\n\
 \n\
 Example:\n  plinth hw --json\n  plinth hub probe Qwen/Qwen3-0.6B-GGUF --json\n  plinth run models/x/y.gguf --library . --json"
@@ -70,7 +71,7 @@ enum Command {
         #[command(subcommand)]
         command: StampCommand,
     },
-    /// Inference engines: list, import, install, update and prepare builds, and what each build can do.
+    /// Inference engines: list, import, install, update, preview and prepare builds, and what each build can do.
     #[command(alias = "engines")]
     Engine {
         #[command(subcommand)]

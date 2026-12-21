@@ -160,6 +160,16 @@ def initialize(root):
     return {"catalog_id": catalog_id}
 
 
+def change_kind(current_id, current_version, current_sha256, target):
+    if current_id != target["id"]:
+        return "different-id"
+    if current_sha256 == target["sha256"]:
+        return "same-package"
+    if current_version == target["version"]:
+        return "same-version-different-digest"
+    return "different-version"
+
+
 def compare(history, catalog_id, profile, engine, digest, share):
     """Describe either direction without guessing version order or issuing consent."""
     author.require(author.text(digest, "[0-9a-fA-F]{64}"), "expected a SHA-256 digest")
@@ -169,14 +179,7 @@ def compare(history, catalog_id, profile, engine, digest, share):
     # The binding records bytes, not where they were obtained. Even an exact
     # match in this catalog cannot establish the original publisher.
     match = next((item for item in history.values() if item["sha256"] == current["sha256"]), None)
-    if current["id"] != target["id"]:
-        change = "different-id"
-    elif current["sha256"] == target["sha256"]:
-        change = "same-package"
-    elif current["version"] == target["version"]:
-        change = "same-version-different-digest"
-    else:
-        change = "different-version"
+    change = change_kind(current["id"], current["version"], current["sha256"], target)
     return {"catalog_id": catalog_id, "change": change,
             "current": dict(current, source="unknown", catalog_match=match),
             "target": target, "author_authenticated": False,

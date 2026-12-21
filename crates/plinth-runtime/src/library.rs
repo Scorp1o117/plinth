@@ -9,8 +9,10 @@
 //! <library>/downloads/        .part + .part.json, and quarantine/
 //! ```
 
+pub mod binding_recovery;
 mod import;
-pub use import::{is_projector_file, is_weight_file, scan_import, shard_of, ImportCandidate, ImportScan, ModelFormat, SCAN_MAX_DEPTH, SCAN_MAX_FILES};
+pub mod settings_lock;
+pub use import::{canonical_import_source, is_projector_file, is_weight_file, replacement_ids_at, scan_import, scan_import_with_projectors, shard_of, ImportCandidate, ImportScan, ModelFormat, UnavailableProjector, SCAN_MAX_DEPTH, SCAN_MAX_FILES};
 
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};
@@ -230,10 +232,15 @@ impl Library {
 
     /// `models/<owner>/<repo>/<revision>`, with every segment checked.
     pub fn model_dir(&self, owner: &str, repo: &str, revision: &str) -> Result<PathBuf> {
+        Self::model_dir_at(&self.root, owner, repo, revision)
+    }
+
+    /// The same path check without opening or creating the library root.
+    pub fn model_dir_at(root: &Path, owner: &str, repo: &str, revision: &str) -> Result<PathBuf> {
         check_segment("owner", owner)?;
         check_segment("repo", repo)?;
         check_segment("revision", revision)?;
-        Ok(self.models_dir().join(owner).join(repo).join(revision))
+        Ok(root.join("models").join(owner).join(repo).join(revision))
     }
 
     /// The folder new files go to when the person has not chosen one (the onboarding default).

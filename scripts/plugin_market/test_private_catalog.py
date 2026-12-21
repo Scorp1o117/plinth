@@ -377,6 +377,64 @@ class PrivateCatalogTest(unittest.TestCase):
         self.call("withdraw", "alice", SHARE)
         self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
 
+    def test_posix_private_catalog_rejects_owner_and_mode_mismatches(self):
+        if os.name != "posix" or not hasattr(os, "getuid"):
+            self.skipTest("POSIX ownership and mode checks are unavailable")
+        self.call("submit", "alice", SHA, data=RAW)
+        args = (self.b, self.engine, SHARE)
+        token = self.call("preview", *args)["confirmation"]
+        self.call("import", *args, "--confirm", token)
+        store = self.b / ".plinth-engine-bindings-v1"
+        for path in (self.store, self.store / "owner", self.store / "catalog",
+                     store, store / "owner", tool.binding.location(self.b)):
+            self.assertEqual(path.stat().st_mode & 0o077, 0)
+        before = self.snapshot()
+
+        # Control: the owner with private modes can read the catalog and check
+        # the binding without changing either directory.
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+        self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+
+        # Owner mismatch with private modes intact rejects catalog and binding.
+        owner = os.getuid()
+        with patch.object(os, "getuid", return_value=owner ^ 1):
+            for action in (("fetch", SHARE), ("withdraw", "alice", SHARE)):
+                with self.assertRaises(ValueError) as caught:
+                    tool.main([self.store, *action])
+                self.assertEqual(str(caught.exception), tool.binding.CONFLICT)
+            with self.assertRaises(ValueError) as caught:
+                tool.binding.check(self.b, SHA, self.engine)
+            self.assertEqual(str(caught.exception), tool.binding.CONFLICT)
+        self.assertEqual(self.snapshot(), before)
+
+        # Same owner and group/other read+execute only: owned_id passes, but
+        # the catalog's own 0o077 guard rejects read and write commands.
+        original = self.store.stat().st_mode & 0o777
+        os.chmod(self.store, 0o755)
+        try:
+            for action in (("fetch", SHARE), ("withdraw", "alice", SHARE)):
+                with self.assertRaises(ValueError) as caught:
+                    tool.main([self.store, *action])
+                self.assertEqual(str(caught.exception), tool.CONFLICT)
+        finally:
+            os.chmod(self.store, original)
+        self.assertEqual(self.snapshot(), before)
+
+        # Same owner and group-write on the binding store is rejected by owned_id.
+        original = store.stat().st_mode & 0o777
+        os.chmod(store, 0o770)
+        try:
+            with self.assertRaises(ValueError) as caught:
+                tool.binding.check(self.b, SHA, self.engine)
+            self.assertEqual(str(caught.exception), tool.binding.CONFLICT)
+        finally:
+            os.chmod(store, original)
+        self.assertEqual(self.snapshot(), before)
+
+        # Restored private modes and ownership still work as the control.
+        self.assertTrue(tool.binding.check(self.b, SHA, self.engine)["bound"])
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+
     def test_conflicts_and_tampered_storage_are_preserved(self):
         self.call("submit", "alice", SHA, data=RAW)
         path = self.store / "catalog"
