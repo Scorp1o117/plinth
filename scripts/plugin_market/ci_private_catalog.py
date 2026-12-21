@@ -11,6 +11,8 @@ REQUIRED = (
     "PrivateCatalogTest.test_init_cannot_replace_empty_competing_directory",
     "PrivateCatalogTest.test_failed_init_preserves_replaced_stage_entry_and_old_debris",
     "PrivateCreationTest.test_denied_private_acl_leaves_no_directory",
+    "PrivateCatalogTest.test_compare_update_and_rollback_preserves_both_profiles",
+    "PrivateCatalogTest.test_compare_does_not_infer_origin_from_name_or_digest",
 )
 
 
