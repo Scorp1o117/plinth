@@ -163,6 +163,181 @@ test('a failed chat command releases busy and surfaces the error instead of hang
   assert.equal(S.chat.busy, true);
 });
 
+test('a failed local turn renders Retry with a handled action', async () => {
+  reset();
+  chatBehavior = () => 'chat-fail-1';
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  try {
+    actions['chat-local']();
+    assert.equal(await send('please fail'), true);
+    emit({ id: 'chat-fail-1', delta: 'partial ', done: false });
+    emit({ id: 'chat-fail-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
+    assert.equal(S.chat.busy, false);
+    chat.render();
+    assert.match(view.innerHTML, /data-action="chat-retry"/);
+    assert.doesNotMatch(view.innerHTML, /data-action="retry"/);
+  } finally { document.querySelector = orig; }
+});
+
+test('chat-retry resends the failed turn with its own files and keeps the new draft', async () => {
+  reset();
+  S.instance = { state: 'running', name: 'm', alias: 'm', file: 'f.gguf', pid: 1, started_ms: 1, ctx: 4096 };
+  const oldFile = { kind: 'text', name: 'old.txt', size: 3, mime: 'text/plain', text: 'old' };
+  S.chat.attachments = [oldFile];
+  const requests = [];
+  chatBehavior = (messages) => { requests.push(messages); return `chat-r-${requests.length}`; };
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  try {
+    actions['chat-local']();
+    assert.equal(await send('please fail'), true);
+    emit({ id: 'chat-r-1', delta: 'partial ', done: false });
+    emit({ id: 'chat-r-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
+    assert.equal(S.chat.messages.at(-1).failed, true);
+    chat.onInput({ target: { id: 'chat-in', value: 'new draft' } });
+    const newFile = { kind: 'text', name: 'new.txt', size: 3, mime: 'text/plain', text: 'new' };
+    S.chat.attachments = [newFile];
+    await actions['chat-retry']();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[1], [{ role: 'user', content: 'please fail', attachments: [oldFile] }]);
+    assert.deepEqual(S.chat.messages.map(m => [m.role, m.content]), [['user', 'please fail'], ['assistant', '']]);
+    assert.deepEqual(S.chat.attachments, [newFile]);
+    assert.equal(chat.draftText(), 'new draft');
+    emit({ id: 'chat-r-2', delta: 'retried ok', done: true });
+    assert.equal(S.chat.messages.at(-1).content, 'retried ok');
+  } finally { document.querySelector = orig; }
+});
+
+test('chat-retry only accepts the current failed turn', async () => {
+  reset();
+  S.instance = { state: 'running', name: 'm', alias: 'm', file: 'f.gguf', pid: 1, started_ms: 1, ctx: 4096 };
+  let sends = 0;
+  chatBehavior = () => { sends++; return 'chat-only'; };
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  const key = JSON.stringify(['m', 'f.gguf', 1, 1]);
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  try {
+    actions['chat-local']();
+    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: '', done: true, failed: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: null, modelKey: key };
+    await actions['chat-retry']();
+    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: '', done: true, failed: true }, { role: 'user', content: 'new' }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_gateway_down', params: {}, next: [] }, modelKey: key };
+    await actions['chat-retry']();
+    S.chat = { messages: [{ role: 'user', content: 'pic', refused: true }, { role: 'assistant', content: '', done: true, failed: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_vision_required', params: {}, next: [{ key: 'act.retry', action: 'retry' }] }, modelKey: key };
+    await actions['chat-retry']();
+    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: 'partial', done: true, cancelled: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_gateway_down', params: {}, next: [] }, modelKey: key };
+    await actions['chat-retry']();
+    assert.equal(sends, 0);
+  } finally { document.querySelector = orig; }
+});
+
+test('chat-retry refuses a changed model or a cleared conversation', async () => {
+  reset();
+  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
+  const requests = [];
+  chatBehavior = (messages) => { requests.push(messages); return `chat-chg-${requests.length}`; };
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  try {
+    actions['chat-local']();
+    assert.equal(await send('fail alpha'), true);
+    emit({ id: 'chat-chg-1', delta: 'partial ', done: false });
+    emit({ id: 'chat-chg-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
+    const failed = S.chat.messages.slice();
+    S.instance = { ...S.instance, name: 'Beta', alias: 'beta', file: 'b.gguf', pid: 2, started_ms: 2 };
+    await actions['chat-retry']();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(S.chat.messages, failed);
+    S.instance = { ...S.instance, name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 3, started_ms: 3 };
+    await actions['chat-retry']();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(S.chat.messages, failed);
+    S.instance = { ...S.instance, name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1 };
+    clearChat();
+    await actions['chat-retry']();
+    assert.equal(requests.length, 1);
+    assert.deepEqual(S.chat.messages, []);
+  } finally { document.querySelector = orig; }
+});
+
+test('chat-retry ignores repeated clicks and late replies from the failed turn', async () => {
+  reset();
+  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
+  const requests = [];
+  let release;
+  chatBehavior = (messages) => {
+    requests.push(messages);
+    if (requests.length === 1) return 'chat-late-1';
+    return new Promise(resolve => { release = resolve; });
+  };
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  try {
+    actions['chat-local']();
+    assert.equal(await send('fail once'), true);
+    emit({ id: 'chat-late-1', delta: 'partial old', done: false });
+    emit({ id: 'chat-late-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
+    const first = actions['chat-retry']();
+    const second = actions['chat-retry']();
+    assert.equal(requests.length, 2);
+    emit({ id: 'chat-late-1', delta: 'OLD-LATE ', done: true });
+    release('chat-late-2');
+    await Promise.all([first, second]);
+    emit({ id: 'chat-late-2', delta: 'new ', done: false });
+    emit({ id: 'chat-late-1', delta: 'STALE ', done: false });
+    emit({ id: 'chat-late-2', delta: 'reply', done: true });
+    assert.equal(requests.length, 2);
+    assert.equal(S.chat.messages.at(-1).content, 'new reply');
+    assert.equal(S.chat.messages.some(m => String(m.content).includes('OLD-LATE') || String(m.content).includes('STALE')), false);
+  } finally { document.querySelector = orig; }
+});
+
+test('chat-retry stays local and does not bypass a BYOK preview', async () => {
+  reset();
+  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
+  const requests = [];
+  chatBehavior = (messages) => { requests.push(messages); return `chat-byok-preview-${requests.length}`; };
+  const view = { ...fakeEl(), innerHTML: '', hidden: false };
+  const orig = document.querySelector;
+  const invoke = window.__TAURI__.core.invoke;
+  const profile = { model: 'M', baseUrl: 'https://example.invalid/v1', keyRef: 'ref' };
+  const seen = [];
+  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'chat_send') return chatBehavior(args.req.messages);
+    return invoke(cmd, args);
+  };
+  try {
+    actions['chat-local']();
+    assert.equal(await send('local fail'), true);
+    emit({ id: 'chat-byok-preview-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
+    await actions['chat-byok']();
+    assert.match(view.innerHTML, /example\.invalid/);
+    assert.equal(requests.length, 1);
+    assert.equal(await actions['chat-retry'](), undefined);
+    assert.equal(requests.length, 1);
+    assert.equal(seen.some(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn'].includes(cmd)), false);
+    actions['chat-local']();
+    const retry = actions['chat-retry']();
+    assert.equal(requests.length, 2);
+    emit({ id: 'chat-byok-preview-2', delta: 'recovered', done: true });
+    await retry;
+    assert.equal(S.chat.messages.at(-1).content, 'recovered');
+  } finally {
+    actions['chat-local']();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = orig;
+    clearChat();
+  }
+});
+
 test('clear cancels the pending reply before replacing the conversation', async () => {
   reset();
   S.chat.messages = [{ role: 'user', content: 'hi', done: true }, { role: 'assistant', content: '', done: false }];

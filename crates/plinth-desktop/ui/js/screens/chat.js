@@ -64,6 +64,10 @@ function ensureCaps() {
  *  see, a file this stage does not send, one too large, or too many of them. */
 const REFUSAL_CODES = new Set(['chat_vision_required', 'chat_attachment_type', 'chat_attachment_size', 'chat_attachment_count']);
 
+/** The backend's next-step buttons this screen owns. Other actions (View logs, Start it in Studio, Report)
+ *  already have a global handler; without this mapping Retry is rendered with an action nobody handles. */
+const ERROR_ACTIONS = { retry: 'chat-retry' };
+
 /** A turn the backend refused: the message stays on screen (the conversation is not rewritten behind the person's
  *  back), but it is never sent again with the history — otherwise one refused picture would make every later plain
  *  text turn fail too — and its words come back to the box, so nothing typed is lost. The files stay on the refused
@@ -209,7 +213,7 @@ export function render() {
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
       <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map(replyHtml).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
-      ${c.error ? errorBlock(c.error) : ''}
+      ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
     <aside class="chat-side">
@@ -279,10 +283,10 @@ export function clearChat() {
   draft = '';
 }
 
-export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }) {
+export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }, replay = null) {
   const c = S.chat;
   if (!local()) return false;
-  const atts = c.attachments || [];
+  const atts = replay ? (replay.attachments || []) : (c.attachments || []);
   if (!text.trim() && !atts.length) return;
   if (c.busy) return;
   if (!running()) return false;
@@ -294,9 +298,12 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   c.early = [];
   // The message keeps the one copy of the file's bytes (its text, or its `data:` URL): the composer's list is the same
   // objects, and it lets go of them here. History and the request read that one copy; nothing is stored twice.
+  // A retried turn brings its own attachments and leaves the composer's current draft and staged files untouched.
   c.messages.push({ role: 'user', content: text, done: true, _new: true, ...(atts.length ? { attachments: atts } : {}) });
-  c.attachments = [];
-  c.attachError = null;
+  if (!replay) {
+    c.attachments = [];
+    c.attachError = null;
+  }
   const reply = { role: 'assistant', model: S.instance.name, content: '', thinking: '', done: false, _new: true };
   c.messages.push(reply);
   c.stopPending = false;
@@ -474,6 +481,23 @@ export const actions = {
     $('#chat-in').focus();
     await request;
     if (!el().hidden) render();
+  },
+  'chat-retry'() {
+    const c = S.chat;
+    if (!local() || c.busy || !c.error) return;
+    if (!running()) { toast(t('chat.no_model_is_running_yet'), 'error'); return; }
+    // A retry belongs to the exact local running instance and failed turn that showed it. A switch, restart,
+    // another model or a new conversation must never send the old text or attachments to the new target.
+    if (c.modelKey !== modelKey()) return;
+    const last = c.messages.at(-1), user = c.messages.at(-2);
+    if (!last || last.role !== 'assistant' || !last.failed || last.cancelled || !user || user.role !== 'user' || user.refused) return;
+    c.messages.splice(-2, 2);
+    const request = send(user.content, undefined, { attachments: user.attachments || [] });
+    render();
+    const list = $('#chat-list');
+    if (list) list.scrollTop = list.scrollHeight;
+    $('#chat-in')?.focus();
+    return request.then(() => { if (el() && !el().hidden) render(); });
   },
   'chat-compact'() { return summarize(); },
   'chat-stop'() { stopChat(); },
