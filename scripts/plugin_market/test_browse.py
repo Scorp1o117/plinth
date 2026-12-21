@@ -12,6 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 TOOL = Path(__file__).with_name("browse.py")
 CATALOG = Path(__file__).with_name("private_catalog.py")
+AUTHOR = ROOT / "tools/engine-package/author.py"
 FIREFLY = ROOT / "tools/engine-package/firefly.json"
 RAW = FIREFLY.read_bytes()
 SHA = sha256(RAW).hexdigest()
@@ -45,6 +46,12 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout if args[0] == "fetch" else json.loads(proc.stdout)
 
+    def author_pec(self, raw):
+        proc = subprocess.run([sys.executable, "-IBS", str(AUTHOR), "pec"],
+                              input=raw, capture_output=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        return proc.stdout
+
     def browse(self, *args, data=b"", store=None, profile=None, engine=None, params=None):
         command = [sys.executable, "-IBS", str(TOOL),
                    str(self.store if store is None else store),
@@ -53,12 +60,18 @@ class BrowseTest(unittest.TestCase):
                    json.dumps(self.params if params is None else params), *args]
         return subprocess.run(command, input=data, capture_output=True, timeout=10)
 
-    def start_browse(self):
+    def browse_pec_only(self, data=b"", store=None):
+        command = [sys.executable, "-IBS", str(TOOL),
+                   str(self.store if store is None else store), "--pec"]
+        return subprocess.run(command, input=data, capture_output=True, timeout=10)
+
+    def start_browse(self, *options):
+        if not options:
+            options = ("--json",)
         return subprocess.Popen(
             [sys.executable, "-IBS", str(TOOL), str(self.store), str(self.profile),
-             str(self.engine), json.dumps(self.params), "--json"],
+             str(self.engine), json.dumps(self.params), *options],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
     def finish_browse(self, proc, data):
         try:
             proc.stdin.write(data)
@@ -290,6 +303,118 @@ class BrowseTest(unittest.TestCase):
             browser.revalidate("catalog-id", "catalog-id", listed, history, [])
         self.assertIn("selection is no longer available; refresh and choose again",
                       str(caught.exception))
+
+    def test_browse_pec_outputs_only_validated_public_description(self):
+        newer = json.loads(RAW)
+        newer["version"] = "2.0.0"
+        newer["engine"] = dict(newer["engine"], executable="bin/firefly-v2")
+        newer_raw = browser.author.encode(newer)
+        newer_sha = sha256(newer_raw).hexdigest()
+        self.catalog("submit", "alice", newer_sha, data=newer_raw)
+        before = self.snapshot()
+        expected_v2 = self.author_pec(newer_raw)
+        result = self.browse("--pec", data=b"2\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected_v2)
+        self.assertFalse(result.stdout.endswith(b"\n"))
+        pec = json.loads(result.stdout)
+        self.assertEqual(set(pec), {"schema", "contract", "engine_id",
+                                    "executable", "args", "formats"})
+        self.assertEqual((pec["schema"], pec["contract"], pec["engine_id"],
+                          pec["executable"]),
+                         (1, "plinth.engine/v1", "firefly-demo", "bin/firefly-v2"))
+        self.assertEqual(pec, newer["engine"])
+        self.assertIn(b"{model}", result.stdout)
+        self.assertIn(b"{port}", result.stdout)
+        self.assertLessEqual(len(result.stdout), 16 * 1024)
+        self.assertNotIn(str(self.root).encode(), result.stdout)
+        self.assertNotIn(str(self.profile).encode(), result.stdout)
+        self.assertNotIn(str(self.engine).encode(), result.stdout)
+        self.assertNotIn(str(self.params["build"]).encode(), result.stdout)
+        self.assertNotIn(str(self.params["model"]).encode(), result.stdout)
+        self.assertNotIn(SECRET, result.stdout)
+        self.assertNotIn(b"confirmation", result.stdout)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.snapshot(), before)
+        expected_v1 = self.author_pec(RAW)
+        only = self.browse_pec_only(data=(SHARE + "\n").encode())
+        self.assertEqual(only.returncode, 0, only.stderr)
+        self.assertEqual(only.stdout, expected_v1)
+        self.assertIn(SHARE.encode(), only.stderr)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_browse_pec_cancel_and_withdrawn_have_no_output(self):
+        before = self.snapshot()
+        for result in (self.browse("--pec", data=b"\n"),
+                       self.browse_pec_only(data=b"q\n")):
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, b"")
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(list(self.profile.iterdir()), [])
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        newer_sha = sha256(newer).hexdigest()
+        self.catalog("submit", "alice", newer_sha, data=newer)
+        proc = self.start_browse("--pec")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", SHARE)
+        changed = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"unavailable:", stderr)
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_pec_changed_same_entry_has_no_output(self):
+        events = json.loads((self.store / "catalog").read_bytes()[32:].decode())
+        changed = RAW.replace(b"Firefly Demo", b"Firefly Changed")
+        changed_sha = sha256(changed).hexdigest()
+        events[0][2] = changed.decode()
+        events[0][3] = changed_sha
+        proc = self.start_browse("--pec")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        with browser.catalog.locked(self.store) as catalog_id:
+            browser.catalog.save(self.store / "catalog", catalog_id, events)
+        changed_snapshot = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"unavailable:", stderr)
+        self.assertIn(b"selection changed since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_snapshot)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_pec_invalid_description_has_no_output(self):
+        package = json.loads(RAW)
+        package["engine"] = dict(package["engine"], executable="../PRIVATE")
+        bad_raw = browser.author.encode(package)
+        bad_sha = sha256(bad_raw).hexdigest()
+        events = json.loads((self.store / "catalog").read_bytes()[32:].decode())
+        events[0][2] = bad_raw.decode()
+        events[0][3] = bad_sha
+        with browser.catalog.locked(self.store) as catalog_id:
+            browser.catalog.save(self.store / "catalog", catalog_id, events)
+        before = self.snapshot()
+        result = self.browse_pec_only(data=b"1\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"unavailable:", result.stderr)
+        self.assertNotIn(b"Traceback", result.stderr)
+        self.assertNotIn(b"PRIVATE", result.stderr)
+        self.assertEqual(self.snapshot(), before)
+        full = self.browse("--pec", data=b"1\n")
+        self.assertEqual(full.returncode, 1)
+        self.assertEqual(full.stdout, b"")
+        self.assertIn(b"unavailable:", full.stderr)
+        conflict = self.browse("--pec", "--json", data=b"1\n")
+        self.assertEqual(conflict.returncode, 1)
+        self.assertEqual(conflict.stdout, b"")
+        self.assertIn(b"unavailable:", conflict.stderr)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_cancel_leaves_inputs_untouched(self):
         before = self.snapshot()

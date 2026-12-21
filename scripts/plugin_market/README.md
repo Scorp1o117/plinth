@@ -273,6 +273,30 @@ cancelled choice does not revalidate or write anything.
 损坏的快照先由正常目录校验拒绝，合法重写同 share 但改动名称、摘要或关键字段时由条目复核
 以同一刷新提示拒绝；取消不回查也不写入任何文件。
 
+### Emit only a public PEC template / 只输出可公开 PEC 模板
+
+Use `--pec` to emit only the selected package's validated public PEC description
+(`schema`, `contract`, `engine_id`, `executable`, `args`, `formats` with the
+original `{model}`/`{port}` placeholders) as one compact UTF-8 JSON value on
+stdout, with no trailing newline, menu, path, profile, binding, confirmation
+token, resolved local parameter, or extra hint. Prompts/menu stay on stderr.
+`browse.py DIR --pec` needs only the catalog and an explicit selection; the
+existing full form `browse.py DIR PROFILE FILE [PARAMS_JSON] --pec` also
+validates those local inputs through the preview path without printing them.
+Cancellation prints no stdout bytes and exits 0; withdrawn, changed, invalid,
+non-exportable, or malformed inputs print no stdout bytes and exit 1. The
+selected raw package is validated and converted by the existing author `pec`
+format, so the result matches the desktop custom-engine description input
+(closed six-field object, at most 16 KiB, UTF-8). Default output and `--json` are
+unchanged; `--pec` cannot be combined with `--json`; no file, binding, import or
+authorization is written.
+`--pec` 仅在用户明确选择后把已校验的公开 PEC 模板（保留 `{model}`、`{port}` 等占位符）
+以紧凑 UTF-8 JSON 写到标准输出，不带结尾换行、菜单、路径、配置、绑定、确认 token、
+已解析本机参数或额外提示；菜单/提示留在标准错误。只给目录与 `--pec` 即可，也兼容原有
+完整参数形式并在内部校验本地输入但不输出。取消时标准输出为空且退出 0；撤回、变化、非法、
+不可导出或畸形输入时标准输出为空且退出 1。默认输出与 `--json` 不变，且不可与 `--pec` 同用；
+不落盘、不导入、不写授权。
+
 Keep the chosen profile and file outside the catalog directory; the preview shows
 the chosen local paths, so keep its output private. Reusing the catalog lock and
 restore only takes the lock and reads catalog data: it may advance access times,

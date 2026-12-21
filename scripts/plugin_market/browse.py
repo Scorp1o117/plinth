@@ -12,7 +12,8 @@ from scripts.plugin_market import link, private_catalog as catalog
 from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
-USAGE = "usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--json]"
+USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--json] or "
+         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] --pec")
 
 
 class Unavailable(ValueError):
@@ -56,6 +57,22 @@ def revalidate(listed_catalog_id, catalog_id, listed, history, available):
     if any(current.get(field) != listed.get(field) for field in ENTRY_FIELDS):
         raise Unavailable("selection changed since it was listed; refresh and choose again")
     return current
+
+
+def public_pec(market, share):
+    _, raw = market.fetch(share)
+    encoded = author.encode(author.run("pec", raw))
+    author.require(len(encoded) <= author.LIMIT, "PEC description exceeds 16 KiB")
+    return encoded
+
+
+def write_bytes(stream, data):
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+        buffer.flush()
+    else:
+        stream.write(data.decode("utf-8"))
 
 
 def preview_selection(market, share, profile, engine, params):
@@ -132,10 +149,19 @@ def render(result):
 def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     args = list(args)
     as_json = "--json" in args
-    args = [arg for arg in args if arg != "--json"]
-    author.require(len(args) in (3, 4), USAGE)
-    directory, profile, engine = args[:3]
-    params = author.decode(args[3].encode()) if len(args) == 4 else DEMO
+    as_pec = "--pec" in args
+    args = [arg for arg in args if arg not in ("--json", "--pec")]
+    author.require(not (as_json and as_pec), "choose --json or --pec, not both")
+    if as_pec:
+        author.require(len(args) in (1, 3, 4), USAGE)
+    else:
+        author.require(len(args) in (3, 4), USAGE)
+    directory = args[0]
+    if len(args) == 1:
+        profile = engine = params = None
+    else:
+        profile, engine = args[1], args[2]
+        params = author.decode(args[3].encode()) if len(args) == 4 else DEMO
     root = Path(directory)
     author.require(root.is_absolute(), "choose an absolute private catalog directory")
     inp = input_stream if input_stream is not None else sys.stdin
@@ -144,12 +170,13 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     try:
         root_resolved = root.resolve()
         for choice in (profile, engine):
-            author.require(not Path(choice).resolve().is_relative_to(root_resolved),
-                           "keep profiles and selected files outside the catalog")
+            if choice is not None:
+                author.require(not Path(choice).resolve().is_relative_to(root_resolved),
+                               "keep profiles and selected files outside the catalog")
         with catalog.locked(root) as listed_catalog_id:
             market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None)
             available = entries(market)
-        prompt = err if as_json else out
+        prompt = err if (as_json or as_pec) else out
         print("Available packages:", file=prompt, flush=True)
         if not available:
             print("  (none)", file=prompt, flush=True)
@@ -161,6 +188,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         line = inp.readline()
         choice = choose(available, line)
         if choice is None:
+            if as_pec:
+                return {"status": "cancelled", "binding_written": False}
             result = {"status": "cancelled", "binding_written": False}
         else:
             listed = next(item for item in available if item["share"] == choice)
@@ -169,7 +198,12 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
                 market, _, _ = catalog.restore(root / "catalog", catalog_id, None,
                                                 history=history)
                 revalidate(listed_catalog_id, catalog_id, listed, history, entries(market))
-                result = preview_selection(market, choice, profile, engine, params)
+                if as_pec:
+                    if profile is not None:
+                        preview_selection(market, choice, profile, engine, params)
+                    pec_bytes = public_pec(market, choice)
+                else:
+                    result = preview_selection(market, choice, profile, engine, params)
     except Unavailable:
         raise
     except BlockingIOError:
@@ -178,6 +212,9 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         raise Unavailable(str(error)) from None
     except (OSError, sqlite3.Error, RuntimeError):
         raise Unavailable("check the local catalog, private profile and selected file") from None
+    if as_pec:
+        write_bytes(out, pec_bytes)
+        return pec_bytes
     if as_json:
         out.write(author.encode(result).decode("utf-8") + "\n")
     else:

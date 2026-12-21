@@ -28,6 +28,10 @@ BROWSE_REQUIRED = (
     "BrowseTest.test_browse_rejects_same_share_changed_entry_after_revalidation",
     "BrowseTest.test_browse_rejects_raw_catalog_tamper_before_revalidation",
     "BrowseTest.test_browse_revalidate_rejects_changed_key_fields",
+    "BrowseTest.test_browse_pec_outputs_only_validated_public_description",
+    "BrowseTest.test_browse_pec_cancel_and_withdrawn_have_no_output",
+    "BrowseTest.test_browse_pec_changed_same_entry_has_no_output",
+    "BrowseTest.test_browse_pec_invalid_description_has_no_output",
     "BrowseTest.test_browse_cancel_leaves_inputs_untouched",
     "BrowseTest.test_browse_unavailable_branches_leave_no_writes",
 )
