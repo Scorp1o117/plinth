@@ -338,4 +338,26 @@ user consent before importing or revoking. The check is a point-in-time
 comparison. It neither establishes executable provenance nor checks catalog
 withdrawals. No engine is installed, launched, trusted or uploaded.
 
+### Unbinding, start authorization and uninstall are separate
+
+`binding.py revoke` is an unbind: it clears only the active local reference for
+one profile and one package SHA-256, retains that profile's stored public
+package bytes, leaves other bindings in that profile and every other profile
+unchanged, and never copies, modifies, moves or deletes the user's selected
+file. It is not an authorization to start and not an uninstall; no engine is
+installed, so this folder has no uninstall command. Any host removal of
+installed artifacts is a separate host operation and must not delete the
+user's original files.
+
+A start authorization is separate from a binding. `first_launch.FirstLaunch`
+keeps only one in-memory pending ticket per host session; `request` previews a
+bound reference and returns that single-use `start_confirmation`, and
+`confirm` consumes it for one checked handoff after explicit user consent. An
+import confirmation, another session's ticket, a stale ticket, or a ticket
+whose binding was revoked or changed is rejected; revoke followed by an
+identical rebind still does not revive the old ticket. Discard the host session
+(or replace its pending request) to cancel a pending authorization. One
+profile's unbind does not alter another profile's binding, files or pending
+ticket. These local tools run no engine and perform no real authorization.
+
 Run `python3 -IBS test_binding.py -v` for the isolated fixture tests.
