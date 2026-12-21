@@ -861,7 +861,11 @@ fn mixed_selection_reports_blocked_reference_and_never_downgrades() {
     let host = FakeHost::default();
     let store = Store::new(&lib, &host).unwrap();
     let installed = store.import(&candidate(&source, "", "local-build")).unwrap();
-    let blocked_root = lib.join("engines/strata/0.1.83-cuda13");
+    let blocked_root = lib
+        .join("engines")
+        .join("strata")
+        .join("0.1.83-cuda13");
+    let expected_root: std::path::PathBuf = blocked_root.components().collect();
     let record = referenced_record(&blocked_root, &external, "0.1.83", "cuda13");
 
     let inv = store.inventory().unwrap();
@@ -869,6 +873,7 @@ fn mixed_selection_reports_blocked_reference_and_never_downgrades() {
     assert_eq!(inv.rows[0].root, installed.root);
     assert_eq!(inv.blocked.len(), 1);
     assert_eq!(inv.blocked[0].root, blocked_root);
+    assert_eq!(inv.blocked[0].root, expected_root);
     assert_eq!(inv.rejected.len(), 1);
 
     // Same legacy version/backend fits both candidates: refuse instead of choosing the managed row.
@@ -876,10 +881,29 @@ fn mixed_selection_reports_blocked_reference_and_never_downgrades() {
         .choose(None, None, Some(("0.1.83", "cuda13")))
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-    assert!(err.to_string().contains("selection blocked"));
-    assert!(err.to_string().contains(&blocked_root.display().to_string()));
-    assert!(inv.choose(None, None, None).is_err());
-    assert!(inv.choose(None, Some(&blocked_root), None).is_err());
+    let message = err.to_string();
+    assert!(message.contains("selection blocked"), "{message}");
+    assert!(message.contains(&expected_root.display().to_string()), "{message}");
+
+    // A different root with the same leaf name is not treated as the blocked registration.
+    let wrong_root = lib
+        .join("engines")
+        .join("strata")
+        .join("other")
+        .join("0.1.83-cuda13");
+    assert_eq!(
+        inv.choose(None, Some(&wrong_root), None).unwrap(),
+        Choice::Missing
+    );
+
+    let err = inv.choose(None, None, None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(err.to_string().contains("selection blocked"), "{err}");
+    let err = inv.choose(None, Some(&blocked_root), None).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    let message = err.to_string();
+    assert!(message.contains("selection blocked"), "{message}");
+    assert!(message.contains(&expected_root.display().to_string()), "{message}");
     assert!(inv.choose(None, Some(&installed.root), None).unwrap() == Choice::Selected(&inv.rows[0]));
     assert!(inv.choose(Some(&installed.key), None, None).unwrap() == Choice::Selected(&inv.rows[0]));
     assert_eq!(fs::read(blocked_root.join("engine.json")).unwrap(), record);
