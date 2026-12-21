@@ -1,5 +1,6 @@
 """Run the required private catalog tests with the standard library only."""
 
+import os
 from pathlib import Path
 import unittest
 
@@ -14,6 +15,10 @@ REQUIRED = (
     "PrivateCatalogTest.test_compare_update_and_rollback_preserves_both_profiles",
     "PrivateCatalogTest.test_compare_does_not_infer_origin_from_name_or_digest",
 )
+if os.name == "posix":
+    REQUIRED += (
+        "PrivateCatalogTest.test_posix_private_catalog_rejects_owner_and_mode_mismatches",
+    )
 
 
 class CatalogResult(unittest.TextTestResult):
