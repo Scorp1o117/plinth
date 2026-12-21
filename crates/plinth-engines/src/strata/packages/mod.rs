@@ -7,7 +7,7 @@ mod store;
 
 pub use catalog::{catalog, Asset, Feed, Producer};
 pub use inspect::{inspect, inspect_drafter, scan, scan_components, Candidate, FileEntry, Scan};
-pub use store::{Activation, Installed, Inventory, Policy, ReferenceFiles, ReferenceUse, State, Store};
+pub use store::{Activation, BlockedReference, Installed, Inventory, Policy, State, Store, BLOCKED_REFERENCE_REASON};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -247,6 +247,10 @@ pub enum Choice<'a> {
 
 /// Any explicitly supplied key or path is binding. Otherwise resolve the old
 /// version/backend selector without silently picking a shape or a variant.
+///
+/// This low-level helper only sees already-inspected rows. When a caller has an [`Inventory`],
+/// use [`Inventory::choose`] instead so library-external references reported in `blocked` cannot be
+/// silently skipped or cause a mixed selection to fall back to another package.
 pub fn choose<'a>(
     rows: &'a [Installed],
     exact: Option<&Key>,

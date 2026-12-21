@@ -6,35 +6,36 @@ use std::{
     path::Path,
 };
 
-/// A read grant for one inspection only. Never grants execution or release trust.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReferenceUse {
-    Executable,
-    Metadata,
-    Payload,
-}
+/// Reason recorded when a library-local registration points at a Strata installation kept outside
+/// the library. The record is only a registration; it is not authorization to read those files.
+pub const BLOCKED_REFERENCE_REASON: &str = "external Strata registration is preserved but blocked: the in-library package slice does not read, trust or authorize library-external objects, and the existing cross-volume import path is unchanged; host object authorization remains a separate unresolved requirement";
 
-/// Absolute paths bound by the host to pre-approved open objects and roles.
-pub type ReferenceFiles = std::collections::BTreeMap<PathBuf, (ReferenceUse, File)>;
+/// A library-local `engine.json` registration for an installation whose executable and files live
+/// outside the library (`mode: referenced`). Nothing here opens, stats or hashes those external
+/// objects; the fields are read only from the library-local registration so callers can report the
+/// limitation and refuse mixed selection instead of silently omitting the candidate or choosing
+/// another package. Registration is not object authorization.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockedReference {
+    /// Library-local registration directory (inside `engines/strata`).
+    pub root: PathBuf,
+    /// Version string recorded in the local registration, if readable.
+    pub version: Option<String>,
+    /// Backend string recorded in the local registration, if readable.
+    pub backend: Option<String>,
+    /// Absolute external executable path recorded in the registration; never read here.
+    pub server_exe: Option<String>,
+    /// Original import directory recorded in the registration; never read here.
+    pub imported_from: Option<String>,
+    /// Fixed explanation of the limitation, including that registration is not authorization.
+    pub reason: String,
+}
 
 /// Implemented by the host, never by downloaded metadata. No permissive default.
 /// Require the existing signature, expiry/replay, producer, archive, extraction
 /// and installed-record checks (including a complete file table for Control).
 /// Local imports stay local. A mutable receipt cannot grant release trust.
 pub trait Policy {
-    /// Resolve an independent, current host approval for this registration
-    /// and executable. Neither the writable record nor a path is authority.
-    /// Do not open objects based solely on these untrusted arguments.
-    fn authorize_reference_inspection(
-        &self,
-        _registration: &Path,
-        _executable: &Path,
-    ) -> Result<ReferenceFiles> {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "external Strata inspection not authorized",
-        ))
-    }
     fn authorize_import(&self, staged: &Candidate) -> Result<()>;
     fn authorize(&self, asset: &Asset, staged: &Candidate) -> Result<()>;
     fn recheck(&self, package: &Installed) -> Result<()>;
@@ -165,10 +166,6 @@ impl<'a> Store<'a> {
     /// Read only the requested child. Do not scan another library or rewrite
     /// its active.json. The host also verifies the full existing engine record.
     pub fn open(&self, root: &Path) -> Result<Installed> {
-        self.open_for_target(root, (std::env::consts::OS, std::env::consts::ARCH))
-    }
-
-    pub(super) fn open_for_target(&self, root: &Path, target: (&str, &str)) -> Result<Installed> {
         require(
             root.parent() == Some(self.engines().as_path()),
             "foreign build directory",
@@ -204,59 +201,35 @@ impl<'a> Store<'a> {
             }
             installed(&c, root, r.source, false)
         } else {
-            let record = read(&root.join("engine.json"))?;
-            let j: serde_json::Value = serde_json::from_slice(&record)?;
+            let j: serde_json::Value = serde_json::from_slice(&read(&root.join("engine.json"))?)?;
+            if j.get("mode").and_then(|v| v.as_str()) == Some("referenced") {
+                // The library-local registration is preserved as written. Do not resolve, stat or
+                // open its external path: any external read requires separate host authorization.
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    BLOCKED_REFERENCE_REASON,
+                ));
+            }
             let backend = j["backend"]
                 .as_str()
                 .ok_or_else(|| invalid("legacy backend missing"))?;
             let entry = j["server_exe"]
                 .as_str()
                 .ok_or_else(|| invalid("legacy executable missing"))?;
-            let referenced = j["mode"] == "referenced";
-            if !referenced {
-                require(
-                    entry.split('/').all(inspect::leaf),
-                    "unsafe legacy executable",
-                )?;
-            } else {
-                require(Path::new(entry).is_absolute(), "absolute reference required")?;
-            }
+            require(
+                entry.split('/').all(inspect::leaf),
+                "unsafe legacy executable",
+            )?;
             let exe = root.join(entry);
             let dir = exe
                 .parent()
                 .ok_or_else(|| invalid("missing engine folder"))?;
             let platform = if entry.ends_with(".exe") {
                 "windows-x86_64"
-            } else if referenced && target == ("linux", "aarch64") {
-                // The host target, never the writable registration or manifest,
-                // determines which Linux architecture a reference must match.
-                "linux-aarch64"
             } else {
                 "linux-x86_64"
             };
-            let grants;
-            let access = if referenced {
-                let version = j["version"].as_str().ok_or_else(|| invalid("missing version"))?;
-                require(
-                    j["engine"] == "strata"
-                        && j["manifest"] == false
-                        && component_parts(version).is_ok()
-                        && inspect::leaf(backend)
-                        && root == self.engines().join(format!("{version}-{backend}"))
-                        && j["imported_from"].as_str().map(Path::new) == Some(dir)
-                        && j["bin_dir"].as_str().map(Path::new) == Some(dir)
-                        && exe.file_name().and_then(|s| s.to_str()).is_some_and(inspect::leaf),
-                    "inconsistent external registration",
-                )?;
-                // No external filesystem access before the host grants inspection.
-                grants = self.policy.authorize_reference_inspection(root, &exe)?;
-                let access = inspect::Access::Reference(&exe, &grants);
-                access.verify(dir, &grants)?;
-                access
-            } else {
-                inspect::Access::Local
-            };
-            let c = inspect::inspect_legacy(dir, platform, access)?;
+            let c = inspect::inspect_legacy(dir, platform)?;
             require(
                 matches!(c.key.track.kind, Kind::Q4Lite | Kind::Engine)
                     && j["engine"] == "strata"
@@ -268,16 +241,6 @@ impl<'a> Store<'a> {
             )?;
             let mut p = installed(&c, root, None, true);
             p.entry = entry.into();
-            if referenced {
-                self.policy.recheck(&p)?;
-                let current = self.policy.authorize_reference_inspection(root, &exe)?;
-                access.verify(dir, &current)?;
-                require(
-                    !exists(&receipt)? && read(&root.join("engine.json"))? == record,
-                    "external registration changed",
-                )?;
-                return Ok(p);
-            }
             p
         };
         self.policy.recheck(&package)?;
@@ -299,9 +262,15 @@ impl<'a> Store<'a> {
             }
             match self.open(&child.path()) {
                 Ok(row) => result.rows.push(row),
-                Err(err) => result.rejected.push((child.path(), err.to_string())),
+                Err(err) => {
+                    if let Some(blocked) = referenced_registration(&child.path()) {
+                        result.blocked.push(blocked);
+                    }
+                    result.rejected.push((child.path(), err.to_string()));
+                }
             }
         }
+        result.blocked.sort_by(|a, b| a.root.cmp(&b.root));
         result.rows.sort_by(|a, b| a.root.cmp(&b.root));
         Ok(result)
     }
@@ -351,8 +320,7 @@ impl<'a> Store<'a> {
             if exists(&p)? {
                 // A broken alias is never repaired, overwritten or considered proof of identity.
                 if let Ok(old) = self.open(&p) {
-                    // Inspection of a reference is not consent to redirect an import.
-                    if old.key == c.key && !Path::new(&old.entry).is_absolute() {
+                    if old.key == c.key {
                         hits.push(old);
                     }
                 }
@@ -592,10 +560,97 @@ impl<'a> Store<'a> {
     }
 }
 
+/// Read only the library-local `engine.json` of a referenced installation registration.
+/// Never reads or stats the external executable, manifest or payload paths it records.
+fn referenced_registration(root: &Path) -> Option<BlockedReference> {
+    plain(root).ok()?;
+    let bytes = read(&root.join("engine.json")).ok()?;
+    let j: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    if j.get("mode").and_then(|v| v.as_str()) != Some("referenced") {
+        return None;
+    }
+    Some(BlockedReference {
+        root: root.to_path_buf(),
+        version: j.get("version").and_then(|v| v.as_str()).map(str::to_owned),
+        backend: j.get("backend").and_then(|v| v.as_str()).map(str::to_owned),
+        server_exe: j.get("server_exe").and_then(|v| v.as_str()).map(str::to_owned),
+        imported_from: j.get("imported_from").and_then(|v| v.as_str()).map(str::to_owned),
+        reason: BLOCKED_REFERENCE_REASON.to_string(),
+    })
+}
+
+fn blocked_reference_matches(
+    b: &BlockedReference,
+    exact: Option<&Key>,
+    path: Option<&Path>,
+    legacy: Option<(&str, &str)>,
+) -> bool {
+    if let Some(path) = path {
+        return b.root == path;
+    }
+    if exact.is_some() {
+        // An exact Key can only be constructed from an inspected in-library row; never claim it
+        // matches an uninspected external registration whose build fingerprint was not read.
+        return false;
+    }
+    match legacy {
+        Some((version, backend)) => {
+            // Missing metadata in a malformed registration cannot prove it is not a match.
+            b.version.as_deref().is_none_or(|v| v == version)
+                && b.backend.as_deref().is_none_or(|v| v == backend)
+        }
+        None => true,
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct Inventory {
+    /// Inspected in-library packages (modern receipts and local legacy records).
     pub rows: Vec<Installed>,
+    /// Unusable directories with their error text (kept for existing callers).
     pub rejected: Vec<(PathBuf, String)>,
+    /// Library-external referenced registrations that are preserved but intentionally not read or
+    /// selectable by this in-library slice. Registration is not object authorization.
+    pub blocked: Vec<BlockedReference>,
+}
+
+impl Inventory {
+    /// Select an exact key/path or the legacy version/backend selector from this inventory.
+    /// Unlike the bare [`choose`] helper, this method sees explicit library-external registrations:
+    /// a matching blocked reference, a mixed candidate set, or an unqualified broad selection returns
+    /// `PermissionDenied` instead of silently skipping the reference or selecting another package.
+    pub fn choose<'a>(
+        &'a self,
+        exact: Option<&Key>,
+        path: Option<&Path>,
+        legacy: Option<(&str, &str)>,
+    ) -> Result<Choice<'a>> {
+        let blocked: Vec<&BlockedReference> = self
+            .blocked
+            .iter()
+            .filter(|b| blocked_reference_matches(b, exact, path, legacy))
+            .collect();
+        if !blocked.is_empty() {
+            let listed = blocked
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{} (version={}, backend={}, external_executable={})",
+                        b.root.display(),
+                        b.version.as_deref().unwrap_or("unknown"),
+                        b.backend.as_deref().unwrap_or("unknown"),
+                        b.server_exe.as_deref().unwrap_or("unknown"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("selection blocked: {BLOCKED_REFERENCE_REASON}: {listed}"),
+            ));
+        }
+        Ok(choose(&self.rows, exact, path, legacy))
+    }
 }
 
 fn exact_files(root: &Path, files: &[FileEntry]) -> Result<()> {
