@@ -36,12 +36,13 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "preview", "pec", "export", "verify", "cancel"]);
-assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
-  ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
+  ["describe", "templates", "preview", "pec", "export", "verify", "cancel"]);
+assert.equal(tool.parameters.properties.overrides.properties.formats.items.enum, undefined);
+assert.equal(tool.parameters.properties.profile.properties.format.enum, undefined);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
 assert.equal(tool.parameters.properties.profile.additionalProperties, false);
 const source = readFileSync(new URL("./plinth-author-extension.js", import.meta.url), "utf8");
+assert.ok(!/gguf|strata_pack|basalt_pack|sherpa_onnx/.test(source));
 assert.ok(!/shell:\s*true/.test(source));
 assert.ok(!/(?:exec|execFile|execFileSync|execSync|fork)\s*\(/.test(source));
 assert.ok(/spawn\(PYTHON, \["-IBS", AUTHOR, action\]/.test(source));
@@ -80,6 +81,42 @@ try {
     dir: readdirSync(sentinelDir).sort(),
     bytes: readFileSync(sentinel, "utf8"),
   };
+
+  const templatesResult = await tool.execute("templates-1", { action: "templates" });
+  assert.equal(templatesResult.isError, undefined);
+  assert.equal(templatesResult.content.length, 1);
+  assert.equal(templatesResult.content[0].type, "text");
+  const listed = JSON.parse(templatesResult.content[0].text);
+  assert.deepEqual(templatesResult.details, listed);
+  assert.equal(listed.action, "templates");
+  assert.equal(listed.writes_nothing, true);
+  assert.equal(listed.authorized, false);
+  assert.equal(listed.executed, false);
+  assert.ok(Array.isArray(listed.templates) && listed.templates.length >= 1);
+  assert.ok(Array.isArray(listed.formats) && listed.formats.length >= 1);
+  for (const entry of listed.templates) {
+    assert.deepEqual(entry.formats, listed.formats);
+    assert.ok(Array.isArray(entry.profile_fields) && entry.profile_fields.length > 0);
+    for (const format of listed.formats) {
+      const listedProfile = {
+        build: "/synthetic/build", model: "/synthetic/model.gguf",
+        port: 9300, context: 2048, gpu_layers: 0, format,
+      };
+      assert.deepEqual(Object.keys(listedProfile).sort(),
+        [...entry.profile_fields].sort(), "listed profile fields must be usable");
+      const previewedListed = parseSuccess(await tool.execute(
+        `templates-preview-${format}`,
+        { action: "preview", overrides: entry.overrides, profile: listedProfile }));
+      assert.equal(previewedListed.action, "preview");
+      assert.equal(previewedListed.preview.format, format);
+      assert.equal(previewedListed.preview.declared,
+        entry.declared_formats.includes(format));
+    }
+  }
+  console.log("templates:", JSON.stringify({
+    action: listed.action, templates: listed.templates.length,
+    formats: listed.formats, preview_formats_usable: true,
+  }));
 
   const described = parseSuccess(await tool.execute(
     "describe-1", { action: "describe", overrides: adapter }));
@@ -199,6 +236,15 @@ try {
 
   const rejected = [
     ["unknown action", { action: "import" }, "unknown action"],
+    ["templates override", {
+      action: "templates", overrides: adapter,
+    }, "unexpected field"],
+    ["templates private", {
+      action: "templates", private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["templates command", {
+      action: "templates", command: "PRIVATE",
+    }, "unexpected field"],
     ["private profile", {
       action: "preview", overrides: adapter, profile,
       private_profile: sentinelDir, selected_file: sentinel,
@@ -295,7 +341,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`templates/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

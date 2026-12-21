@@ -1,12 +1,14 @@
 """Offline CLI tests for the local Pi author entry; synthetic files only."""
 
 from hashlib import sha256
+from importlib import import_module
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TOOL = Path(__file__).with_name("pi_author.py")
 AUTHOR = Path(__file__).with_name("author.py")
@@ -67,6 +69,78 @@ class PiAuthor(unittest.TestCase):
 
             template = json.loads(cli(TOOL, "describe", cwd=cwd))
             self.assertEqual(template["package"], json.loads(cli(AUTHOR, "template")))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+    def test_templates_lists_source_templates_formats_and_previews_directly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            listing = json.loads(cli(TOOL, "templates", cwd=cwd))
+            self.assertEqual((listing["action"], listing["writes_nothing"],
+                              listing["authorized"], listing["executed"]),
+                             ("templates", True, False, False))
+            self.assertLessEqual(len(json.dumps(
+                listing, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+                16 * 1024)
+            template_source = json.loads(cli(AUTHOR, "template", cwd=cwd))
+            self.assertEqual(len(listing["templates"]), 1)
+            entry = listing["templates"][0]
+            self.assertEqual((entry["id"], entry["version"], entry["name"]),
+                             (template_source["id"], template_source["version"],
+                              template_source["name"]))
+            self.assertEqual(entry["declared_formats"],
+                             template_source["engine"]["formats"])
+            slots = [slot[1:-1] for slot in template_source["engine"]["args"][1::2]]
+            self.assertEqual(entry["profile_fields"],
+                             ["build"] + [key for key in slots if key != "loopback"] + ["format"])
+            self.assertEqual(entry["overrides"], {
+                "id": template_source["id"],
+                "version": template_source["version"],
+                "name": template_source["name"],
+                "executable": template_source["engine"]["executable"],
+                "args": template_source["engine"]["args"],
+                "formats": template_source["engine"]["formats"],
+            })
+            self.assertEqual(entry["formats"], listing["formats"])
+            self.assertTrue(listing["formats"])
+            root = TOOL.resolve().parents[2]
+            with patch.object(sys, "path", [str(root), *sys.path]):
+                module = import_module("tools.engine-package.pi_author")
+            self.assertEqual(listing["formats"], list(module.author.FORMATS))
+
+            # Every listed format and template overrides entry is directly
+            # usable by the existing preview action.
+            for fmt in listing["formats"]:
+                profile = {"build": "/synthetic/build",
+                           "model": "/synthetic/model.gguf", "port": 9300,
+                           "context": 2048, "gpu_layers": 0, "format": fmt}
+                self.assertEqual(set(profile), set(entry["profile_fields"]))
+                result = json.loads(cli(TOOL, "preview", data={
+                    "overrides": entry["overrides"], "profile": profile}, cwd=cwd))
+                self.assertEqual(result["action"], "preview")
+                self.assertEqual(result["preview"]["format"], fmt)
+                self.assertEqual(result["preview"]["declared"],
+                                 fmt in entry["declared_formats"])
+                self.assertEqual(result["package"]["id"], entry["id"])
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            # The list is derived from the existing template/format source,
+            # not a second hardcoded list.
+            synthetic = json.loads(json.dumps(template_source))
+            synthetic["engine"]["formats"] = ["synthetic_fmt"]
+            with patch.object(module.author, "FORMATS",
+                              ("synthetic_fmt", "other_fmt")), \
+                    patch.object(module.author, "run", return_value=synthetic):
+                derived = module.templates({})
+            self.assertEqual(derived["formats"], ["synthetic_fmt", "other_fmt"])
+            self.assertEqual(derived["templates"][0]["declared_formats"],
+                             ["synthetic_fmt"])
+
+            for extra in ({"overrides": ADAPTER}, {"profile": PARAMS},
+                          {"private_profile": "PRIVATE"}, {"selected_file": "PRIVATE"},
+                          {"command": "PRIVATE"}):
+                cli(TOOL, "templates", data=extra, invalid=True, cwd=cwd)
+            cli(TOOL, "templates", data=b" " * (16 * 1024 + 1),
+                invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
     def test_pec_text_matches_author_and_desktop_input_bounds(self):

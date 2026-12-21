@@ -1,4 +1,4 @@
-"""Local author entry for a Pi caller: adapt the template, preview, or cancel.
+"""Local author entry for a Pi caller: list templates/formats, adapt, preview, or cancel.
 
 Reuses the existing author and binding preview functions. It never imports,
 binds, starts, uploads, or persists an authorization, and every normal response
@@ -17,7 +17,7 @@ if __name__ == "__main__":
 author = import_module("tools.engine-package.author")
 binding = import_module("tools.engine-package.binding")
 
-ACTIONS = ("describe", "preview", "pec", "export", "verify", "cancel")
+ACTIONS = ("describe", "templates", "preview", "pec", "export", "verify", "cancel")
 OVERRIDES = {"id", "version", "name", "executable", "args", "formats"}
 BOUNDARY = {"writes_nothing": True, "authorized": False, "executed": False}
 
@@ -53,6 +53,31 @@ def describe(request):
                    "missing or unexpected fields")
     package = adaptation(request.get("overrides", {}))
     return dict(BOUNDARY, action="describe", **described(package))
+
+
+def templates(request):
+    author.require(type(request) is dict and not request,
+                   "missing or unexpected fields")
+    package = author.run("template", b"")
+    formats = list(author.FORMATS)
+    engine = package["engine"]
+    slots = [slot[1:-1] for slot in engine["args"][1::2]]
+    profile_fields = ["build"] + [key for key in slots if key != "loopback"] + ["format"]
+    overrides = {key: package[key] for key in ("id", "version", "name")}
+    overrides.update({key: engine[key] for key in ("executable", "args", "formats")})
+    entry = {
+        "id": package["id"],
+        "version": package["version"],
+        "name": package["name"],
+        "overrides": overrides,
+        "formats": formats,
+        "declared_formats": list(engine["formats"]),
+        "profile_fields": profile_fields,
+    }
+    result = dict(BOUNDARY, action="templates", templates=[entry], formats=formats)
+    author.require(len(author.encode(result)) <= author.LIMIT,
+                   "templates exceed 16 KiB")
+    return result
 
 
 def pec(request):
@@ -118,13 +143,15 @@ def cancel():
 
 
 def run(action, raw):
-    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
+    author.require(action in ACTIONS, "usage: pi_author.py describe|templates|preview|pec|export|verify|cancel")
     if action == "cancel":
         return cancel()
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
-    request = {} if action in ("describe", "pec", "export") and not raw.strip() else author.decode(raw)
+    request = {} if action in ("describe", "templates", "pec", "export") and not raw.strip() else author.decode(raw)
     if action == "describe":
         return describe(request)
+    if action == "templates":
+        return templates(request)
     if action == "pec":
         return pec(request)
     if action == "export":
@@ -136,7 +163,7 @@ def run(action, raw):
 
 if __name__ == "__main__":
     try:
-        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
+        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|templates|preview|pec|export|verify|cancel")
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")
