@@ -181,16 +181,21 @@ pub(super) fn run(
     let incomplete = result.as_ref().is_err_and(|e| {
         e.params.get("rollback").and_then(serde_json::Value::as_str) != Some("restored")
             || roots.iter().any(|root| {
-                ["forward-entry", "rollback-entry"].iter().any(|name| {
-                    let entry = root.join(name).join(FILE_NAME);
-                    !retained.contains(&entry)
-                        && !matches!(fs::symlink_metadata(entry),
-                    Err(err) if err.kind() == io::ErrorKind::NotFound)
-                })
+                retained.contains(root)
+                    || ["forward-entry", "rollback-entry"].iter().any(|name| {
+                        let entry = root.join(name).join(FILE_NAME);
+                        !retained.contains(&entry)
+                            && !matches!(fs::symlink_metadata(entry),
+                        Err(err) if err.kind() == io::ErrorKind::NotFound)
+                    })
             })
     });
     if incomplete {
-        retained.extend(roots);
+        for root in roots {
+            if !retained.contains(&root) {
+                retained.push(root);
+            }
+        }
     } else {
         for root in roots {
             finish(&root, retained);

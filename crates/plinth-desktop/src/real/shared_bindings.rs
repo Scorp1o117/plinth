@@ -122,14 +122,8 @@ fn has_control(value: &str) -> bool {
     value.chars().any(char::is_control)
 }
 
-/// A safe relative `.gguf` path inside a library row. The backend never turns this string into
-/// an arbitrary filesystem path: it is only looked up as an exact `(candidate, file)` key in the
-/// listing returned by the library root.
-fn check_rel_file(label: &str, file: &str) -> Result<(), String> {
-    if plinth_core::shard::parse_shard_name(file).is_some_and(|part| part.index > 1) {
-        return Err(invalid(format!("{label} {file:?} is a later shard; choose the first GGUF part")));
-    }
-    let bad = file.is_empty()
+fn bad_shared_rel_file(file: &str) -> bool {
+    file.is_empty()
         || file.chars().count() > 1024
         || has_control(file)
         || file.contains('\\')
@@ -137,8 +131,26 @@ fn check_rel_file(label: &str, file: &str) -> Result<(), String> {
         || file.contains("..")
         || file.starts_with('/')
         || file.split('/').any(|part| part.is_empty() || part == "." || part == "..")
-        || !file.to_ascii_lowercase().ends_with(".gguf");
-    if bad {
+        || !file.to_ascii_lowercase().ends_with(".gguf")
+}
+
+/// The single Rust rule for whether a preview file may be chosen as a shared companion or
+/// binding target: safe relative `.gguf` and not a later split shard, including downloader-renamed
+/// later shards understood by `parse_shard_name`. Preview reports this as `bindable`, the UI filters
+/// on it, and [`check_rel_file`] uses the same predicate for confirmation.
+pub(super) fn is_shared_bindable_file(file: &str) -> bool {
+    !plinth_core::shard::parse_shard_name(file).is_some_and(|part| part.index > 1)
+        && !bad_shared_rel_file(file)
+}
+
+/// A safe relative `.gguf` path inside a library row. The backend never turns this string into
+/// an arbitrary filesystem path: it is only looked up as an exact `(candidate, file)` key in the
+/// listing returned by the library root.
+fn check_rel_file(label: &str, file: &str) -> Result<(), String> {
+    if plinth_core::shard::parse_shard_name(file).is_some_and(|part| part.index > 1) {
+        return Err(invalid(format!("{label} {file:?} is a later shard; choose the first GGUF part")));
+    }
+    if !is_shared_bindable_file(file) {
         Err(invalid(format!(
             "{label} {:?} must be a relative .gguf file inside its import candidate",
             file
@@ -222,6 +234,11 @@ pub(super) fn precheck_preview(
     if requests.is_empty() {
         return Ok(());
     }
+    // Resolve the same canonical source the runtime scan uses (junctions, links, short names)
+    // so preview/preflight never identify a candidate by the entered alias spelling.
+    let canonical_src = plinth_runtime::library::canonical_import_source(src)
+        .map_err(|e| errors::from_runtime(&e).plain())?;
+    let src = canonical_src.as_path();
     let by_id: HashMap<&str, &plinth_runtime::ImportCandidate> = selected
         .iter()
         .map(|c| (c.id.as_str(), c))

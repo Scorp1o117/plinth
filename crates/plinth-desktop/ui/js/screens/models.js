@@ -261,9 +261,9 @@ function sharedCatalog(i) {
   for (const c of i?.candidates || []) {
     if (!selected.has(c.id)) continue;
     for (const f of c.files || []) {
-      if (typeof f?.name !== 'string' || !/\.gguf$/i.test(f.name)) continue;
-      const part = f.name.match(/-(\d{5})-of-\d{5}\.gguf$/i);
-      if (part && part[1] !== '00001') continue;
+      // Rust preview is authoritative for shared-binding eligibility (relative .gguf and not a
+      // later split shard, including downloader-renamed copies such as "…-00002-of-00002 (1).gguf").
+      if (typeof f?.name !== 'string' || f.bindable !== true) continue;
       files.push({ candidate: c.id, file: f.name, kind: f.kind || 'model', size_gb: f.size_gb });
     }
   }

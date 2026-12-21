@@ -291,16 +291,7 @@ enum FailureStage {
 }
 
 fn folder_key(dir: &Path) -> Result<String, ManageError> {
-    directory_identity_token(dir).map_err(|e| {
-        ManageError::new(
-            500,
-            Code::SettingsNotSaved,
-            format!(
-                "cannot identify the settings folder {}: {e}; no shared companion binding was written",
-                dir.display()
-            ),
-        )
-    })
+    Ok(plinth_runtime::library::settings_lock::folder_lock_key(dir))
 }
 
 fn file_identity_token(path: &Path) -> Result<String, String> {
@@ -545,9 +536,95 @@ fn conflict(detail: String) -> WrittenCheck {
     WrittenCheck::Conflict { kind: "uncertain", detail }
 }
 
-/// Move the public name into a fresh directory before deciding what may be
-/// discarded. All publication, including returning a competing version, uses
-/// create-if-absent. A failed link never authorizes an overwriting rename.
+fn is_already_exists(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_FILE_EXISTS (80), ERROR_ALREADY_EXISTS (183); raw 17 on Windows
+        // is ERROR_NOT_SAME_DEVICE and must stay an explicit publication error.
+        matches!(error.raw_os_error(), Some(80 | 183))
+    }
+    #[cfg(not(windows))]
+    {
+        // EEXIST on Unix/Linux/macOS.
+        matches!(error.raw_os_error(), Some(17))
+    }
+}
+
+fn retain_recovery_root(retained: &mut Vec<PathBuf>, recovery: &Path) {
+    if recovery
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "forward-entry" || n == "rollback-entry")
+    {
+        if let Some(root) = recovery.parent() {
+            if !retained.iter().any(|p| p == root) {
+                retained.push(root.to_path_buf());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod publish_test_fault {
+    use std::cell::RefCell;
+    use std::io;
+
+    thread_local! {
+        static NEXT: RefCell<Option<(usize, io::Error)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn with_fault<R>(
+        error: io::Error,
+        skip_moves: usize,
+        f: impl FnOnce() -> R,
+    ) -> R {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                NEXT.with(|slot| *slot.borrow_mut() = None);
+            }
+        }
+        NEXT.with(|slot| *slot.borrow_mut() = Some((skip_moves, error)));
+        let reset = Reset;
+        let result = f();
+        drop(reset);
+        result
+    }
+
+    pub(super) fn take() -> Option<io::Error> {
+        NEXT.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if let Some((skip, _)) = slot.as_mut() {
+                if *skip == 0 {
+                    return Some(slot.take().expect("checked above").1);
+                }
+                *skip -= 1;
+            }
+            None
+        })
+    }
+}
+
+fn move_no_replace_for_publish(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if let Some(error) = publish_test_fault::take() {
+        return Err(error);
+    }
+    crate::fsretry::move_file_no_replace(from, to)
+}
+
+/// Publish a staged settings file without ever overwriting an existing target.
+///
+/// Every move uses the same-volume atomic no-replace primitive: the first
+/// creation moves the staged file to the free public name; replacement first
+/// claims the known original into the fresh recovery directory, then moves the
+/// staged file to the free public name; a competing version is restored via a
+/// fresh same-directory staged copy and the same no-replace move. No hard links
+/// are needed, there is no check-then-rename, and an unavailable primitive is
+/// an explicit error that keeps the recovery entry for manual inspection.
 fn publish_at(
     dir: &Path,
     expected: Option<&WrittenStamp>,
@@ -559,9 +636,24 @@ fn publish_at(
     let target = dir.join(FILE_NAME);
     let Some(expected) = expected else {
         let source = replacement.ok_or("missing staged settings")?;
-        return std::fs::hard_link(source, &target)
-            .map(|_| WrittenCheck::StillOurs)
-            .map_err(|e| format!("cannot create {} without replacement: {e}; any existing entry was kept", target.display()));
+        return match move_no_replace_for_publish(source, &target) {
+            Ok(()) => Ok(WrittenCheck::StillOurs),
+            Err(e) if is_already_exists(&e) => {
+                retain_recovery_root(retained, &recovery);
+                Err(format!(
+                    "cannot create {} without replacement: {e}; any existing entry was kept",
+                    target.display()
+                ))
+            }
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                Err(format!(
+                    "cannot create {} without replacing an existing entry: {e}; nothing was overwritten and recovery is kept at {}",
+                    target.display(),
+                    recovery.display()
+                ))
+            }
+        };
     };
 
     // Windows share checks also cover handles opened through other hard links.
@@ -573,11 +665,15 @@ fn publish_at(
         const SHARE_READ_DELETE: u32 = 1 | 4;
         let file = match std::fs::OpenOptions::new().read(true).share_mode(SHARE_READ_DELETE).open(&target) {
             Ok(file) => file,
-            Err(e) => return Ok(conflict(format!(
-                "cannot exclude writers at {}: {e}; the entry was left in place", target.display()
-            ))),
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                return Ok(conflict(format!(
+                    "cannot exclude writers at {}: {e}; the entry was left in place", target.display()
+                )));
+            }
         };
         if plinth_runtime::filelock::file_identity(&file).map(|id| id.token()).as_ref() != Some(&expected.identity) {
+            retain_recovery_root(retained, &recovery);
             return Ok(WrittenCheck::Conflict {
                 kind: "external_replaced",
                 detail: format!("a different file was kept at {}", target.display()),
@@ -586,56 +682,150 @@ fn publish_at(
         file
     };
 
-    std::fs::create_dir(&recovery)
-        .map_err(|e| format!("cannot prepare recovery in {}: {e}", dir.display()))?;
-    if let Some(source) = replacement {
-        // Fail before displacing any settings on volumes without hard links.
-        let test_link = recovery.join("link-test");
-        std::fs::hard_link(source, &test_link).and_then(|_| std::fs::remove_file(&test_link))
-            .map_err(|e| format!("cannot publish without replacement: {e}; kept {}", target.display()))?;
+    if let Err(e) = std::fs::create_dir(&recovery) {
+        retain_recovery_root(retained, &recovery);
+        return Err(format!(
+            "cannot prepare recovery in {}: {e}; recovery is kept at {}",
+            dir.display(),
+            recovery.display()
+        ));
     }
     let claimed = recovery.join(FILE_NAME);
-    if let Err(e) = std::fs::rename(&target, &claimed) {
-        let _ = std::fs::remove_dir(&recovery);
-        return Ok(conflict(format!("cannot claim {}: {e}; no replacement attempted", target.display())));
+    if let Err(e) = move_no_replace_for_publish(&target, &claimed) {
+        if is_already_exists(&e) {
+            retain_recovery_root(retained, &recovery);
+            return Ok(conflict(format!(
+                "cannot claim {}: {} already exists; no replacement attempted",
+                target.display(),
+                claimed.display()
+            )));
+        }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            let _ = std::fs::remove_dir(&recovery);
+            retain_recovery_root(retained, &recovery);
+            return Ok(conflict(format!("cannot claim {}: {e}; no replacement attempted", target.display())));
+        }
+        retain_recovery_root(retained, &recovery);
+        return Err(format!(
+            "cannot claim {}: {e}; no replacement attempted; recovery is kept at {}",
+            target.display(),
+            recovery.display()
+        ));
     }
     after_claim();
     let decision = check_written_file(&recovery, expected);
-    if matches!(decision, WrittenCheck::Conflict { kind: "uncertain", .. }) {
+    if let WrittenCheck::Conflict { kind: "uncertain", detail } = &decision {
         return Ok(conflict(format!(
-            "cannot verify the displaced entry from {}; kept at {}", target.display(), claimed.display()
+            "cannot verify the displaced entry from {}: {detail}; kept at {}",
+            target.display(),
+            claimed.display()
         )));
     }
     let ours = decision == WrittenCheck::StillOurs;
-    let source = if ours { replacement } else { Some(claimed.as_path()) };
-    if let Some(source) = source {
-        if let Err(e) = std::fs::hard_link(source, &target) {
-            return Ok(conflict(format!(
-                "cannot publish {} without replacing another entry: {e}; displaced file kept at {}",
-                target.display(), claimed.display()
-            )));
-        }
-    }
     if !ours {
-        // The public name now links to the displaced object. Keep the private
-        // name too on uncertainty, e.g. an unexpected reparse point.
-        return Ok(WrittenCheck::Conflict {
-            kind: match decision { WrittenCheck::Conflict { kind, .. } => kind, _ => unreachable!() },
-            detail: format!("settings changed; preserved at {} and {}", target.display(), claimed.display()),
-        });
+        let kind = match decision {
+            WrittenCheck::Conflict { kind, .. } => kind,
+            _ => unreachable!(),
+        };
+        let bytes = match std::fs::read(&claimed) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                return Err(format!(
+                    "cannot read displaced settings at {}: {e}; kept there for recovery and nothing was overwritten",
+                    claimed.display()
+                ));
+            }
+        };
+        let staged = match stage(dir, &bytes) {
+            Ok(staged) => staged,
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                return Err(format!(
+                    "cannot stage preserved settings for {}: {e}; displaced file kept at {}",
+                    target.display(),
+                    claimed.display()
+                ));
+            }
+        };
+        return match move_no_replace_for_publish(staged.path(), &target) {
+            Ok(()) => Ok(WrittenCheck::Conflict {
+                kind,
+                detail: format!(
+                    "settings changed; preserved at {} and {}",
+                    target.display(),
+                    claimed.display()
+                ),
+            }),
+            Err(e) if is_already_exists(&e) => Ok(WrittenCheck::Conflict {
+                kind,
+                detail: format!(
+                    "settings changed; preserved at {} and {}; a concurrent entry at {} was kept",
+                    target.display(),
+                    claimed.display(),
+                    target.display()
+                ),
+            }),
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                Err(format!(
+                    "cannot restore changed settings to {}: {e}; displaced file kept at {}",
+                    target.display(),
+                    claimed.display()
+                ))
+            }
+        };
+    }
+    if let Some(source) = replacement {
+        match move_no_replace_for_publish(source, &target) {
+            Ok(()) => {}
+            Err(e) if is_already_exists(&e) => {
+                return Ok(conflict(format!(
+                    "cannot publish {} without replacing another entry: {e}; displaced file kept at {}",
+                    target.display(),
+                    claimed.display()
+                )));
+            }
+            Err(e) => {
+                retain_recovery_root(retained, &recovery);
+                return Err(format!(
+                    "cannot publish {}: {e}; displaced file kept at {}",
+                    target.display(),
+                    claimed.display()
+                ));
+            }
+        }
+    } else if !matches!(
+        std::fs::symlink_metadata(&target),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return Ok(conflict(format!(
+            "a new entry at {} was kept; displaced file kept at {}",
+            target.display(),
+            claimed.display()
+        )));
     }
     // POSIX rename/unlink does not exclude a writer holding an open fd. The
     // displaced inode itself must stay named, not a snapshot of its old bytes.
     #[cfg(not(windows))]
-    retained.push(claimed);
+    retained.push(claimed.clone());
     #[cfg(windows)]
     if std::fs::remove_file(&claimed).is_err() {
-        retained.push(claimed);
+        retained.push(claimed.clone());
     } else {
         let _ = std::fs::remove_dir(&recovery);
     }
-    if replacement.is_none() && !matches!(std::fs::symlink_metadata(&target), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(conflict(format!("a new entry at {} was kept", target.display())));
+    if replacement.is_none()
+        && !matches!(
+            std::fs::symlink_metadata(&target),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    {
+        return Ok(conflict(format!(
+            "a new entry at {} was kept; displaced file kept at {}",
+            target.display(),
+            claimed.display()
+        )));
     }
     Ok(WrittenCheck::StillOurs)
 }
@@ -656,7 +846,13 @@ fn restore_at(
     recovery: PathBuf,
     after_claim: impl FnOnce(),
 ) -> Result<WrittenCheck, String> {
-    let staged = original.map(|bytes| stage(dir, bytes)).transpose()?;
+    let staged = match original.map(|bytes| stage(dir, bytes)).transpose() {
+        Ok(staged) => staged,
+        Err(e) => {
+            retain_recovery_root(retained, &recovery);
+            return Err(format!("{e}; recovery kept at {}", recovery.display()));
+        }
+    };
     publish_at(dir, Some(stamp), staged.as_ref().map(|s| s.path()), retained, recovery, after_claim)
 }
 
@@ -674,9 +870,24 @@ fn write_at(
         return Err(format!("cannot write {}: staging path occupied or inaccessible; left untouched", tmp.display()));
     }
     let bytes = serde_json::to_vec_pretty(folder).map_err(|e| e.to_string())?;
-    let staged = stage(dir, &bytes)?;
-    let identity = plinth_runtime::filelock::file_identity(staged.as_file())
-        .ok_or_else(|| format!("cannot identify {}", staged.path().display()))?.token();
+    let staged = match stage(dir, &bytes) {
+        Ok(staged) => staged,
+        Err(e) => {
+            retain_recovery_root(retained, &recovery);
+            return Err(format!("{e}; recovery kept at {}", recovery.display()));
+        }
+    };
+    let identity = match plinth_runtime::filelock::file_identity(staged.as_file()) {
+        Some(identity) => identity.token(),
+        None => {
+            retain_recovery_root(retained, &recovery);
+            return Err(format!(
+                "cannot identify {}; recovery kept at {}",
+                staged.path().display(),
+                recovery.display()
+            ));
+        }
+    };
     match publish_at(dir, expected, Some(staged.path()), retained, recovery, after_claim)? {
         WrittenCheck::StillOurs => Ok(WrittenStamp { bytes, identity }),
         WrittenCheck::Conflict { detail, .. } => Err(detail),
@@ -1908,7 +2119,7 @@ mod tests {
         // The folders are written in actual filesystem identity order; make the later one fail with a real
         // filesystem error (its fixed temp path is a directory) so the earlier one must roll back.
         let mut order = vec![alpha_dir.clone(), zeta_dir.clone()];
-        order.sort_by_key(|d| directory_identity_token(d).unwrap());
+        order.sort_by_key(|d| folder_key(d).unwrap());
         let failing = order.pop().unwrap();
         let earlier = order.pop().unwrap();
         std::fs::create_dir_all(failing.join(format!("{FILE_NAME}.tmp"))).unwrap();
@@ -2125,7 +2336,11 @@ mod tests {
         assert!(error.message.contains(".plinth-binding-waiting"), "{}", error.message);
         assert_eq!(std::fs::read(root.join("pending")).unwrap(), b"");
         assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), b"old");
-        assert_eq!(store.get(q4).unwrap().mmproj, MmprojSetting::Auto);
+        let get_error = store.get(q4).unwrap_err();
+        assert_eq!((get_error.status, get_error.code.as_str()), (422, "invalid_model_settings"), "{get_error:?}");
+        assert!(get_error.message.contains(".plinth-binding-waiting"), "{}", get_error.message);
+        assert_eq!(std::fs::read(root.join("pending")).unwrap(), b"");
+        assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), b"old");
         assert!(!dir.join(FILE_NAME).exists(), "a refused binding must not create public settings");
     }
 
@@ -2529,7 +2744,7 @@ mod tests {
         let a_dir = lib.root().join("models/local/A/main");
         let b_dir = lib.root().join("models/local/B/main");
         let mut order = vec![a_dir.clone(), b_dir.clone()];
-        order.sort_by_key(|d| directory_identity_token(d).unwrap());
+        order.sort_by_key(|d| folder_key(d).unwrap());
         let failing = order.pop().unwrap();
         let earlier = order.pop().unwrap();
         std::fs::create_dir_all(failing.join(format!("{FILE_NAME}.tmp"))).unwrap();
@@ -3085,5 +3300,641 @@ mod tests {
         assert_eq!(report.bound(), 2, "{report:?}");
         assert_eq!(store.get(&a).unwrap().mmproj, MmprojSetting::File { file: shared.into() });
         assert_eq!(store.get(&b).unwrap().mmproj, MmprojSetting::File { file: shared.into() });
+    }
+
+    struct LockFixture {
+        _temp: tempfile::TempDir,
+        root: PathBuf,
+        lock_dir: PathBuf,
+        model_dir: PathBuf,
+        model_id: String,
+        companion_id: String,
+    }
+
+    fn lock_fixture() -> LockFixture {
+        let lock_dir = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let rt = plinth_runtime::Library::open(&root).unwrap();
+        let src = temp.path().join("src/Model");
+        write(&src.join("weights.gguf"), &model_bytes(4));
+        let rep = rt.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let model_dir = rep.model_dir;
+        let model_id = format!("{}/imported/weights.gguf", rep.manifest_id);
+        write(&root.join("models/local/Shared/main/vision.gguf"), &attachment_bytes());
+        LockFixture {
+            _temp: temp,
+            root,
+            lock_dir,
+            model_dir,
+            model_id,
+            companion_id: "local/Shared/main/vision.gguf".into(),
+        }
+    }
+
+    #[test]
+    fn lock_removal_blocks_binding_from_recovery_check_through_delete() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+        let fx = lock_fixture();
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_gate = gate.clone();
+        plinth_runtime::library::binding_recovery::test_hooks::pause_after_recovery_check(
+            &fx.model_dir,
+            Arc::new(move || {
+                reached_tx.send(()).unwrap();
+                let (lock, cv) = &*hook_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }),
+        );
+        let (remove_tx, remove_rx) = std::sync::mpsc::channel();
+        let remove_root = fx.root.clone();
+        let remove_lock = fx.lock_dir.clone();
+        let remove = std::thread::spawn(move || {
+            plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(remove_lock);
+            let lib = plinth_runtime::Library::open(&remove_root).unwrap();
+            let result = lib.remove_model_confirmed("local/Model@imported", false, &[]);
+            remove_tx.send(result).unwrap();
+        });
+        reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (bind_tx, bind_rx) = std::sync::mpsc::channel();
+        let bind_root = fx.root.clone();
+        let bind_lock = fx.lock_dir.clone();
+        let bind_model = fx.model_id.clone();
+        let bind_companion = fx.companion_id.clone();
+        let bind = std::thread::spawn(move || {
+            plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(bind_lock);
+            let store = ModelStore::new(&Library::new(&bind_root));
+            let result = bind_shared_vision(&store, &bind_companion, &[bind_model]);
+            bind_tx.send(result).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let early = bind_rx.try_recv().ok();
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let removal = remove_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        remove.join().unwrap();
+        let waited = early.is_none();
+        let binding = match early {
+            Some(result) => result,
+            None => bind_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        };
+        bind.join().unwrap();
+        assert!(waited, "a binding must wait while removal holds the settings lock: {binding:?}");
+        assert!(removal.is_ok(), "{removal:?}");
+        assert!(!fx.model_dir.exists());
+        assert!(binding.is_err(), "binding after deletion must not report success: {binding:?}");
+    }
+
+    #[test]
+    fn lock_removal_waits_for_existing_settings_holder_before_deleting() {
+        use std::fs::OpenOptions;
+        use std::time::Duration;
+        let fx = lock_fixture();
+        let lock_path = fx.model_dir.join(format!("{FILE_NAME}.lock"));
+        let held = OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path).unwrap();
+        held.try_lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let root = fx.root.clone();
+        let lock_dir = fx.lock_dir.clone();
+        let removal = std::thread::spawn(move || {
+            plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(lock_dir);
+            let lib = plinth_runtime::Library::open(&root).unwrap();
+            let result = lib.remove_model_confirmed("local/Model@imported", false, &[]);
+            done_tx.send(result).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let early = done_rx.try_recv().ok();
+        drop(held);
+        let waited = early.is_none();
+        let result = match early {
+            Some(result) => result,
+            None => done_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        };
+        removal.join().unwrap();
+        assert!(waited, "removal must wait for an existing settings lock: {result:?}");
+        assert!(result.is_ok(), "{result:?}");
+        assert!(!fx.model_dir.exists());
+    }
+
+    #[test]
+    fn lock_multi_folder_replace_serializes_with_shared_binding_in_reverse_order() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+        let lock_dir = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let rt = plinth_runtime::Library::open(&root).unwrap();
+        for (name, fill) in [("A", 4u8), ("B", 8u8)] {
+            let src = temp.path().join(format!("first/{name}"));
+            write(&src.join("weights.gguf"), &model_bytes(fill));
+            rt.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        }
+        let a_dir = root.join("models/local/A/imported");
+        let b_dir = root.join("models/local/B/imported");
+        let a_id = "local/A/imported/weights.gguf".to_string();
+        let b_id = "local/B/imported/weights.gguf".to_string();
+        write(&root.join("models/local/Shared/main/vision.gguf"), &attachment_bytes());
+        let replacement = temp.path().join("replacement");
+        write(&replacement.join("A/weights.gguf"), &model_bytes(5));
+        write(&replacement.join("B/weights.gguf"), &model_bytes(6));
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let hook_gate = gate.clone();
+        plinth_runtime::library::binding_recovery::test_hooks::pause_after_recovery_check(
+            &b_dir,
+            Arc::new(move || {
+                reached_tx.send(()).unwrap();
+                let (lock, cv) = &*hook_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }),
+        );
+        let (import_tx, import_rx) = std::sync::mpsc::channel();
+        let import_root = root.clone();
+        let import_lock = lock_dir.clone();
+        let replacement_for_thread = replacement.clone();
+        let import = std::thread::spawn(move || {
+            plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(import_lock);
+            let lib = plinth_runtime::Library::open(&import_root).unwrap();
+            let keys = vec!["local/B".to_string(), "local/A".to_string()];
+            let result = lib.import_selected_replacing(&replacement_for_thread, &keys, &plinth_runtime::progress::NullSink);
+            import_tx.send(result).unwrap();
+        });
+        reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (bind_tx, bind_rx) = std::sync::mpsc::channel();
+        let bind_root = root.clone();
+        let bind_lock = lock_dir.clone();
+        let bind = std::thread::spawn(move || {
+            plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(bind_lock);
+            let store = ModelStore::new(&Library::new(&bind_root));
+            let result = bind_shared_vision(
+                &store,
+                "local/Shared/main/vision.gguf",
+                &[a_id, b_id],
+            );
+            bind_tx.send(result).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let early = bind_rx.try_recv().ok();
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let imported = import_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        import.join().unwrap();
+        let waited = early.is_none();
+        let binding = match early {
+            Some(result) => result,
+            None => bind_rx.recv_timeout(Duration::from_secs(10)).unwrap(),
+        };
+        bind.join().unwrap();
+        assert!(waited, "binding must wait while multi-folder replacement holds both settings locks: {binding:?}");
+        assert_eq!(imported.unwrap().len(), 2);
+        assert_eq!(std::fs::read(a_dir.join("weights.gguf")).unwrap(), model_bytes(5));
+        assert_eq!(std::fs::read(b_dir.join("weights.gguf")).unwrap(), model_bytes(6));
+        let report = binding.unwrap();
+        assert_eq!(report.bound(), 2, "{report:?}");
+    }
+
+    #[test]
+    fn lock_refused_delete_preserves_recovery_and_releases_lock() {
+        let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let rt = plinth_runtime::Library::open(&root).unwrap();
+        let src = temp.path().join("src/Model");
+        write(&src.join("weights.gguf"), &model_bytes(4));
+        let rep = rt.import_folder(&src, &plinth_runtime::progress::NullSink).unwrap();
+        let model_dir = rep.model_dir;
+        let model_id = format!("{}/imported/weights.gguf", rep.manifest_id);
+        let recovery = model_dir.join(".plinth-binding-retained");
+        let kept = recovery.join("forward-entry").join(FILE_NAME);
+        write(&kept, b"retained original");
+        let before = digest_tree(&root.join("models"));
+        let err = rt.remove_model_confirmed("local/Model@imported", false, &[]).unwrap_err();
+        assert!(matches!(err, plinth_runtime::Error::InvalidRequest(_)), "{err}");
+        assert_eq!(std::fs::read(&kept).unwrap(), b"retained original");
+        assert_eq!(digest_tree(&root.join("models")), before);
+        let store = ModelStore::new(&Library::new(&root));
+        store.set_auto_load(&model_id, AutoLoadPolicy::Allow).unwrap();
+        assert_eq!(store.get(&model_id).unwrap().auto_load, AutoLoadPolicy::Allow);
+        assert!(matches!(rt.remove_model_confirmed("local/Model@imported", false, &[]), Err(plinth_runtime::Error::InvalidRequest(_))));
+        std::fs::remove_dir_all(&recovery).unwrap();
+        rt.remove_model_confirmed("local/Model@imported", false, &[]).unwrap();
+        assert!(!model_dir.exists());
+    }
+
+    fn copy_tree_for_projector_test(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree_for_projector_test(&from, &to);
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn projector_collection_ids_refresh_same_object_and_keep_same_name_collections_apart() {
+        use plinth_runtime::progress::NullSink;
+        let vision_with = |fill: u8| {
+            let mut bytes = attachment_bytes();
+            *bytes.last_mut().unwrap() ^= fill;
+            bytes
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("lib");
+        let rt = plinth_runtime::Library::open(&root).unwrap();
+        let p1 = vision_with(0x11);
+        let p2 = vision_with(0x22);
+
+        let src_a = temp.path().join("one/Collection");
+        write(&src_a.join("A/Q4.gguf"), &model_bytes(4));
+        write(&src_a.join("mmproj-F16.gguf"), &p1);
+        let (scan_a, models_a) = plinth_runtime::library::scan_import_with_projectors(&src_a).unwrap();
+        assert_eq!(models_a, 1);
+        let proj_a = scan_a.candidates.last().unwrap().clone();
+        assert_eq!(proj_a.files, ["mmproj-F16.gguf"]);
+        let imported_a = rt.import_with_projectors(&src_a, &scan_a.ids(), false, &NullSink).unwrap();
+        assert_eq!(imported_a.len(), 2);
+        let model_a = imported_a.iter().find(|r| r.manifest_id == "local/A").unwrap();
+        let projector_a = imported_a.iter().find(|r| r.manifest_id == proj_a.id).unwrap();
+        let projector_file_a = projector_a.model_dir.join("mmproj-F16.gguf");
+        assert!(model_a.model_dir.join("Q4.gguf").is_file());
+        assert_eq!(std::fs::read(&projector_file_a).unwrap(), p1);
+
+        let eng_lib = Library::new(&root);
+        let store = ModelStore::new(&eng_lib);
+        let a_id = "local/A/imported/Q4.gguf";
+        let pa_id = format!("{}/imported/mmproj-F16.gguf", proj_a.id);
+        let bound = bind_shared_vision(&store, &pa_id, &[a_id.to_string()]).unwrap();
+        assert_eq!(bound.bound(), 1, "{bound:?}");
+        let a_settings = root.join("models/local/A/imported").join(FILE_NAME);
+        let a_settings_before = std::fs::read(&a_settings).unwrap();
+
+        // Same object reimported from the same folder and from a copied parent directory with the same collection name.
+        let src_copy = temp.path().join("copy/Collection");
+        copy_tree_for_projector_test(&src_a, &src_copy);
+        for src in [&src_a, &src_copy] {
+            let (scan, models) = plinth_runtime::library::scan_import_with_projectors(src).unwrap();
+            assert_eq!(models, 1);
+            assert_eq!(scan.ids(), scan_a.ids(), "same content under the same folder name must keep its identity");
+            let refreshed = rt.import_with_projectors(src, &scan.ids(), false, &NullSink).unwrap();
+            assert_eq!(refreshed.len(), 2);
+            assert!(refreshed.iter().all(|r| r.refreshed), "same object reimport must refresh: {refreshed:?}");
+            assert_eq!(std::fs::read(&projector_file_a).unwrap(), p1);
+            assert_eq!(std::fs::read(&a_settings).unwrap(), a_settings_before);
+        }
+
+        // Seed a different existing model B so the next batch is the UI's Replace retry.
+        let seed_b = temp.path().join("seed/B");
+        write(&seed_b.join("Q8.gguf"), &model_bytes(9));
+        rt.import_folder(&seed_b, &NullSink).unwrap();
+
+        // Same collection folder name, different directory and different projector content.
+        let src_b = temp.path().join("two/Collection");
+        write(&src_b.join("B/Q8.gguf"), &model_bytes(8));
+        write(&src_b.join("mmproj-F16.gguf"), &p2);
+        let (scan_b, models_b) = plinth_runtime::library::scan_import_with_projectors(&src_b).unwrap();
+        assert_eq!(models_b, 1);
+        let proj_b = scan_b.candidates.last().unwrap().clone();
+        assert_ne!(proj_b.id, proj_a.id, "same-name collections with different projector contents must not share an identity");
+        assert_ne!(std::fs::canonicalize(&src_a).unwrap(), std::fs::canonicalize(&src_b).unwrap());
+        let imported_b = rt.import_with_projectors(&src_b, &scan_b.ids(), true, &NullSink).unwrap();
+        assert_eq!(imported_b.len(), 2);
+        let model_b = imported_b.iter().find(|r| r.manifest_id == "local/B").unwrap();
+        assert_eq!(std::fs::read(model_b.model_dir.join("Q8.gguf")).unwrap(), model_bytes(8));
+        let projector_b = imported_b.iter().find(|r| r.manifest_id == proj_b.id).unwrap();
+        assert_ne!(projector_b.manifest_id, proj_a.id);
+        let projector_file_b = projector_b.model_dir.join("mmproj-F16.gguf");
+        assert_eq!(std::fs::read(&projector_file_b).unwrap(), p2);
+        assert_eq!(std::fs::read(&projector_file_a).unwrap(), p1, "earlier projector content must not be overwritten");
+        assert_eq!(std::fs::read(&a_settings).unwrap(), a_settings_before, "earlier model binding must not change");
+        assert_eq!(store.get(a_id).unwrap().mmproj, MmprojSetting::File { file: pa_id.clone() });
+
+        let pb_id = format!("{}/imported/mmproj-F16.gguf", proj_b.id);
+        let b_id = "local/B/imported/Q8.gguf";
+        let bound_b = bind_shared_vision(&store, &pb_id, &[b_id.to_string()]).unwrap();
+        assert_eq!(bound_b.bound(), 1, "{bound_b:?}");
+        assert_eq!(store.get(a_id).unwrap().mmproj, MmprojSetting::File { file: pa_id });
+        assert_eq!(store.get(b_id).unwrap().mmproj, MmprojSetting::File { file: pb_id });
+        assert_eq!(std::fs::read(&projector_file_a).unwrap(), p1);
+        assert_eq!(std::fs::read(&projector_file_b).unwrap(), p2);
+
+        // Even if an existing projector-only row has the same id with different manifest files, a Replace batch
+        // must refuse it before touching any model or projector and keep the existing row and bindings intact.
+        let manifest_b = projector_b.model_dir.join(plinth_runtime::library::MANIFEST_FILE);
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_b).unwrap()).unwrap();
+        let mut changed = false;
+        for file in manifest["files"].as_array_mut().unwrap() {
+            if file["path"] == "mmproj-F16.gguf" {
+                file["sha256"] = serde_json::Value::String("0".repeat(64));
+                changed = true;
+            }
+        }
+        assert!(changed, "{manifest}");
+        std::fs::write(&manifest_b, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        let manifest_b_before = std::fs::read(&manifest_b).unwrap();
+        let settings_b_before = std::fs::read(root.join("models/local/B/imported").join(FILE_NAME)).unwrap();
+        let src_c = temp.path().join("three/Collection");
+        write(&src_c.join("C/Q4.gguf"), &model_bytes(7));
+        write(&src_c.join("mmproj-F16.gguf"), &p2);
+        let (scan_c, models_c) = plinth_runtime::library::scan_import_with_projectors(&src_c).unwrap();
+        assert_eq!(models_c, 1);
+        assert_eq!(scan_c.candidates.last().unwrap().id, proj_b.id);
+        let error = rt.import_with_projectors(&src_c, &scan_c.ids(), true, &NullSink).unwrap_err();
+        assert!(matches!(error, plinth_runtime::Error::InvalidRequest(_)), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(&proj_b.id) && message.contains("never replaced"), "{message}");
+        assert!(!root.join("models/local/C").exists(), "refused projector replacement must not import the batch model");
+        assert_eq!(std::fs::read(&manifest_b).unwrap(), manifest_b_before);
+        assert_eq!(std::fs::read(&projector_file_b).unwrap(), p2);
+        assert_eq!(std::fs::read(root.join("models/local/B/imported").join(FILE_NAME)).unwrap(), settings_b_before);
+        assert_eq!(std::fs::read(&a_settings).unwrap(), a_settings_before);
+        assert_eq!(std::fs::read(&projector_file_a).unwrap(), p1);
+    }
+
+    #[test]
+    fn publish_initial_replacement_and_rollback_need_no_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let target = dir.join(FILE_NAME);
+        {
+            let staged = stage(dir, b"initial").unwrap();
+            let mut kept = Vec::new();
+            assert_eq!(
+                publish(dir, None, Some(staged.path()), &mut kept, || {}).unwrap(),
+                WrittenCheck::StillOurs
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"initial");
+            assert!(!staged.path().exists(), "published staged file was moved, not linked");
+        }
+        assert!(
+            plinth_runtime::link_count(&target).is_none_or(|n| n == 1),
+            "published settings must not carry a hard link"
+        );
+        let stamp = snapshot(dir).unwrap().unwrap();
+        {
+            let staged = stage(dir, b"replacement").unwrap();
+            let mut kept = Vec::new();
+            assert_eq!(
+                publish(dir, Some(&stamp), Some(staged.path()), &mut kept, || {}).unwrap(),
+                WrittenCheck::StillOurs
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"replacement");
+            assert!(!staged.path().exists());
+            #[cfg(not(windows))]
+            assert!(
+                kept.iter().any(|path| std::fs::read(path).unwrap() == b"initial"),
+                "POSIX keeps the displaced inode named: {kept:?}"
+            );
+            #[cfg(windows)]
+            let _ = &kept;
+        }
+        assert!(plinth_runtime::link_count(&target).is_none_or(|n| n == 1));
+        let stamp2 = snapshot(dir).unwrap().unwrap();
+        {
+            let mut kept = Vec::new();
+            assert_eq!(
+                restore_with_hook(dir, Some(b"original"), &stamp2, &mut kept, || {}).unwrap(),
+                WrittenCheck::StillOurs
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        }
+        assert!(plinth_runtime::link_count(&target).is_none_or(|n| n == 1));
+        let leftovers: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".plinth-stage-"))
+            .map(|entry| entry.path())
+            .collect();
+        assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+    }
+
+    #[test]
+    fn race_after_claim_preserves_concurrent_target_and_displaced_original() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let target = dir.join(FILE_NAME);
+        std::fs::write(&target, b"external").unwrap();
+        let before = snapshot(dir).unwrap();
+        let staged = stage(dir, b"planned").unwrap();
+        let mut kept = Vec::new();
+
+        let error = publish(dir, None, Some(staged.path()), &mut kept, || {}).unwrap_err();
+        assert!(error.contains("any existing entry was kept"), "{error}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"external");
+
+        let result = publish(dir, before.as_ref(), Some(staged.path()), &mut kept, || {
+            std::fs::write(&target, b"concurrent-after-claim").unwrap();
+        })
+        .unwrap();
+        let WrittenCheck::Conflict { detail, .. } = result else {
+            panic!("a concurrent target created after claim must be a conflict");
+        };
+        assert_eq!(std::fs::read(&target).unwrap(), b"concurrent-after-claim");
+        let claimed = slot(dir).join(FILE_NAME);
+        assert_eq!(std::fs::read(&claimed).unwrap(), b"external");
+        assert!(detail.contains(&claimed.display().to_string()), "{detail}");
+        assert_eq!(std::fs::read(staged.path()).unwrap(), b"planned");
+        drop(staged);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let target2 = dir2.path().join(FILE_NAME);
+        let stamp = write_atomic_capture(dir2.path(), &FolderFile { schema: SCHEMA, models: BTreeMap::new() }).unwrap();
+        let mut kept2 = Vec::new();
+        let result = restore_with_hook(dir2.path(), None, &stamp, &mut kept2, || {
+            std::fs::write(&target2, b"late-rollback-target").unwrap();
+        })
+        .unwrap();
+        let WrittenCheck::Conflict { detail, .. } = result else {
+            panic!("a late target during rollback must be a conflict");
+        };
+        assert_eq!(std::fs::read(&target2).unwrap(), b"late-rollback-target");
+        let claimed2 = rollback_slot(dir2.path()).join(FILE_NAME);
+        assert_eq!(std::fs::read(&claimed2).unwrap(), stamp.bytes);
+        assert!(detail.contains(&claimed2.display().to_string()), "{detail}");
+    }
+
+    #[test]
+    fn conflict_restore_never_overwrites_a_concurrent_target_or_hard_links() {
+        for concurrent in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path();
+            let target = dir.join(FILE_NAME);
+            std::fs::write(&target, b"original").unwrap();
+            let before = snapshot(dir).unwrap();
+            let staged = stage(dir, b"planned").unwrap();
+            let recovery = slot(dir);
+            let claimed = recovery.join(FILE_NAME);
+            let mut kept = Vec::new();
+            let result = publish(dir, before.as_ref(), Some(staged.path()), &mut kept, || {
+                // Replace the claimed path with a different file after the claim, without
+                // writing through the old handle.
+                let displaced = recovery.join("claimed-before-external");
+                std::fs::rename(&claimed, &displaced).unwrap();
+                std::fs::write(&claimed, b"external-changed").unwrap();
+                if concurrent {
+                    std::fs::write(&target, b"concurrent-target").unwrap();
+                }
+            })
+            .unwrap();
+            let WrittenCheck::Conflict { kind, detail } = result else {
+                panic!("an external change after claim must be reported as conflict");
+            };
+            assert_eq!(kind, "external_replaced");
+            assert_eq!(std::fs::read(&claimed).unwrap(), b"external-changed");
+            if concurrent {
+                assert_eq!(std::fs::read(&target).unwrap(), b"concurrent-target");
+                assert!(
+                    detail.contains("concurrent entry") && detail.contains(&claimed.display().to_string()),
+                    "{detail}"
+                );
+            } else {
+                assert_eq!(std::fs::read(&target).unwrap(), b"external-changed");
+                assert!(
+                    detail.contains(&target.display().to_string()) && detail.contains(&claimed.display().to_string()),
+                    "{detail}"
+                );
+                assert!(plinth_runtime::link_count(&target).is_none_or(|n| n == 1));
+                assert!(plinth_runtime::link_count(&claimed).is_none_or(|n| n == 1));
+            }
+            drop(staged);
+            let leftovers: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".plinth-stage-"))
+                .map(|entry| entry.path())
+                .collect();
+            assert!(leftovers.is_empty(), "staging files left behind: {leftovers:?}");
+        }
+    }
+
+    #[test]
+    fn unavailable_or_denied_no_replace_reports_error_and_keeps_recovery_root() {
+        for (kind, message) in [
+            (std::io::ErrorKind::Unsupported, "simulated unsupported no-replace"),
+            (std::io::ErrorKind::PermissionDenied, "simulated permission denied no-replace"),
+        ] {
+            for skip_moves in [0usize, 1] {
+                let tmp = tempfile::tempdir().unwrap();
+                let dir = tmp.path().join("model");
+                std::fs::create_dir_all(&dir).unwrap();
+                write(&dir.join(FILE_NAME), b"original public");
+                let edit = FolderEdit {
+                    dir: dir.clone(),
+                    original: snapshot(&dir).unwrap(),
+                    folder: FolderFile { schema: SCHEMA, models: BTreeMap::new() },
+                    models: vec!["m.gguf".into()],
+                };
+                let mut retained = Vec::new();
+                let error = super::publish_test_fault::with_fault(
+                    std::io::Error::new(kind, message),
+                    skip_moves,
+                    || recovery::run(&[edit], &mut retained, |_, _| {}),
+                )
+                .unwrap_err();
+                assert!(error.message.contains(message), "{error:?}");
+                let root = std::fs::read_dir(&dir)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| path.file_name().map(|n| n.to_string_lossy().starts_with(".plinth-binding-")).unwrap_or(false))
+                    .expect("recovery root must remain");
+                assert!(root.join("pending").is_file(), "{root:?}");
+                assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), b"original public");
+                assert!(root.join("candidate").join(FILE_NAME).is_file());
+                assert!(retained.iter().any(|path| path == &root), "retained: {retained:?}");
+                if skip_moves == 0 {
+                    assert_eq!(std::fs::read(dir.join(FILE_NAME)).unwrap(), b"original public");
+                    assert!(error.message.contains("no replacement attempted"), "{error:?}");
+                    assert!(!root.join("forward-entry").join(FILE_NAME).exists());
+                } else {
+                    assert!(!dir.join(FILE_NAME).exists());
+                    let claimed = root.join("forward-entry").join(FILE_NAME);
+                    assert_eq!(std::fs::read(&claimed).unwrap(), b"original public");
+                    assert!(error.message.contains(&claimed.display().to_string()), "{error:?}");
+                }
+            }
+        }
+
+        // Initial publication (no public settings yet) also reports the primitive error and keeps the pending root.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("absent");
+        std::fs::create_dir_all(&dir).unwrap();
+        let edit = FolderEdit {
+            dir: dir.clone(),
+            original: None,
+            folder: FolderFile { schema: SCHEMA, models: BTreeMap::new() },
+            models: vec!["m.gguf".into()],
+        };
+        let mut retained = Vec::new();
+        let error = super::publish_test_fault::with_fault(
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "simulated unsupported first publish"),
+            0,
+            || recovery::run(&[edit], &mut retained, |_, _| {}),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("simulated unsupported first publish"), "{error:?}");
+        assert!(!dir.join(FILE_NAME).exists());
+        let root = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.file_name().map(|n| n.to_string_lossy().starts_with(".plinth-binding-")).unwrap_or(false))
+            .expect("recovery root must remain after failed first publish");
+        assert!(root.join("pending").is_file());
+        assert!(root.join("original-absent").is_file());
+        assert!(root.join("candidate").join(FILE_NAME).is_file());
+        assert!(retained.iter().any(|path| path == &root), "retained: {retained:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cross_volume_move_error_is_explicit_and_keeps_target_and_recovery() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("model");
+        std::fs::create_dir_all(&dir).unwrap();
+        write(&dir.join(FILE_NAME), b"original public");
+        let edit = FolderEdit {
+            dir: dir.clone(),
+            original: snapshot(&dir).unwrap(),
+            folder: FolderFile { schema: SCHEMA, models: BTreeMap::new() },
+            models: vec!["m.gguf".into()],
+        };
+        let mut retained = Vec::new();
+        let error = super::publish_test_fault::with_fault(
+            std::io::Error::from_raw_os_error(17),
+            0,
+            || recovery::run(&[edit], &mut retained, |_, _| {}),
+        )
+        .unwrap_err();
+        assert!(error.message.contains("cannot claim"), "{error:?}");
+        assert!(error.message.contains("no replacement attempted"), "{error:?}");
+        assert_eq!(std::fs::read(dir.join(FILE_NAME)).unwrap(), b"original public");
+        let root = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.file_name().map(|n| n.to_string_lossy().starts_with(".plinth-binding-")).unwrap_or(false))
+            .expect("recovery root must remain");
+        assert!(root.join("pending").is_file());
+        assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), b"original public");
+        assert!(retained.iter().any(|path| path == &root), "retained: {retained:?}");
     }
 }

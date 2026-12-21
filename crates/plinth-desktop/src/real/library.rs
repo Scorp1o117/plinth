@@ -1340,6 +1340,7 @@ pub(super) fn candidates_json_at(candidates: &[plinth_runtime::ImportCandidate],
                 json!({
                     "name": rel,
                     "kind": import_file_kind(&abs),
+                    "bindable": shared_bindings::is_shared_bindable_file(rel),
                     "size_gb": gb(std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0)),
                 })
             })
@@ -1440,10 +1441,15 @@ pub async fn import_folder_with_shared(
     app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
     shared_bindings: Vec<SharedBindingRequest>,
 ) -> Result<Value, String> {
-    let src = PathBuf::from(&path);
-    if !src.is_dir() {
+    let requested = PathBuf::from(&path);
+    if !requested.is_dir() {
         return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
     }
+    // Preview, preflight and the confirmed runtime scan must all use the same canonical source
+    // folder (junction/symlink/short-name aliases resolved) so candidate ids, especially
+    // content-addressed projector-only ids, match through confirmation.
+    let src = plinth_runtime::library::canonical_import_source(&requested)
+        .map_err(|e| errors::from_runtime(&e).plain())?;
     let src2 = src.clone();
     let (scan, model_count) = tokio::task::spawn_blocking(move || plinth_runtime::library::scan_import_with_projectors(&src2))
         .await
@@ -1517,8 +1523,20 @@ pub async fn import_folder_with_shared(
         shared_bindings::check_import_recovery_at(&root, &candidate.id)?;
     }
     if replace {
+        // Match the runtime's read-only replacement classification exactly: only candidates whose
+        // existing row has *different* files will be deleted/replaced and need the destructive
+        // recovery guard. Unchanged rows (Existing::Same) are refreshed without deleting anything.
+        let (root_for_check, src_for_check, keys_for_check) = (root.clone(), src.clone(), keys.clone());
+        let replacing = tokio::task::spawn_blocking(move || {
+            plinth_runtime::library::replacement_ids_at(&root_for_check, &src_for_check, &keys_for_check, true)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| errors::from_runtime(&e).plain())?;
         for candidate in &picked {
-            shared_bindings::check_import_replacement_recovery_at(&root, &candidate.id)?;
+            if replacing.iter().any(|id| id.eq_ignore_ascii_case(&candidate.id)) {
+                shared_bindings::check_import_replacement_recovery_at(&root, &candidate.id)?;
+            }
         }
     }
     #[cfg(test)]
@@ -4695,6 +4713,11 @@ mod tests {
                 if path.is_dir() {
                     walk(root, &path, out);
                 } else if path.is_file() {
+                    // The runtime lock creates this sidecar even on a refused attempt; compare
+                    // real model and recovery files, not that empty lock metadata.
+                    if path.file_name().and_then(|name| name.to_str()) == Some("plinth.model.json.lock") {
+                        continue;
+                    }
                     let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                     out.insert(rel, std::fs::read(&path).unwrap());
                 }
@@ -4911,5 +4934,151 @@ mod tests {
         assert!(!rig.model_dir.join("new-Q8_0.gguf").exists(), "replacement must not be imported");
         assert_eq!(snapshot_tree(&rig.library_a), rig.library_a_before);
         assert_eq!(snapshot_tree(&rig.new_source), source_before, "source folder must be untouched");
+    }
+
+    #[cfg(windows)]
+    fn desktop_mixed_batch_rig(recovery: DesktopRecoveryCase) -> (DesktopImportRig, PathBuf) {
+        let rig = desktop_import_rig(recovery, false);
+        let temp = rig._temp.path();
+        let old_other = temp.join("old other source").join("Other");
+        write(&old_other.join("old-Q4_K_M.gguf"), b"old other bytes");
+        let lib_b = Library::open(&rig.library_b).unwrap();
+        lib_b.import_folder(&old_other, &plinth_runtime::progress::NullSink).unwrap();
+        let mixed = temp.join("mixed source");
+        write(&mixed.join("Model").join("old-Q4_K_M.gguf"), b"old model bytes");
+        write(&mixed.join("Other").join("new-Q8_0.gguf"), b"new other bytes");
+        (rig, mixed)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_mixed_batch_refreshes_unchanged_retained_model_and_replaces_changed_model() {
+        let (rig, mixed) = desktop_mixed_batch_rig(DesktopRecoveryCase::Retained);
+        let retained = rig.model_dir.join(".plinth-binding-retained/forward-entry/plinth.model.json");
+        let source_before = snapshot_tree(&mixed);
+        let result = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            mixed.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            true,
+            vec![],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["added"], json!(true), "{result}");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        let imported = result["imported"].as_array().unwrap();
+        let model_row = imported.iter().find(|row| row["id"] == "local/Model").unwrap();
+        assert_eq!(model_row["refreshed"], json!(true), "{model_row}");
+        let other_row = imported.iter().find(|row| row["id"] == "local/Other").unwrap();
+        assert_eq!(other_row["refreshed"], json!(false), "{other_row}");
+        assert_eq!(std::fs::read(&retained).unwrap(), b"retained original bytes");
+        assert!(rig.model_dir.join("old-Q4_K_M.gguf").is_file());
+        assert!(!rig.model_dir.join("plinth.model.json").exists());
+        let other_dir = rig.library_b.join("models/local/Other/imported");
+        assert!(other_dir.join("new-Q8_0.gguf").is_file());
+        assert!(!other_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(snapshot_tree(&mixed), source_before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model() {
+        let (rig, mixed) = desktop_mixed_batch_rig(DesktopRecoveryCase::Pending);
+        let before = snapshot_tree(&rig.model_dir);
+        let error = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            mixed.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            true,
+            vec![],
+        )
+        .await
+        .unwrap_err();
+        let error: Value = serde_json::from_str(&error).unwrap_or_else(|_| panic!("not coded error: {error}"));
+        assert_eq!(error["code"], "invalid_request", "{error}");
+        let detail = error["params"]["detail"].as_str().unwrap_or_default();
+        assert!(detail.contains(".plinth-binding-pending"), "{detail}");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), rig.settings_before);
+        assert_eq!(rig.app.settings().active_library, None);
+        assert_eq!(snapshot_tree(&rig.model_dir), before);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, false);
+        let temp = rig._temp.path();
+        let target = temp.join("linked collection").join("Collection");
+        write(
+            &target.join("A/Model-Q4_K_M.gguf"),
+            &structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]),
+        );
+        write(
+            &target.join("mmproj-F16.gguf"),
+            &structured_gguf("clip", Some("mmproj"), None, None, &["mm.0.weight"]),
+        );
+        let link = temp.join("VisionModels");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .expect("mklink /J");
+        assert!(status.success(), "this test needs a real junction");
+        let path = link.to_string_lossy().into_owned();
+        let preview = import_folder_with_shared(&rig.app, &rig.handle, path.clone(), false, vec![], false, vec![]).await.unwrap();
+        let preview_candidates = preview["candidates"].as_array().unwrap();
+        let projector = preview_candidates
+            .iter()
+            .find(|c| c["companion_only"] == json!(true))
+            .expect("root projector candidate");
+        let projector_id = projector["id"].as_str().unwrap().to_string();
+        assert!(
+            projector_id.starts_with("local/Collection-projectors-"),
+            "preview must use the canonical folder identity, got {projector_id}"
+        );
+        assert!(
+            !preview_candidates.iter().any(|c| c["id"].as_str().is_some_and(|id| id.starts_with("local/VisionModels-projectors-"))),
+            "{preview_candidates:?}"
+        );
+        let request = SharedBindingRequest {
+            role: "vision".into(),
+            companion: shared_bindings::SharedFileRef {
+                candidate: projector_id.clone(),
+                file: "mmproj-F16.gguf".into(),
+            },
+            models: vec![shared_bindings::SharedFileRef {
+                candidate: "local/A".into(),
+                file: "Model-Q4_K_M.gguf".into(),
+            }],
+            profile: None,
+        };
+        let result = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            path,
+            true,
+            vec!["local/A".into(), projector_id.clone()],
+            false,
+            vec![request],
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["added"], json!(true), "{result}");
+        let settings = rig.library_b.join("models/local/A/imported/plinth.model.json");
+        let meta: Value = serde_json::from_slice(&std::fs::read(&settings).unwrap()).unwrap();
+        assert_eq!(
+            meta["models"]["Model-Q4_K_M.gguf"]["mmproj"],
+            json!({"mode": "file", "file": format!("{projector_id}/imported/mmproj-F16.gguf")}),
+            "{meta}"
+        );
+        assert!(rig.library_b.join("models").join(&projector_id).join("imported/mmproj-F16.gguf").is_file());
+        assert_eq!(std::fs::read(target.join("A/Model-Q4_K_M.gguf")).unwrap(), structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
+        let _ = std::fs::remove_dir(&link);
     }
 }

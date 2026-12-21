@@ -15,11 +15,11 @@ let libraryReads = 0;
 const candidate = (id) => ({
   id, rel: '', folder: id.split('/').pop(), format: 'gguf', family: '', file_count: 5, bytes: 100, size_gb: 0.001, warnings: [],
   files: [
-    { name: 'Model-Q4_K_M.gguf', kind: 'model', size_gb: 0.01 },
-    { name: 'Model-Q8_0.gguf', kind: 'model', size_gb: 0.01 },
-    { name: 'Model-MTP-Q8_0.gguf', kind: 'draft', size_gb: 0.001 },
-    { name: 'mmproj-F16.gguf', kind: 'mmproj', size_gb: 0.001 },
-    { name: 'Qwen4-35B-A3B-PLE-Q4.gguf', kind: 'ple', size_gb: 0.001 },
+    { name: 'Model-Q4_K_M.gguf', kind: 'model', size_gb: 0.01, bindable: true },
+    { name: 'Model-Q8_0.gguf', kind: 'model', size_gb: 0.01, bindable: true },
+    { name: 'Model-MTP-Q8_0.gguf', kind: 'draft', size_gb: 0.001, bindable: true },
+    { name: 'mmproj-F16.gguf', kind: 'mmproj', size_gb: 0.001, bindable: true },
+    { name: 'Qwen4-35B-A3B-PLE-Q4.gguf', kind: 'ple', size_gb: 0.001, bindable: true },
   ],
 });
 globalThis.window = {
@@ -257,7 +257,7 @@ test('failed confirmation shows applied, unapplied, conflicts, localized recover
 });
 
 test('unchecking a companion source drops its option and stale selections, including select none', async () => {
-  const other = { ...candidate('local/Other'), files: [{ name: 'other-mmproj.gguf', kind: 'mmproj' }] };
+  const other = { ...candidate('local/Other'), files: [{ name: 'other-mmproj.gguf', kind: 'mmproj', bindable: true }] };
   await scan('en', [candidate('local/Mixed'), other]);
   enable('vision');
   const option = ref(other.id, other.files[0].name);
@@ -277,16 +277,28 @@ test('unchecking a companion source drops its option and stale selections, inclu
   assert.equal(requests.at(-1).shared_bindings, undefined);
 });
 
-test('only GGUF files and first shards are offered as binding targets', async () => {
+test('only preview-bindable GGUF files and first shards are offered as binding targets', async () => {
   const mixed = candidate('local/Mixed');
-  for (const name of ['a-00001-of-00002.gguf', 'a-00002-of-00002.gguf', 'support.json', 'native.strata']) {
-    mixed.files.push({ name, kind: 'model' });
+  for (const name of [
+    'a-00001-of-00002.gguf',
+    'a-00002-of-00002.gguf',
+    'a-00001-of-00002 (1).gguf',
+    'a-00002-of-00002 (1).gguf',
+    'support.json',
+    'native.strata',
+  ]) {
+    const bindable = ['a-00001-of-00002.gguf', 'a-00001-of-00002 (1).gguf'].includes(name);
+    mixed.files.push({ name, kind: 'model', bindable });
   }
-  mixed.files.push({ name: 'draft.strata', kind: 'draft' });
+  mixed.files.push({ name: 'draft.strata', kind: 'draft', bindable: false });
+  mixed.files.push({ name: 'legacy-no-field.gguf', kind: 'model' });
   await scan('en', [mixed]);
   enable('draft');
   assert.match(view.innerHTML, /data-shared-file="a-00001-of-00002.gguf"/);
+  assert.match(view.innerHTML, /data-shared-file="a-00001-of-00002 \(1\)\.gguf"/);
   assert.doesNotMatch(view.innerHTML, /data-shared-file="a-00002-of-00002.gguf"/);
+  assert.doesNotMatch(view.innerHTML, /data-shared-file="a-00002-of-00002 \(1\)\.gguf"/);
+  assert.doesNotMatch(view.innerHTML, /data-shared-file="legacy-no-field\.gguf"/);
   assert.doesNotMatch(view.innerHTML, /data-shared-file="(?:support.json|native.strata)"/);
   assert.doesNotMatch(view.innerHTML, /<option [^>]*>local\/Mixed · draft.strata/);
 });
@@ -303,7 +315,7 @@ test('cancel during confirmation cannot discard a successful receipt or library 
 
 test('a parent projector is opt-in and cannot be imported without a model', async () => {
   const extra = { ...candidate('local/Parent-projectors'), companion_only: true,
-    files: [{ name: 'parent.gguf', kind: 'mmproj' }] };
+    files: [{ name: 'parent.gguf', kind: 'mmproj', bindable: true }] };
   await scan('en', [candidate('local/Mixed'), extra]);
   assert.doesNotMatch(view.innerHTML, /data-imp="local\/Parent-projectors" checked/);
   onChange({ target: { dataset: { imp: extra.id }, checked: true } });

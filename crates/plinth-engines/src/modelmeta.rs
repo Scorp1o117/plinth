@@ -38,16 +38,15 @@
 //! The file is checked whenever it is read and before it is written: a newer `schema` than this version knows,
 //! bad profile names, out-of-range numbers and ids that leave the library are refused with a plain message. An
 //! entry that does not pass is reported for that model only (`settings_error`); the other models of the folder,
-//! and fields this version does not know, are kept as they are when something is saved. Writes hold an OS lock on a
-//! stable `plinth.model.json.lock` sidecar in that folder for the whole read, change, validation and atomic replace
-//! (temporary file and rename), so processes sharing the folder never overwrite each other's snapshot.
+//! and fields this version does not know, are kept as they are when something is saved. Writes hold a stable
+//! path-keyed OS lock in the shared lock folder and the legacy `plinth.model.json.lock` sidecar in that folder for
+//! the whole read, change, validation and atomic replace (temporary file and rename), so processes sharing the
+//! folder never overwrite each other's snapshot and a folder can be deleted/replaced without stranding a waiter on
+//! a removed sidecar file.
 
 use plinth_core::msg::{Code, HasCode};
-use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -307,13 +306,20 @@ fn read_folder(dir: &Path) -> Result<FolderFile, String> {
         }
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Missing public settings are only plain defaults when there is no pending
+            // shared-binding recovery. An interrupted publication leaves the displaced
+            // original in a recovery folder; refuse instead of launching with defaults.
+            shared_binding::check_pending_bindings(dir)?;
             return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() });
         }
         Err(e) => return Err(format!("{} cannot be read: {e}", p.display())),
     }
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            shared_binding::check_pending_bindings(dir)?;
+            return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() });
+        }
         Err(e) => return Err(format!("{} cannot be read: {e}", p.display())),
     };
     parse_folder_bytes(&p, &bytes)
@@ -411,129 +417,21 @@ pub(crate) fn read_dir_entries(dir: &Path) -> BTreeMap<String, Result<ModelMeta,
     }
 }
 
-/// The longest a settings write waits for another Plinth process before refusing with a retryable answer.
-const WRITE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const WRITE_LOCK_RETRY: Duration = Duration::from_millis(10);
-
-// The settings folders this thread is inside a write for, so a re-entrant update is refused instead of deadlocking.
-thread_local! {
-    static HELD_SETTINGS_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
-}
-
-/// The platform identity token of the directory `path` names (volume and file number on Windows, device and inode
-/// elsewhere), read from the directory itself rather than from its spelling. Two spellings of one directory (case
-/// differences on a case-insensitive volume, a short name, a junction or symlink) have one token; two directories
-/// that differ only in case on a case-sensitive file system have two.
-pub(crate) fn directory_identity_token(path: &Path) -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        let mut open = OpenOptions::new();
-        open.read(true).custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
-        let file = open.open(path).map_err(|e| format!("cannot open directory {}: {e}", path.display()))?;
-        let meta = file.metadata().map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is not a directory", path.display()));
-        }
-        plinth_runtime::filelock::file_identity(&file)
-            .map(|id| id.token())
-            .ok_or_else(|| format!("cannot read the volume and file number of directory {}", path.display()))
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path).map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is not a directory", path.display()));
-        }
-        Ok(format!("{:x}-{:016x}", meta.dev(), meta.ino()))
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let meta = std::fs::metadata(path).map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
-        if !meta.is_dir() {
-            return Err(format!("{} is not a directory", path.display()));
-        }
-        std::fs::canonicalize(path)
-            .map(|p| format!("path:{:?}", p))
-            .map_err(|e| format!("cannot canonicalize directory {}: {e}", path.display()))
-    }
-}
-
-/// The cross-process write lock of one folder's `plinth.model.json`: a stable sidecar file that is never renamed,
-/// so every writer locks the same identity while the settings file itself is atomically replaced. The OS releases
-/// the lock when the holder exits, including after a crash.
+/// The cross-process write lock of one folder's `plinth.model.json`. The stable path-keyed lock in the shared
+/// lock folder is acquired before the legacy sidecar and held for the whole settings operation, so delete/replace
+/// and binding writes serialize across threads and processes even when the model folder is removed and recreated.
 struct SettingsWriteLock {
-    _file: File,
-    dir: PathBuf,
+    _inner: plinth_runtime::library::settings_lock::FolderSettingsLock,
 }
 
 impl SettingsWriteLock {
     fn acquire(dir: &Path) -> Result<Self, ManageError> {
-        let dir_token = directory_identity_token(dir).ok();
-        let nested = HELD_SETTINGS_DIRS.with(|held| {
-            held.borrow().iter().any(|held_dir| {
-                held_dir == dir
-                    || match (&dir_token, directory_identity_token(held_dir).ok()) {
-                        (Some(current), Some(held_token)) => *current == held_token,
-                        _ => false,
-                    }
+        plinth_runtime::library::settings_lock::FolderSettingsLock::acquire(dir)
+            .map(|inner| Self { _inner: inner })
+            .map_err(|e| {
+                let status = if e.is_io() { 500 } else { 409 };
+                ManageError::new(status, Code::SettingsNotSaved, e.message())
             })
-        });
-        if nested {
-            return Err(ManageError::new(
-                409,
-                Code::SettingsNotSaved,
-                format!(
-                    "{} is already being changed by this Plinth process; finish that change and try again.",
-                    dir.join(FILE_NAME).display()
-                ),
-            ));
-        }
-        let path = dir.join(format!("{FILE_NAME}.lock"));
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())))?;
-        let deadline = Instant::now() + WRITE_LOCK_TIMEOUT;
-        loop {
-            match file.try_lock() {
-                Ok(()) => break,
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    if Instant::now() >= deadline {
-                        return Err(ManageError::new(
-                            409,
-                            Code::SettingsNotSaved,
-                            format!(
-                                "{} is being saved by another Plinth process (waited {} seconds); nothing was changed. Try again when it finishes.",
-                                dir.join(FILE_NAME).display(),
-                                WRITE_LOCK_TIMEOUT.as_secs()
-                            ),
-                        ));
-                    }
-                    std::thread::sleep(WRITE_LOCK_RETRY);
-                }
-                Err(std::fs::TryLockError::Error(e)) => {
-                    return Err(ManageError::new(500, Code::SettingsNotSaved, format!("cannot lock {}: {e}", path.display())));
-                }
-            }
-        }
-        HELD_SETTINGS_DIRS.with(|held| held.borrow_mut().push(dir.to_path_buf()));
-        Ok(Self { _file: file, dir: dir.to_path_buf() })
-    }
-}
-
-impl Drop for SettingsWriteLock {
-    fn drop(&mut self) {
-        HELD_SETTINGS_DIRS.with(|held| {
-            let mut held = held.borrow_mut();
-            if let Some(index) = held.iter().rposition(|held_dir| held_dir == &self.dir) {
-                held.remove(index);
-            }
-        });
     }
 }
 
@@ -572,6 +470,8 @@ impl ModelStore {
     }
 
     /// The settings of a model; the defaults (`deny`, automatic projector, no profiles) when nothing was saved.
+    /// Missing public settings with a pending shared-binding recovery marker are refused with the recovery path
+    /// instead of returning defaults; nothing is restored, moved or deleted.
     pub fn get(&self, id: &str) -> Result<ModelMeta, ManageError> {
         self.get_with_entry_check(id, |_| Ok(()))
     }
@@ -1792,6 +1692,12 @@ mod tests {
                     })
                     .expect("hold update finishes");
             }
+            "remove" => {
+                touch(&root.join("remove_started"));
+                let runtime_lib = plinth_runtime::Library::open(root.join("lib")).expect("open runtime library");
+                runtime_lib.remove_model("o/r@main", false).expect("removal succeeds after the update");
+                touch(&root.join("removed"));
+            }
             other => panic!("unknown child mode {other}"),
         }
     }
@@ -2166,6 +2072,24 @@ mod tests {
     }
 
     #[test]
+    fn removal_waits_for_settings_update_holder_across_processes() {
+        let (d, _lib) = spawn_fixture(&[M]);
+        let root = d.path();
+        let holder = spawn_child(root, "hold", &[(MODEL_ENV, M)], "holder");
+        assert!(wait_for_file(&root.join("held"), Duration::from_secs(15)), "holder did not take the lock");
+        let remover = spawn_child(root, "remove", &[], "remover");
+        assert!(wait_for_file(&root.join("remove_started"), Duration::from_secs(15)), "remover did not start");
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(!root.join("removed").exists(), "removal must wait for the other process's settings lock");
+        assert!(root.join("lib/models/o/r/main").is_dir(), "model folder must still exist while the update is held");
+        touch(&root.join("release"));
+        expect_child_ok(holder, root, "holder");
+        expect_child_ok(remover, root, "remover");
+        assert!(root.join("removed").is_file());
+        assert!(!root.join("lib/models/o/r/main").exists());
+    }
+
+    #[test]
     fn settings_lock_sidecar_is_stable_across_replacements_of_the_settings_file() {
         let (_d, lib) = spawn_fixture(&[M]);
         let store = ModelStore::new(&lib);
@@ -2175,5 +2099,100 @@ mod tests {
         store.save_profile(M, LaunchProfile::new("Two")).unwrap();
         let second = plinth_runtime::filelock::identity_of(&lock).unwrap();
         assert_eq!(first, second, "the lock lives on a stable sidecar, not on the settings file that is replaced");
+    }
+
+    #[test]
+    fn launch_refuses_silent_defaults_when_public_settings_are_missing_with_pending_recovery() {
+        fn tree(root: &Path) -> Vec<(String, Option<Vec<u8>>)> {
+            fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Option<Vec<u8>>)>) {
+                let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+                for entry in entries {
+                    let path = entry.path();
+                    let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    if path.is_dir() {
+                        out.push((rel, None));
+                        walk(root, &path, out);
+                    } else {
+                        out.push((rel, Some(std::fs::read(&path).unwrap())));
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            walk(root, root, &mut out);
+            out
+        }
+        let params = tempfile::tempdir().unwrap();
+
+        // Normal missing public settings: defaults are expected and nothing is created.
+        let (_normal, lib) = lib_with(&[M]);
+        let store = ModelStore::new(&lib);
+        assert_eq!(store.get(M).unwrap(), ModelMeta::default());
+        let launch = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!(launch.profile, None);
+        assert_eq!(launch.engine, EngineId::LlamaCpp);
+        assert_eq!(launch.options.mmproj, None);
+        assert!(!lib.root().join("models/o/r/main").join(FILE_NAME).exists());
+
+        // Retained-only recovery data has no pending marker: it must stay untouched and not block defaults.
+        let (_retained, lib) = lib_with(&[M]);
+        let dir = lib.root().join("models/o/r/main");
+        let kept = dir.join(".plinth-binding-retained").join("forward-entry").join(FILE_NAME);
+        std::fs::create_dir_all(kept.parent().unwrap()).unwrap();
+        std::fs::write(&kept, b"retained original").unwrap();
+        let before = tree(&dir);
+        assert_eq!(ModelStore::new(&lib).get(M).unwrap(), ModelMeta::default());
+        let launch = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!(launch.profile, None);
+        assert!(!dir.join(FILE_NAME).exists());
+        assert_eq!(tree(&dir), before, "retained-only recovery data must not be moved, deleted or restored");
+
+        // Interrupted publication: the public settings file is gone and a pending marker remains.
+        let (_pending, lib) = lib_with(&[M]);
+        let store = ModelStore::new(&lib);
+        let mut profile = LaunchProfile::new("Saved default");
+        profile.context = Some(8192);
+        store.save_profile(M, profile).unwrap();
+        store.set_default_profile(M, Some("Saved default")).unwrap();
+        store.set_mmproj(M, MmprojSetting::Off).unwrap();
+        let dir = lib.root().join("models/o/r/main");
+        let target = dir.join(FILE_NAME);
+        let original = std::fs::read(&target).unwrap();
+        let root = dir.join(".plinth-binding-interrupted");
+        for part in ["original", "candidate", "forward-entry"] {
+            std::fs::create_dir_all(root.join(part)).unwrap();
+        }
+        std::fs::write(root.join("original").join(FILE_NAME), &original).unwrap();
+        std::fs::write(root.join("candidate").join(FILE_NAME), br#"{"schema":1,"models":{}}"#).unwrap();
+        std::fs::write(root.join("forward-entry").join(FILE_NAME), &original).unwrap();
+        std::fs::write(root.join("pending"), b"").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        let before = tree(&dir);
+        let error = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (422, "invalid_model_settings"), "{error:?}");
+        let normalized = error.message.replace('\\', "/");
+        assert!(normalized.contains(&root.display().to_string().replace('\\', "/")), "{}", error.message);
+        assert!(error.message.contains("No automatic recovery was attempted"), "{}", error.message);
+        let named = resolve_launch_with_params(&lib, M, Some("Saved default"), false, Some(params.path())).unwrap_err();
+        assert_eq!((named.status, named.code.as_str()), (422, "invalid_model_settings"), "{named:?}");
+        assert_eq!(tree(&dir), before, "launch guard must not restore, delete, move or create any file");
+        assert!(!target.exists(), "public settings must stay absent until a person inspects recovery");
+        assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), original);
+        assert_eq!(std::fs::read(root.join("forward-entry").join(FILE_NAME)).unwrap(), original);
+        assert!(root.join("pending").is_file());
+
+        // Public settings still present beside a pending marker keep their saved values and stay untouched.
+        let (_present, lib) = lib_with(&[M]);
+        let store = ModelStore::new(&lib);
+        store.set_mmproj(M, MmprojSetting::Off).unwrap();
+        let dir = lib.root().join("models/o/r/main");
+        let root = dir.join(".plinth-binding-pending");
+        std::fs::create_dir_all(root.join("original")).unwrap();
+        std::fs::write(root.join("original").join(FILE_NAME), std::fs::read(dir.join(FILE_NAME)).unwrap()).unwrap();
+        std::fs::write(root.join("pending"), b"").unwrap();
+        let before = tree(&dir);
+        let launch = resolve_launch_with_params(&lib, M, None, false, Some(params.path())).unwrap();
+        assert_eq!(launch.options.mmproj, Some(MmprojChoice::Off));
+        assert_eq!(tree(&dir), before, "reading existing public settings with pending recovery must not change files");
     }
 }

@@ -219,6 +219,115 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     std::fs::rename(from, to)
 }
 
+/// Move one file to a path that must not already exist, using an atomic same-volume
+/// no-replace primitive. There is no check-then-rename and no cross-volume copy.
+///
+/// Windows uses `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` (the existing
+/// `rename_no_replace_once`). Linux uses `renameat2(RENAME_NOREPLACE)` and macOS
+/// uses `renamex_np(RENAME_EXCL)`. Platforms/filesystems without the primitive
+/// return `ErrorKind::Unsupported`; every other OS error (including permission
+/// errors) is returned unchanged so callers can report it and keep recovery data.
+pub(crate) fn move_file_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        rename_no_replace_once(from, to)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_file_rename_noreplace(from, to).map_err(linux_atomic_rename_error)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos_file_rename_noreplace(from, to).map_err(macos_atomic_rename_error)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (from, to);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "atomic no-replace rename is not supported on this platform",
+        ))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_file_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renameat2(
+            olddirfd: c_int,
+            oldpath: *const c_char,
+            newdirfd: c_int,
+            newpath: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const RENAME_NOREPLACE: c_uint = 1;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "path contains an interior NUL byte");
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    // SAFETY: the two CStrings are NUL-terminated and live for the call; AT_FDCWD
+    // ignores the directory descriptors.
+    let rc = unsafe { renameat2(AT_FDCWD, from.as_ptr(), AT_FDCWD, to.as_ptr(), RENAME_NOREPLACE) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_atomic_rename_error(error: io::Error) -> io::Error {
+    // ENOSYS/ENOTSUP/EOPNOTSUPP/EINVAL/EXDEV: the filesystem/kernel cannot
+    // provide an atomic no-replace rename; never fall back to check-then-rename.
+    if matches!(error.raw_os_error(), Some(18 | 22 | 38 | 95)) {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("atomic no-replace rename is unavailable on this filesystem: {error}"),
+        )
+    } else {
+        error
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_file_rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> c_int;
+    }
+    const RENAME_EXCL: u32 = 0x0000_0004;
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "path contains an interior NUL byte");
+    let from = CString::new(from.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    let to = CString::new(to.as_os_str().as_bytes()).map_err(|_| invalid())?;
+    // SAFETY: the two CStrings are NUL-terminated and live for the call.
+    let rc = unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_atomic_rename_error(error: io::Error) -> io::Error {
+    // EXDEV/EINVAL/ENOSYS/ENOTSUP: the filesystem cannot provide atomic
+    // no-replace rename; never fall back to check-then-rename.
+    if matches!(error.raw_os_error(), Some(18 | 22 | 38 | 45 | 78)) {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("atomic no-replace rename is unavailable on this filesystem: {error}"),
+        )
+    } else {
+        error
+    }
+}
+
 pub(crate) fn remove_dir_all(dir: &Path) -> io::Result<()> {
     retry_in_use(SETTLE, || std::thread::sleep(PAUSE), || std::fs::remove_dir_all(dir))
 }
@@ -570,5 +679,23 @@ mod tests {
         assert_eq!(e.raw_os_error, Some(183));
         assert_eq!(std::fs::read(existing_dest.join("keep.txt")).unwrap(), b"keep");
         assert!(!existing_dest.join("new.txt").exists());
+    }
+
+    #[test]
+    fn move_file_no_replace_moves_to_free_name_and_refuses_existing_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        let existing = tmp.path().join("existing");
+        std::fs::write(&src, b"new-approved").unwrap();
+        move_file_no_replace(&src, &dst).unwrap();
+        assert!(!src.exists() && std::fs::read(&dst).unwrap() == b"new-approved");
+        std::fs::write(&src, b"replacement-must-not-land").unwrap();
+        std::fs::write(&existing, b"concurrent-kept").unwrap();
+        let error = move_file_no_replace(&src, &existing).unwrap_err();
+        assert!(matches!(error.kind(), io::ErrorKind::AlreadyExists)
+            || matches!(error.raw_os_error(), Some(17 | 80 | 183)), "{error:?}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"concurrent-kept");
+        assert_eq!(std::fs::read(&src).unwrap(), b"replacement-must-not-land");
     }
 }

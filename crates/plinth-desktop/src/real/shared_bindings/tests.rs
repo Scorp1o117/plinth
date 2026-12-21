@@ -694,3 +694,37 @@ fn reopened_import_preserves_pending_batch_and_new_choice_even_on_noop() {
     assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
     assert!(root.join("pending").is_file());
 }
+
+#[test]
+fn preview_marks_binding_eligibility_with_shared_shard_rule() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("scan");
+    let names = [
+        "Model-00001-of-00002.gguf",
+        "Model-00002-of-00002.gguf",
+        "Model-00001-of-00002 (1).gguf",
+        "Model-00002-of-00002 (1).gguf",
+    ];
+    for name in names {
+        write(&src.join(name), &model_gguf(4));
+    }
+    write(&src.join("mmproj-F16.gguf"), &vision_gguf(0x22));
+    let scan = plinth_runtime::scan_import(&src).unwrap();
+    assert_eq!(scan.candidates.len(), 1);
+    let preview = crate::real::library::candidates_json_at(&scan.candidates, &src);
+    let files = preview[0]["files"].as_array().unwrap();
+    let bindable = |name: &str| {
+        files
+            .iter()
+            .find(|f| f["name"] == name)
+            .and_then(|f| f["bindable"].as_bool())
+    };
+    assert_eq!(bindable("Model-00001-of-00002.gguf"), Some(true));
+    assert_eq!(bindable("Model-00001-of-00002 (1).gguf"), Some(true));
+    assert_eq!(bindable("Model-00002-of-00002.gguf"), Some(false));
+    assert_eq!(bindable("Model-00002-of-00002 (1).gguf"), Some(false), "renamed later shard must not be offered");
+    assert_eq!(bindable("mmproj-F16.gguf"), Some(true));
+
+    assert!(check_rel_file("target", "Model-00002-of-00002 (1).gguf").is_err());
+    assert!(check_rel_file("target", "Model-00001-of-00002 (1).gguf").is_ok());
+}

@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{binding_recovery, forget_folder, import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
+use super::{binding_recovery, forget_folder, import_sidecar, settings_lock, strip_verbatim, Library, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -117,15 +117,25 @@ impl Library {
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
         let folder = self.resolve_model_folder(id)?;
-        binding_recovery::refuse_delete(&folder)?;
-        let plan = self.removal_plan_for(&folder, delete_sources)?;
+        let _settings_lock = settings_lock::FolderSettingsLock::acquire(&folder)
+            .map_err(settings_lock::SettingsLockError::into_error)?;
+        self.remove_folder_locked(&folder, delete_sources, expected, recycler)
+    }
+
+    /// Remove a folder whose settings lock is already held for the whole operation.
+    pub(crate) fn remove_folder_locked(
+        &self, folder: &Path, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
+    ) -> Result<RemovalOutcome> {
+        binding_recovery::refuse_delete(folder)?;
+        binding_recovery::test_hooks::run_after_recovery_check(folder);
+        let plan = self.removal_plan_for(folder, delete_sources)?;
         if plan.blocked.is_some() {
             return Err(Error::ModelInUse(plan.model_dir.to_string_lossy().into_owned()));
         }
         if delete_sources && expected.is_some_and(|expected| expected != plan.sources) {
             return Err(Error::InvalidRequest("the source files changed since the preview; review the removal plan again".into()));
         }
-        let references = referenced_paths(&folder);
+        let references = referenced_paths(folder);
         let paths = plan.library_files.iter().chain(&plan.blobs).map(|f| &f.path)
             .chain(references.iter()).chain(plan.sources.iter().filter(|_| delete_sources).map(|f| &f.path));
         // Keep the locks through removal of the revision and its CAS references.
@@ -182,7 +192,7 @@ impl Library {
             }
         }
         let mut cas = self.open_cas()?;
-        for manifest in self.removal_ref_ids(&folder, plan.manifest_id.as_deref()) {
+        for manifest in self.removal_ref_ids(folder, plan.manifest_id.as_deref()) {
             cas.remove_manifest(&manifest)?;
         }
         let hashes: Vec<String> = plan.blobs.iter().filter_map(|b| b.path.file_name().and_then(|n| n.to_str()).map(str::to_string)).collect();

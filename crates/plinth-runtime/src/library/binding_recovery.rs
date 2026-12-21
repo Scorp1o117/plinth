@@ -77,3 +77,39 @@ pub fn refuse_delete(dir: &Path) -> Result<()> {
         dir.display()
     )))
 }
+
+/// Test-only pause points keyed by the model folder identity, so tests do
+/// not share one global slot across parallel test cases. Unregistered in
+/// normal runs.
+pub mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    static HOOKS: OnceLock<Mutex<HashMap<PathBuf, Hook>>> = OnceLock::new();
+
+    fn key(dir: &Path) -> PathBuf {
+        std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+    }
+
+    pub fn pause_after_recovery_check(dir: &Path, hook: Hook) {
+        HOOKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key(dir), hook);
+    }
+
+    pub(crate) fn run_after_recovery_check(dir: &Path) {
+        let hook = HOOKS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&key(dir));
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
