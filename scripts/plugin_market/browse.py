@@ -12,8 +12,10 @@ from scripts.plugin_market import link, private_catalog as catalog
 from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
-USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--format FORMAT] [--compare-old OLD_SHARE] [--json] or "
-         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] --pec")
+USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--format FORMAT] "
+         "[--page N] [--page-size N] [--compare-old OLD_SHARE] [--json] or "
+         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] "
+         "[--page N] [--page-size N] --pec")
 
 
 class Unavailable(ValueError):
@@ -24,15 +26,15 @@ def entries(market, query=""):
     return [dict(asdict(item), share=item.share) for item in market.search(query)]
 
 
-def choose(available, line):
+def choose(available, line, *, start=1):
     text = (line or "").strip()
     if not text or text.casefold() in ("q", "quit", "cancel"):
         return None
     if text.isdigit():
         index = int(text)
-        if not 1 <= index <= len(available):
+        if not start <= index < start + len(available):
             raise ValueError("package number is not in the available list")
-        return available[index - 1]["share"]
+        return available[index - start]["share"]
     if not any(item["share"] == text for item in available):
         raise ValueError("package is unknown or unavailable in this catalog")
     return text
@@ -321,6 +323,50 @@ def split_query(args):
     return query, rest
 
 
+def split_page(args):
+    page = None
+    page_size = None
+    rest = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        matched = False
+        for prefix in ("--page-size", "--page"):
+            if arg == prefix:
+                if index + 1 >= len(args):
+                    raise Unavailable(f"expected a number after {prefix}")
+                value = args[index + 1]
+                step = 2
+                matched = True
+                break
+            if arg.startswith(prefix + "="):
+                value = arg[len(prefix) + 1:]
+                step = 1
+                matched = True
+                break
+        if not matched:
+            rest.append(arg)
+            index += 1
+            continue
+        if not (value.isascii() and value.isdigit()) or int(value) < 1:
+            name = "page size" if prefix == "--page-size" else "page"
+            raise Unavailable(f"{name} must be a positive integer")
+        if prefix == "--page-size":
+            if page_size is not None:
+                raise Unavailable("use --page-size once")
+            page_size = int(value)
+        else:
+            if page is not None:
+                raise Unavailable("use --page once")
+            page = int(value)
+        index += step
+    if page is not None and page_size is None:
+        raise Unavailable("--page requires --page-size")
+    if page is None:
+        page = 1
+    return page, page_size, rest
+
+
 def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     args = list(args)
     as_json = "--json" in args
@@ -328,6 +374,7 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     args = [arg for arg in args if arg not in ("--json", "--pec")]
     query, args = split_query(args)
     format_filter, args = split_format(args)
+    page, page_size, args = split_page(args)
     compare_old, args = split_compare(args)
     author.require(not (as_json and as_pec), "choose --json or --pec, not both")
     if as_pec and compare_old is not None:
@@ -363,6 +410,24 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
             old_listed = history.get(compare_old) if compare_old is not None else None
             if compare_old is not None and old_listed is None:
                 raise Unavailable("unknown old share")
+        total = len(available)
+        if page_size is None:
+            displayed = available
+            start_number = 1
+            page_line = None
+        else:
+            pages = max(1, (total + page_size - 1) // page_size)
+            if page < 1 or page > pages:
+                raise Unavailable(f"page {page} is outside 1-{pages}")
+            offset = (page - 1) * page_size
+            displayed = available[offset:offset + page_size]
+            start_number = offset + 1
+            if total:
+                end_number = start_number + len(displayed) - 1
+                page_line = (f"  page: {page}/{pages} "
+                             f"(packages {start_number}-{end_number} of {total})")
+            else:
+                page_line = "  page: 1/1 (no packages)"
         prompt = err if (as_json or as_pec) else out
         print("Available packages:", file=prompt, flush=True)
         if query.strip():
@@ -371,21 +436,23 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
             print(f"  filter: declared format {format_filter!r} "
                   "(declaration only; unlisted remains unknown, not rejected)",
                   file=prompt, flush=True)
-        if not available:
+        if page_line is not None:
+            print(page_line, file=prompt, flush=True)
+        if not displayed:
             print("  (none)", file=prompt, flush=True)
-        for index, item in enumerate(available, 1):
+        for index, item in enumerate(displayed, start_number):
             print(f"  {index}. {item['share']} - {item['name']} "
                   f"(source: {item['source']})", file=prompt, flush=True)
         print("Select a package number or share (blank line cancels): ",
               end="", file=prompt, flush=True)
         line = inp.readline()
-        choice = choose(available, line)
+        choice = choose(displayed, line, start=start_number)
         if choice is None:
             if as_pec:
                 return {"status": "cancelled", "binding_written": False}
             result = {"status": "cancelled", "binding_written": False}
         else:
-            listed = next(item for item in available if item["share"] == choice)
+            listed = next(item for item in displayed if item["share"] == choice)
             with catalog.locked(root) as catalog_id:
                 history = {}
                 market, _, events = catalog.restore(root / "catalog", catalog_id, None,

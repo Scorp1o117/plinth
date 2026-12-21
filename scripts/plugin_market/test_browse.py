@@ -314,6 +314,99 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
+        page1 = self.browse("--json", "--page-size", "2", "--page", "1",
+                            data=b"2" + bytes([10]))
+        self.assertEqual(page1.returncode, 0, page1.stderr)
+        self.assertIn(b"page: 1/3 (packages 1-2 of 6)", page1.stderr)
+        self.assertIn(b"1. alice/firefly-demo@1.0.0", page1.stderr)
+        self.assertIn(b"2. alice/other-demo@1.0.0", page1.stderr)
+        self.assertNotIn(b"3. alice/firefly-demo@2.0.0", page1.stderr)
+        self.assertEqual(json.loads(page1.stdout)["selection"]["share"],
+                         "alice/other-demo@1.0.0")
+        page2 = self.browse("--json", "--page-size", "2", "--page", "2",
+                            data=b"4" + bytes([10]))
+        self.assertEqual(page2.returncode, 0, page2.stderr)
+        self.assertIn(b"page: 2/3 (packages 3-4 of 6)", page2.stderr)
+        self.assertIn(b"3. alice/firefly-demo@2.0.0", page2.stderr)
+        self.assertIn(b"4. alice/basalt-demo@1.0.0", page2.stderr)
+        self.assertEqual(json.loads(page2.stdout)["selection"]["share"],
+                         "alice/basalt-demo@1.0.0")
+        last_page = self.browse("--json", "--page-size=2", "--page=3",
+                                data=b"5" + bytes([10]))
+        self.assertEqual(last_page.returncode, 0, last_page.stderr)
+        self.assertIn(b"page: 3/3 (packages 5-6 of 6)", last_page.stderr)
+        self.assertIn(b"5. alice/strata-demo@1.0.0", last_page.stderr)
+        self.assertIn(b"6. alice/empty-demo@1.0.0", last_page.stderr)
+        self.assertEqual(json.loads(last_page.stdout)["selection"]["share"],
+                         "alice/strata-demo@1.0.0")
+        for options, expected_text in ((
+                ("--page-size", "2", "--page", "4"), b"page 4 is outside 1-3"),
+                (("--page-size", "0", "--page", "1"),
+                 b"page size must be a positive integer"),
+                (("--page", "2"), b"--page requires --page-size")):
+            with self.subTest(pagination_error=options):
+                failed_page = self.browse("--json", *options, data=b"1" + bytes([10]))
+                self.assertEqual(failed_page.returncode, 1)
+                self.assertEqual(failed_page.stdout, b"")
+                self.assertIn(expected_text, failed_page.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(list(self.profile.iterdir()), [])
+        wrong_number = self.browse("--json", "--page-size", "2", "--page", "1",
+                                   data=b"3" + bytes([10]))
+        self.assertEqual(wrong_number.returncode, 1)
+        self.assertEqual(wrong_number.stdout, b"")
+        self.assertIn(b"package number is not in the available list", wrong_number.stderr)
+        wrong_share = self.browse("--json", "--page-size", "2", "--page", "1",
+                                  data=b"alice/basalt-demo@1.0.0" + bytes([10]))
+        self.assertEqual(wrong_share.returncode, 1)
+        self.assertEqual(wrong_share.stdout, b"")
+        self.assertIn(b"package is unknown or unavailable", wrong_share.stderr)
+        filtered_page = self.browse("--json", "--query", "alice", "--format", "gguf",
+                                    "--page-size", "2", "--page", "2",
+                                    data=b"3" + bytes([10]))
+        self.assertEqual(filtered_page.returncode, 0, filtered_page.stderr)
+        self.assertIn(b"filter: 'alice'", filtered_page.stderr)
+        self.assertIn(b"filter: declared format 'gguf'", filtered_page.stderr)
+        self.assertIn(b"page: 2/2 (packages 3-3 of 3)", filtered_page.stderr)
+        filtered_view = json.loads(filtered_page.stdout)
+        self.assertEqual(filtered_view["selection"]["share"],
+                         "alice/firefly-demo@2.0.0")
+        self.assertEqual(filtered_view["preview"]["package"]["sha256"], newer_digest)
+        pec_page = self.browse("--pec", "--format", "gguf", "--page-size", "2",
+                               "--page", "2", data=b"3" + bytes([10]))
+        self.assertEqual(pec_page.returncode, 0, pec_page.stderr)
+        self.assertEqual(pec_page.stdout, self.author_pec(newer))
+        self.assertEqual(set(json.loads(pec_page.stdout)),
+                         {"schema", "contract", "engine_id", "executable", "args", "formats"})
+        self.assertNotIn(str(self.root).encode(), pec_page.stdout)
+        self.assertFalse(pec_page.stdout.endswith(bytes([10])))
+        compare_page = self.browse("--json", "--page-size", "2", "--page", "2",
+                                   "--compare-old", SHARE,
+                                   data=b"3" + bytes([10]))
+        self.assertEqual(compare_page.returncode, 0, compare_page.stderr)
+        compare_view = json.loads(compare_page.stdout)
+        self.assertEqual(compare_view["status"], "compared")
+        self.assertEqual(compare_view["change"], "different-version")
+        self.assertEqual(compare_view["old"]["share"], SHARE)
+        self.assertEqual(compare_view["new"]["version"], "2.0.0")
+        self.assertEqual((compare_view["old"]["source"], compare_view["new"]["source"]),
+                         ("catalog", "catalog"))
+        self.assertNotIn("confirmation", compare_view)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--page-size", "2", "--page", "3")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/empty-demo@1.0.0")
+        changed_page = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"6" + bytes([10]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_page)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
         proc = self.start_browse("--json", "--format", "strata_pack")
         self.assertIn(b"Available packages:", proc.stderr.readline())
         self.catalog("withdraw", "alice", "alice/strata-demo@1.0.0")
