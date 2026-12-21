@@ -57,6 +57,42 @@ class Author(unittest.TestCase):
                            ("model", ""), ("loopback", "0.0.0.0")]:
             call("preview", dict(request, profile=dict(profile, **{key: value})), invalid=True)
 
+    def test_local_preview_success_and_cancel_leave_no_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            profile = directory / "bob"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
+            exported = call("export", {"package": self.package, "local": {}})
+            params = {"build": str(directory / "build"), "model": str(directory / "model.gguf"),
+                      "port": 9012, "context": 4096, "gpu_layers": 0,
+                      "format": "basalt_pack"}
+            request = {"package": json.loads(exported), "profile": params}
+            preview = json.loads(call("preview", request))
+            self.assertFalse(preview["declared"])
+            self.assertEqual((preview["trust"], preview["support"]),
+                             ("external", "unknown"))
+
+            digest = sha256(exported).hexdigest()
+            result = subprocess.run(
+                [sys.executable, "-IBS", str(TOOL.with_name("binding.py")),
+                 "preview", str(profile), digest, str(engine)],
+                input=exported, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual((plan["id"], plan["version"], plan["sha256"]),
+                             (self.package["id"], self.package["version"], digest))
+            self.assertEqual((plan["trust"], plan["support"]), ("external", "unknown"))
+            self.assertTrue(plan["confirmation"])
+            self.assertNotIn("start_confirmation", plan)
+            self.assertTrue(Path(plan["profile"]).samefile(profile))
+            self.assertTrue(Path(plan["local"]["path"]).samefile(engine))
+            # After a successful preview, stopping (the documented cancel) leaves
+            # the profile empty and the selected file untouched: no binding exists.
+            self.assertEqual(list(profile.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
+
     def test_private_share_import_does_not_authorize_launch(self):
         root = TOOL.resolve().parents[2]
         with patch.object(sys, "path", [str(root), *sys.path]):
