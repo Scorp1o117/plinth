@@ -205,6 +205,34 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `cache scan [--keep N]` | `{library,keep,scan,writes_nothing,deletable_bytes,archives{count,bytes,items},runs{count,bytes,items},runs_in_use,unfinished_downloads}` | nothing | no | read-only: the installer archives an engine install or update left in `downloads/`, and the `runs/*` folders older than the newest `--keep` (default 20, the newest run is always kept). `unfinished_downloads` names the `*.part` files, which are never listed. On Windows a file another program has open is not listed either (an install unpacking its archive, a live run's log); that check cannot answer on Linux, where only an instance record and the newest `--keep` runs protect a run |
 | `cache clean [--keep N] --confirm` | `{deleted{archives,archive_bytes,runs,run_bytes},freed_bytes,failed}` | deletes the paths `cache scan` listed | no | without `--confirm` nothing is deleted (exit 2, `cache_needs_confirm`). Never a `.part`/`.part.json` file, never `quarantine/`, never a run an instance record says is `running`/`starting`/`stopping`, never the newest `--keep` runs. On Windows not a file another program has open either; the open-handle check is Windows-only (`open_by_another_program`, the same limit as `process_alive`), so on Linux a run is protected by its instance record and by the newest `--keep` rule alone, and an installer archive an install is using is not recognised (its retry fetches the file again). Exit 1 when a path could not be deleted (`failed` names it) |
 
+## Engine preview example / 引擎预览示例
+
+`plinth engine preview --stdin FORMAT` takes **one custom engine description**: the PEC `engine` object with `schema`, `contract`, `engine_id`, `executable`, `args` and `formats`. It does **not** take the whole authoring package from `tools/engine-package/firefly.json` (the outer `id`, `version`, `name`, `kind`, `schemaVersion`, `engine` envelope) or a local profile. Piping the whole package is rejected as an invalid description; pass only its `engine` object, which is what `python3 -I -B tools/engine-package/author.py pec < tools/engine-package/firefly.json` prints. The JSON below is that description, is pure ASCII, uses only the fictional portable path `bin/firefly` and typed placeholder slots, and names no secret or local path. The PowerShell and Bash pipes therefore send the same bytes, with no interpolation of `{model}` or `{port}`.
+
+`plinth engine preview --stdin FORMAT` 只接收**一个自定义引擎描述**，即 PEC 的 `engine` 对象（`schema`、`contract`、`engine_id`、`executable`、`args`、`formats`）。它**不接收** `tools/engine-package/firefly.json` 的完整作者包（外层 `id`、`version`、`name`、`kind`、`schemaVersion`、`engine` 外壳），也不接收本地 profile；直接输入整包会被当作非法描述拒绝。只传其中的 `engine` 对象，也就是 `python3 -I -B tools/engine-package/author.py pec < tools/engine-package/firefly.json` 的输出。下面的 JSON 就是该描述，全部为 ASCII，仅使用虚构的相对路径 `bin/firefly` 和类型化占位槽，不含秘密或本机路径；PowerShell 与 Bash 管道因此送出相同字节，且不会展开 `{model}` 或 `{port}`。
+
+**PowerShell (single-quoted here-string; ASCII-native pipe):**
+
+```powershell
+$description = @'
+{"schema":1,"contract":"plinth.engine/v1","engine_id":"firefly-demo","executable":"bin/firefly","args":["--model-path","{model}","--server-port","{port}","--bind","{loopback}","-c","{context}","-ngl","{gpu_layers}"],"formats":["gguf","strata_pack"]}
+'@
+$description | plinth engine preview --stdin gguf --json
+$description | plinth engine preview --stdin basalt_pack --json
+```
+
+**Bash / POSIX shell (`printf` sends the exact single-quoted bytes and a newline):**
+
+```bash
+description='{"schema":1,"contract":"plinth.engine/v1","engine_id":"firefly-demo","executable":"bin/firefly","args":["--model-path","{model}","--server-port","{port}","--bind","{loopback}","-c","{context}","-ngl","{gpu_layers}"],"formats":["gguf","strata_pack"]}'
+printf '%s\n' "$description" | plinth engine preview --stdin gguf --json
+printf '%s\n' "$description" | plinth engine preview --stdin basalt_pack --json
+```
+
+Both commands exit 0; `--format gguf` and `--format basalt_pack` are equivalent to the positional format. For `gguf`, the JSON summary has `"format":"gguf"`, `"declared":true`, `"support":"unknown"`, `"unknown":true`, `"evidence":"no independent build evidence"`, `"trust":"external"`, `"loadable":false`, `"authorized":false`, `"executed":false`. For the unlisted `basalt_pack`, the same fields appear with `"format":"basalt_pack"` and `"declared":false`; it is an unknown preview, not a failure and not a compatibility `no`. The preview never authorizes, loads or executes the engine, never reads `bin/firefly`, and does not touch a library or the network.
+
+两条命令都以 0 退出，位置参数格式也可等价写成 `--format gguf`、`--format basalt_pack`。查询 `gguf` 时，`--json` 摘要包含 `"format":"gguf"`、`"declared":true`、`"support":"unknown"`、`"unknown":true`、`"evidence":"no independent build evidence"`、`"trust":"external"`、`"loadable":false`、`"authorized":false`、`"executed":false`；查询未声明的 `basalt_pack` 时，同样字段变成 `"format":"basalt_pack"`、`"declared":false`。未声明只是未知预览，不是失败，也不是“不支持”的结论；预览从不授权、加载或执行引擎，不读取 `bin/firefly`，也不访问模型库或网络。
+
 ## Leftovers a cleanup may delete (0.1.9)
 
     plinth cache scan --json                  # what a cleanup would delete; nothing is written or deleted
