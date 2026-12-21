@@ -17,7 +17,7 @@ if __name__ == "__main__":
 author = import_module("tools.engine-package.author")
 binding = import_module("tools.engine-package.binding")
 
-ACTIONS = ("describe", "preview", "pec", "export", "cancel")
+ACTIONS = ("describe", "preview", "pec", "export", "verify", "cancel")
 OVERRIDES = {"id", "version", "name", "executable", "args", "formats"}
 BOUNDARY = {"writes_nothing": True, "authorized": False, "executed": False}
 
@@ -78,6 +78,15 @@ def export(request):
     return dict(BOUNDARY, action="export", text=text, bytes=len(raw))
 
 
+def verify(raw):
+    author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
+    package = author.decode(raw)
+    pec = author.encode(author.validate(package))
+    author.require(len(pec) <= author.LIMIT, "PEC description exceeds 16 KiB")
+    return dict(BOUNDARY, action="verify", text=pec.decode("utf-8"),
+                bytes=len(pec))
+
+
 def preview(request):
     allowed = {"overrides", "profile", "private_profile", "selected_file"}
     author.require(type(request) is dict and "profile" in request
@@ -106,9 +115,11 @@ def cancel():
 
 
 def run(action, raw):
-    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|export|cancel")
+    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
     if action == "cancel":
         return cancel()
+    if action == "verify":
+        return verify(raw)
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
     request = {} if action in ("describe", "pec", "export") and not raw.strip() else author.decode(raw)
     if action == "describe":
@@ -122,7 +133,7 @@ def run(action, raw):
 
 if __name__ == "__main__":
     try:
-        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|export|cancel")
+        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|export|verify|cancel")
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")

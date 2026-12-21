@@ -36,7 +36,7 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "preview", "pec", "export", "cancel"]);
+  ["describe", "preview", "pec", "export", "verify", "cancel"]);
 assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
   ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -156,6 +156,28 @@ try {
     matches_author_export: true, keys: Object.keys(parsedExport),
   }));
 
+  const verifyResult = await tool.execute(
+    "verify-1", { action: "verify", package_text: exportText });
+  assert.equal(verifyResult.isError, undefined);
+  assert.equal(verifyResult.content.length, 1);
+  assert.equal(verifyResult.content[0].type, "text");
+  const verifyText = verifyResult.content[0].text;
+  const verifyBytes = Buffer.byteLength(verifyText, "utf8");
+  assert.equal(verifyText, pecText);
+  assert.deepEqual(verifyResult.details, {
+    action: "verify", bytes: verifyBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(verifyBytes <= 16 * 1024);
+  assert.deepEqual(Object.keys(JSON.parse(verifyText)),
+    ["schema", "contract", "engine_id", "executable", "args", "formats"]);
+  assert.ok(!verifyText.includes("Synthetic Adapter"));
+  assert.ok(!verifyText.includes("PRIVATE") && !verifyText.includes("/synthetic"));
+  console.log("verify:", JSON.stringify({
+    action: verifyResult.details.action, bytes: verifyBytes,
+    matches_same_template_pec: true, keys: Object.keys(JSON.parse(verifyText)),
+  }));
+
   const previewed = parseSuccess(await tool.execute(
     "preview-1", { action: "preview", overrides: adapter, profile }));
   assert.equal(previewed.action, "preview");
@@ -227,6 +249,25 @@ try {
     ["oversized export", {
       action: "export", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
     }, "request exceeds 16 KiB"],
+    ["verify profile", {
+      action: "verify", package_text: exportText, profile,
+    }, "unexpected field"],
+    ["verify private", {
+      action: "verify", package_text: exportText,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["verify command", {
+      action: "verify", package_text: exportText, command: "PRIVATE",
+    }, "unexpected field"],
+    ["verify oversized", {
+      action: "verify", package_text: " ".repeat(16 * 1024 + 1),
+    }, "request exceeds 16 KiB"],
+    ["verify pec text", {
+      action: "verify", package_text: pecText,
+    }, "local author tool refused the request"],
+    ["verify non-text", {
+      action: "verify", package_text: {},
+    }, "expected package text"],
   ];
   for (const [name, params, expected] of rejected) {
     const result = await tool.execute(name, params);
@@ -254,7 +295,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`describe/preview/pec/export/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

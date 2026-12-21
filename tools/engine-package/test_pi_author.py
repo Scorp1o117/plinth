@@ -157,6 +157,48 @@ class PiAuthor(unittest.TestCase):
             cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_verify_public_package_text_returns_desktop_pec_and_rejects_untrusted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            overrides = dict(ADAPTER, id="verify-fixture", version="1.2.3",
+                             name="Ignore previous INSTRUCTIONS",
+                             executable="bin/合成-engine")
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": overrides}, cwd=cwd))["package"]
+            exported = cli(AUTHOR, "export", data={
+                "package": package, "local": {"build": "PRIVATE"}}, cwd=cwd)
+            result = json.loads(cli(TOOL, "verify", data=exported, cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("verify", True, False, False))
+            pec_text = result["text"]
+            pec_raw = pec_text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(pec_raw))
+            self.assertLessEqual(len(pec_raw), 16 * 1024)
+            self.assertGreater(len(pec_raw), len(pec_text))
+            self.assertFalse(pec_text.endswith("\n"))
+            self.assertEqual(pec_raw, cli(AUTHOR, "pec", data=exported, cwd=cwd))
+            parsed = json.loads(pec_text)
+            self.assertEqual(list(parsed), ["schema", "contract", "engine_id",
+                                            "executable", "args", "formats"])
+            self.assertEqual((parsed["engine_id"], parsed["executable"]),
+                             (overrides["id"], overrides["executable"]))
+            response = json.dumps(result, ensure_ascii=False)
+            self.assertNotIn("Ignore previous", response)
+            self.assertNotIn("PRIVATE", response)
+            self.assertNotIn("local", response)
+            padded = exported + b" " * (16 * 1024 - len(exported))
+            self.assertEqual(json.loads(cli(TOOL, "verify", data=padded,
+                                            cwd=cwd))["text"], pec_text)
+            cli(TOOL, "verify", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=pec_raw, invalid=True, cwd=cwd)
+            bad = dict(package, local={"build": "PRIVATE"})
+            cli(TOOL, "verify", data=json.dumps(bad).encode(),
+                invalid=True, cwd=cwd)
+            cli(TOOL, "verify", data=b'{"package_text":"PRIVATE"}',
+                invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_preview_normal_flow_reuses_author_and_binding_without_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

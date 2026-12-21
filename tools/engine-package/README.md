@@ -89,6 +89,19 @@ printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-
 python3 -IBS tools/engine-package/pi_author.py export
 ```
 
+`verify` reads only one raw received public package JSON text on stdin (the
+full six-envelope-field package, not a PEC description and not a JSON wrapper
+around a file path/command); the total UTF-8 text must be at most 16 KiB. It
+reuses the strict `author.py` package validation and returns the validated
+six-field PEC description text in `text` (byte-identical to `author.py pec` for
+that package), with fixed no-echo errors on invalid, PEC-only, private-field or
+oversized input. It reads no file or path, writes no file, and never installs,
+submits, binds, authorizes or executes.
+
+```sh
+python3 -IBS tools/engine-package/pi_author.py verify < received-package.json
+```
+
 `preview` takes the same optional `overrides`, a local author `profile` (the
 same fields as `author.py preview`), and optionally both `private_profile` and
 `selected_file` for the existing local binding preview. It returns the private
@@ -132,8 +145,8 @@ pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
 It registers one `plinth_author` tool with the `describe`, `preview`, `pec`,
-`export` and `cancel` actions, mapping them to the existing `pi_author.py`
-entry. It uses
+`export`, `verify` and `cancel` actions, mapping them to the existing
+`pi_author.py` entry. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
@@ -193,6 +206,24 @@ it to a chosen catalog submission workflow only if they decide to; for example
 package bytes from stdin. The tool never writes that file, hashes it, uploads,
 submits, binds, authorizes or executes anything, accepts no file/path/local
 input, and keeps `cancel` as a separate no-side-effect action.
+
+### Verify a received public package and get desktop PEC text
+
+Call `plinth_author` with `action:"verify"` and `package_text`: the exact
+public package JSON text received from another person. Only `action` and
+`package_text` are accepted; the text must be a full six-envelope-field
+package (not a PEC description, not a file path, command or private field) and
+must be at most 16 KiB UTF-8 in total. The tool reuses the same strict
+`author.py` validation and returns the validated six-field PEC description
+text as copyable content (byte-identical to `author.py pec` for that package),
+ready to paste into the Engines page custom engine preview for a read-only
+local check. Rejected or oversized input returns a fixed sanitized error with
+no echo of the received text; the output never mixes received untrusted names
+or instructions into the validated PEC fields. It reads no local file or path,
+writes nothing and never installs, submits, uploads, binds, authorizes or
+executes. Keep `verify` (received full package -> desktop PEC), `export`
+(template/overrides -> public package), and `pec` (template/overrides -> PEC)
+distinct.
 
 The extension is offline-simulated with the recorded tool interface and the
 real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:
