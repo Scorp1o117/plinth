@@ -399,6 +399,10 @@ impl Budget {
                 to: to_key.clone(),
                 bytes: found,
             };
+            // Moving ownership through either endpoint invalidates any older
+            // marker touching that key, so a stale claim can never reverse
+            // into a later owner's same-sized occupancy.
+            invalidate_claims_for_keys(l, &[from_key.as_str(), to_key.as_str()]);
             l.charged.remove(&from_key);
             l.charged.insert(to_key.clone(), found);
             l.claims.insert(token.clone(), claim.clone());
@@ -439,6 +443,9 @@ impl Budget {
                 );
             }
             l.claims.remove(&claim.token);
+            // Reversal moves a charge back through both endpoints too; clear
+            // every older marker touching either side in the same lock.
+            invalidate_claims_for_keys(l, &[claim.from.as_str(), claim.to.as_str()]);
             l.charged.remove(&claim.to);
             l.charged.insert(claim.from.clone(), claim.bytes);
             (Ok(()), true)
@@ -1363,6 +1370,35 @@ mod tests {
                 };
                 std::fs::write(result_file, outcome).unwrap();
             }
+            "chain_reuse" => {
+                let a = library.join("a");
+                let x = library.join("x");
+                let b = library.join("b");
+                let c = library.join("c");
+                charge_test_path(&budget, &a, 500);
+                charge_test_path(&budget, &x, 500);
+                let first = budget.claim_charge_transfer(&a, &b, 500).unwrap();
+                let second = budget.claim_charge_transfer(&b, &c, 500).unwrap();
+                let third = budget.claim_charge_transfer(&x, &b, 500).unwrap();
+                let ledger = library.join(FILE_NAME);
+                let before = std::fs::read(&ledger).unwrap();
+                let stale = budget.reverse_charge_claim(&first);
+                let unchanged = std::fs::read(&ledger).unwrap() == before;
+                let tokens: Vec<String> = budget
+                    .claims()
+                    .unwrap()
+                    .into_iter()
+                    .map(|claim| claim.token().to_string())
+                    .collect();
+                let outcome = format!(
+                    "stale={stale:?};unchanged={unchanged};tokens={tokens:?};first={};second={};third={};charged={:?}",
+                    first.token(),
+                    second.token(),
+                    third.token(),
+                    budget.charged_paths().unwrap()
+                );
+                std::fs::write(result_file, outcome).unwrap();
+            }
             other => panic!("unknown claim worker mode {other}"),
         }
     }
@@ -2009,6 +2045,314 @@ mod tests {
         assert_eq!(rest.bytes, 300);
         assert_eq!(budget2.used().unwrap(), 0);
         assert!(budget2.claims().unwrap().is_empty());
+    }
+
+
+
+    #[test]
+    fn claim_chain_reuse_rejects_stale_reversal_and_preserves_latest_owner() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 10_000);
+        let a = library.join("a");
+        let x = library.join("x");
+        let b = library.join("b");
+        let c = library.join("c");
+        charge_test_path(&budget, &a, 500);
+        charge_test_path(&budget, &x, 500);
+        assert_eq!(budget.used().unwrap(), 1000);
+
+        let first = budget.claim_charge_transfer(&a, &b, 500).unwrap();
+        assert_eq!(budget.claims().unwrap(), vec![first.clone()]);
+        let second = budget.claim_charge_transfer(&b, &c, 500).unwrap();
+        let claims_after_second = budget.claims().unwrap();
+        assert!(
+            !claims_after_second
+                .iter()
+                .any(|claim| claim.token() == first.token()),
+            "B->C must invalidate the earlier A->B claim: {claims_after_second:?}"
+        );
+        assert!(claims_after_second
+            .iter()
+            .any(|claim| claim.token() == second.token()));
+        let third = budget.claim_charge_transfer(&x, &b, 500).unwrap();
+        assert_eq!(budget.used().unwrap(), 1000);
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("b".to_string(), 500), ("c".to_string(), 500)]
+        );
+
+        let ledger = library.join(FILE_NAME);
+        let before = std::fs::read(&ledger).unwrap();
+        let stale_first = budget.reverse_charge_claim(&first).unwrap_err();
+        assert!(
+            matches!(stale_first, ChargeClaimError::ClaimLost { .. }),
+            "stale A->B reversal must fail against X's new B occupancy: {stale_first}"
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("b".to_string(), 500), ("c".to_string(), 500)],
+            "X's new B occupancy must remain untouched"
+        );
+        let claims = budget.claims().unwrap();
+        assert_eq!(claims, vec![third.clone()]);
+        assert_eq!(claims[0].from_key(), "x");
+        assert_eq!(claims[0].to_key(), "b");
+        assert_eq!(claims[0].bytes(), 500);
+        let stale_second = budget.reverse_charge_claim(&second).unwrap_err();
+        assert!(
+            matches!(stale_second, ChargeClaimError::ClaimLost { .. }),
+            "stale B->C reversal must fail: {stale_second}"
+        );
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+
+        let reopened = Budget::new(library, 10_000);
+        assert_eq!(reopened.claims().unwrap(), vec![third.clone()]);
+        assert_eq!(reopened.reverse_charge_claim(&first), Err(ChargeClaimError::ClaimLost {
+            token: first.token.clone(),
+        }));
+        assert_eq!(std::fs::read(&ledger).unwrap(), before);
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![("b".to_string(), 500), ("c".to_string(), 500)]
+        );
+        reopened.reverse_charge_claim(&third).unwrap();
+        assert!(reopened.claims().unwrap().is_empty());
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![("c".to_string(), 500), ("x".to_string(), 500)]
+        );
+    }
+
+    #[test]
+    fn claim_and_reverse_success_invalidate_touching_claims_but_keep_unrelated() {
+        let d = lib();
+        let library = d.path();
+        let budget = Budget::new(library, 20_000);
+        let a = library.join("a");
+        let b = library.join("b");
+        let c = library.join("c");
+        let dpath = library.join("d");
+        let e = library.join("e");
+        let x = library.join("x");
+        charge_test_path(&budget, &a, 500);
+        charge_test_path(&budget, &dpath, 500);
+        charge_test_path(&budget, &x, 500);
+        let unrelated = budget.claim_charge_transfer(&dpath, &e, 500).unwrap();
+        let claim_ab = budget.claim_charge_transfer(&a, &b, 500).unwrap();
+        let claims = budget.claims().unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().any(|claim| claim == &unrelated));
+        assert!(claims.iter().any(|claim| claim == &claim_ab));
+
+        let claim_bc = budget.claim_charge_transfer(&b, &c, 500).unwrap();
+        let claims = budget.claims().unwrap();
+        assert_eq!(claims.len(), 2, "{claims:?}");
+        assert!(claims.iter().any(|claim| claim == &unrelated));
+        assert!(claims.iter().any(|claim| claim == &claim_bc));
+        assert!(!claims.iter().any(|claim| claim == &claim_ab));
+
+        // Inject legacy/overlapping markers touching both ends of claim_bc;
+        // a successful reversal must invalidate them in the same locked write,
+        // while an unrelated claim stays intact.
+        let ledger = library.join(FILE_NAME);
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        let claims_obj = value["claims"].as_object_mut().unwrap();
+        claims_obj.insert(
+            "stale-c".into(),
+            serde_json::json!({"token":"stale-c","from":"ghost","to":"c","bytes":500}),
+        );
+        claims_obj.insert(
+            "stale-b".into(),
+            serde_json::json!({"token":"stale-b","from":"b","to":"ghost2","bytes":500}),
+        );
+        std::fs::write(&ledger, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        budget.reverse_charge_claim(&claim_bc).unwrap();
+        assert_eq!(budget.claims().unwrap(), vec![unrelated.clone()]);
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![
+                ("b".to_string(), 500),
+                ("e".to_string(), 500),
+                ("x".to_string(), 500),
+            ]
+        );
+
+        // Failed claim transfer and failed reversal must not modify any other
+        // records/claims (including unrelated and current ownership markers).
+        let d2 = lib();
+        let library2 = d2.path();
+        let budget2 = Budget::new(library2, 20_000);
+        let u1 = library2.join("u1");
+        let u2 = library2.join("u2");
+        let a2 = library2.join("a2");
+        let x2 = library2.join("x2");
+        let f2 = library2.join("f2");
+        let occupied = library2.join("occupied");
+        charge_test_path(&budget2, &u1, 500);
+        charge_test_path(&budget2, &a2, 500);
+        charge_test_path(&budget2, &x2, 500);
+        charge_test_path(&budget2, &occupied, 500);
+        let unrelated2 = budget2.claim_charge_transfer(&u1, &u2, 500).unwrap();
+        let current = budget2.claim_charge_transfer(&x2, &f2, 500).unwrap();
+        let ledger2 = library2.join(FILE_NAME);
+        let before_failed_claim = std::fs::read(&ledger2).unwrap();
+        assert_eq!(
+            budget2.claim_charge_transfer(&a2, &occupied, 500),
+            Err(ChargeClaimError::TargetOccupied {
+                key: "occupied".into(),
+                bytes: 500,
+            })
+        );
+        assert_eq!(std::fs::read(&ledger2).unwrap(), before_failed_claim);
+        let claims = budget2.claims().unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().any(|claim| claim == &unrelated2));
+        assert!(claims.iter().any(|claim| claim == &current));
+
+        // Put an unexpected charge back on the claimed source key: reversal
+        // fails diagnostically without changing the ledger or other claims.
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger2).unwrap()).unwrap();
+        value["charged"]["x2"] = serde_json::json!(50);
+        std::fs::write(&ledger2, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        let before_failed_reverse = std::fs::read(&ledger2).unwrap();
+        assert_eq!(
+            budget2.reverse_charge_claim(&current),
+            Err(ChargeClaimError::ReverseTargetOccupied {
+                token: current.token.clone(),
+                key: "x2".into(),
+                bytes: 50,
+            })
+        );
+        assert_eq!(std::fs::read(&ledger2).unwrap(), before_failed_reverse);
+        let reopened2 = Budget::new(library2, 20_000);
+        let claims = reopened2.claims().unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().any(|claim| claim == &unrelated2));
+        assert!(claims.iter().any(|claim| claim == &current));
+        let charged = reopened2.charged_paths().unwrap();
+        assert_eq!(
+            charged
+                .iter()
+                .find(|(key, _)| key == "u2")
+                .map(|(_, value)| *value),
+            Some(500)
+        );
+        assert_eq!(
+            charged
+                .iter()
+                .find(|(key, _)| key == "f2")
+                .map(|(_, value)| *value),
+            Some(500)
+        );
+
+        // Reverse, reuse the target with a different source, and reject the
+        // earlier marker even after reopening.
+        let d3 = lib();
+        let library3 = d3.path();
+        let budget3 = Budget::new(library3, 20_000);
+        let a3 = library3.join("a3");
+        let x3 = library3.join("x3");
+        let b3 = library3.join("b3");
+        charge_test_path(&budget3, &a3, 500);
+        charge_test_path(&budget3, &x3, 500);
+        let old = budget3.claim_charge_transfer(&a3, &b3, 500).unwrap();
+        budget3.reverse_charge_claim(&old).unwrap();
+        assert!(budget3.claims().unwrap().is_empty());
+        assert_eq!(
+            budget3.charged_paths().unwrap(),
+            vec![("a3".to_string(), 500), ("x3".to_string(), 500)]
+        );
+        let fresh = budget3.claim_charge_transfer(&x3, &b3, 500).unwrap();
+        assert_eq!(budget3.claims().unwrap(), vec![fresh.clone()]);
+        let ledger3 = library3.join(FILE_NAME);
+        let before_stale = std::fs::read(&ledger3).unwrap();
+        assert_eq!(
+            budget3.reverse_charge_claim(&old),
+            Err(ChargeClaimError::ClaimLost {
+                token: old.token.clone(),
+            })
+        );
+        assert_eq!(std::fs::read(&ledger3).unwrap(), before_stale);
+        let reopened3 = Budget::new(library3, 20_000);
+        assert_eq!(reopened3.claims().unwrap(), vec![fresh.clone()]);
+        let charged3 = reopened3.charged_paths().unwrap();
+        assert!(charged3.contains(&("b3".to_string(), 500)));
+        assert!(charged3.contains(&("a3".to_string(), 500)));
+        reopened3.reverse_charge_claim(&fresh).unwrap();
+        assert!(reopened3.claims().unwrap().is_empty());
+        let charged3 = reopened3.charged_paths().unwrap();
+        assert!(charged3.contains(&("a3".to_string(), 500)));
+        assert!(charged3.contains(&("x3".to_string(), 500)));
+    }
+
+
+    #[test]
+    fn real_process_chain_reuse_stale_reversal_fails_and_preserves_latest_claim() {
+        let d = lib();
+        let library = d.path();
+        let result = library.join("chain-reuse.txt");
+        let mut child = spawn_claim_worker(
+            "chain_reuse",
+            &[
+                ("PLINTH_CLAIM_LIB", library.display().to_string()),
+                ("PLINTH_CLAIM_LIMIT", "10000".into()),
+                ("PLINTH_CLAIM_RESULT", result.display().to_string()),
+            ],
+        );
+        wait_for_file(&result);
+        assert!(child.wait().unwrap().success());
+        let outcome = std::fs::read_to_string(&result).unwrap();
+        assert!(outcome.contains("stale=Err(ClaimLost"), "{outcome}");
+        assert!(outcome.contains("unchanged=true"), "{outcome}");
+        assert!(outcome.contains("charged=[(\"b\", 500), (\"c\", 500)]"), "{outcome}");
+        let third_token = outcome
+            .split("third=")
+            .nth(1)
+            .and_then(|rest| rest.split(';').next())
+            .unwrap()
+            .to_string();
+        assert!(outcome.contains(&format!("tokens=[\"{third_token}\"]")), "{outcome}");
+
+        let reopened = Budget::new(library, 10_000);
+        let claims = reopened.claims().unwrap();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].token(), third_token);
+        assert_eq!(claims[0].from_key(), "x");
+        assert_eq!(claims[0].to_key(), "b");
+        assert_eq!(claims[0].bytes(), 500);
+        assert_eq!(
+            reopened.charged_paths().unwrap(),
+            vec![("b".to_string(), 500), ("c".to_string(), 500)]
+        );
+        assert!(matches!(
+            reopened.reverse_charge_claim(&ChargeClaim {
+                token: outcome
+                    .split("first=")
+                    .nth(1)
+                    .and_then(|rest| rest.split(';').next())
+                    .unwrap()
+                    .to_string(),
+                from: "a".into(),
+                to: "b".into(),
+                bytes: 500,
+            }),
+            Err(ChargeClaimError::ClaimLost { .. })
+        ));
+        assert_eq!(reopened.claims().unwrap(), claims);
+        opened_after_reopen_check(&reopened, claims[0].clone());
+    }
+
+    fn opened_after_reopen_check(budget: &Budget, latest: ChargeClaim) {
+        budget.reverse_charge_claim(&latest).unwrap();
+        assert!(budget.claims().unwrap().is_empty());
+        assert_eq!(
+            budget.charged_paths().unwrap(),
+            vec![("c".to_string(), 500), ("x".to_string(), 500)]
+        );
     }
 
 }
