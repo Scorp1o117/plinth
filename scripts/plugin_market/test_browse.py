@@ -185,8 +185,32 @@ class BrowseTest(unittest.TestCase):
         other_digest = sha256(other_raw).hexdigest()
         newer = RAW.replace(b"1.0.0", b"2.0.0")
         newer_digest = sha256(newer).hexdigest()
+        basalt = json.loads(RAW)
+        basalt["id"] = "basalt-demo"
+        basalt["name"] = "Basalt Demo"
+        basalt["engine"] = dict(basalt["engine"], engine_id="basalt-demo",
+                                executable="bin/basalt", formats=["basalt_pack"])
+        basalt_raw = browser.author.encode(basalt)
+        basalt_digest = sha256(basalt_raw).hexdigest()
+        strata = json.loads(RAW)
+        strata["id"] = "strata-demo"
+        strata["name"] = "Strata Demo"
+        strata["engine"] = dict(strata["engine"], engine_id="strata-demo",
+                                executable="bin/strata", formats=["strata_pack"])
+        strata_raw = browser.author.encode(strata)
+        strata_digest = sha256(strata_raw).hexdigest()
+        empty_pkg = json.loads(RAW)
+        empty_pkg["id"] = "empty-demo"
+        empty_pkg["name"] = "Empty Demo"
+        empty_pkg["engine"] = dict(empty_pkg["engine"], engine_id="empty-demo",
+                                   executable="bin/empty", formats=[])
+        empty_raw = browser.author.encode(empty_pkg)
+        empty_digest = sha256(empty_raw).hexdigest()
         self.catalog("submit", "alice", other_digest, data=other_raw)
         self.catalog("submit", "alice", newer_digest, data=newer)
+        self.catalog("submit", "alice", basalt_digest, data=basalt_raw)
+        self.catalog("submit", "alice", strata_digest, data=strata_raw)
+        self.catalog("submit", "alice", empty_digest, data=empty_raw)
         before = self.snapshot()
 
         by_name = self.browse("--json", "--query", "firefly", data=b"2\n")
@@ -222,6 +246,84 @@ class BrowseTest(unittest.TestCase):
                          {"status": "cancelled", "binding_written": False})
         self.assertIn(b"(none)", empty.stderr)
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        by_gguf = self.browse("--json", "--format", "gguf", data=b"3" + bytes([10]))
+        self.assertEqual(by_gguf.returncode, 0, by_gguf.stderr)
+        self.assertIn(b"filter: declared format 'gguf'", by_gguf.stderr)
+        self.assertIn(b"declaration only", by_gguf.stderr)
+        self.assertIn(b"not rejected", by_gguf.stderr)
+        self.assertIn(b"1. alice/firefly-demo@1.0.0", by_gguf.stderr)
+        self.assertIn(b"2. alice/other-demo@1.0.0", by_gguf.stderr)
+        self.assertIn(b"3. alice/firefly-demo@2.0.0", by_gguf.stderr)
+        self.assertNotIn(b"basalt-demo", by_gguf.stderr)
+        self.assertNotIn(b"strata-demo", by_gguf.stderr)
+        self.assertNotIn(b"empty-demo", by_gguf.stderr)
+        gguf_view = json.loads(by_gguf.stdout)
+        self.assertEqual(gguf_view["selection"]["share"], "alice/firefly-demo@2.0.0")
+        self.assertEqual(gguf_view["preview"]["package"]["sha256"], newer_digest)
+        by_strata = self.browse("--json", "--format=strata_pack", data=b"4" + bytes([10]))
+        self.assertEqual(by_strata.returncode, 0, by_strata.stderr)
+        self.assertIn(b"filter: declared format 'strata_pack'", by_strata.stderr)
+        self.assertIn(b"4. alice/strata-demo@1.0.0", by_strata.stderr)
+        strata_view = json.loads(by_strata.stdout)
+        self.assertEqual(strata_view["selection"]["share"], "alice/strata-demo@1.0.0")
+        self.assertEqual(strata_view["preview"]["package"]["sha256"], strata_digest)
+        self.assertFalse(strata_view["preview"]["preview"]["declared"])
+        self.assertEqual(strata_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(strata_view["preview"]["package"]["verified"])
+        combined = self.browse("--json", "--query", "demo", "--format", "basalt_pack",
+                               data=b"1" + bytes([10]))
+        self.assertEqual(combined.returncode, 0, combined.stderr)
+        self.assertIn(b"filter: 'demo'", combined.stderr)
+        self.assertIn(b"filter: declared format 'basalt_pack'", combined.stderr)
+        self.assertIn(b"1. alice/basalt-demo@1.0.0", combined.stderr)
+        self.assertNotIn(b"firefly-demo", combined.stderr)
+        combined_view = json.loads(combined.stdout)
+        self.assertEqual(combined_view["selection"]["share"], "alice/basalt-demo@1.0.0")
+        self.assertEqual(combined_view["preview"]["package"]["sha256"], basalt_digest)
+        self.assertTrue(combined_view["preview"]["preview"]["declared"])
+        self.assertEqual(combined_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(combined_view["preview"]["package"]["verified"])
+        for options in (("--format", "strata_pack", "--query", "basalt"),
+                        ("--format", "unknown-format")):
+            with self.subTest(no_match=options):
+                nomatch = self.browse("--json", *options, data=bytes([10]))
+                self.assertEqual(nomatch.returncode, 0, nomatch.stderr)
+                self.assertEqual(json.loads(nomatch.stdout),
+                                 {"status": "cancelled", "binding_written": False})
+                self.assertIn(b"(none)", nomatch.stderr)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(list(self.profile.iterdir()), [])
+        pec_format = self.browse("--pec", "--format", "strata_pack", "--query", "strata",
+                                 data=("alice/strata-demo@1.0.0" + chr(10)).encode())
+        self.assertEqual(pec_format.returncode, 0, pec_format.stderr)
+        self.assertEqual(pec_format.stdout, self.author_pec(strata_raw))
+        self.assertEqual(set(json.loads(pec_format.stdout)),
+                         {"schema", "contract", "engine_id", "executable", "args", "formats"})
+        self.assertNotIn(str(self.root).encode(), pec_format.stdout)
+        self.assertFalse(pec_format.stdout.endswith(bytes([10])))
+        default_unknown = self.browse("--json", data=b"6" + bytes([10]))
+        self.assertEqual(default_unknown.returncode, 0, default_unknown.stderr)
+        unknown_view = json.loads(default_unknown.stdout)
+        self.assertEqual(unknown_view["selection"]["share"], "alice/empty-demo@1.0.0")
+        self.assertEqual(unknown_view["preview"]["package"]["sha256"], empty_digest)
+        self.assertFalse(unknown_view["preview"]["preview"]["declared"])
+        self.assertEqual(unknown_view["preview"]["preview"]["support"], "unknown")
+        self.assertFalse(unknown_view["preview"]["package"]["verified"])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--format", "strata_pack")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/strata-demo@1.0.0")
+        changed_format = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"4" + bytes([10]))
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), changed_format)
         self.assertEqual(list(self.profile.iterdir()), [])
 
         proc = self.start_browse("--json", "--query", "firefly")

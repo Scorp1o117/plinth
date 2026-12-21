@@ -12,8 +12,8 @@ from scripts.plugin_market import link, private_catalog as catalog
 from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
-USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--compare-old OLD_SHARE] [--json] or "
-         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] --pec")
+USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--format FORMAT] [--compare-old OLD_SHARE] [--json] or "
+         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] --pec")
 
 
 class Unavailable(ValueError):
@@ -256,6 +256,47 @@ def split_compare(args):
     return compare_old, rest
 
 
+def filter_declared_format(market, available, wanted):
+    needle = wanted.casefold()
+    matched = []
+    for item in available:
+        _, raw = market.fetch(item["share"])
+        declared = author.run("pec", raw).get("formats", [])
+        if any(value.casefold() == needle for value in declared):
+            matched.append(item)
+    return matched
+
+
+def split_format(args):
+    format_filter = None
+    rest = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        matched = False
+        if arg == "--format":
+            if index + 1 >= len(args):
+                raise Unavailable("expected a declared format after --format")
+            value = args[index + 1]
+            step = 2
+            matched = True
+        elif arg.startswith("--format="):
+            value = arg[len("--format="):]
+            step = 1
+            matched = True
+        if not matched:
+            rest.append(arg)
+            index += 1
+            continue
+        if format_filter is not None:
+            raise Unavailable("use --format once")
+        if not value:
+            raise Unavailable("expected a declared format after --format")
+        format_filter = value
+        index += step
+    return format_filter, rest
+
+
 def split_query(args):
     query = ""
     found = False
@@ -286,6 +327,7 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     as_pec = "--pec" in args
     args = [arg for arg in args if arg not in ("--json", "--pec")]
     query, args = split_query(args)
+    format_filter, args = split_format(args)
     compare_old, args = split_compare(args)
     author.require(not (as_json and as_pec), "choose --json or --pec, not both")
     if as_pec and compare_old is not None:
@@ -316,6 +358,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
             market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None,
                                            history=history)
             available = entries(market, query)
+            if format_filter is not None:
+                available = filter_declared_format(market, available, format_filter)
             old_listed = history.get(compare_old) if compare_old is not None else None
             if compare_old is not None and old_listed is None:
                 raise Unavailable("unknown old share")
@@ -323,6 +367,10 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         print("Available packages:", file=prompt, flush=True)
         if query.strip():
             print(f"  filter: {query.strip()!r}", file=prompt, flush=True)
+        if format_filter is not None:
+            print(f"  filter: declared format {format_filter!r} "
+                  "(declaration only; unlisted remains unknown, not rejected)",
+                  file=prompt, flush=True)
         if not available:
             print("  (none)", file=prompt, flush=True)
         for index, item in enumerate(available, 1):
