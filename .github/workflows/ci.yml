@@ -169,6 +169,21 @@ jobs:
             'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
             'tickets::tests::ticket_holder_send_sync_contract',
           ].map(name => 'real::byok::turn::https::models::' + name)
+            .concat([
+              'host_turns_require_verified_owner_token',
+              'host_turns_same_label_replacement_revokes_old_ticket',
+              'host_turns_tray_hide_cancel_close_and_destroy',
+              'host_turns_invalidation_during_confirmation_and_late_reply_discarded',
+              'host_turns_and_listing_tickets_are_isolated',
+              'host_turns_native_presenter_binds_one_selected_summary_and_owner',
+              'host_turns_native_presenter_rejects_cancel_tamper_and_window_loss',
+              'host_turns_native_presenter_rejects_receipt_for_another_summary',
+              'host_turns_native_presenter_discards_late_reply_after_window_loss',
+              'host_turns_wiring_attach_reuses_owner_and_replaces_old',
+              'host_turns_wiring_cancel_close_destroy_and_reopen',
+              'host_turns_wiring_keeps_listing_lifecycle_isolated',
+              'host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it',
+            ].map(name => 'real::byok::turn::tests::' + name))
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
             { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
