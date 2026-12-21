@@ -1299,3 +1299,236 @@ fn selection_recheck_enforces_verification_unpack_budget_without_changing_old_se
     assert_eq!(exact_budget.used().unwrap(), 0);
     no_proof_or_stage_leftovers(lib);
 }
+
+#[test]
+fn verified_release_identity_ignores_feed_metadata_but_keeps_identity_and_applicability() {
+    let package = synthetic_archive_package(
+        b"identity payload",
+        "0.1.77",
+        "build-identity",
+        "v0.2.30",
+    );
+    let base = &package.asset;
+    let mut refreshed = base.clone();
+    refreshed.feed = Feed::LinuxArm64;
+    refreshed.release = "v0.2.31".into();
+    refreshed.sequence = 9;
+    refreshed.feed_sha256 = "b".repeat(64);
+    assert!(same_verified_release(base, &refreshed));
+    assert!(same_verified_release(base, base));
+
+    let mut changed_key = base.clone();
+    changed_key.key.version = "0.1.99".into();
+    assert!(!same_verified_release(base, &changed_key));
+
+    let mut changed_tag = base.clone();
+    changed_tag.source.tag = "v0.2.31".into();
+    assert!(!same_verified_release(base, &changed_tag));
+
+    let mut changed_url = base.clone();
+    changed_url.source.url = "https://example.invalid/archive.zip".into();
+    assert!(!same_verified_release(base, &changed_url));
+
+    let mut changed_name = base.clone();
+    changed_name.source.name = "other.zip".into();
+    assert!(!same_verified_release(base, &changed_name));
+
+    let mut changed_size = base.clone();
+    changed_size.source.size += 1;
+    assert!(!same_verified_release(base, &changed_size));
+
+    let mut changed_sha = base.clone();
+    changed_sha.source.sha256 = "c".repeat(64);
+    assert!(!same_verified_release(base, &changed_sha));
+
+    let mut changed_runtime = base.clone();
+    changed_runtime.min_runtime = Some(serde_json::from_value(json!("1.0.0")).unwrap());
+    assert!(!same_verified_release(base, &changed_runtime));
+
+    let mut changed_archs = base.clone();
+    changed_archs.archs = vec!["sm_90".into()];
+    assert!(!same_verified_release(base, &changed_archs));
+}
+
+#[test]
+fn feed_refresh_reuses_verified_install_without_transfer_or_receipt_change() {
+    let synthetic = setup_synthetic_library();
+    let (_, pointer) = activate_saved_selection(&synthetic);
+    let library = synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"refresh payload",
+        "0.1.77",
+        "build-refresh",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let (result, downloader) =
+        install_archive_package(library, &doc, &package, None, &NoProgress, false);
+    let installed = result.unwrap();
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
+    let receipt_path = installed.root.join(RECEIPT_FILE);
+    let receipt_before = fs::read(&receipt_path).unwrap();
+    let record_path = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let record_before = fs::read(&record_path).unwrap();
+    let archive_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let archive_before = fs::read(&archive_path).unwrap();
+
+    let mut refreshed_asset = package.asset.clone();
+    refreshed_asset.release = "v0.2.31".into();
+    refreshed_asset.sequence = 9;
+    refreshed_asset.feed_sha256 = "b".repeat(64);
+    let refreshed = SyntheticArchivePackage {
+        asset: refreshed_asset,
+        target: package.target.clone(),
+        archive: package.archive.clone(),
+        unpacked_bytes: package.unpacked_bytes,
+        entry: package.entry.clone(),
+    };
+    let (result, downloader) =
+        install_archive_package(library, &doc, &refreshed, None, &NoProgress, false);
+    let reused = result.unwrap();
+    assert_eq!(reused.root, installed.root);
+    assert_eq!(reused.key, installed.key);
+    assert_eq!(reused.source.as_ref(), Some(&package.asset));
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    assert_eq!(fs::read(&record_path).unwrap(), record_before);
+    assert_eq!(fs::read(&archive_path).unwrap(), archive_before);
+    assert_eq!(active_pointer_bytes(library), pointer);
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn feed_refresh_still_rejects_substantive_changes_and_stale_manifest() {
+    let synthetic = setup_synthetic_library();
+    let (_, pointer) = activate_saved_selection(&synthetic);
+    let library = synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"substantive payload",
+        "0.1.77",
+        "build-substantive",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let (result, _) = install_archive_package(library, &doc, &package, None, &NoProgress, false);
+    let installed = result.unwrap();
+    let receipt_path = installed.root.join(RECEIPT_FILE);
+    let receipt_before = fs::read(&receipt_path).unwrap();
+
+    let mut changed_runtime_asset = package.asset.clone();
+    changed_runtime_asset.min_runtime = Some(serde_json::from_value(json!("1.0.0")).unwrap());
+    let changed_runtime = SyntheticArchivePackage {
+        asset: changed_runtime_asset,
+        target: package.target.clone(),
+        archive: package.archive.clone(),
+        unpacked_bytes: package.unpacked_bytes,
+        entry: package.entry.clone(),
+    };
+    let (result, downloader) =
+        install_archive_package(library, &doc, &changed_runtime, None, &NoProgress, false);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("another release already occupies"), "{error}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    assert_eq!(active_pointer_bytes(library), pointer);
+
+    let mut changed_archs_asset = package.asset.clone();
+    changed_archs_asset.archs = vec!["sm_90".into()];
+    let changed_archs = SyntheticArchivePackage {
+        asset: changed_archs_asset,
+        target: package.target.clone(),
+        archive: package.archive.clone(),
+        unpacked_bytes: package.unpacked_bytes,
+        entry: package.entry.clone(),
+    };
+    let (result, downloader) =
+        install_archive_package(library, &doc, &changed_archs, None, &NoProgress, false);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("another release already occupies"), "{error}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    assert_eq!(active_pointer_bytes(library), pointer);
+
+    let mut refreshed_asset = package.asset.clone();
+    refreshed_asset.release = "v0.2.31".into();
+    refreshed_asset.sequence = 9;
+    refreshed_asset.feed_sha256 = "b".repeat(64);
+    let refreshed = SyntheticArchivePackage {
+        asset: refreshed_asset,
+        target: package.target.clone(),
+        archive: package.archive.clone(),
+        unpacked_bytes: package.unpacked_bytes,
+        entry: package.entry.clone(),
+    };
+    let cache = library.join("cache").join("engines");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("manifest-trust.json"), br#"{"sequence":8}"#).unwrap();
+    let (result, downloader) =
+        install_archive_package(library, &doc, &refreshed, None, &NoProgress, false);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("newer engine manifest"), "{error}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    assert_eq!(active_pointer_bytes(library), pointer);
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn feed_refresh_does_not_bypass_manifest_withdrawal_or_archive_integrity() {
+    let library = tempdir().unwrap();
+    let lib = library.path();
+    let package = synthetic_archive_package(
+        b"withdrawal payload",
+        "0.1.77",
+        "build-withdrawal",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let (result, _) = install_archive_package(lib, &doc, &package, None, &NoProgress, false);
+    let installed = result.unwrap();
+    let receipt_path = installed.root.join(RECEIPT_FILE);
+    let receipt_before = fs::read(&receipt_path).unwrap();
+
+    let mut refreshed_asset = package.asset.clone();
+    refreshed_asset.release = "v0.2.31".into();
+    refreshed_asset.sequence = 9;
+    refreshed_asset.feed_sha256 = "b".repeat(64);
+    let refreshed = SyntheticArchivePackage {
+        asset: refreshed_asset,
+        target: package.target.clone(),
+        archive: package.archive.clone(),
+        unpacked_bytes: package.unpacked_bytes,
+        entry: package.entry.clone(),
+    };
+
+    // A current manifest that no longer lists the release withdraws it: the
+    // refreshed feed cannot reuse the installed package or re-download it.
+    let withdrawn_doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[]);
+    let (result, downloader) =
+        install_archive_package(lib, &withdrawn_doc, &refreshed, None, &NoProgress, false);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("verified manifest"), "{error}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+
+    // The retained archive proof must still match the signed digest.
+    let archive_path = lib
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let mut tampered = fs::read(&archive_path).unwrap();
+    tampered[0] ^= 1;
+    fs::write(&archive_path, tampered).unwrap();
+    let (result, downloader) =
+        install_archive_package(lib, &doc, &refreshed, None, &NoProgress, false);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("left untouched"), "{error}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
+    no_proof_or_stage_leftovers(lib);
+}

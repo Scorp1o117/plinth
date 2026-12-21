@@ -1030,6 +1030,18 @@ fn install_lock(library: &Path, key: &Key) -> Result<File> {
     Ok(file)
 }
 
+/// Trusted package identity and applicability survive a feed refresh: exact
+/// key, producer/archive identity, minimum runtime and architectures must
+/// match. `feed`, the feed's `release` label, `sequence` and `feed_sha256` are
+/// snapshot metadata that legitimately change when a newer feed lists the same
+/// signed producer archive; they are not package identity.
+fn same_verified_release(existing: &Asset, incoming: &Asset) -> bool {
+    existing.key == incoming.key
+        && existing.source == incoming.source
+        && existing.min_runtime == incoming.min_runtime
+        && existing.archs == incoming.archs
+}
+
 fn check_target(current: &ManifestState, asset: &Asset, target: &TargetFile) -> Result<()> {
     require(
         target.trust.is_trusted()
@@ -1244,7 +1256,10 @@ fn install_verified_prepared(
             "destination holds another package",
         )?;
         require(
-            existing.source.as_ref() == Some(asset),
+            existing
+                .source
+                .as_ref()
+                .is_some_and(|old| same_verified_release(old, asset)),
             "another release already occupies this package destination; refusing to replace it",
         )?;
         host.current_manifest()?;
