@@ -105,6 +105,9 @@ class PiAuthor(unittest.TestCase):
                              ("external", "unknown"))
             self.assertNotIn("start_confirmation", result["binding"])
             self.assertNotIn("start_confirmation", result)
+            expected_entries = {"PRIVATE engine", "PRIVATE-profile", "cwd"}
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             expected_entries)
             self.assertEqual(list(profile.iterdir()), [])
             self.assertEqual(list(cwd.iterdir()), [])
             self.assertEqual(engine.read_bytes(), b"inert data")
@@ -115,6 +118,8 @@ class PiAuthor(unittest.TestCase):
             self.assertEqual(simple["preview"], author_view)
             self.assertEqual(list(profile.iterdir()), [])
             self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             expected_entries)
 
     def test_cancel_is_explicit_and_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -133,13 +138,39 @@ class PiAuthor(unittest.TestCase):
             self.assertEqual(result, {"action": "cancel", "cancelled": True,
                                       "writes_nothing": True, "authorized": False,
                                       "executed": False})
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-B", str(TOOL), "cancel"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                cwd=cwd)
+            try:
+                try:
+                    code = proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.fail("cancel blocked reading standard input")
+                out, err = proc.stdout.read(), proc.stderr.read()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    stream.close()
+            self.assertEqual((code, err), (0, b""))
+            self.assertEqual(json.loads(out), result)
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             {"PRIVATE engine", "PRIVATE-profile", "cwd"})
             self.assertEqual(list(profile.iterdir()), [])
             self.assertEqual(list(cwd.iterdir()), [])
             self.assertEqual(engine.read_bytes(), b"inert data")
 
     def test_invalid_or_mismatched_requests_are_not_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cwd = Path(tmp)
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            profile = directory / "PRIVATE-profile"
+            profile.mkdir()
+            engine = directory / "PRIVATE engine"
+            engine.write_bytes(b"inert data")
             cli(TOOL, "unknown", invalid=True, cwd=cwd)
             cli(TOOL, "describe", data={"overrides": {"author": "PRIVATE"}},
                 invalid=True, cwd=cwd)
@@ -147,7 +178,22 @@ class PiAuthor(unittest.TestCase):
                                        "private_profile": "PRIVATE"}, invalid=True, cwd=cwd)
             cli(TOOL, "preview", data={"profile": dict(PARAMS, port=True)},
                 invalid=True, cwd=cwd)
+            cli(TOOL, "describe", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            params = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+                      "port": 9300, "context": 2048, "gpu_layers": 0,
+                      "format": "gguf"}
+            for field in ("private_profile", "selected_file"):
+                request = {"profile": params, "private_profile": str(profile),
+                           "selected_file": str(engine)}
+                request[field] = chr(0)
+                cli(TOOL, "preview", data=request, invalid=True, cwd=cwd)
+            cli(TOOL, "preview", data=bytes([255]), invalid=True, cwd=cwd)
+            self.assertEqual({entry.name for entry in directory.iterdir()},
+                             {"PRIVATE engine", "PRIVATE-profile", "cwd"})
+            self.assertEqual(list(profile.iterdir()), [])
             self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(engine.read_bytes(), b"inert data")
 
 
 if __name__ == "__main__":

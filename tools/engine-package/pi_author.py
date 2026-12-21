@@ -70,6 +70,9 @@ def preview(request):
         author.require(isinstance(profile, str) and profile
                        and isinstance(selected, str) and selected,
                        "expected private profile and selected file paths")
+        # binding.plan resolves the existing private profile directory and
+        # reads/hashes only the caller-selected absolute regular file, without
+        # opening the store or writing anything.
         result["binding"] = binding.plan(profile, author.encode(package),
                                          result["package_sha256"], selected)
     return result
@@ -83,6 +86,7 @@ def run(action, raw):
     author.require(action in ACTIONS, "usage: pi_author.py describe|preview|cancel")
     if action == "cancel":
         return cancel()
+    author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
     request = {} if action == "describe" and not raw.strip() else author.decode(raw)
     if action == "describe":
         return describe(request)
@@ -95,7 +99,9 @@ if __name__ == "__main__":
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")
-    except (author.Invalid, OSError, UnicodeError, RuntimeError) as error:
-        print(str(error) if isinstance(error, author.Invalid)
-              else "check the local file and private profile", file=sys.stderr)
+    except author.Invalid as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(2)
+    except (OSError, UnicodeError, RuntimeError, ValueError, TypeError):
+        print("check the local file and private profile", file=sys.stderr)
         sys.exit(2)
