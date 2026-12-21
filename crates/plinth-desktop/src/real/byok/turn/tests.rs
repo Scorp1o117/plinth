@@ -3,6 +3,7 @@ use super::super::{remove, save, KeyRef, Save, INVALID};
 use super::*;
 use plinth_runtime::secrets::MemorySecrets;
 use std::io::{Read, Write};
+use std::sync::atomic::AtomicUsize;
 use std::net::{TcpListener, TcpStream};
 
 // Compatibility adapter for the original #424 callback fixtures only.
@@ -600,7 +601,7 @@ fn turn_draft(profile: &Profile) -> super::super::Draft {
     super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }
 }
 
-fn approve_units(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec<u16>> {
+fn approve_units(_: usize, doc: &[u16], live: Live) -> Option<Vec<u16>> {
     assert!(live());
     Some(doc.to_vec())
 }
@@ -612,7 +613,7 @@ fn approve_listing(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec
 
 #[test]
 fn host_turns_require_verified_owner_token() {
-    type HostPresenter = fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>>;
+    type HostPresenter = fn(usize, &[u16], Live) -> Option<Vec<u16>>;
     fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<HostTurns<HostPresenter>>();
     assert_send_sync::<Arc<HostTurns<HostPresenter>>>();
@@ -730,7 +731,7 @@ fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
     let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
     let owner = main.owner.clone();
     let presenter_main = main.clone();
-    let host = HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: &dyn Fn() -> bool| {
+    let host = HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
         assert!(live());
         presenter_main.destroy();
         assert!(!live());
@@ -820,4 +821,204 @@ fn host_turns_and_listing_tickets_are_isolated() {
     listing.cancel("list-3").unwrap();
     assert_eq!(*listing_session.generation.borrow(), listing_before + 1);
     assert!(turn.review_with(&turn_main.owner, "turn-3", never).is_err());
+}
+
+const SUMMARY: &str = "  本地摘要：仅这一段。\n第二行稍长  ";
+const HISTORY: &str = "HISTORY-MUST-NOT-APPEAR";
+const DRAFT: &str = "UNSENT-DRAFT-MUST-NOT-APPEAR";
+
+fn summary_draft(profile: &Profile, text: &str) -> super::super::Draft {
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: text.into() }
+}
+
+#[test]
+fn host_turns_native_presenter_binds_one_selected_summary_and_owner() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let p_calls = calls.clone();
+    let p_seen = seen.clone();
+    let presenter = move |owner: usize, units: &[u16], live: Live| {
+        p_calls.fetch_add(1, Ordering::SeqCst);
+        let p_seen = p_seen.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let rendered = String::from_utf16(&doc.units).unwrap();
+            assert!(!rendered.contains(KEY));
+            *p_seen.lock().unwrap() = vec![rendered];
+            Some(doc.units.clone())
+        })
+    };
+    let host = HostTurns::new(main.clone(), presenter);
+    let _native_typed: HostTurns<fn(usize, &[u16], Live) -> Option<Vec<u16>>> = HostTurns::new_native(main.clone());
+    let never_show = |_: usize, _: &confirmation::Document, _: Live| -> Option<Vec<u16>> { panic!("dialog opened") };
+    assert!(presenter::confirm_with(42, &[b'x' as u16], Arc::new(|| false), never_show).is_none());
+    assert!(presenter::confirm_with(0, &[b'x' as u16], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::confirm_with(42, &[], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::confirm_with(42, &[0], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::native(0, &[b'x' as u16], Arc::new(|| false)).is_none());
+    assert!(presenter::native(42, &[b'x' as u16], Arc::new(|| false)).is_none());
+
+    let forged = Window::main("main", 42).unwrap();
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "summary".into()).unwrap();
+    let before = *session.generation.borrow();
+    assert!(host.review_with(&forged, "summary", never).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*session.generation.borrow(), before);
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let post_calls = posts.clone();
+    let post_bodies = bodies.clone();
+    let result = host.review_with(&owner, "summary", move |endpoint, key, body| {
+        assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+        assert_eq!(key, KEY);
+        post_calls.fetch_add(1, Ordering::SeqCst);
+        post_bodies.lock().unwrap().push(body.to_vec());
+        Ok(|| Ok((200, answer("synthetic-ok").into_bytes())))
+    });
+    assert_eq!(result, Ok("synthetic-ok".into()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    let docs = seen.lock().unwrap();
+    assert_eq!(docs.len(), 1);
+    let expected = "POST https://synthetic.invalid/v1/chat/completions\r\n模型 / Model: \"Model-A\"\r\n单条文本 / Only this text:\r\n  本地摘要：仅这一段。\r\n第二行稍长  \r\n--- 全文结束 / END ---";
+    assert_eq!(docs[0], expected);
+    assert!(!docs[0].contains(HISTORY) && !docs[0].contains(DRAFT) && !docs[0].contains(KEY));
+    drop(docs);
+    let body: Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(body, json!({
+        "model": "Model-A", "stream": false,
+        "messages": [{"role": "user", "content": SUMMARY}]
+    }));
+    assert_eq!(host.review_with(&owner, "summary", never), Err(STALE));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_turns_native_presenter_rejects_cancel_tamper_and_window_loss() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let destroy_main = main.clone();
+    let m = mode.clone();
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let mode = m.load(Ordering::SeqCst);
+        let destroy_main = destroy_main.clone();
+        presenter::confirm_with(owner, units, live, move |_owner, doc, live| match mode {
+            0 => None,
+            1 => {
+                let mut tampered = doc.units.clone();
+                tampered[0] = b'X' as u16;
+                Some(tampered)
+            }
+            2 => {
+                destroy_main.destroy();
+                assert!(!live());
+                Some(doc.units.clone())
+            }
+            _ => panic!("unexpected mode"),
+        })
+    });
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "cancel".into()).unwrap();
+    mode.store(0, Ordering::SeqCst);
+    assert_eq!(host.review_with(&owner, "cancel", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "tamper".into()).unwrap();
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(host.review_with(&owner, "tamper", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "destroy".into()).unwrap();
+    mode.store(2, Ordering::SeqCst);
+    let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "destroy", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(main.owner.destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(host.review_with(&owner, "destroy", never), Err(STALE));
+    assert!(host.stage(&owner, summary_draft(&profile, SUMMARY), "after".into()).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn host_turns_native_presenter_rejects_receipt_for_another_summary() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let receipt = Arc::new(Mutex::new(None::<Vec<u16>>));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let r = receipt.clone();
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let old = r.lock().unwrap().clone();
+        let r2 = r.clone();
+        presenter::confirm_with(owner, units, live, move |_owner, doc, live| {
+            assert!(live());
+            if let Some(old) = old {
+                Some(old)
+            } else {
+                *r2.lock().unwrap() = Some(doc.units.clone());
+                Some(doc.units.clone())
+            }
+        })
+    });
+    host.stage(&owner, summary_draft(&profile, "第一份摘要 / SUMMARY-A"), "first".into()).unwrap();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let p = posts.clone();
+    let result = host.review_with(&owner, "first", move |_, _, body| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert!(String::from_utf8_lossy(body).contains("SUMMARY-A"));
+        Ok(|| Ok((200, answer("first-ok").into_bytes())))
+    });
+    assert_eq!(result, Ok("first-ok".into()));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    host.stage(&owner, summary_draft(&profile, "第二份摘要 / SUMMARY-B"), "second".into()).unwrap();
+    assert_eq!(host.review_with(&owner, "second", never), Err(CANCELLED));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*session.generation.borrow(), 2);
+}
+
+#[test]
+fn host_turns_native_presenter_discards_late_reply_after_window_loss() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        presenter::confirm_with(owner, units, live, |_owner, doc, live| {
+            assert!(live());
+            Some(doc.units.clone())
+        })
+    });
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "late".into()).unwrap();
+    let destroy = main.clone();
+    let generation = *session.generation.borrow();
+    let result = host.review_with(&owner, "late", move |_, _, _| {
+        Ok(move || {
+            destroy.destroy();
+            Ok((200, answer("late-reply-must-not-surface").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert!(main.owner.destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(host.cancel(&owner, "late").is_err());
 }

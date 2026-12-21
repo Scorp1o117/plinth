@@ -7,6 +7,8 @@ use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
+pub(crate) type Live = Arc<dyn Fn() -> bool + Send + Sync>;
+
 const CANCELLED: &str = "byok_cancelled";
 const FAILED: &str = "byok_request_failed";
 
@@ -182,6 +184,7 @@ impl Turn<'_> {
 mod https;
 mod confirmation;
 mod native;
+mod presenter;
 
 // One main WebView. A ticket can open the native question once. It is never
 // proof of consent. Keep cancellation addressable while the worker is waiting.
@@ -301,9 +304,18 @@ pub(crate) struct HostTurns<P> {
     present: P,
 }
 
+impl HostTurns<fn(usize, &[u16], Live) -> Option<Vec<u16>>> {
+    // Host-side constructor for the existing native dialog. It still requires
+    // a host-owned Window token; no IPC command is wired to this yet.
+    #[allow(dead_code)]
+    pub(crate) fn new_native(main: Arc<Main>) -> Self {
+        Self::new(main, presenter::native)
+    }
+}
+
 impl<P> HostTurns<P>
 where
-    P: Fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>> + Send + Sync,
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
 {
     pub(crate) fn new(main: Arc<Main>, present: P) -> Self {
         Self { main, state: Mutex::default(), present }
@@ -378,6 +390,9 @@ where
         let generation = pending.generation;
         let live = self.main.session.generation.subscribe();
         let hwnd = caller.hwnd.get();
+        let alive: Live = Arc::new(move || {
+            !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation
+        });
         let turn = Turn {
             session: self.main.session.as_ref(),
             generation,
@@ -387,10 +402,7 @@ where
             text: pending.text,
             handed: handed.clone(),
         };
-        let result = turn.send_https(|doc| {
-            let alive = || !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation;
-            (self.present)(hwnd, &doc.units, &alive)
-        });
+        let result = turn.send_https(|doc| (self.present)(hwnd, &doc.units, alive));
         self.finish(id, handed, result)
     }
 
@@ -410,6 +422,9 @@ where
         let generation = pending.generation;
         let live = self.main.session.generation.subscribe();
         let hwnd = caller.hwnd.get();
+        let alive: Live = Arc::new(move || {
+            !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation
+        });
         let turn = Turn {
             session: self.main.session.as_ref(),
             generation,
@@ -419,10 +434,7 @@ where
             text: pending.text,
             handed: handed.clone(),
         };
-        let result = turn.send_verified(|doc| {
-            let alive = || !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation;
-            (self.present)(hwnd, &doc.units, &alive)
-        }, post_once);
+        let result = turn.send_verified(|doc| (self.present)(hwnd, &doc.units, alive), post_once);
         self.finish(id, handed, result)
     }
 
