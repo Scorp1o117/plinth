@@ -20,6 +20,14 @@ if os.name == "posix":
         "PrivateCatalogTest.test_posix_private_catalog_rejects_owner_and_mode_mismatches",
     )
 
+BROWSE_REQUIRED = (
+    "BrowseTest.test_browse_select_shows_metadata_permissions_and_preview_without_writing",
+    "BrowseTest.test_browse_lists_and_selects_versions_by_number_and_share_without_swap",
+    "BrowseTest.test_browse_holds_lock_and_catalog_change_cannot_switch_package",
+    "BrowseTest.test_browse_cancel_leaves_inputs_untouched",
+    "BrowseTest.test_browse_unavailable_branches_leave_no_writes",
+)
+
 
 class CatalogResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
@@ -33,13 +41,19 @@ class CatalogResult(unittest.TextTestResult):
 
 if __name__ == "__main__":
     loader = unittest.TestLoader()
-    loader.testNamePatterns = ["test_private_catalog." + name for name in REQUIRED]
-    suite = loader.discover(str(Path(__file__).resolve().parent), pattern="test_private_catalog.py")
+    patterns = []
+    suite = unittest.TestSuite()
+    for module, names in (("test_private_catalog", REQUIRED), ("test_browse", BROWSE_REQUIRED)):
+        module_patterns = [f"{module}.{name}" for name in names]
+        loader.testNamePatterns = module_patterns
+        patterns.extend(module_patterns)
+        suite.addTests(loader.discover(str(Path(__file__).resolve().parent),
+                                       pattern=f"{module}.py"))
     result = unittest.TextTestRunner(verbosity=2, resultclass=CatalogResult).run(suite)
     if not result.wasSuccessful():
         raise SystemExit(1)
     if not result.testsRun:
         raise SystemExit("No private catalog tests ran")
-    for name in loader.testNamePatterns:
+    for name in patterns:
         if result.passed.count(name) != 1:
             raise SystemExit(f"Required test must pass exactly once: {name}")
