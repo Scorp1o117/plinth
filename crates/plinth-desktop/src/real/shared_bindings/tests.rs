@@ -415,17 +415,19 @@ fn preview_lists_roles_without_writing_and_precheck_rejects_missing_refs() {
             profile: None,
         },
     ];
-    precheck_preview(&src, &scan, &requests).unwrap();
+    precheck_preview(&src, &scan.candidates, &requests).unwrap();
 
+    // A stale selection must fail before the import creates any library files.
+    assert!(precheck_preview(&src, &[], &requests).is_err());
     let mut missing = requests.clone();
     missing[0].companion.file = "not-there.gguf".into();
-    assert!(precheck_preview(&src, &scan, &missing).is_err());
+    assert!(precheck_preview(&src, &scan.candidates, &missing).is_err());
     let mut wrong_role = requests.clone();
     wrong_role[0].companion.file = "Model-Q4_K_M.gguf".into();
-    assert!(precheck_preview(&src, &scan, &wrong_role).is_err());
+    assert!(precheck_preview(&src, &scan.candidates, &wrong_role).is_err());
     let mut traversal = requests;
     traversal[1].companion.file = "../evil.gguf".into();
-    assert!(precheck_preview(&src, &scan, &traversal).is_err());
+    assert!(precheck_preview(&src, &scan.candidates, &traversal).is_err());
     assert!(!src.join("plinth.model.json").exists(), "precheck wrote settings");
 }
 
@@ -598,4 +600,97 @@ fn batch_write_failure_writes_nothing_and_serializes_shared_failure() {
     assert!(mixed_dir.join("plinth.model.json.tmp").is_dir(), "the external temp-path obstacle was preserved");
     assert!(other_dir.join("plinth.model.json.tmp").is_dir(), "the external temp-path obstacle was preserved");
     assert_eq!(sources(&fx.root), before);
+}
+
+#[test]
+fn parent_projector_is_an_optional_import_for_two_child_models() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Collection");
+    write(&src.join("A/Q4.gguf"), &model_gguf(4));
+    write(&src.join("B/Q8.gguf"), &model_gguf(8));
+    write(&src.join("mmproj-F16.gguf"), &vision_gguf(0x22));
+    write(&src.join("unrelated.txt"), b"private");
+    let standard = plinth_runtime::scan_import(&src).unwrap();
+    assert_eq!(standard.ids(), ["local/A", "local/B"]);
+    let (scan, models) = plinth_runtime::library::scan_import_with_projectors(&src).unwrap();
+    assert_eq!(models, 2);
+    assert_eq!(scan.candidates.len(), 3);
+    let extra = scan.candidates.last().unwrap();
+    assert_eq!(extra.files, ["mmproj-F16.gguf"]);
+    let req = request("vision", (&extra.id, "mmproj-F16.gguf"),
+        &[("local/A", "Q4.gguf"), ("local/B", "Q8.gguf")], None);
+    assert!(precheck_preview(&src, &scan.candidates[..2], std::slice::from_ref(&req)).is_err());
+    precheck_preview(&src, &scan.candidates, std::slice::from_ref(&req)).unwrap();
+    let root = tmp.path().join("library");
+    let lib = plinth_runtime::Library::open(&root).unwrap();
+    let sink = plinth_runtime::progress::NullSink;
+    assert!(lib.import_with_projectors(&src, std::slice::from_ref(&extra.id), false, &sink).is_err());
+    let reports = lib.import_with_projectors(&src, &scan.ids(), false, &sink).unwrap();
+    assert_eq!(reports.len(), 3);
+    assert!(!reports[2].model_dir.join("unrelated.txt").exists());
+    let result = apply_shared_bindings(&root, &[req]).unwrap();
+    assert_eq!(result[0]["bound"], 2, "{result}");
+    assert_eq!(std::fs::read(src.join("mmproj-F16.gguf")).unwrap(), vision_gguf(0x22));
+    assert!(check_rel_file("target", "a-00002-of-00002.gguf").is_err());
+    assert!(check_rel_file("target", "a-00001-of-00002.gguf").is_ok());
+}
+
+#[test]
+fn an_open_settings_writer_has_a_visible_location_after_confirmation() {
+    use std::io::Write;
+    let fx = fixture();
+    let path = fx.root.join("models/local/Mixed/imported/plinth.model.json");
+    write(&path, br#"{"schema":1,"models":{}}"#);
+    let mut writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    let result = apply_shared_bindings(&fx.root, &[request("vision", VISION_REF, &[Q4_REF], None)]);
+    let late = br#"{"schema":1,"models":{"other.gguf":{"auto_load":"deny"}}}"#;
+    writer.write_all(late).unwrap();
+    writer.sync_all().unwrap();
+    drop(writer);
+    #[cfg(windows)]
+    {
+        let error: Value = serde_json::from_str(&result.unwrap_err()).unwrap();
+        assert_eq!(error["code"], "settings_not_saved");
+        let detail = error["params"]["detail"].as_str().unwrap();
+        let (location, _) = detail.strip_prefix("cannot exclude writers at ").unwrap().split_once(": ").unwrap();
+        let reported = Path::new(location);
+        assert_eq!(reported.canonicalize().unwrap(), path.canonicalize().unwrap());
+        assert_eq!(error["params"]["shared_binding"]["applied"], json!([]));
+        assert_eq!(std::fs::read(reported).unwrap(), late);
+    }
+    #[cfg(not(windows))]
+    {
+        let receipt = result.unwrap();
+        let kept = receipt[0]["recovery_files"][0].as_str().unwrap();
+        assert_eq!(std::fs::read(kept).unwrap(), late);
+        assert_eq!(receipt[0]["bound"], 1);
+    }
+}
+
+#[test]
+fn reopened_import_preserves_pending_batch_and_new_choice_even_on_noop() {
+    let fx = fixture();
+    apply_shared_bindings(&fx.root, &all_requests(None)).unwrap();
+    let lib = plinth_runtime::Library::open(&fx.root).unwrap();
+    let dir = fx.root.join("models/local/Mixed/imported");
+    let target = dir.join("plinth.model.json");
+    let choice = std::fs::read(&target).unwrap();
+    let legacy = dir.join(".plinth-stage-unknown");
+    write(&legacy, b"unrelated");
+    check_import_recovery(&lib, Q4_REF.0).unwrap();
+    let root = dir.join(".plinth-binding-synthetic");
+    let original = root.join("original/plinth.model.json");
+    write(&original, b"old");
+    write(&root.join("pending"), b"");
+    check_import_recovery(&lib, VISION_REF.0).unwrap();
+    for error in [
+        check_import_recovery(&lib, Q4_REF.0).unwrap_err(),
+        apply_shared_bindings(&fx.root, &all_requests(None)).unwrap_err(),
+    ] {
+        assert!(error.contains(".plinth-binding-synthetic"), "{error}");
+    }
+    assert_eq!(std::fs::read(target).unwrap(), choice);
+    assert_eq!(std::fs::read(original).unwrap(), b"old");
+    assert_eq!(std::fs::read(legacy).unwrap(), b"unrelated");
+    assert!(root.join("pending").is_file());
 }

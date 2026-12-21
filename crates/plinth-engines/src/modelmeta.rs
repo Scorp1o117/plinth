@@ -316,7 +316,11 @@ fn read_folder(dir: &Path) -> Result<FolderFile, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() }),
         Err(e) => return Err(format!("{} cannot be read: {e}", p.display())),
     };
-    let f: FolderFile = serde_json::from_slice(&bytes).map_err(|e| format!("{} is not valid: {e}", p.display()))?;
+    parse_folder_bytes(&p, &bytes)
+}
+
+fn parse_folder_bytes(p: &Path, bytes: &[u8]) -> Result<FolderFile, String> {
+    let f: FolderFile = serde_json::from_slice(bytes).map_err(|e| format!("{} is not valid: {e}", p.display()))?;
     if f.schema == 0 || f.schema > SCHEMA {
         return Err(format!(
             "{} has format version {}, this version of Plinth reads up to {SCHEMA}; update Plinth or move the file away",
@@ -594,6 +598,9 @@ impl ModelStore {
     pub fn update<R>(&self, id: &str, f: impl FnOnce(&mut ModelMeta) -> Result<R, ManageError>) -> Result<R, ManageError> {
         let (dir, rel) = self.locate(id)?;
         let _lock = SettingsWriteLock::acquire(&dir)?;
+        if let Err(detail) = shared_binding::check_pending_bindings(&dir) {
+            return Err(invalid(detail));
+        }
         let mut folder = read_folder(&dir).map_err(invalid)?;
         let loaded = lookup_entry(&folder, &dir, &rel).map_err(invalid)?;
         let mut meta = match loaded.as_ref() {
@@ -2036,6 +2043,126 @@ mod tests {
         let meta = store.get(M).unwrap();
         assert_eq!(meta.auto_load, AutoLoadPolicy::Allow);
         assert!(meta.profiles.is_empty());
+    }
+
+    #[test]
+    fn settings_pending_refuses_write_and_preserves_recovery() {
+        for (case, with_snapshots) in [("with-snapshots", true), ("no-snapshots", false)] {
+            let (_d, lib) = lib_with(&[M]);
+            let store = ModelStore::new(&lib);
+            store.save_profile(M, LaunchProfile::new("Seed")).unwrap();
+            let dir = lib.root().join("models/o/r/main");
+            let target = dir.join(FILE_NAME);
+            let before = std::fs::read(&target).unwrap();
+            let root = dir.join(format!(".plinth-binding-{case}"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("pending"), b"").unwrap();
+            if with_snapshots {
+                std::fs::create_dir_all(root.join("original")).unwrap();
+                std::fs::write(root.join("original").join(FILE_NAME), b"old").unwrap();
+                std::fs::create_dir_all(root.join("candidate")).unwrap();
+                std::fs::write(root.join("candidate").join(FILE_NAME), b"planned").unwrap();
+            }
+            let error = store.set_auto_load(M, AutoLoadPolicy::Allow).unwrap_err();
+            assert_eq!((error.status, error.code.as_str()), (422, "invalid_model_settings"), "{case}: {error:?}");
+            let normalized = error.message.replace('\\', "/");
+            assert!(normalized.contains(&root.display().to_string().replace('\\', "/")), "{case}: {}", error.message);
+            assert!(error.message.contains("No automatic recovery was attempted"), "{case}: {}", error.message);
+            if !with_snapshots {
+                assert!(error.message.contains("missing snapshot"), "{case}: {}", error.message);
+            }
+            assert_eq!(std::fs::read(&target).unwrap(), before, "{case}: public settings changed");
+            assert!(root.join("pending").is_file(), "{case}: pending marker removed");
+            if with_snapshots {
+                assert_eq!(std::fs::read(root.join("original").join(FILE_NAME)).unwrap(), b"old");
+                assert_eq!(std::fs::read(root.join("candidate").join(FILE_NAME)).unwrap(), b"planned");
+            }
+            assert!(!dir.join(format!("{FILE_NAME}.tmp")).exists(), "{case}: temporary file left");
+        }
+    }
+
+    #[test]
+    fn settings_pending_rechecks_when_appearing_while_waiting_for_lock() {
+        use std::fs::OpenOptions;
+        let (_d, lib) = lib_with(&[M]);
+        let store = ModelStore::new(&lib);
+        store.save_profile(M, LaunchProfile::new("Seed")).unwrap();
+        let dir = lib.root().join("models/o/r/main");
+        let target = dir.join(FILE_NAME);
+        let before = std::fs::read(&target).unwrap();
+        let held = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(format!("{FILE_NAME}.lock")))
+            .unwrap();
+        held.try_lock().unwrap();
+        let worker = store.clone();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            worker.save_profile(M, LaunchProfile::new("WhileWaiting"))
+        });
+        started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        assert!(!handle.is_finished(), "save must be waiting on the held settings lock");
+        let root = dir.join(".plinth-binding-waiting");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pending"), b"").unwrap();
+        drop(held);
+        let error = handle.join().unwrap().unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (422, "invalid_model_settings"), "{error:?}");
+        assert!(error.message.contains(".plinth-binding-waiting"), "{}", error.message);
+        assert_eq!(std::fs::read(&target).unwrap(), before, "refused write must not change public settings");
+        assert!(root.join("pending").is_file());
+        assert!(!dir.join(format!("{FILE_NAME}.tmp")).exists());
+        std::fs::remove_dir_all(&root).unwrap();
+        store.save_profile(M, LaunchProfile::new("After")).unwrap();
+    }
+
+    #[test]
+    fn settings_pending_does_not_block_unrelated_model_folder() {
+        const OTHER: &str = "o/q/main/other.gguf";
+        let (_d, lib) = lib_with(&[M, OTHER]);
+        let store = ModelStore::new(&lib);
+        let dir = lib.root().join("models/o/r/main");
+        let root = dir.join(".plinth-binding-blocked");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pending"), b"").unwrap();
+        let error = store.save_profile(M, LaunchProfile::new("Blocked")).unwrap_err();
+        assert_eq!((error.status, error.code.as_str()), (422, "invalid_model_settings"), "{error:?}");
+        store.save_profile(OTHER, LaunchProfile::new("Independent")).unwrap();
+        assert_eq!(store.get(OTHER).unwrap().profiles[0].name, "Independent");
+        assert!(root.join("pending").is_file());
+        assert!(!dir.join(FILE_NAME).exists(), "blocked model settings must not be created");
+    }
+
+    #[test]
+    fn settings_pending_controls_allow_normal_and_retained_only() {
+        // Normal control: no recovery directory at all.
+        let (_d, lib) = lib_with(&[M]);
+        let store = ModelStore::new(&lib);
+        store.set_auto_load(M, AutoLoadPolicy::Allow).unwrap();
+        assert_eq!(store.get(M).unwrap().auto_load, AutoLoadPolicy::Allow);
+
+        // Retained-only control: no pending marker, displaced originals stay untouched.
+        let (_d2, lib2) = lib_with(&[M]);
+        let store2 = ModelStore::new(&lib2);
+        let dir = lib2.root().join("models/o/r/main");
+        let root = dir.join(".plinth-binding-retained");
+        let forward = root.join("forward-entry").join(FILE_NAME);
+        std::fs::create_dir_all(forward.parent().unwrap()).unwrap();
+        std::fs::write(&forward, b"retained original").unwrap();
+        let rollback = root.join("rollback-entry").join(FILE_NAME);
+        std::fs::create_dir_all(rollback.parent().unwrap()).unwrap();
+        std::fs::write(&rollback, b"retained rollback").unwrap();
+        store2.set_auto_load(M, AutoLoadPolicy::Allow).unwrap();
+        assert_eq!(store2.get(M).unwrap().auto_load, AutoLoadPolicy::Allow);
+        assert_eq!(std::fs::read(&forward).unwrap(), b"retained original");
+        assert_eq!(std::fs::read(&rollback).unwrap(), b"retained rollback");
+        assert!(root.is_dir());
+        assert!(std::fs::read(dir.join(FILE_NAME)).is_ok());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{forget_folder, import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
+use super::{binding_recovery, forget_folder, import_sidecar, strip_verbatim, Library, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -117,6 +117,7 @@ impl Library {
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
         let folder = self.resolve_model_folder(id)?;
+        binding_recovery::refuse_delete(&folder)?;
         let plan = self.removal_plan_for(&folder, delete_sources)?;
         if plan.blocked.is_some() {
             return Err(Error::ModelInUse(plan.model_dir.to_string_lossy().into_owned()));

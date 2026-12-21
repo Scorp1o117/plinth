@@ -256,10 +256,15 @@ function newShared() {
 }
 function sharedState(i) { if (!i.shared) i.shared = newShared(); return i.shared; }
 function sharedCatalog(i) {
+  const selected = new Set(i.selected || []);
   const files = [];
   for (const c of i?.candidates || []) {
+    if (!selected.has(c.id)) continue;
     for (const f of c.files || []) {
-      if (typeof f?.name === 'string') files.push({ candidate: c.id, file: f.name, kind: f.kind || 'model', size_gb: f.size_gb });
+      if (typeof f?.name !== 'string' || !/\.gguf$/i.test(f.name)) continue;
+      const part = f.name.match(/-(\d{5})-of-\d{5}\.gguf$/i);
+      if (part && part[1] !== '00001') continue;
+      files.push({ candidate: c.id, file: f.name, kind: f.kind || 'model', size_gb: f.size_gb });
     }
   }
   return { files, models: files.filter((f) => f.kind === 'model') };
@@ -280,13 +285,18 @@ function sharedRefFromKey(key) {
   if (at < 0) return parseSharedRef(text);
   return { candidate: text.slice(0, at), file: text.slice(at + 1) };
 }
+function hasSelectedModel(i) {
+  return i?.candidates?.some((c) => !c.companion_only && i.selected?.includes(c.id));
+}
 function sharedIncomplete(i) {
   const st = i?.shared;
   if (!st) return false;
   for (const role of SHARED_ROLES) {
     const s = st[role.id];
     if (!s?.on) continue;
-    if (!parseSharedRef(s.companion) || !(s.models || []).length) return true;
+    const ref = parseSharedRef(s.companion);
+    if (!ref || !i.selected.includes(ref.candidate) || !s.models?.length ||
+        s.models.some((key) => !i.selected.includes(sharedRefFromKey(key)?.candidate))) return true;
     if (role.id === 'draft' && !String(s.profile || '').trim()) return true;
   }
   return false;
@@ -311,9 +321,7 @@ function sharedPayload(i) {
 function sharedPreviewHtml(i) {
   if (!i?.candidates || i.added || i.error || i.conflict || i.shared_failure) return '';
   const st = sharedState(i);
-  const { files, models } = sharedCatalog(i);
-  const selected = new Set(i.selected || []);
-  const liveModels = models.filter((m) => selected.has(m.candidate));
+  const { files, models: liveModels } = sharedCatalog(i);
   const roles = SHARED_ROLES.filter((role) => files.some((f) => f.kind === role.kind));
   if (!roles.length || !liveModels.length) return '';
   const label = (r) => `${r.candidate} · ${r.file}`;
@@ -361,7 +369,9 @@ function sharedResultHtml(i) {
       <ul class="items">${rows}</ul>
     </div>`;
   }).join('');
-  return `<div class="stack" id="import-shared-result" role="status"><p class="t-item">${t('models.shared_result_title')}</p>${blocks}</div>`;
+  const kept = reports.flatMap((report) => Array.isArray(report.recovery_files) ? report.recovery_files : []);
+  const recovery = kept.length ? `<div data-shared-recovery="1"><p class="t-meta">${t('models.shared_recovery_files')}</p><ul>${kept.map((p) => `<li class="mono">${esc(String(p))}</li>`).join('')}</ul></div>` : '';
+  return `<div class="stack" id="import-shared-result" role="status"><p class="t-item">${t('models.shared_result_title')}</p>${blocks}${recovery}</div>`;
 }
 const SHARED_REASON_KEYS = {
   lock_failed: 'models.shared_reason_lock_failed',
@@ -445,7 +455,7 @@ function importHtml() {
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
   const folderHint = hasMixedWeights ? 'models.import_mixed_weights'
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
-  const totalLabel = hasMixedWeights ? th('models.import_entries', { n: raw(total) })
+  const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
@@ -464,7 +474,7 @@ function importHtml() {
       ${sharedFailureHtml(i)}
       ${sharedResultHtml(i)}
       ${importBar(S.importing)}
-      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel">${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !sel.length || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
@@ -738,13 +748,18 @@ export const actions = {
   'model-file'(b) { M.sel = b.dataset.file; const open = $('#dlg-model details')?.open; drawDetail(); if (open) $('#dlg-model details').open = true; $(`#dlg-model [data-file="${CSS.escape(M.sel)}"]`)?.focus(); },
   async 'model-pick'(b) { const used = await useModel(M.detail, M.sel); if (used === false) return bad(b, t('models.this_model_cant_be_used')); if (used) closeDlg($('#dlg-model')); },
   async 'model-use'(b) { if ((await useModel(b.dataset.repo, null)) === false) bad(b, t('models.this_model_cant_be_used')); },
-  async 'imp-pick'() { const p = await api.pickFolder(); if (p) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
-  async 'imp-scan'() { M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
+  async 'imp-pick'() { if (S.importing) return; const p = await api.pickFolder(); if (p && !S.importing) { $('#imp-path') && ($('#imp-path').value = p); M.imp = { path: p }; await scan(); } },
+  async 'imp-scan'() { if (S.importing) return; M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
   'imp-toggle'(b) {
-    if (!M.imp?.candidates) return;
+    if (S.importing || !M.imp?.candidates) return;
     const all = M.imp.candidates.map((c) => c.id);
     M.imp.selected = b.dataset.mode === 'all' ? all : [];
+    if (M.imp.candidates.some((c) => c.files?.some((f) => SHARED_ROLES.some((role) => role.kind === f.kind)))) {
+      if (!M.imp.selected.length) M.imp.shared = newShared();
+      draw();
+      return;
+    }
     setCandidateTicks(el(), M.imp.selected);
     const none = !M.imp.selected.length;
     b.dataset.mode = none ? 'all' : 'none';
@@ -790,7 +805,7 @@ export const actions = {
     catch (e) { toast(e.message, 'error'); }
   },
   async 'imp-add'() { await doImport(false); },
-  'imp-cancel'() { M.imp = null; draw(); },
+  'imp-cancel'() { if (S.importing) return; M.imp = null; draw(); },
   // The conflict was shown with the model that is already there, and this is the person's explicit yes to replacing it.
   async 'imp-replace'() { await doImport(true); },
   'imp-conflict-back'() { M.imp = { ...M.imp, conflict: null }; draw(); },
@@ -808,14 +823,18 @@ export const actions = {
  * backend refreshes the record and says so (`refreshed`), and the screen ends on a success message either way.
  */
 async function doImport(replace) {
-  if (S.importing || !M.imp?.path || M.imp?.shared_failure) return;
+  if (S.importing || !M.imp?.path || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
   S.importing = { pct: 0, message: null };
   if (replace) M.imp = { ...M.imp, conflict: null };
   draw();
   try {
+    const { path, shared: choices } = M.imp;
+    // Keep the receipt's first import launchable even when a projector was ticked first.
+    const extras = new Set(M.imp.candidates.filter((c) => c.companion_only).map((c) => c.id));
+    const selected = [...M.imp.selected].sort((a, b) => Number(extras.has(a)) - Number(extras.has(b)));
     const shared = sharedPayload(M.imp);
-    const r = await api.importFolder(M.imp.path, true, M.imp.selected || [], replace, shared);
-    M.imp = { ...r, path: M.imp.path, selected: M.imp.selected || [], conflict: null, error: null, shared: M.imp.shared, shared_failure: null };
+    const r = await api.importFolder(path, true, selected, replace, shared);
+    M.imp = { ...r, path, selected, conflict: null, error: null, shared: choices, shared_failure: null };
     await import('../store.js').then((m) => m.refresh(['library']));
     notify('import-complete');
     toast(r.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library'));
@@ -838,6 +857,7 @@ async function doImport(replace) {
 
 /** The ticks of the import preview: the screen keeps which candidates will be imported (issue #39). */
 export function onChange(e) {
+  if (S.importing) return;
   const box = e.target;
   if (box?.dataset?.sharedRole && M.imp) {
     const s = sharedState(M.imp)[box.dataset.sharedRole];
@@ -875,12 +895,14 @@ export function onChange(e) {
   el().querySelector('[data-action="imp-add"]')?.setAttribute('aria-disabled', String(!M.imp.selected.length || sharedIncomplete(M.imp) || !!M.imp.shared_failure));
   if (M.imp.shared) {
     const selected = new Set(M.imp.selected);
+    const { files, models } = sharedCatalog(M.imp);
     for (const role of SHARED_ROLES) {
       const s = M.imp.shared[role.id];
       if (!s) continue;
       s.models = (s.models || []).filter((key) => selected.has(String(key).split('\u0000')[0]));
       const ref = parseSharedRef(s.companion);
       if (ref && !selected.has(ref.candidate)) s.companion = '';
+      if (!models.length || !files.some((f) => f.kind === role.kind)) s.on = false;
     }
     draw();
   }
@@ -899,7 +921,7 @@ export function onInput(e) {
 async function scan() {
   const p = M.imp.path;
   if (!p) { M.imp = { path: '', error: t('models.enter_a_folder_path_first') }; return draw(); }
-  try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).map((c) => c.id), shared: newShared() }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
+  try { const r = await api.importFolder(p, false); M.imp = { ...r, path: p, selected: (r.candidates || []).filter((c) => !c.companion_only).map((c) => c.id), shared: newShared() }; } catch (e) { M.imp = { path: p, error: e.message }; bad($('#h-imp')?.closest('section')); }
   draw();
 }
 export function onKey(e) { if (e.key === 'Enter' && imeKeystroke(e)) return; if (e.key === 'Enter' && e.target.id === 'q') actions['models-search'](); if (e.key === 'Enter' && e.target.id === 'imp-path') actions['imp-scan'](); }

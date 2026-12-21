@@ -85,6 +85,31 @@ fn invalid(detail: impl Into<String>) -> String {
     errors::err(Code::InvalidRequest, &[("detail", json!(detail.into()))])
 }
 
+fn import_model_dir(root: &Path, id: &str) -> Result<std::path::PathBuf, String> {
+    let repo = id.strip_prefix("local/").ok_or_else(|| invalid("invalid import id"))?;
+    plinth_runtime::Library::model_dir_at(root, "local", repo, "imported")
+        .map_err(|e| errors::from_runtime(&e).plain())
+}
+
+pub(super) fn check_import_recovery(lib: &plinth_runtime::Library, id: &str) -> Result<(), String> {
+    check_import_recovery_at(lib.root(), id)
+}
+
+/// Check the pending marker without opening or creating the library root.
+pub(super) fn check_import_recovery_at(root: &Path, id: &str) -> Result<(), String> {
+    let dir = import_model_dir(root, id)?;
+    plinth_engines::modelmeta::shared_binding::check_pending_bindings(&dir).map_err(invalid)
+}
+
+/// Reuse the runtime's destructive-replacement recovery criterion before any
+/// desktop side effect (including opening the library root), while the runtime
+/// keeps its final check before deleting or replacing model files.
+pub(super) fn check_import_replacement_recovery_at(root: &Path, id: &str) -> Result<(), String> {
+    let dir = import_model_dir(root, id)?;
+    plinth_runtime::library::binding_recovery::refuse_delete(&dir)
+        .map_err(|e| errors::from_runtime(&e).plain())
+}
+
 fn shared_binding_error(e: plinth_engines::manage::ManageError) -> String {
     let coded = e.coded();
     match coded.code {
@@ -101,6 +126,9 @@ fn has_control(value: &str) -> bool {
 /// an arbitrary filesystem path: it is only looked up as an exact `(candidate, file)` key in the
 /// listing returned by the library root.
 fn check_rel_file(label: &str, file: &str) -> Result<(), String> {
+    if plinth_core::shard::parse_shard_name(file).is_some_and(|part| part.index > 1) {
+        return Err(invalid(format!("{label} {file:?} is a later shard; choose the first GGUF part")));
+    }
     let bad = file.is_empty()
         || file.chars().count() > 1024
         || has_control(file)
@@ -188,14 +216,13 @@ fn preview_candidate_dir(src: &Path, candidate: &plinth_runtime::ImportCandidate
 /// imported or written. The library listing is checked again after the confirmed import.
 pub(super) fn precheck_preview(
     src: &Path,
-    scan: &plinth_runtime::ImportScan,
+    selected: &[plinth_runtime::ImportCandidate],
     requests: &[SharedBindingRequest],
 ) -> Result<(), String> {
     if requests.is_empty() {
         return Ok(());
     }
-    let by_id: HashMap<&str, &plinth_runtime::ImportCandidate> = scan
-        .candidates
+    let by_id: HashMap<&str, &plinth_runtime::ImportCandidate> = selected
         .iter()
         .map(|c| (c.id.as_str(), c))
         .collect();
@@ -223,7 +250,7 @@ pub(super) fn precheck_preview(
         check_rel_file("shared companion", &req.companion.file)?;
         let c = by_id.get(req.companion.candidate.as_str()).ok_or_else(|| {
             invalid(format!(
-                "companion candidate {:?} is not in this scanned folder",
+                "companion candidate {:?} is not selected for this import",
                 req.companion.candidate
             ))
         })?;
@@ -253,7 +280,7 @@ pub(super) fn precheck_preview(
             check_rel_file("shared binding target", &model.file)?;
             let mc = by_id.get(model.candidate.as_str()).ok_or_else(|| {
                 invalid(format!(
-                    "target candidate {:?} is not in this scanned folder",
+                    "target candidate {:?} is not selected for this import",
                     model.candidate
                 ))
             })?;
@@ -516,6 +543,7 @@ fn report_json(plan: ResolvedRequest, report: BindingReport) -> Value {
         },
         "profile": plan.profile,
         "models": models,
+        "recovery_files": report.recovery_files.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
         "bound": report.bound(),
         "already_bound": report.already_bound(),
         "kept_existing": report.kept_existing(),

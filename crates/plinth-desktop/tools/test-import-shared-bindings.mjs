@@ -56,12 +56,12 @@ setCatalogs(Object.fromEntries(languages.map((lang) => [
   lang, JSON.parse(readFileSync(new URL('../ui/i18n/' + lang + '.json', import.meta.url), 'utf8')),
 ])));
 const ref = (candidateId, file) => JSON.stringify({ candidate: candidateId, file });
-const scan = async (lang) => {
+const scan = async (lang, candidates = [candidate('local/Mixed')]) => {
   requests.length = 0;
   confirmResponse = null;
   confirmError = null;
   setLanguage(lang);
-  preview = { candidates: [candidate('local/Mixed')], folder_hint: 'mixed_weights' };
+  preview = { candidates, folder_hint: 'mixed_weights' };
   input.value = 'C:\\synthetic-fixture';
   render();
   await actions['imp-scan']();
@@ -178,12 +178,15 @@ test('confirmation shows kept existing choices and refusals in both languages', 
           { candidate: 'local/Mixed', file: 'Model-Q4_K_M.gguf', id: 'local/Mixed/imported/Model-Q4_K_M.gguf', state: 'kept_existing', detail: 'vision is explicitly off' },
           { candidate: 'local/Mixed', file: 'Model-Q8_0.gguf', id: 'local/Mixed/imported/Model-Q8_0.gguf', state: 'bound', detail: null },
         ],
+        recovery_files: ['synthetic/<old>/plinth.model.json'],
         bound: 1, already_bound: 0, kept_existing: 1, refused: 0,
       }],
     };
     await actions['imp-add']();
     assert.ok(view.innerHTML.includes('id="import-shared-result"'));
     assert.ok(view.innerHTML.includes(t('models.shared_result_title')));
+    assert.ok(view.innerHTML.includes(t('models.shared_recovery_files')));
+    assert.ok(view.innerHTML.includes('synthetic/&lt;old&gt;/plinth.model.json'));
     assert.ok(view.innerHTML.includes(t('models.shared_state_kept_existing')));
     assert.ok(view.innerHTML.includes(t('models.shared_state_bound')));
     assert.ok(view.innerHTML.includes('vision is explicitly off'));
@@ -251,4 +254,67 @@ test('failed confirmation shows applied, unapplied, conflicts, localized recover
     await actions['imp-scan']();
     assert.ok(!view.innerHTML.includes('id="import-shared-failure"'), 're-checking the folder clears the stale failure block');
   }
+});
+
+test('unchecking a companion source drops its option and stale selections, including select none', async () => {
+  const other = { ...candidate('local/Other'), files: [{ name: 'other-mmproj.gguf', kind: 'mmproj' }] };
+  await scan('en', [candidate('local/Mixed'), other]);
+  enable('vision');
+  const option = ref(other.id, other.files[0].name);
+  choose('vision', option);
+  tick('vision', 'Model-Q4_K_M.gguf');
+  assert.match(view.innerHTML, /<option [^>]*>local\/Other · other-mmproj.gguf/);
+  onChange({ target: { dataset: { imp: other.id }, checked: false } });
+  assert.doesNotMatch(view.innerHTML, /<option [^>]*>local\/Other · other-mmproj.gguf/);
+  choose('vision', option);
+  await actions['imp-add']();
+  assert.equal(requests.length, 1);
+  actions['imp-toggle']({ dataset: { mode: 'none' } });
+  assert.doesNotMatch(view.innerHTML, /data-shared-companion=/);
+  actions['imp-toggle']({ dataset: { mode: 'all' } });
+  await actions['imp-add']();
+  assert.equal(requests.length, 2);
+  assert.equal(requests.at(-1).shared_bindings, undefined);
+});
+
+test('only GGUF files and first shards are offered as binding targets', async () => {
+  const mixed = candidate('local/Mixed');
+  for (const name of ['a-00001-of-00002.gguf', 'a-00002-of-00002.gguf', 'support.json', 'native.strata']) {
+    mixed.files.push({ name, kind: 'model' });
+  }
+  mixed.files.push({ name: 'draft.strata', kind: 'draft' });
+  await scan('en', [mixed]);
+  enable('draft');
+  assert.match(view.innerHTML, /data-shared-file="a-00001-of-00002.gguf"/);
+  assert.doesNotMatch(view.innerHTML, /data-shared-file="a-00002-of-00002.gguf"/);
+  assert.doesNotMatch(view.innerHTML, /data-shared-file="(?:support.json|native.strata)"/);
+  assert.doesNotMatch(view.innerHTML, /<option [^>]*>local\/Mixed · draft.strata/);
+});
+
+test('cancel during confirmation cannot discard a successful receipt or library refresh', async () => {
+  await scan('en');
+  const before = libraryReads;
+  const pending = actions['imp-add']();
+  actions['imp-cancel']();
+  await pending;
+  assert.ok(libraryReads > before);
+  assert.match(view.innerHTML, /data-action="imp-use"/);
+});
+
+test('a parent projector is opt-in and cannot be imported without a model', async () => {
+  const extra = { ...candidate('local/Parent-projectors'), companion_only: true,
+    files: [{ name: 'parent.gguf', kind: 'mmproj' }] };
+  await scan('en', [candidate('local/Mixed'), extra]);
+  assert.doesNotMatch(view.innerHTML, /data-imp="local\/Parent-projectors" checked/);
+  onChange({ target: { dataset: { imp: extra.id }, checked: true } });
+  onChange({ target: { dataset: { imp: 'local/Mixed' }, checked: false } });
+  await actions['imp-add']();
+  assert.equal(requests.length, 1);
+  onChange({ target: { dataset: { imp: 'local/Mixed' }, checked: true } });
+  enable('vision');
+  choose('vision', ref(extra.id, 'parent.gguf'));
+  tick('vision', 'Model-Q4_K_M.gguf');
+  await actions['imp-add']();
+  assert.deepEqual(requests.at(-1).only, ['local/Mixed', extra.id]);
+  assert.equal(requests.at(-1).shared_bindings[0].companion.candidate, extra.id);
 });

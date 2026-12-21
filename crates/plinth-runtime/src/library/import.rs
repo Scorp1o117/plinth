@@ -22,7 +22,7 @@ use plinth_core::Error as CoreError;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    folder_files, forget_folder, guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
+    binding_recovery, folder_files, forget_folder, guess_quant, guess_role, import_sidecar, rel_to_string, strip_verbatim, ImportPlacement, ImportSidecar, ImportedFile, ImportReport, Library,
     ReferencedFile, IMPORT_SIDECAR, MANIFEST_FILE,
 };
 use crate::digests;
@@ -79,7 +79,7 @@ impl Library {
     pub fn import_selected(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let _guard = self.lock_store();
         let cas = self.open_cas()?;
-        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink)
+        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
     }
 
     /// [`Library::import_selected`] for a person who chose to replace a model that is already in the library with other
@@ -87,13 +87,21 @@ impl Library {
     pub fn import_selected_replacing(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let _guard = self.lock_store();
         let cas = self.open_cas()?;
-        self.import_selected_inner(cas, src, keys, OnConflict::Replace, sink)
+        self.import_selected_inner(cas, src, keys, OnConflict::Replace, sink, false)
     }
 
     /// [`Library::import_selected`] with a caller-supplied store handle (tests).
     pub fn import_selected_with(&self, cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
         let _guard = self.lock_store();
-        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink)
+        self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
+    }
+
+    /// Desktop import with explicitly selected parent projectors. The fresh scan
+    /// uses the same bounded walk and model IDs as the preview.
+    pub fn import_with_projectors(&self, src: &Path, keys: &[String], replace: bool, sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+        let _guard = self.lock_store();
+        let on = if replace { OnConflict::Replace } else { OnConflict::Refuse };
+        self.import_selected_inner(self.open_cas()?, src, keys, on, sink, true)
     }
 
     /// The canonical folder to import, refused when it is the library itself.
@@ -115,10 +123,19 @@ impl Library {
         self.import_one(&mut cas, &target, on, sink)
     }
 
-    fn import_selected_inner(&self, mut cas: Cas, src: &Path, keys: &[String], on: OnConflict, sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
+    fn import_selected_inner(&self, mut cas: Cas, src: &Path, keys: &[String], on: OnConflict, sink: &dyn ProgressSink, projectors: bool) -> Result<Vec<ImportReport>> {
         let src = self.import_source(src)?;
-        let scan = scan_import(&src)?;
+        let (scan, models) = if projectors {
+            scan_import_with_projectors(&src)?
+        } else {
+            let scan = scan_import(&src)?;
+            let models = scan.candidates.len();
+            (scan, models)
+        };
         let picked = scan.pick(keys)?;
+        if projectors && !picked.iter().any(|c| scan.candidates[..models].contains(c)) {
+            return Err(Error::InvalidRequest("choose a model alongside the shared projector".into()));
+        }
         let targets: Vec<_> = picked.iter().map(|c| c.target(&src)).collect();
         for target in &targets {
             self.check_import_target(target, on)?;
@@ -149,7 +166,10 @@ impl Library {
         // other files are refused unless this caller is the person who chose to replace them.
         match self.existing_model(target)? {
             Existing::None | Existing::Same => Ok(()),
-            Existing::Different(_) if on == OnConflict::Replace => Ok(()),
+            Existing::Different(_) if on == OnConflict::Replace => {
+                let model_dir = self.model_dir("local", &target.repo, "imported")?;
+                binding_recovery::refuse_delete(&model_dir)
+            }
             Existing::Different(conflict) => Err(conflict.into_error(target)),
         }
     }
@@ -898,7 +918,17 @@ pub fn scan_import(src: &Path) -> Result<ImportScan> {
 
 /// `scan_import` with the file cap a test can reach (the shipped cap is `SCAN_MAX_FILES`).
 fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
-    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files };
+    Ok(scan_candidates(src, max_files, false)?.0)
+}
+
+/// Preserve ordinary model IDs and append optional projector-only entries after
+/// them. The returned count separates the default selection from opt-in files.
+pub fn scan_import_with_projectors(src: &Path) -> Result<(ImportScan, usize)> {
+    scan_candidates(src, SCAN_MAX_FILES, true)
+}
+
+fn scan_candidates(src: &Path, max_files: usize, include_projectors: bool) -> Result<(ImportScan, usize)> {
+    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files, include_projectors, projectors: vec![] };
     walk_models(src, src, "", 0, None, &mut st)?;
     for candidate in &mut st.candidates {
         candidate.files.sort();
@@ -912,10 +942,24 @@ fn scan_import_limits(src: &Path, max_files: usize) -> Result<ImportScan> {
         let dir = if candidate.rel.is_empty() { src.to_path_buf() } else { src.join(candidate.rel.replace('/', std::path::MAIN_SEPARATOR_STR)) };
         candidate.warnings = native_companion_warnings(candidate, &dir);
     }
-    Ok(ImportScan { candidates, files_scanned: st.files, depth_limited: false })
+    let models = candidates.len();
+    let mut taken: BTreeSet<_> = candidates.iter().map(|c| c.id.to_ascii_lowercase()).collect();
+    for mut c in st.projectors {
+        let base = format!("local/{}-projectors", c.folder);
+        c.id = base.clone();
+        let mut suffix = 1;
+        while !taken.insert(c.id.to_ascii_lowercase()) {
+            suffix += 1;
+            c.id = format!("{base}-{suffix}");
+        }
+        candidates.push(c);
+    }
+    Ok((ImportScan { candidates, files_scanned: st.files, depth_limited: false }, models))
 }
 
 struct Scan {
+    include_projectors: bool,
+    projectors: Vec<ImportCandidate>,
     candidates: Vec<ImportCandidate>,
     files: usize,
     dirs: usize,
@@ -1143,6 +1187,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
             candidate.bytes += fs::metadata(&path).at(&path)?.len();
         }
     }
+    let before_children = st.candidates.len();
     for child in dirs {
         let child_dir = dir.join(&child);
         let child_rel = join_rel(rel, &child);
@@ -1153,6 +1198,30 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         let child_files = list_dir_names(&child_dir)?;
         let child_owner = if holds_weights(&child_dir, &child_files) { None } else { owner };
         walk_models(root, &child_dir, &child_rel, depth + 1, child_owner, st)?;
+    }
+    // Only unowned GGUF projectors directly above model subtrees qualify.
+    // Never claim adjacent documents, links or a standalone companion folder.
+    if st.include_projectors && owner.is_none() && st.candidates.len() > before_children {
+        let mut assets = Vec::new();
+        let mut bytes = 0;
+        for file in files {
+            let path = dir.join(&file);
+            if file.to_ascii_lowercase().ends_with(".gguf")
+                && crate::gguf_peek::file_role(&path) == plinth_core::native::PackRole::Vision
+                && !crate::gguf_peek::is_adapter(&path)
+            {
+                bytes += fs::metadata(&path).at(&path)?.len();
+                assets.push(file);
+            }
+        }
+        if !assets.is_empty() {
+            let folder = dir.file_name().and_then(|n| n.to_str()).unwrap_or("shared");
+            st.projectors.push(ImportCandidate {
+                rel: rel.to_string(), folder: folder.to_string(), id: String::new(),
+                format: ModelFormat::Gguf, family: String::new(),
+                file_count: assets.len(), files: assets, bytes, warnings: Vec::new(),
+            });
+        }
     }
     Ok(())
 }

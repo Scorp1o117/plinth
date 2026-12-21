@@ -1266,6 +1266,7 @@
   "models.shared_profile_placeholder": "Profile name, for example Shared MTP",
   "models.shared_models": "Model versions that share it",
   "models.shared_incomplete": "Choose a companion file, a profile name for MTP, and at least one model version, or clear this shared binding before adding to the library",
+  "models.shared_recovery_files": "Previous settings files were kept here. If another app was editing them, check these files for later changes.",
   "models.shared_result_title": "Shared companion binding",
   "models.shared_state_bound": "Bound",
   "models.shared_state_already_bound": "Already bound",

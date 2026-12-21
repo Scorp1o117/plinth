@@ -1266,6 +1266,7 @@
   "models.shared_profile_placeholder": "配置名，例如 Shared MTP",
   "models.shared_models": "共用它的模型版本",
   "models.shared_incomplete": "请先选择配套文件、填写 MTP 配置名并勾选至少一个模型版本，或取消这个共用绑定后再添加到模型库",
+  "models.shared_recovery_files": "已在以下位置保留原设置文件。如果其他应用当时正在编辑，请检查这些文件中后来保存的更改",
   "models.shared_result_title": "共用配套绑定结果",
   "models.shared_state_bound": "已绑定",
   "models.shared_state_already_bound": "已经绑定",
