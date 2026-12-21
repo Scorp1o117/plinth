@@ -32,3 +32,9 @@ jobs:
           persist-credentials: false
       - name: Run engine package tests with the runner's Python
         run: ${{ matrix.python }} -IBS tools/engine-package/ci.py
+      - name: Check the verified file handoff with the runner's Rust compiler
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          RUSTUP_AUTO_INSTALL: '0'
+        run: python3 -IBS tools/engine-package/verified_stream.py -v VerifiedStream
