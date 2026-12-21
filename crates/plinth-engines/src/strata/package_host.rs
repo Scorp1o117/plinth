@@ -31,7 +31,7 @@ use crate::{
     types::EngineId,
     update::{other::TargetFile, ChecksumTrust, Updater},
 };
-use plinth_runtime::budget::{Budget, Deleted};
+use plinth_runtime::budget::{Budget, ChargeClaim, Deleted};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -810,26 +810,45 @@ fn refund_deleted(
     Ok(())
 }
 
-fn remove_retained_archive(asset: &Asset, retained: &RetainedArchive, budget: Option<&Budget>) {
+fn remove_retained_archive(
+    asset: &Asset,
+    retained: &RetainedArchive,
+    budget: Option<&Budget>,
+) -> Result<()> {
     if !retained.created {
-        return;
+        return Ok(());
     }
     let removed = match fs::remove_file(&retained.path) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "could not remove retained archive {}: {error}",
+                retained.path.display()
+            )))
+        }
     };
     if removed {
-        let _ = refund_deleted(
+        refund_deleted(
             budget,
             &retained.path,
             asset.source.size,
             "removed failed installation's retained Strata archive",
-        );
+        )?;
     }
     if let Some(parent) = retained.path.parent() {
-        let _ = fs::remove_dir(parent);
+        if let Err(error) = fs::remove_dir(parent) {
+            if error.kind() != io::ErrorKind::NotFound
+                && error.kind() != io::ErrorKind::DirectoryNotEmpty
+            {
+                return Err(invalid(format!(
+                    "could not remove retained archive parent {}: {error}",
+                    parent.display()
+                )));
+            }
+        }
     }
+    Ok(())
 }
 
 fn budget_ledger_key(library: &Path, path: &Path) -> Result<String> {
@@ -915,20 +934,103 @@ fn tree_file_bytes(root: &Path) -> u64 {
     total
 }
 
-fn cleanup_stage(stage: tempfile::TempDir, budget: Option<&Budget>) {
+fn cleanup_stage(stage: tempfile::TempDir, budget: Option<&Budget>) -> Result<()> {
     let path = stage.path().to_path_buf();
+    let display = path.display().to_string();
     let freed = tree_file_bytes(&path);
-    if stage.close().is_ok() && freed > 0 {
+    stage
+        .close()
+        .map_err(|error| invalid(format!("could not remove staging directory {display}: {error}")))?;
+    if freed > 0 {
         if let Some(budget) = budget {
-            let _ = budget.give_back_deleted(
-                &[Deleted {
-                    path,
-                    freed,
-                }],
-                "removed failed verified Strata staging",
-            );
+            budget
+                .give_back_deleted(
+                    &[Deleted { path, freed }],
+                    "removed failed verified Strata staging",
+                )
+                .map_err(|error| crate_error(error.into()))?;
         }
     }
+    Ok(())
+}
+
+fn remove_drafter_archive(
+    archive: &Path,
+    size: u64,
+    budget: Option<&Budget>,
+) -> Result<()> {
+    let removed = match fs::remove_file(archive) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(invalid(format!(
+                "could not remove staged Strata drafter archive {}: {error}",
+                archive.display()
+            )))
+        }
+    };
+    if removed {
+        refund_deleted(
+            budget,
+            archive,
+            size,
+            "removed staged Strata drafter archive",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PAYLOAD_CLAIM_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_after_payload_claim_hook(hook: impl FnOnce() + 'static) {
+    AFTER_PAYLOAD_CLAIM_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn clear_after_payload_claim_hook() {
+    AFTER_PAYLOAD_CLAIM_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn run_after_payload_claim_hook() {
+    #[cfg(test)]
+    AFTER_PAYLOAD_CLAIM_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
+fn transfer_payload_claim(
+    budget: &Budget,
+    from: &Path,
+    to: &Path,
+    bytes: u64,
+) -> Result<ChargeClaim> {
+    budget
+        .claim_charge_transfer(from, to, bytes)
+        .map_err(|error| {
+            invalid(format!(
+                "could not transfer staged payload charge claim from {} to {}: {error}",
+                from.display(),
+                to.display()
+            ))
+        })
+}
+
+fn rollback_failed(original: io::Error, rollback: io::Error) -> io::Error {
+    io::Error::new(
+        original.kind(),
+        format!("{original}; rollback failed: {rollback}"),
+    )
 }
 
 /// Move the verified release archive under the library before publishing the
@@ -983,7 +1085,13 @@ fn persist_verified_archive(
     if moved_charge > 0 {
         if let Err(error) = fs::rename(archive, &path) {
             if let Some(budget) = budget {
-                let _ = budget.rename_charged(&path, archive);
+                if let Err(reverse) = budget.rename_charged(&path, archive) {
+                    return Err(invalid(format!(
+                        "could not move verified archive into the retained store: {error}; could not reverse its charge record from {} to {}: {reverse}",
+                        path.display(),
+                        archive.display()
+                    )));
+                }
             }
             return Err(error.into());
         }
@@ -1007,29 +1115,77 @@ fn persist_verified_archive(
                 Ok(())
             })();
             if let Err(error) = charge {
-                let _ = fs::rename(&path, archive);
-                let _ = budget.give_back_deleted(
-                    &[Deleted {
-                        path: path.clone(),
-                        freed: size,
-                    }],
-                    "rolled back retained Strata archive charge",
-                );
-                return Err(crate_error(error.into()));
+                let mut failures = Vec::new();
+                match fs::rename(&path, archive) {
+                    Ok(()) => {
+                        if let Err(refund_error) = budget.give_back_deleted(
+                            &[Deleted {
+                                path: path.clone(),
+                                freed: size,
+                            }],
+                            "rolled back retained Strata archive charge",
+                        ) {
+                            failures.push(format!(
+                                "could not refund retained archive charge: {refund_error}"
+                            ));
+                        }
+                    }
+                    Err(rename_error) => {
+                        failures.push(format!(
+                            "could not move retained archive back to staging {}: {rename_error}",
+                            archive.display()
+                        ));
+                    }
+                }
+                if failures.is_empty() {
+                    return Err(crate_error(error.into()));
+                }
+                return Err(invalid(format!(
+                    "could not charge retained Strata archive: {error}; rollback issues: {}",
+                    failures.join("; ")
+                )));
             }
         }
     }
     if let Err(error) = verify_archive_file(asset, &path) {
-        let _ = fs::remove_file(&path);
-        let _ = refund_deleted(
-            budget,
-            &path,
-            size,
-            "removed unverified retained Strata archive",
-        );
-        let _ = fs::remove_dir(parent);
+        let mut failures = Vec::new();
+        match fs::remove_file(&path) {
+            Ok(()) => {
+                if let Err(refund_error) = refund_deleted(
+                    budget,
+                    &path,
+                    size,
+                    "removed unverified retained Strata archive",
+                ) {
+                    failures.push(format!(
+                        "could not refund unverified retained archive charge: {refund_error}"
+                    ));
+                }
+            }
+            Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => {}
+            Err(remove_error) => failures.push(format!(
+                "could not remove unverified retained archive {}: {remove_error}",
+                path.display()
+            )),
+        }
+        if let Err(remove_error) = fs::remove_dir(parent) {
+            if remove_error.kind() != io::ErrorKind::NotFound
+                && remove_error.kind() != io::ErrorKind::DirectoryNotEmpty
+            {
+                failures.push(format!(
+                    "could not remove retained archive parent {}: {remove_error}",
+                    parent.display()
+                ));
+            }
+        }
+        if failures.is_empty() {
+            return Err(invalid(format!(
+                "persisted verified archive failed its digest recheck: {error}"
+            )));
+        }
         return Err(invalid(format!(
-            "persisted verified archive failed its digest recheck: {error}"
+            "persisted verified archive failed its digest recheck: {error}; cleanup issues: {}",
+            failures.join("; ")
         )));
     }
     Ok(RetainedArchive {
@@ -1044,6 +1200,7 @@ struct InstallRollback<'a> {
     budget: Option<Budget>,
     stage: Option<tempfile::TempDir>,
     retained: Option<RetainedArchive>,
+    charge_claim: Option<ChargeClaim>,
     previous_record: Option<Vec<u8>>,
     record_touched: bool,
     committed: bool,
@@ -1051,25 +1208,76 @@ struct InstallRollback<'a> {
 
 impl InstallRollback<'_> {
     fn rollback(&mut self) -> Result<()> {
-        if let Some(retained) = self.retained.take() {
-            remove_retained_archive(self.asset, &retained, self.budget.as_ref());
+        let mut failures: Vec<String> = Vec::new();
+        let mut preserve_evidence = false;
+        if let (Some(claim), Some(budget)) =
+            (self.charge_claim.take(), self.budget.as_ref())
+        {
+            match budget.reverse_charge_claim(&claim) {
+                Ok(()) => {}
+                Err(error) => {
+                    preserve_evidence = true;
+                    failures.push(format!(
+                        "could not reverse payload charge claim {} (from {} to {}): {error}",
+                        claim.token(),
+                        claim.from_key(),
+                        claim.to_key()
+                    ));
+                }
+            }
         }
-        let mut restore_result = Ok(());
-        if self.record_touched {
+        if preserve_evidence {
+            if let Some(stage) = self.stage.take() {
+                let path = stage.keep();
+                failures.push(format!(
+                    "preserved staging evidence at {}",
+                    path.display()
+                ));
+            }
+            if let Some(retained) = self.retained.take() {
+                failures.push(format!(
+                    "preserved retained archive evidence at {}",
+                    retained.path.display()
+                ));
+            }
+            // Leave the current verification record untouched as evidence.
             self.record_touched = false;
-            restore_result = restore_record(self.host, &self.asset.key, self.previous_record.take());
+        } else {
+            if let Some(retained) = self.retained.take() {
+                if let Err(error) =
+                    remove_retained_archive(self.asset, &retained, self.budget.as_ref())
+                {
+                    failures.push(format!("could not roll back retained archive: {error}"));
+                }
+            }
+            if self.record_touched {
+                self.record_touched = false;
+                if let Err(error) =
+                    restore_record(self.host, &self.asset.key, self.previous_record.take())
+                {
+                    failures.push(format!("could not restore verification record: {error}"));
+                }
+            }
+            if let Some(stage) = self.stage.take() {
+                if let Err(error) = cleanup_stage(stage, self.budget.as_ref()) {
+                    failures.push(format!("could not clean staging: {error}"));
+                }
+            }
         }
-        if let Some(stage) = self.stage.take() {
-            cleanup_stage(stage, self.budget.as_ref());
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(invalid(failures.join("; ")))
         }
-        restore_result
     }
 }
 
 impl Drop for InstallRollback<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            let _ = self.rollback();
+            if let Err(error) = self.rollback() {
+                eprintln!("Strata package install rollback failed while unwinding: {error}");
+            }
         }
     }
 }
@@ -1212,7 +1420,14 @@ fn extract_archive(
             if let Some(tally) = &tally {
                 tally.refund();
             }
-            let _ = fs::remove_file(&path);
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    eprintln!(
+                        "could not remove failed Strata drafter staging copy {}: {error}",
+                        path.display()
+                    );
+                }
+            }
         }
         return result;
     }
@@ -1347,174 +1562,214 @@ fn install_verified_prepared(
         .prefix(".strata-package-")
         .tempdir_in(host.library())?;
     plain_path(stage.path())?;
+    let stage_path = stage.path().to_path_buf();
+    let archive = stage_path.join(&asset.source.name);
+    let unpacked = stage_path.join("unpacked");
     let mut guard = InstallRollback {
         host,
         asset,
         budget: budget.clone(),
         stage: Some(stage),
         retained: None,
+        charge_claim: None,
         previous_record: None,
         record_touched: false,
         committed: false,
     };
-    let stage_path = guard.stage.as_ref().expect("staging dir").path().to_path_buf();
-    let archive = stage_path.join(&asset.source.name);
-    plain_path(&archive)?;
-    updater
-        .fetch_release_file(target, &archive, sink)
-        .map_err(crate_error)?;
-    verify_archive_file(asset, &archive)?;
-    if let Some(budget) = &budget {
-        ensure_archive_charged(budget, host.library(), &archive, asset.source.size)?;
-    }
-
-    let unpacked = stage_path.join("unpacked");
-    let unpacked_bytes = extract_archive(asset, &archive, &unpacked, sink, budget.as_ref())?;
-    plain_path(&unpacked)?;
-
-    let mut candidate: Option<Candidate> = None;
-    let files = match &asset.key.track.kind {
-        Kind::Control => {
-            let actual = actual_files(&unpacked, false)?;
-            let files = canonical_files(&actual)?;
-            check_control_metadata(&unpacked, &files, &asset.key)?;
-            files
+    let result = (|| -> Result<Installed> {
+        plain_path(&archive)?;
+        updater
+            .fetch_release_file(target, &archive, sink)
+            .map_err(crate_error)?;
+        verify_archive_file(asset, &archive)?;
+        if let Some(budget) = &budget {
+            ensure_archive_charged(budget, host.library(), &archive, asset.source.size)?;
         }
-        Kind::Drafter { .. } => {
-            let inspected = super::packages::inspect_drafter(&unpacked, asset)?;
-            require(
-                inspected.key() == &asset.key,
-                "archive pack identity differs from the signed release",
+
+        let unpacked_bytes =
+            extract_archive(asset, &archive, &unpacked, sink, budget.as_ref())?;
+        plain_path(&unpacked)?;
+
+        let mut candidate: Option<Candidate> = None;
+        let files = match &asset.key.track.kind {
+            Kind::Control => {
+                let actual = actual_files(&unpacked, false)?;
+                let files = canonical_files(&actual)?;
+                check_control_metadata(&unpacked, &files, &asset.key)?;
+                files
+            }
+            Kind::Drafter { .. } => {
+                let inspected = super::packages::inspect_drafter(&unpacked, asset)?;
+                require(
+                    inspected.key() == &asset.key,
+                    "archive pack identity differs from the signed release",
+                )?;
+                let files = verify_files(&unpacked, inspected.files())?;
+                candidate = Some(inspected);
+                files
+            }
+            _ => {
+                let platform = asset
+                    .key
+                    .track
+                    .platform
+                    .as_deref()
+                    .ok_or_else(|| invalid("executable package has no platform"))?;
+                let inspected = super::packages::inspect(&unpacked, platform)?;
+                require(
+                    inspected.key() == &asset.key,
+                    "archive component identity differs from the signed release",
+                )?;
+                require(
+                    inspected.min_runtime() == asset.min_runtime.as_ref(),
+                    "archive min_runtime differs from the signed release",
+                )?;
+                let files = verify_files(&unpacked, inspected.files())?;
+                candidate = Some(inspected);
+                files
+            }
+        };
+
+        if sink.cancelled() {
+            return Err(crate_error(crate::Error::Cancelled));
+        }
+        let sequence = host.current_manifest()?.sequence;
+        let record = VerificationRecord {
+            schema: RECORD_SCHEMA,
+            key: asset.key.clone(),
+            asset: asset.clone(),
+            archive_name: asset.source.name.clone(),
+            archive_size: asset.source.size,
+            archive_sha256: asset.source.sha256.clone(),
+            manifest_sequence: sequence,
+            files,
+        };
+        let record_path = host.verification_record_path(&asset.key);
+        if exists(&record_path)? {
+            plain_path(&record_path)?;
+        }
+        guard.previous_record = match fs::read(&record_path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
+        // Persist the verified archive (the trusted content proof independent
+        // of the writable package receipt) and then the fact record before
+        // publishing the package. A concurrent open of the new destination can
+        // recheck it, and a failed write leaves neither a half-installed
+        // package nor a record.
+        let archive_path = if needs_verified_archive(&asset.key.track.kind) {
+            let retained = persist_verified_archive(host, asset, &archive, budget.as_ref())?;
+            let path = retained.path.clone();
+            if retained.created {
+                guard.retained = Some(retained);
+            }
+            path
+        } else {
+            archive.clone()
+        };
+        persist_record(host, &record)?;
+        guard.record_touched = true;
+        if sink.cancelled() {
+            return Err(crate_error(crate::Error::Cancelled));
+        }
+
+        // Atomically claim the staged payload charge onto the final
+        // destination before publication. The claim is persisted with a unique
+        // ownership token, refuses an already-charged target, and is reversed
+        // only by that exact token; no ledger lock is held across publish I/O.
+        if let Some(budget) = &budget {
+            let claim = transfer_payload_claim(
+                budget,
+                &unpacked,
+                &destination,
+                unpacked_bytes,
             )?;
-            let files = verify_files(&unpacked, inspected.files())?;
-            candidate = Some(inspected);
-            files
+            guard.charge_claim = Some(claim);
+            run_after_payload_claim_hook();
         }
-        _ => {
-            let platform = asset
-                .key
-                .track
-                .platform
-                .as_deref()
-                .ok_or_else(|| invalid("executable package has no platform"))?;
-            let inspected = super::packages::inspect(&unpacked, platform)?;
-            require(
-                inspected.key() == &asset.key,
-                "archive component identity differs from the signed release",
-            )?;
-            require(
-                inspected.min_runtime() == asset.min_runtime.as_ref(),
-                "archive min_runtime differs from the signed release",
-            )?;
-            let files = verify_files(&unpacked, inspected.files())?;
-            candidate = Some(inspected);
-            files
-        }
-    };
 
-    if sink.cancelled() {
-        return Err(crate_error(crate::Error::Cancelled));
-    }
-    let sequence = host.current_manifest()?.sequence;
-    let record = VerificationRecord {
-        schema: RECORD_SCHEMA,
-        key: asset.key.clone(),
-        asset: asset.clone(),
-        archive_name: asset.source.name.clone(),
-        archive_size: asset.source.size,
-        archive_sha256: asset.source.sha256.clone(),
-        manifest_sequence: sequence,
-        files,
-    };
-    let record_path = host.verification_record_path(&asset.key);
-    if exists(&record_path)? {
-        plain_path(&record_path)?;
-    }
-    guard.previous_record = match fs::read(&record_path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
-    };
-    // Persist the verified archive (the trusted content proof independent of
-    // the writable package receipt) and then the fact record before publishing
-    // the package. A concurrent open of the new destination can recheck it,
-    // and a failed write leaves neither a half-installed package nor a record.
-    let archive_path = if needs_verified_archive(&asset.key.track.kind) {
-        let retained = persist_verified_archive(host, asset, &archive, budget.as_ref())?;
-        let path = retained.path.clone();
-        if retained.created {
-            guard.retained = Some(retained);
+        // Route every staging error after persistence through the same rollback.
+        let publish = || match &asset.key.track.kind {
+            Kind::Control => policy.install_control(
+                store,
+                asset.clone(),
+                target,
+                &archive_path,
+                &unpacked,
+                &record.files,
+            ),
+            _ => {
+                let inspected = candidate.ok_or_else(|| invalid("missing inspected package"))?;
+                let staged = policy.stage(asset.clone(), target, &archive_path, inspected)?;
+                policy.install(store, staged)
+            }
+        };
+        let installed = publish()?;
+        require(
+            installed.key == asset.key,
+            "installed package identity differs from the signed release",
+        )?;
+        if installed.root != destination {
+            // The store returned an existing alias target instead of
+            // publishing our staged payload. Reverse our own claim and clean
+            // the duplicate staging bytes; the existing target is untouched.
+            if let Some(claim) = guard.charge_claim.clone() {
+                let budget_ref = budget
+                    .as_ref()
+                    .ok_or_else(|| invalid("charge claim without a budget"))?;
+                budget_ref.reverse_charge_claim(&claim).map_err(|error| {
+                    invalid(format!(
+                        "could not reverse payload charge claim {} for existing alias target {}: {error}",
+                        claim.token(),
+                        installed.root.display()
+                    ))
+                })?;
+                guard.charge_claim = None;
+                if let Some(stage) = guard.stage.take() {
+                    cleanup_stage(stage, Some(budget_ref))?;
+                }
+            }
+            guard.committed = true;
+            return Ok(installed);
         }
-        path
-    } else {
-        archive.clone()
-    };
-    persist_record(host, &record)?;
-    guard.record_touched = true;
-    if sink.cancelled() {
-        return Err(crate_error(crate::Error::Cancelled));
-    }
-
-    // Route every staging error after persistence through the same rollback.
-    let publish = || match &asset.key.track.kind {
-        Kind::Control => policy.install_control(
-            store,
-            asset.clone(),
-            target,
-            &archive_path,
-            &unpacked,
-            &record.files,
-        ),
-        _ => {
-            let inspected = candidate.ok_or_else(|| invalid("missing inspected package"))?;
-            let staged = policy.stage(asset.clone(), target, &archive_path, inspected)?;
-            policy.install(store, staged)
-        }
-    };
-    let installed = match publish() {
-        Ok(installed) => installed,
-        Err(error) => {
-            if let Err(restore) = guard.rollback() {
+        if let Some(claim) = guard.charge_claim.clone() {
+            let budget_ref = budget
+                .as_ref()
+                .ok_or_else(|| invalid("charge claim without a budget"))?;
+            if let Err(error) = budget_ref.commit_charge_claim(&claim) {
+                guard.committed = true;
                 return Err(invalid(format!(
-                    "{error}; additionally the verification record could not be restored: {restore}"
+                    "package was published but its payload charge claim {} could not be committed (from {} to {}): {error}",
+                    claim.token(),
+                    claim.from_key(),
+                    claim.to_key()
                 )));
             }
-            return Err(error);
+            guard.charge_claim = None;
         }
-    };
-    if let Err(error) = require(
-        installed.key == asset.key,
-        "installed package identity differs from the signed release",
-    ) {
-        if let Err(restore) = guard.rollback() {
-            return Err(invalid(format!(
-                "{error}; additionally the verification record could not be restored: {restore}"
-            )));
+        guard.committed = true;
+        if !needs_verified_archive(&asset.key.track.kind) {
+            remove_drafter_archive(&archive, asset.source.size, budget.as_ref())?;
         }
-        return Err(error);
-    }
-    if let Some(budget) = &budget {
-        let moved = budget
-            .rename_charged(&unpacked, &installed.root)
-            .map_err(|error| crate_error(error.into()))?;
-        if moved != unpacked_bytes {
-            return Err(invalid(format!(
-                "staged payload charge ({moved} bytes) differs from extracted payload ({unpacked_bytes} bytes)"
-            )));
+        Ok(installed)
+    })();
+    match result {
+        Ok(installed) => {
+            guard.committed = true;
+            Ok(installed)
+        }
+        Err(error) => {
+            if guard.committed {
+                Err(error)
+            } else {
+                match guard.rollback() {
+                    Ok(()) => Err(error),
+                    Err(rollback) => Err(rollback_failed(error, rollback)),
+                }
+            }
         }
     }
-    if !needs_verified_archive(&asset.key.track.kind)
-        && fs::remove_file(&archive).is_ok()
-    {
-        let _ = refund_deleted(
-            budget.as_ref(),
-            &archive,
-            asset.source.size,
-            "removed staged Strata drafter archive",
-        );
-    }
-    guard.committed = true;
-    Ok(installed)
 }
 
 /// Stable hash helper for diagnostics only; it carries no trust decision.

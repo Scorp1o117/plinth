@@ -1722,6 +1722,9 @@ fn assert_installed_payload_charge_transfer_and_refund(
     assert_eq!(refund_archive.bytes, archive_bytes);
     assert_eq!(budget.used().unwrap(), 0);
     assert_eq!(budget.dead_records().unwrap().count, 0);
+    assert!(budget.claims().unwrap().is_empty());
+    let ledger_text = fs::read_to_string(library.join(".budget.json")).unwrap();
+    assert!(!ledger_text.contains("\"claims\""));
     no_proof_or_stage_leftovers(library);
 }
 
@@ -1943,6 +1946,11 @@ fn assert_zero_budget_after_failure(budget: Option<&Budget>, library: &Path) {
                 "charged paths left after rollback: {:?}",
                 budget.charged_paths().unwrap()
             );
+            assert!(
+                budget.claims().unwrap().is_empty(),
+                "claims left after rollback: {:?}",
+                budget.claims().unwrap()
+            );
         }
         None => {
             assert!(!library.join(".budget.json").exists());
@@ -2126,4 +2134,395 @@ fn engine_cancel_before_publication_rolls_back_without_publishing() {
         assert_no_new_package_artifacts(library, &package);
         assert_zero_budget_after_failure(budget.as_ref(), library);
     }
+}
+
+fn synthetic_alias_engine_package(
+    library: &Path,
+    version: &str,
+    build: &str,
+    tag: &str,
+) -> SyntheticArchivePackage {
+    let alias_root = library
+        .join("engines")
+        .join("strata")
+        .join(format!("{version}-cuda13"));
+    let candidate = local_candidate(&alias_root, version, build);
+    let engine_json = serde_json::to_vec(&json!({
+        "engine": "strata",
+        "version": version,
+        "backend": "cuda13",
+        "server_exe": "strata.exe"
+    }))
+    .unwrap();
+    fs::write(alias_root.join("engine.json"), &engine_json).unwrap();
+    let name = format!("strata-engine-{version}-windows-x86_64-cuda-cuda13.zip");
+    let tmp = tempdir().unwrap();
+    let archive_path = tmp.path().join(&name);
+    {
+        let mut writer = zip::ZipWriter::new(File::create(&archive_path).unwrap());
+        let options = zip::write::SimpleFileOptions::default();
+        for file in candidate.files() {
+            writer.start_file(&file.path, options).unwrap();
+            writer
+                .write_all(&fs::read(alias_root.join(&file.path)).unwrap())
+                .unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let archive = fs::read(&archive_path).unwrap();
+    let sha = hex::encode(Sha256::digest(&archive));
+    let source = Producer {
+        tag: tag.into(),
+        name: name.clone(),
+        url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"),
+        size: archive.len() as u64,
+        sha256: sha.clone(),
+    };
+    let asset = Asset {
+        key: candidate.key().clone(),
+        source,
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec!["sm_89".into()],
+    };
+    let target = TargetFile {
+        name: name.clone(),
+        url: asset.source.url.clone(),
+        size: asset.source.size,
+        sha256: Some(sha.clone()),
+        trust: ChecksumTrust::SignedManifest,
+    };
+    let entry = SyntheticEntry {
+        version: version.into(),
+        tag: tag.into(),
+        name,
+        size: asset.source.size,
+        sha256: sha,
+    };
+    SyntheticArchivePackage {
+        asset,
+        target,
+        archive,
+        unpacked_bytes: candidate.files().iter().map(|file| file.bytes).sum(),
+        entry,
+    }
+}
+
+#[test]
+fn payload_claim_refuses_preexisting_destination_charge_without_overwrite() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"preexisting destination charge",
+        "0.1.77",
+        "build-preexisting-charge",
+        "v0.2.30",
+    );
+    let destination = library
+        .join("engines")
+        .join("strata")
+        .join(package.asset.key.directory());
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let bytes = package.unpacked_bytes;
+    let budget = Budget::new(
+        library,
+        package.asset.source.size + 2 * bytes + 8192,
+    );
+    let tally = budget.begin("preexisting destination charge", bytes).unwrap();
+    tally.wrote(bytes).unwrap();
+    tally.charge_path(&destination, bytes).unwrap();
+    tally.finish().unwrap();
+    let before_used = budget.used().unwrap();
+    let before_paths = budget.charged_paths().unwrap();
+    assert_eq!(before_paths, vec![("engines/strata/".to_string() + &package.asset.key.directory(), bytes)]);
+
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        false,
+    );
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("already has a ledger record"), "{text}");
+    assert!(text.contains("refusing to overwrite"), "{text}");
+    assert_eq!(budget.used().unwrap(), before_used);
+    assert_eq!(budget.charged_paths().unwrap(), before_paths);
+    assert!(budget.claims().unwrap().is_empty());
+    assert_eq!(budget.dead_records().unwrap().count, 1);
+    assert_existing_and_user_intact(&existing);
+    assert_no_new_package_artifacts(library, &package);
+    assert!(!library.join("engines/strata").join(package.asset.key.directory()).exists());
+}
+
+#[test]
+fn install_with_legacy_alias_target_preserves_alias_and_commits_claim() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_alias_engine_package(
+        library,
+        "0.1.77",
+        "build-legacy-alias",
+        "v0.2.30",
+    );
+    let alias_root = library.join("engines").join("strata").join("0.1.77-cuda13");
+    let alias_files = ["engine.json", "engine-component.json", "strata.exe"];
+    let alias_before: Vec<_> = alias_files
+        .iter()
+        .map(|name| fs::read(alias_root.join(name)).unwrap())
+        .collect();
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let budget = Budget::new(
+        library,
+        package.asset.source.size + 2 * package.unpacked_bytes + 4096,
+    );
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    let installed = result.unwrap();
+    assert_ne!(installed.root, alias_root);
+    assert_eq!(installed.key, package.asset.key);
+    for (name, before) in alias_files.iter().zip(&alias_before) {
+        assert_eq!(
+            fs::read(alias_root.join(name)).unwrap(),
+            *before,
+            "alias file {name} must stay untouched"
+        );
+    }
+    assert_eq!(active_pointer_bytes(library), existing.pointer);
+    assert_eq!(fs::read(&existing.user_file).unwrap(), b"do not delete user file");
+    assert!(budget.claims().unwrap().is_empty());
+    let root_key = budget_path_key(library, &installed.root).unwrap();
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &root_key)
+            .map(|(_, value)| *value),
+        Some(package.unpacked_bytes)
+    );
+    assert_eq!(
+        budget.used().unwrap(),
+        package.asset.source.size + package.unpacked_bytes
+    );
+}
+
+#[test]
+fn concurrent_same_amount_replacement_is_not_reversed_and_preserves_evidence() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"concurrent same amount replacement",
+        "0.1.77",
+        "build-concurrent-replacement",
+        "v0.2.30",
+    );
+    let destination = library
+        .join("engines")
+        .join("strata")
+        .join(package.asset.key.directory());
+    let other = library.join("concurrent-other-charge");
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let budget = Budget::new(library, archive_bytes + 4 * unpacked + 8192);
+    let hook_budget = budget.clone();
+    let hook_destination = destination.clone();
+    let hook_other = other.clone();
+    set_after_payload_claim_hook(move || {
+        let tally = hook_budget
+            .begin("concurrent same amount replacement", unpacked)
+            .unwrap();
+        tally.wrote(unpacked).unwrap();
+        tally.charge_path(&hook_other, unpacked).unwrap();
+        tally.finish().unwrap();
+        assert_eq!(
+            hook_budget
+                .rename_charged(&hook_other, &hook_destination)
+                .unwrap(),
+            unpacked
+        );
+        fs::create_dir_all(&hook_destination).unwrap();
+        fs::write(
+            hook_destination.join("user-kept.txt"),
+            b"concurrent destination user file",
+        )
+        .unwrap();
+    });
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    clear_after_payload_claim_hook();
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    assert!(text.contains("rollback failed"), "{text}");
+    assert!(text.contains("could not reverse payload charge claim"), "{text}");
+    assert!(text.contains("no longer owns") || text.contains("ClaimLost"), "{text}");
+    assert!(text.contains("preserved staging evidence"), "{text}");
+    assert!(text.contains("preserved retained archive evidence"), "{text}");
+    assert_eq!(
+        fs::read(destination.join("user-kept.txt")).unwrap(),
+        b"concurrent destination user file"
+    );
+    assert!(!destination.join(RECEIPT_FILE).exists());
+    assert!(budget.claims().unwrap().is_empty());
+    let destination_key = budget_path_key(library, &destination).unwrap();
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &destination_key)
+            .map(|(_, value)| *value),
+        Some(unpacked),
+        "replacement charge must not be moved or refunded: {charged:?}"
+    );
+    assert_eq!(
+        budget.used().unwrap(),
+        archive_bytes + 2 * unpacked,
+        "rollback failure must not refund the replacement"
+    );
+    let archive_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    assert!(archive_path.is_file());
+    let record_path = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    assert!(record_path.is_file());
+    let stage_paths: Vec<_> = fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
+    assert_existing_and_user_intact(&existing);
+}
+
+#[test]
+fn reverse_ledger_failure_reports_both_errors_and_preserves_recovery_state() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let package = synthetic_archive_package(
+        b"reverse ledger failure evidence",
+        "0.1.77",
+        "build-reverse-ledger-failure",
+        "v0.2.30",
+    );
+    let destination = library
+        .join("engines")
+        .join("strata")
+        .join(package.asset.key.directory());
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let unpacked = package.unpacked_bytes;
+    let budget = Budget::new(library, package.asset.source.size + 2 * unpacked + 4096);
+    let backup = library.join("budget.backup.json");
+    let hook_library = library.to_path_buf();
+    let hook_destination = destination.clone();
+    let hook_backup = backup.clone();
+    set_after_payload_claim_hook(move || {
+        fs::rename(hook_library.join(".budget.json"), &hook_backup).unwrap();
+        fs::create_dir(hook_library.join(".budget.json")).unwrap();
+        fs::create_dir_all(&hook_destination).unwrap();
+        fs::write(
+            hook_destination.join("user-kept.txt"),
+            b"reverse ledger failure user file",
+        )
+        .unwrap();
+    });
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        true,
+    );
+    clear_after_payload_claim_hook();
+    let error = result.unwrap_err();
+    let text = error.to_string();
+    let rollback_at = text.find("rollback failed:").expect("original error plus rollback marker");
+    assert!(rollback_at > 0, "{text}");
+    assert!(text.contains("could not reverse payload charge claim"), "{text}");
+    assert!(text.contains("preserved staging evidence"), "{text}");
+    assert!(text.contains("preserved retained archive evidence"), "{text}");
+    assert!(
+        text.matches("disk budget file").count() >= 2,
+        "expected both original and rollback ledger errors: {text}"
+    );
+    assert_eq!(
+        fs::read(destination.join("user-kept.txt")).unwrap(),
+        b"reverse ledger failure user file"
+    );
+    assert!(!destination.join(RECEIPT_FILE).exists());
+
+    // Restore the backup ledger and verify the persisted claim/occupancy is
+    // explicit recoverable evidence that a fresh Budget can reverse.
+    fs::remove_dir(library.join(".budget.json")).unwrap();
+    fs::rename(&backup, library.join(".budget.json")).unwrap();
+    let reopened = Budget::new(library, budget.limit());
+    let claims = reopened.claims().unwrap();
+    assert_eq!(claims.len(), 1);
+    let destination_key = budget_path_key(library, &destination).unwrap();
+    assert_eq!(claims[0].to_key(), destination_key);
+    assert_eq!(claims[0].bytes(), unpacked);
+    assert!(claims[0].from_key().starts_with(".strata-package-"));
+    let charged = reopened.charged_paths().unwrap();
+    assert_eq!(
+        charged
+            .iter()
+            .find(|(key, _)| key == &destination_key)
+            .map(|(_, value)| *value),
+        Some(unpacked)
+    );
+    let archive_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    assert!(archive_path.is_file());
+    let record_path = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    assert!(record_path.is_file());
+    let stage_paths: Vec<_> = fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
+    assert_existing_and_user_intact(&existing);
+
+    reopened.reverse_charge_claim(&claims[0]).unwrap();
+    assert!(reopened.claims().unwrap().is_empty());
+    let charged_after = reopened.charged_paths().unwrap();
+    assert_eq!(
+        charged_after
+            .iter()
+            .find(|(key, _)| key == claims[0].from_key())
+            .map(|(_, value)| *value),
+        Some(unpacked),
+        "recovered staging charge missing: {charged_after:?}"
+    );
+    assert!(!charged_after.iter().any(|(key, _)| key == &destination_key));
 }
