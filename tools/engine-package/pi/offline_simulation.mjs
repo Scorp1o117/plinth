@@ -8,10 +8,15 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import extension from "./plinth-author-extension.js";
+
+const AUTHOR = resolve(dirname(fileURLToPath(import.meta.url)), "..", "author.py");
+const PYTHON = process.platform === "win32" ? "python" : "python3";
 
 const registered = new Map();
 const stub = {
@@ -30,7 +35,7 @@ const tool = registered.get("plinth_author");
 assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
-assert.deepEqual(tool.parameters.properties.action.enum, ["describe", "preview", "cancel"]);
+assert.deepEqual(tool.parameters.properties.action.enum, ["describe", "preview", "pec", "cancel"]);
 assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
   ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -86,6 +91,38 @@ try {
   assert.deepEqual(described.description.args, adapter.args);
   assert.equal(described.description_sha256.length, 64);
 
+  const adapterUtf8 = { ...adapter, executable: "bin/合成" };
+  const describedUtf8 = parseSuccess(await tool.execute(
+    "describe-utf8", { action: "describe", overrides: adapterUtf8 }));
+  const pecResult = await tool.execute(
+    "pec-1", { action: "pec", overrides: adapterUtf8 });
+  assert.equal(pecResult.isError, undefined);
+  assert.equal(pecResult.content[0].type, "text");
+  const pecText = pecResult.content[0].text;
+  const pecBytes = Buffer.byteLength(pecText, "utf8");
+  assert.deepEqual(pecResult.details, {
+    action: "pec", bytes: pecBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(pecBytes <= 16 * 1024);
+  assert.ok(pecBytes > pecText.length);
+  assert.ok(!pecText.includes("PRIVATE") && !pecText.includes("/synthetic"));
+  const parsedPec = JSON.parse(pecText);
+  assert.deepEqual(Object.keys(parsedPec),
+    ["schema", "contract", "engine_id", "executable", "args", "formats"]);
+  assert.equal(parsedPec.engine_id, adapterUtf8.id);
+  assert.equal(parsedPec.executable, adapterUtf8.executable);
+  const authorPec = spawnSync(PYTHON, ["-I", "-B", AUTHOR, "pec"], {
+    input: JSON.stringify(describedUtf8.package), encoding: null, timeout: 15000,
+  });
+  assert.equal(authorPec.status, 0, String(authorPec.stderr));
+  assert.ok(Buffer.isBuffer(authorPec.stdout));
+  assert.ok(authorPec.stdout.equals(Buffer.from(pecText, "utf8")));
+  console.log("pec:", JSON.stringify({
+    action: pecResult.details.action, bytes: pecBytes,
+    matches_author_pec: true, keys: Object.keys(parsedPec),
+  }));
+
   const previewed = parseSuccess(await tool.execute(
     "preview-1", { action: "preview", overrides: adapter, profile }));
   assert.equal(previewed.action, "preview");
@@ -131,6 +168,16 @@ try {
       action: "preview", overrides: adapter,
       profile: { ...profile, env: { PATH: sentinelDir } },
     }, "unexpected field"],
+    ["pec profile", {
+      action: "pec", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["pec private", {
+      action: "pec", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["pec command", {
+      action: "pec", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
   ];
   for (const [name, params, expected] of rejected) {
     const result = await tool.execute(name, params);
@@ -158,7 +205,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`describe/preview/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`describe/preview/pec/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

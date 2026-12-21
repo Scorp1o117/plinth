@@ -69,6 +69,42 @@ class PiAuthor(unittest.TestCase):
             self.assertEqual(template["package"], json.loads(cli(AUTHOR, "template")))
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_pec_text_matches_author_and_desktop_input_bounds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            adapter = dict(ADAPTER, executable="bin/合成")
+            result = json.loads(cli(TOOL, "pec", data={"overrides": adapter}, cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("pec", True, False, False))
+            text = result["text"]
+            raw = text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertGreater(len(raw), len(text))
+            self.assertNotIn("PRIVATE", text)
+            self.assertNotIn("/synthetic", text)
+            parsed = json.loads(text)
+            self.assertEqual(list(parsed), ["schema", "contract", "engine_id",
+                                            "executable", "args", "formats"])
+            self.assertEqual((parsed["engine_id"], parsed["executable"]),
+                             (adapter["id"], adapter["executable"]))
+            self.assertEqual(json.dumps(parsed, ensure_ascii=False,
+                                        separators=(",", ":")), text)
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": adapter}, cwd=cwd))["package"]
+            self.assertEqual(cli(AUTHOR, "pec", data=package), raw)
+            cli(TOOL, "pec", data={"overrides": adapter, "profile": PARAMS},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "private_profile": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "selected_file": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data={"overrides": adapter, "command": "PRIVATE"},
+                invalid=True, cwd=cwd)
+            cli(TOOL, "pec", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_preview_normal_flow_reuses_author_and_binding_without_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

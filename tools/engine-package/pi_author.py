@@ -17,7 +17,7 @@ if __name__ == "__main__":
 author = import_module("tools.engine-package.author")
 binding = import_module("tools.engine-package.binding")
 
-ACTIONS = ("describe", "preview", "cancel")
+ACTIONS = ("describe", "preview", "pec", "cancel")
 OVERRIDES = {"id", "version", "name", "executable", "args", "formats"}
 BOUNDARY = {"writes_nothing": True, "authorized": False, "executed": False}
 
@@ -55,6 +55,16 @@ def describe(request):
     return dict(BOUNDARY, action="describe", **described(package))
 
 
+def pec(request):
+    author.require(type(request) is dict and set(request) <= {"overrides"},
+                   "missing or unexpected fields")
+    package = adaptation(request.get("overrides", {}))
+    text = author.encode(package["engine"]).decode("utf-8")
+    raw = text.encode("utf-8")
+    author.require(len(raw) <= author.LIMIT, "description exceeds 16 KiB")
+    return dict(BOUNDARY, action="pec", text=text, bytes=len(raw))
+
+
 def preview(request):
     allowed = {"overrides", "profile", "private_profile", "selected_file"}
     author.require(type(request) is dict and "profile" in request
@@ -83,19 +93,21 @@ def cancel():
 
 
 def run(action, raw):
-    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|cancel")
+    author.require(action in ACTIONS, "usage: pi_author.py describe|preview|pec|cancel")
     if action == "cancel":
         return cancel()
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
-    request = {} if action == "describe" and not raw.strip() else author.decode(raw)
+    request = {} if action in ("describe", "pec") and not raw.strip() else author.decode(raw)
     if action == "describe":
         return describe(request)
+    if action == "pec":
+        return pec(request)
     return preview(request)
 
 
 if __name__ == "__main__":
     try:
-        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|cancel")
+        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|preview|pec|cancel")
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")

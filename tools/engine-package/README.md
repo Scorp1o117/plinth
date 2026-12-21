@@ -62,6 +62,19 @@ printf '%s' '{"overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Eng
 python3 -IBS tools/engine-package/pi_author.py describe
 ```
 
+`pec` takes the same optional `overrides` and returns the copyable public PEC
+description text in `text`: the exact bytes printed by `author.py pec`, at most
+16 KiB UTF-8, with only the six public PEC fields (`schema`, `contract`,
+`engine_id`, `executable`, `args`, `formats`) and no package wrapper, hashes or
+local/private paths. Paste that text unchanged into the Engines page custom
+engine preview (choosing a format there) or pipe it to `plinth engine preview
+--stdin FORMAT --json`; it reads no build, model or executable path.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py pec
+```
+
 `preview` takes the same optional `overrides`, a local author `profile` (the
 same fields as `author.py preview`), and optionally both `private_profile` and
 `selected_file` for the existing local binding preview. It returns the private
@@ -104,8 +117,8 @@ for one session with:
 pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
-It registers one `plinth_author` tool with only the `describe`, `preview` and
-`cancel` actions, mapping them to the existing `pi_author.py` entry. It uses
+It registers one `plinth_author` tool with the `describe`, `preview`, `pec`
+and `cancel` actions, mapping them to the existing `pi_author.py` entry. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
@@ -122,6 +135,25 @@ errors without child stderr, model values, paths or tracebacks. Model
 `private_profile` and `selected_file` are neither in the schema nor accepted,
 so model input cannot select a local read path. It has no import, bind, launch,
 install, upload or authorization action.
+
+### Share an adapted engine to the desktop preview
+
+Call `plinth_author` with `action:"pec"` and optional public `overrides`; the
+tool's text content is the copyable public PEC description, not a JSON wrapper:
+
+```json
+{"action":"pec","overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}
+```
+
+The returned text is byte-identical to `author.py pec` for the same package and
+contains only the six PEC fields. It is at most 16 KiB UTF-8 and uses the same
+text input contract as the Engines page custom engine preview (#491): paste it
+unchanged into that dialog, choose the model format, and preview locally there.
+It never includes private local profile values, paths, hashes or wrapper keys,
+never reads model-selected paths, writes no file, and creates no binding,
+authorization or execution. `describe` remains available for structured
+inspection (`package`, `description`, digests and boundary flags); use `pec` for
+the directly copyable text.
 
 The extension is offline-simulated with the recorded tool interface and the
 real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:
