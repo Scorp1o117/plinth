@@ -56,6 +56,8 @@ use crate::library::Library;
 use crate::manage::{resolve_model, ManageError};
 use crate::types::{EngineId, LaunchOptions, MmprojChoice, PresetId, Tuning};
 
+pub mod shared_binding;
+
 pub const SCHEMA: u32 = 1;
 pub const FILE_NAME: &str = "plinth.model.json";
 pub const MAX_PROFILES: usize = 32;
@@ -299,6 +301,16 @@ pub(crate) struct FolderFile {
 /// Reads and validates the entry of one model file. `Err` carries the sentence for that model.
 fn read_folder(dir: &Path) -> Result<FolderFile, String> {
     let p = dir.join(FILE_NAME);
+    match std::fs::metadata(&p) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(format!("{} is not a regular file", p.display()));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() });
+        }
+        Err(e) => return Err(format!("{} cannot be read: {e}", p.display())),
+    }
     let bytes = match std::fs::read(&p) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderFile { schema: SCHEMA, models: BTreeMap::new() }),
@@ -404,6 +416,46 @@ thread_local! {
     static HELD_SETTINGS_DIRS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
 }
 
+/// The platform identity token of the directory `path` names (volume and file number on Windows, device and inode
+/// elsewhere), read from the directory itself rather than from its spelling. Two spellings of one directory (case
+/// differences on a case-insensitive volume, a short name, a junction or symlink) have one token; two directories
+/// that differ only in case on a case-sensitive file system have two.
+pub(crate) fn directory_identity_token(path: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = OpenOptions::new();
+        open.read(true).custom_flags(0x0200_0000); // FILE_FLAG_BACKUP_SEMANTICS
+        let file = open.open(path).map_err(|e| format!("cannot open directory {}: {e}", path.display()))?;
+        let meta = file.metadata().map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        plinth_runtime::filelock::file_identity(&file)
+            .map(|id| id.token())
+            .ok_or_else(|| format!("cannot read the volume and file number of directory {}", path.display()))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        Ok(format!("{:x}-{:016x}", meta.dev(), meta.ino()))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let meta = std::fs::metadata(path).map_err(|e| format!("cannot inspect directory {}: {e}", path.display()))?;
+        if !meta.is_dir() {
+            return Err(format!("{} is not a directory", path.display()));
+        }
+        std::fs::canonicalize(path)
+            .map(|p| format!("path:{:?}", p))
+            .map_err(|e| format!("cannot canonicalize directory {}: {e}", path.display()))
+    }
+}
+
 /// The cross-process write lock of one folder's `plinth.model.json`: a stable sidecar file that is never renamed,
 /// so every writer locks the same identity while the settings file itself is atomically replaced. The OS releases
 /// the lock when the holder exits, including after a crash.
@@ -414,7 +466,16 @@ struct SettingsWriteLock {
 
 impl SettingsWriteLock {
     fn acquire(dir: &Path) -> Result<Self, ManageError> {
-        let nested = HELD_SETTINGS_DIRS.with(|held| held.borrow().iter().any(|held_dir| held_dir == dir));
+        let dir_token = directory_identity_token(dir).ok();
+        let nested = HELD_SETTINGS_DIRS.with(|held| {
+            held.borrow().iter().any(|held_dir| {
+                held_dir == dir
+                    || match (&dir_token, directory_identity_token(held_dir).ok()) {
+                        (Some(current), Some(held_token)) => *current == held_token,
+                        _ => false,
+                    }
+            })
+        });
         if nested {
             return Err(ManageError::new(
                 409,
@@ -870,6 +931,14 @@ pub fn ple_setting_file_id(lib: &Library, value: &str) -> Result<String, ManageE
 /// that is gone, conflicts with the model's own PLE part or no longer holds a usable table is refused
 /// with the PLE message instead of being passed to the engine unchecked.
 pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs) -> Result<Option<PathBuf>, ManageError> {
+    resolve_ple_with_model_path(lib, model_id, meta, ple, side, None)
+}
+
+/// [`resolve_ple`] with the exact model path the selected library row resolves to (for a
+/// verified #364 mixed-split source alias the caller supplies it; ordinary callers keep `None`).
+/// The row id remains the saved identity; the explicit path is used only to prove the chosen PLE
+/// table against the owning model's present shards, and is never stored or guessed by name.
+pub fn resolve_ple_with_model_path(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<&str>, side: crate::adapter::SideInputs, model_path: Option<&Path>) -> Result<Option<PathBuf>, ManageError> {
     if !side.ple {
         return Ok(None);
     }
@@ -882,7 +951,7 @@ pub fn resolve_ple(lib: &Library, model_id: &str, meta: &ModelMeta, ple: Option<
         e.params.insert("renamed".into(), "".into());
         e
     })?;
-    validate_ple_choice(lib, model_id, &path, None).map(Some).map_err(manage_ple_choice_error)
+    validate_ple_choice(lib, model_id, &path, model_path).map(Some).map_err(manage_ple_choice_error)
 }
 
 #[cfg(test)]

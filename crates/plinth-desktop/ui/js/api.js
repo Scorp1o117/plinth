@@ -54,7 +54,7 @@ export const api = {
   starters: (vram_gb) => call('catalog_starters', { vram_gb: vram_gb ?? null }),
   library: () => call('library_list'),
   lastGood: (req) => call('last_good_config', req),
-  importFolder: (path, confirm = false, only = [], replace = false) => call('library_import_folder', { path, confirm, only, replace }),
+  importFolder: (path, confirm = false, only = [], replace = false, shared_bindings = []) => call('library_import_folder', { path, confirm, only, replace, ...(shared_bindings && shared_bindings.length ? { shared_bindings } : {}) }),
   pickFolder: () => call('pick_folder'),
   pickPleFile: () => call('pick_ple_file'),
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),

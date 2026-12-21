@@ -3,6 +3,7 @@
 use super::{
     errors,
     hw::hub_hardware,
+    shared_bindings::{self, SharedBindingRequest},
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
@@ -44,6 +45,10 @@ fn file_kind(role: plinth_core::native::PackRole) -> &'static str {
         plinth_core::native::PackRole::Ple => "ple",
         plinth_core::native::PackRole::Main => "model",
     }
+}
+
+pub(super) fn import_file_kind(path: &Path) -> &'static str {
+    file_kind(plinth_runtime::gguf_peek::file_role(path))
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
@@ -1317,6 +1322,33 @@ fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value>
         .collect()
 }
 
+/// Candidate preview rows plus each candidate's own relative files and their listed role
+/// (`model`, `mmproj`, `draft`, `ple`), without exposing any absolute filesystem path.
+pub(super) fn candidates_json_at(candidates: &[plinth_runtime::ImportCandidate], src: &Path) -> Vec<Value> {
+    let mut out = candidates_json(candidates);
+    for (i, candidate) in candidates.iter().enumerate() {
+        let dir = if candidate.rel.is_empty() {
+            src.to_path_buf()
+        } else {
+            src.join(candidate.rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+        };
+        let files = candidate
+            .files
+            .iter()
+            .map(|rel| {
+                let abs = dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                json!({
+                    "name": rel,
+                    "kind": import_file_kind(&abs),
+                    "size_gb": gb(std::fs::metadata(&abs).map(|m| m.len()).unwrap_or(0)),
+                })
+            })
+            .collect::<Vec<_>>();
+        out[i]["files"] = json!(files);
+    }
+    out
+}
+
 #[derive(Clone, Copy)]
 enum ImportWeight<'a> {
     File(&'a str),
@@ -1398,6 +1430,16 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
 pub async fn import_folder(
     app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
 ) -> Result<Value, String> {
+    import_folder_with_shared(app, handle, path, confirm, only, replace, Vec::new()).await
+}
+
+/// [`import_folder`] with explicit shared-companion choices from the preview. A preview scan
+/// (`confirm = false`) never reads or applies them; a confirmed import revalidates every ref
+/// against the scan before importing and against the library listing before writing a binding.
+pub async fn import_folder_with_shared(
+    app: &Arc<App>, handle: &AppHandle, path: String, confirm: bool, only: Vec<String>, replace: bool,
+    shared_bindings: Vec<SharedBindingRequest>,
+) -> Result<Value, String> {
     let src = PathBuf::from(&path);
     if !src.is_dir() {
         return Err(errors::err(Code::LibFolderMissing, &[("path", json!(path))]));
@@ -1441,7 +1483,7 @@ pub async fn import_folder(
     let first = &scan.candidates[0];
     let mut result = json!({
         "path": path, "local_repo": first.id, "added": false, "total_gb": gb(total), "same_volume": same, "guess_repo": guess,
-        "candidates": candidates_json(&scan.candidates),
+        "candidates": candidates_json_at(&scan.candidates, &src),
         "folder_hint": if confirm { None } else { import_folder_hint(&scan.candidates) },
         "files_scanned": scan.files_scanned,
         "depth_limited": scan.depth_limited,
@@ -1451,6 +1493,16 @@ pub async fn import_folder(
     });
     if !confirm {
         return Ok(result);
+    }
+    if !shared_bindings.is_empty() {
+        let pre_src = src.clone();
+        let pre_scan = scan.clone();
+        let pre_requests = shared_bindings.clone();
+        tokio::task::spawn_blocking(move || {
+            shared_bindings::precheck_preview(&pre_src, &pre_scan, &pre_requests)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))??;
     }
     // The ticked models; every one is imported when the screen did not say (the default is all of them).
     let keys: Vec<String> = if only.is_empty() { scan.ids() } else { only };
@@ -1531,6 +1583,20 @@ pub async fn import_folder(
     } else {
         Coded::new(Code::LibNoteImported).with("hard", hard).to_json()
     };
+    if !shared_bindings.is_empty() {
+        let bind_root = root.clone();
+        let bind_requests = shared_bindings;
+        let reports = tokio::task::spawn_blocking(move || {
+            shared_bindings::apply_shared_bindings(&bind_root, &bind_requests)
+        })
+        .await
+        .map_err(|e| errors::err(Code::LibImportPanic, &[("detail", json!(e.to_string()))]))?
+        .map_err(|e| {
+            app.log(handle, "error", "library", format!("Shared companion binding failed: {e}"));
+            e
+        })?;
+        result["shared_bindings"] = reports;
+    }
     Ok(result)
 }
 /// A card for something that only exists on this PC (`local/<folder>`): a rough verdict from file size and hardware.

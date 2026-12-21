@@ -37,6 +37,7 @@ mod prepare;
 mod qeng;
 mod remote;
 mod settings;
+mod shared_bindings;
 mod state;
 mod download_history;
 mod storage;
