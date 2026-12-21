@@ -311,15 +311,17 @@ impl<'a> Store<'a> {
         let stage = tempfile::Builder::new()
             .prefix(".strata-")
             .tempdir_in(self.library.join(".locks"))?;
+        let package = stage.path().join("package");
+        make_dir(&package)?;
         inspect::check_files(&c.src, &c.files)?;
         for f in &c.files {
-            let dst = stage.path().join(&f.path);
+            let dst = package.join(&f.path);
             make_dir(dst.parent().unwrap())?;
             fs::hard_link(c.src.join(&f.path), dst)?;
         }
-        inspect::check_files(stage.path(), &c.files)?;
+        inspect::check_files(&package, &c.files)?;
         let mut staged = c.clone();
-        staged.src = stage.path().into();
+        staged.src = package.clone();
         if let Some(a) = asset {
             self.policy.authorize(a, &staged)?;
         } else {
@@ -333,13 +335,47 @@ impl<'a> Store<'a> {
         };
         let bytes = serde_json::to_vec(&receipt)?;
         require(bytes.len() <= 8 * 1024 * 1024, "receipt too large")?;
-        let mut record = File::create_new(stage.path().join(RECEIPT))?;
+        let mut record = File::create_new(package.join(RECEIPT))?;
         record.write_all(&bytes)?;
         record.sync_all()?;
         drop(record);
+        // Keep a witness outside the published folder. Never retract a
+        // successor or a directory containing files we did not publish.
+        let witness = stage.path().join("receipt");
+        fs::hard_link(package.join(RECEIPT), &witness)?;
         require(!exists(&dest)?, "destination changed during import")?;
-        fs::rename(stage.path(), &dest)?;
-        self.open(&dest)
+        fs::rename(&package, &dest)?;
+        match self.open(&dest) {
+            Ok(row) => Ok(row),
+            Err(err) => {
+                let rollback = || -> Result<()> {
+                    use plinth_runtime::filelock::file_identity;
+                    plain(&dest)?;
+                    exact_files(&dest, &c.files)?;
+                    for f in &c.files {
+                        let src = c.src.join(&f.path);
+                        plain(&src)?;
+                        let original = file_identity(&File::open(src)?);
+                        require(
+                            original.is_some()
+                                && original == file_identity(&File::open(dest.join(&f.path))?),
+                            "published file changed",
+                        )?;
+                    }
+                    let id = file_identity(&File::open(&witness)?);
+                    let current = dest.join(RECEIPT);
+                    require(
+                        id.is_some()
+                            && id == file_identity(&File::open(&current)?)
+                            && read(&current)? == bytes,
+                        "published receipt changed",
+                    )?;
+                    fs::rename(&dest, &package)
+                };
+                rollback().map_err(|cause| invalid(format!("{err}; cannot retract package: {cause}")))?;
+                Err(err)
+            }
+        }
     }
 
     fn pointer(&self, t: &Track) -> PathBuf {

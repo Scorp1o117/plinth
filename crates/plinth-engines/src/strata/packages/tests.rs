@@ -11,6 +11,8 @@ const WIN: &str = "windows-x86_64";
 #[derive(Default)]
 struct FakeHost {
     deny: AtomicBool,
+    deny_reopen: AtomicBool,
+    replace_receipt: AtomicBool,
     fail: AtomicBool,
 }
 impl Policy for FakeHost {
@@ -20,9 +22,16 @@ impl Policy for FakeHost {
     fn authorize(&self, _: &Asset, _: &Candidate) -> Result<()> {
         require(!self.deny.load(Ordering::Relaxed), "signature refused")
     }
-    fn recheck(&self, _: &Installed) -> Result<()> {
+    fn recheck(&self, row: &Installed) -> Result<()> {
+        if self.replace_receipt.load(Ordering::Relaxed) {
+            let receipt = row.root.join(inspect::RECEIPT);
+            let bytes = fs::read(&receipt)?;
+            fs::remove_file(&receipt)?;
+            fs::write(&receipt, bytes)?;
+            return Err(invalid("replaced receipt"));
+        }
         require(
-            !self.deny.load(Ordering::Relaxed),
+            !self.deny.load(Ordering::Relaxed) && !self.deny_reopen.load(Ordering::Relaxed),
             "installed manifest refused",
         )
     }
@@ -679,6 +688,36 @@ fn review_legacy_dual_program_receipt() {
     write(&dir, &m);
     file(&dir, "strata.exe", b"xxxx");
     assert!(store.open(&dir).is_err());
+}
+
+#[test]
+fn review_failed_final_recheck_allows_clean_retry() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let c = candidate(&t.path().join("source"), "hy4", "x");
+    let dst = store.destination(c.key());
+    host.deny_reopen.store(true, Ordering::Relaxed);
+    assert!(store.install(&asset(c.key()), &c).is_err());
+    assert!(!dst.exists());
+    assert_eq!(fs::read(c.root().join(c.entry())).unwrap(), b"synthetic");
+    host.deny_reopen.store(false, Ordering::Relaxed);
+    let hit = store.install(&asset(c.key()), &c).unwrap();
+    assert_eq!(store.open(&dst).unwrap(), hit);
+}
+
+#[test]
+fn review_rejected_reopen_preserves_replaced_receipt() {
+    let t = tempdir().unwrap();
+    let host = FakeHost::default();
+    let store = Store::new(t.path(), &host).unwrap();
+    let c = candidate(&t.path().join("source"), "hy4", "x");
+    let dst = store.destination(c.key());
+    host.replace_receipt.store(true, Ordering::Relaxed);
+    let err = store.import(&c).unwrap_err();
+    assert!(err.to_string().contains("published receipt changed"));
+    assert!(dst.join(inspect::RECEIPT).is_file());
+    assert_eq!(fs::read(dst.join(c.entry())).unwrap(), b"synthetic");
 }
 
 #[test]
