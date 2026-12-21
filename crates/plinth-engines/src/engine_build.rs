@@ -18,6 +18,8 @@ use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
 use crate::types::*;
 
+pub mod strata_pair;
+
 const ENGINE_JSON: &str = "engine.json";
 
 pub(crate) fn is_import_metadata_file(name: &str) -> bool {
@@ -48,6 +50,9 @@ struct EngineJson {
     /// field, which is what the legacy path is recognised from. Keeping the field optional keeps those records readable.
     #[serde(default)]
     manifest: Option<bool>,
+    /// Locator only. Managed use always requires the verified pair reader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strata_pair: Option<strata_pair::Pair>,
 }
 
 /// One file or folder to hardlink into the build folder.
@@ -90,6 +95,15 @@ pub(crate) fn installed_from_checked(dir: &Path) -> std::result::Result<Option<I
 
 fn installed_from_recovered(dir: &Path) -> Option<InstalledBuild> {
     let j: EngineJson = serde_json::from_slice(&std::fs::read(dir.join(ENGINE_JSON)).ok()?).ok()?;
+    if let Some(pair) = &j.strata_pair {
+        if dir.file_name()?.to_str()? != pair.directory() {
+            return None;
+        }
+    }
+    installed_record(dir, j)
+}
+
+fn installed_record(dir: &Path, j: EngineJson) -> Option<InstalledBuild> {
     let server_exe = dir.join(&j.server_exe);
     if !server_exe.is_file() {
         return None;
@@ -538,6 +552,7 @@ fn write_referenced(dest: &Path, meta: &BuildMeta, items: &[LinkItem]) -> Result
         imported_from: Some(meta.imported_from.clone()),
         created_at: utc_iso(std::time::SystemTime::now()),
         manifest: Some(false),
+        strata_pair: None,
     };
     std::fs::create_dir_all(dest).at(dest)?;
     let path = dest.join(ENGINE_JSON);
@@ -573,6 +588,7 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
         imported_from: (mode != InstallMode::Downloaded).then(|| meta.imported_from.clone()),
         created_at: utc_iso(std::time::SystemTime::now()),
         manifest: Some(manifest),
+        strata_pair: None,
     };
     let path = dir.join(ENGINE_JSON);
     std::fs::create_dir_all(dir).at(dir)?;

@@ -283,4 +283,4 @@ pub fn choose<'a>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -9,7 +9,7 @@ use tempfile::tempdir;
 
 const WIN: &str = "windows-x86_64";
 #[derive(Default)]
-struct FakeHost {
+pub(crate) struct FakeHost {
     deny: AtomicBool,
     deny_reopen: AtomicBool,
     replace_receipt: AtomicBool,
@@ -135,6 +135,13 @@ fn control(s: &Store, root: &Path, version: &str) -> Installed {
         fingerprint: sha,
     };
     s.install_control(&asset(&k), root, &f).unwrap()
+}
+
+pub(crate) fn installed_pair(s: &Store, root: &Path, build: &str, version: &str) -> Activation {
+    let c = candidate(&root.join("engine"), "", build);
+    let package = s.install(&asset(c.key()), &c).unwrap();
+    let control = Some(control(s, &root.join("control"), version));
+    Activation { package, control }
 }
 
 #[test]
