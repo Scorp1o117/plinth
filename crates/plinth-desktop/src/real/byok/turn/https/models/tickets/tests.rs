@@ -186,3 +186,75 @@ fn cancellation_or_replacement_during_prompt_rejects_a_late_receipt() {
         });
     }
 }
+
+#[test]
+fn lifecycle_replacing_same_handle_rejects_old_owner_and_late_destroy() {
+    fixture(BASE, KEY, |old_session, old_ref| {
+        fixture(BASE, KEY, |new_session, new_ref| {
+            let mut current = None;
+            let old = Main::attach(&mut current, "main", "main", 42, || old_session).unwrap();
+            let never_prompt = |_, _: &[u16], _: &dyn Fn() -> bool| panic!("unexpected prompt");
+            let before = Tickets::for_main(&old, &never_prompt);
+            before.stage(&old.owner, old_ref, "old".into()).unwrap();
+            assert!(Main::attach(&mut current, "aux", "main", 42, || old_session).is_err());
+            assert!(!old.owner.destroyed());
+            let new = Main::attach(&mut current, "main", "main", 42, || new_session).unwrap();
+            let after = Tickets::for_main(&new, &never_prompt);
+            assert!(old.owner.destroyed());
+            blocked(&before, &old.owner, "old");
+            blocked(&before, &new.owner, "old");
+            assert!(before.stage(&old.owner, old_ref, "again".into()).is_err());
+            after.stage(&new.owner, new_ref, "new".into()).unwrap();
+            blocked(&after, &old.owner, "new");
+            blocked(&after, &new.owner, "old");
+            let generation = *new_session.generation.borrow();
+            old.destroy();
+            assert_eq!(*new_session.generation.borrow(), generation);
+            after.cancel(&new.owner, "new").unwrap();
+            assert!(Main::attach(&mut current, "main", "main", 0, || new_session).is_err());
+            assert!(current.is_none() && new.owner.destroyed());
+            assert!(Main::attach(&mut current, "main", "aux", 42, || new_session).is_err());
+        });
+    });
+}
+
+#[test]
+fn lifecycle_destroy_during_confirmation_prevents_handoff() {
+    fixture(BASE, KEY, |session, key_ref| {
+        let main = Main::attach(&mut None, "main", "main", 42, || session).unwrap();
+        let present = |_, doc: &[u16], live: &dyn Fn() -> bool| {
+            assert!(live());
+            main.destroy();
+            assert!(!live());
+            Some(doc.to_vec())
+        };
+        let tickets = Tickets::for_main(&main, &present);
+        tickets.stage(&main.owner, key_ref, "pending".into()).unwrap();
+        let generation = *session.generation.borrow();
+        blocked(&tickets, &main.owner, "pending");
+        assert_ne!(*session.generation.borrow(), generation);
+        assert!(tickets.cancel(&main.owner, "pending").is_err());
+    });
+}
+
+#[test]
+fn lifecycle_destroy_discards_in_flight_result() {
+    fixture(BASE, KEY, |session, key_ref| {
+        let main = Main::attach(&mut None, "main", "main", 42, || session).unwrap();
+        let present = |_, doc: &[u16], _: &dyn Fn() -> bool| Some(doc.to_vec());
+        let tickets = Tickets::for_main(&main, &present);
+        tickets.stage(&main.owner, key_ref, "sent".into()).unwrap();
+        let mut handoffs = 0;
+        let result = tickets.consume(&main.owner, "sent", |listing, confirm| {
+            listing.run(confirm, Duration::from_secs(1), |_, _| async {
+                handoffs += 1;
+                // Yield past the first poll so the generation guard is released.
+                tokio::task::yield_now().await;
+                main.destroy();
+                Ok((200, br#"{"data":[{"id":"late"}]}"#.to_vec()))
+            })
+        });
+        assert_eq!(handoffs, 1);
+        assert_eq!(result, Err(STALE));
+    });
+}

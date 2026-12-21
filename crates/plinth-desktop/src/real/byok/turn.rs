@@ -9,6 +9,10 @@ use tokio::sync::watch;
 const CANCELLED: &str = "byok_cancelled";
 const FAILED: &str = "byok_request_failed";
 
+mod window;
+#[cfg(not(test))]
+pub(crate) use window::listing_lifecycle;
+
 struct Session {
     generation: watch::Sender<u64>,
     #[cfg(test)]

@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 mod gate;
 
+#[cfg(all(windows, not(test)))]
+pub(super) use turn::listing_lifecycle;
+
 const SLOT: &str = "byok_openai_v1";
 const STORE: &str = "byok_store";
 const INVALID: &str = "byok_invalid";

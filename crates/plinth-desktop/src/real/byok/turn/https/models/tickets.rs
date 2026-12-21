@@ -1,21 +1,10 @@
 //! Private host boundary. The host creates one Window per actual WebView lifetime
 //! and retains it until destruction. Never deserialize window identity or consent.
+use super::super::super::window::{Main, Window};
 use super::super::super::STORE;
 use super::{checked, Listing, Result, Session, Value, CANCELLED, STALE};
-use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::Instant;
-
-struct Window(NonZeroUsize);
-
-impl Window {
-    fn main(label: &str, hwnd: usize) -> Result<Self> {
-        if label != "main" {
-            return Err(STALE);
-        }
-        Ok(Self(NonZeroUsize::new(hwnd).ok_or(STALE)?))
-    }
-}
 
 // Only a trusted native presenter may issue this receipt after an explicit
 // click and a complete control readback. No presenter or IPC is installed yet.
@@ -40,6 +29,12 @@ struct Tickets<'a> {
 }
 
 impl<'a> Tickets<'a> {
+    // The lifecycle supplies both pieces together. A new window never shares
+    // the previous window's cancellation channel.
+    fn for_main<S: std::borrow::Borrow<Session>>(main: &'a Main<S>, present: &'a Presenter<'a>) -> Self {
+        Self::new(&main.owner, main.session.borrow(), present)
+    }
+
     fn new(owner: &'a Window, session: &'a Session, present: &'a Presenter<'a>) -> Self {
         Self {
             owner,
@@ -55,7 +50,7 @@ impl<'a> Tickets<'a> {
             return Err(STALE);
         }
         let state = self.state.lock().map_err(|_| STORE)?;
-        if state.closed {
+        if state.closed || self.owner.destroyed() {
             return Err(STALE);
         }
         Ok(state)
@@ -70,6 +65,9 @@ impl<'a> Tickets<'a> {
         let mut state = self.authorize(caller)?;
         state.slot = None;
         let listing = self.session.prepare_models(key_ref)?;
+        if caller.destroyed() {
+            return Err(STALE);
+        }
         state.slot = Some(Slot {
             id: id.clone(),
             pending: Some(listing),
@@ -128,7 +126,11 @@ impl<'a> Tickets<'a> {
         let result = (|| {
             let deadline = listing.expires;
             let generation = listing.generation;
-            let live = || Instant::now() < deadline && *self.session.generation.borrow() == generation;
+            let live = || {
+                !caller.destroyed()
+                    && Instant::now() < deadline
+                    && *self.session.generation.borrow() == generation
+            };
             if !live() {
                 return Err(STALE);
             }
@@ -141,7 +143,7 @@ impl<'a> Tickets<'a> {
             execute(listing, &|url| {
                 url == endpoint
                     && live()
-                    && (self.present)(caller.0.get(), &document, &live)
+                    && (self.present)(caller.hwnd.get(), &document, &live)
                         .is_some_and(|receipt| receipt == document)
                     && live()
             })
