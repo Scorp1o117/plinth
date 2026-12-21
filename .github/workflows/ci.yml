@@ -155,6 +155,7 @@ jobs:
             'tickets::tests::denial_or_changed_native_readback_consumes_the_ticket',
             'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
             'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
+            'tickets::wire_tls::reviewed_listing_over_private_tls',
           ].map(name => 'real::byok::turn::https::models::' + name)
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
