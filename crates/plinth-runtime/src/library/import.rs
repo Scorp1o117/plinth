@@ -2957,11 +2957,19 @@ mod tests {
     fn windows_trailing_dot_and_space_folder_names_remain_refused() {
         let d = tempfile::tempdir().unwrap();
         let lib = Library::open(d.path().join("library")).unwrap();
+        let models = lib.models_dir();
+        let local = models.join("local");
+        fs::create_dir_all(&local).unwrap();
+        assert!(models.is_dir(), "test fixture models root must exist");
+        let local_meta = fs::symlink_metadata(&local).unwrap();
+        assert!(local_meta.is_dir() && !local_meta.file_type().is_symlink(), "test fixture normal models/local ancestor must exist");
         for name in ["Model v1.", "Model v2 "] {
             let model_dir = lib.model_dir("local", name, "imported").unwrap();
+            assert!(!model_dir.exists(), "{name}: fixture must not create an alias target");
             let error = lib.validate_model_folder_path(&model_dir).unwrap_err();
             assert!(matches!(error, Error::InvalidRequest(_)), "{name}: {error}");
-            assert!(error.to_string().contains("unsafe model folder name"), "{name}: {error}");
+            assert_eq!(error.to_string(), format!("invalid request: unsafe model folder name: {name:?}"), "{name}");
+            assert!(!model_dir.exists(), "{name}: refusal must not create an alias target");
         }
     }
 
