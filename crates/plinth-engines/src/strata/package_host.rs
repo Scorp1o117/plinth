@@ -488,9 +488,14 @@ impl VerifiedPackageHost {
     }
 
     fn current_manifest(&self) -> Result<&ManifestState> {
-        self.manifest
+        let manifest = self
+            .manifest
             .as_ref()
-            .ok_or_else(|| unavailable("no current verified signed engine manifest is loaded"))
+            .ok_or_else(|| unavailable("no current verified signed engine manifest is loaded"))?;
+        let library = crate::Library::new(self.library.clone());
+        let now = now_unix_seconds()?;
+        manifest_freshness_at(&library, &manifest.doc, manifest.sequence, now)?;
+        Ok(manifest)
     }
 
     fn read_record(&self, key: &Key) -> Result<VerificationRecord> {
@@ -886,23 +891,41 @@ fn extract_archive(
     Err(invalid("unsupported verified package archive format"))
 }
 
-// A previously verified snapshot can expire or fall behind the library watermark.
-pub(crate) fn current_sequence(lib: &crate::Library, manifest: &TrustedManifest) -> Result<u64> {
-    let sequence = engine_manifest::Trust::in_library(lib).sequence();
-    if manifest.sequence() < sequence {
+fn now_unix_seconds() -> Result<i64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .map_err(io::Error::other)
+}
+
+/// Shared freshness rule for installation and for reopening/selecting installed
+/// packages: the manifest snapshot may not lag the library's accepted sequence,
+/// and its `expires_at` may not have passed. `now_secs` is explicit so tests can
+/// cover the exact boundary without touching the system clock.
+fn manifest_freshness_at(
+    library: &crate::Library,
+    doc: &Doc,
+    manifest_sequence: u64,
+    now_secs: i64,
+) -> Result<u64> {
+    let sequence = engine_manifest::Trust::in_library(library).sequence();
+    if manifest_sequence < sequence {
         return Err(invalid("a newer engine manifest has already been accepted"));
     }
-    if let Some(at) = &manifest.doc().expires_at {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(io::Error::other)?;
+    if let Some(at) = &doc.expires_at {
         if !crate::build_manifest::parse_rfc3339_utc(at)
-            .is_some_and(|t| t >= now.as_secs() as i64)
+            .is_some_and(|t| t >= now_secs)
         {
             return Err(invalid("the cached engine manifest has expired"));
         }
     }
     Ok(sequence)
+}
+
+/// A previously verified snapshot can expire or fall behind the library watermark.
+pub(crate) fn current_sequence(lib: &crate::Library, manifest: &TrustedManifest) -> Result<u64> {
+    let now = now_unix_seconds()?;
+    manifest_freshness_at(lib, manifest.doc(), manifest.sequence(), now)
 }
 
 /// Explicitly install one signed package without changing the selection.

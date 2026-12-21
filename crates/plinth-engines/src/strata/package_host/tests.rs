@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     download::{DownloadRequest, Downloader},
     engine_manifest::Trust,
-    strata::packages::{catalog, Choice, Feed, Policy, Producer, Track},
+    strata::packages::{catalog, Choice, Feed, Policy, Producer, State, Track},
     Library,
 };
 use serde_json::json;
@@ -484,4 +484,364 @@ fn unrelated_blocked_reference_does_not_block_in_library_selection() {
     assert_eq!(fs::read(blocked_root.join("engine.json")).unwrap(), record);
     assert_external_unread(&exe, &meta);
     assert_eq!(transport.0.load(Ordering::SeqCst), 0);
+}
+
+
+#[derive(Clone)]
+struct SyntheticEntry {
+    version: String,
+    tag: String,
+    name: String,
+    size: u64,
+    sha256: String,
+}
+
+struct SyntheticLibrary {
+    lib: tempfile::TempDir,
+    _sources: [tempfile::TempDir; 2],
+    entries: Vec<SyntheticEntry>,
+    installed: [Installed; 2],
+    track: Track,
+}
+
+fn fixture_trusted_manifest() -> crate::engine_manifest::TrustedManifest {
+    let public = include_str!("../../../tests/fixtures/engine-manifest/keys/test-key-a.pub");
+    Trust::with_keys(&[public.lines().nth(1).unwrap()])
+        .accept_trusted(
+            include_bytes!("../../../tests/fixtures/engine-manifest/engine-manifest.json"),
+            include_str!("../../../tests/fixtures/engine-manifest/engine-manifest.json.minisig"),
+        )
+        .unwrap()
+}
+
+fn synthetic_doc(expires_at: Option<&str>, entries: &[SyntheticEntry]) -> Doc {
+    let versions: Vec<_> = entries
+        .iter()
+        .map(|entry| {
+            json!({
+                "version": entry.version,
+                "release": entry.tag,
+                "assets": [{
+                    "name": entry.name,
+                    "size": entry.size,
+                    "sha256": entry.sha256,
+                }]
+            })
+        })
+        .collect();
+    serde_json::from_value(json!({
+        "schema": 1,
+        "sequence": 7,
+        "generated_at": "2026-02-01T00:00:00Z",
+        "expires_at": expires_at,
+        "next_keys": [],
+        "engines": {"strata": {"versions": versions}}
+    }))
+    .unwrap()
+}
+
+fn synthetic_drafter(source: &Path, version: &str, tag: &str, bytes: &[u8]) -> (Asset, Candidate) {
+    fs::create_dir_all(source).unwrap();
+    let name = "synthetic.pack";
+    fs::write(source.join(name), bytes).unwrap();
+    let sha = hex::encode(Sha256::digest(bytes));
+    let key = Key {
+        track: Track {
+            kind: Kind::Drafter {
+                name: name.into(),
+                base: "synthetic".into(),
+            },
+            platform: None,
+            backends: vec!["cuda".into()],
+            variant: String::new(),
+        },
+        version: version.into(),
+        build_id: format!("build-{version}"),
+        fingerprint: sha.clone(),
+    };
+    let asset = Asset {
+        key,
+        source: Producer {
+            tag: tag.into(),
+            name: name.into(),
+            url: "synthetic".into(),
+            size: bytes.len() as u64,
+            sha256: sha,
+        },
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec![],
+    };
+    let candidate = crate::strata::packages::inspect_drafter(source, &asset).unwrap();
+    (asset, candidate)
+}
+
+fn synthetic_host(library: &Path, doc: Doc, accepted_sequence: u64) -> VerifiedPackageHost {
+    let sequence = doc.sequence;
+    VerifiedPackageHost {
+        library: library.to_path_buf(),
+        manifest: Some(ManifestState {
+            doc,
+            sequence,
+            accepted_sequence,
+        }),
+    }
+}
+
+struct SyntheticPolicy<'a>(&'a VerifiedPackageHost);
+
+impl Policy for SyntheticPolicy<'_> {
+    fn authorize_import(&self, _: &Candidate) -> Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "synthetic policy refuses local imports",
+        ))
+    }
+    fn authorize(&self, asset: &Asset, candidate: &Candidate) -> Result<()> {
+        self.0.authorize_release(asset, candidate)
+    }
+    fn recheck(&self, package: &Installed) -> Result<()> {
+        self.0.recheck(package)
+    }
+    fn control_support(&self, package: &Installed, control: &Installed) -> Result<Option<String>> {
+        self.0.control_support(package, control)
+    }
+    fn smoke(&self, selection: &Activation) -> Result<()> {
+        self.0.smoke(selection)
+    }
+}
+
+fn install_synthetic(host: &VerifiedPackageHost, asset: Asset, candidate: Candidate) -> Installed {
+    let policy = SyntheticPolicy(host);
+    let store = Store::new(host.library(), &policy).unwrap();
+    let files = super::canonical_files(candidate.files()).unwrap();
+    let record = VerificationRecord {
+        schema: RECORD_SCHEMA,
+        key: asset.key.clone(),
+        asset: asset.clone(),
+        archive_name: asset.source.name.clone(),
+        archive_size: asset.source.size,
+        archive_sha256: asset.source.sha256.clone(),
+        manifest_sequence: host.current_manifest().unwrap().sequence,
+        files,
+    };
+    persist_record(host, &record).unwrap();
+    store.install(&asset, &candidate).unwrap()
+}
+
+fn setup_synthetic_library() -> SyntheticLibrary {
+    let lib = tempdir().unwrap();
+    let source_a = tempdir().unwrap();
+    let source_b = tempdir().unwrap();
+    let (asset_a, candidate_a) =
+        synthetic_drafter(source_a.path(), "1", "v1.0.0", b"drafter one");
+    let (asset_b, candidate_b) =
+        synthetic_drafter(source_b.path(), "2", "v2.0.0", b"drafter two");
+    let entries = vec![
+        SyntheticEntry {
+            version: asset_a.key.version.clone(),
+            tag: asset_a.source.tag.clone(),
+            name: asset_a.source.name.clone(),
+            size: asset_a.source.size,
+            sha256: asset_a.source.sha256.clone(),
+        },
+        SyntheticEntry {
+            version: asset_b.key.version.clone(),
+            tag: asset_b.source.tag.clone(),
+            name: asset_b.source.name.clone(),
+            size: asset_b.source.size,
+            sha256: asset_b.source.sha256.clone(),
+        },
+    ];
+    let valid_host = synthetic_host(
+        lib.path(),
+        synthetic_doc(Some("2099-01-01T00:00:00Z"), &entries),
+        0,
+    );
+    let installed_a = install_synthetic(&valid_host, asset_a, candidate_a);
+    let installed_b = install_synthetic(&valid_host, asset_b, candidate_b);
+    let track = installed_a.key.track.clone();
+    assert_eq!(track, installed_b.key.track);
+    SyntheticLibrary {
+        lib,
+        _sources: [source_a, source_b],
+        entries,
+        installed: [installed_a, installed_b],
+        track,
+    }
+}
+
+fn active_pointer_bytes(library: &Path) -> Vec<u8> {
+    let dir = library.join(".strata-active");
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    paths.sort();
+    assert_eq!(paths.len(), 1);
+    fs::read(&paths[0]).unwrap()
+}
+
+fn activate_saved_selection(synthetic: &SyntheticLibrary) -> (State, Vec<u8>) {
+    let trusted = fixture_trusted_manifest();
+    let host = synthetic_host(
+        synthetic.lib.path(),
+        synthetic_doc(Some("2099-01-01T00:00:00Z"), &synthetic.entries),
+        0,
+    );
+    let policy = SignedPackagePolicy::new(&trusted, 0, &host).unwrap();
+    let store = Store::new(synthetic.lib.path(), &policy).unwrap();
+    let first = policy
+        .select_path(&store, &synthetic.installed[0].root, None)
+        .unwrap();
+    assert_eq!(first.generation, 1);
+    assert_eq!(
+        first.active.as_ref().map(|a| a.package.root.clone()),
+        Some(synthetic.installed[0].root.clone())
+    );
+    let second = policy
+        .select(&store, &synthetic.installed[1].key, None)
+        .unwrap();
+    assert_eq!(second.generation, 2);
+    assert_eq!(
+        second.active.as_ref().map(|a| a.package.root.clone()),
+        Some(synthetic.installed[1].root.clone())
+    );
+    assert_eq!(
+        second.previous.as_ref().map(|a| a.package.root.clone()),
+        Some(synthetic.installed[0].root.clone())
+    );
+    assert_eq!(
+        store.active(&synthetic.track).unwrap(),
+        Some(second.active.clone().unwrap())
+    );
+    let pointer = active_pointer_bytes(synthetic.lib.path());
+    (second, pointer)
+}
+
+#[test]
+fn synthetic_valid_manifest_reopens_and_selects_saved_library() {
+    let synthetic = setup_synthetic_library();
+    let (saved, pointer) = activate_saved_selection(&synthetic);
+    let trusted = fixture_trusted_manifest();
+    let host = synthetic_host(
+        synthetic.lib.path(),
+        synthetic_doc(Some("2099-01-01T00:00:00Z"), &synthetic.entries),
+        0,
+    );
+    let policy = SignedPackagePolicy::new(&trusted, 0, &host).unwrap();
+    let store = Store::new(synthetic.lib.path(), &policy).unwrap();
+    assert_eq!(store.open(&synthetic.installed[1].root).unwrap().key, synthetic.installed[1].key);
+    let inventory = store.inventory().unwrap();
+    assert_eq!(inventory.rows.len(), 2);
+    assert!(inventory.rejected.is_empty());
+    assert_eq!(store.state(&synthetic.track).unwrap(), saved);
+    assert_eq!(store.active(&synthetic.track).unwrap(), saved.active);
+    assert_eq!(active_pointer_bytes(synthetic.lib.path()), pointer);
+}
+
+#[test]
+fn expired_manifest_rejects_reopen_and_selection_without_changing_saved_state() {
+    let synthetic = setup_synthetic_library();
+    let (saved, pointer) = activate_saved_selection(&synthetic);
+    let trusted = fixture_trusted_manifest();
+    let expired_host = synthetic_host(
+        synthetic.lib.path(),
+        synthetic_doc(Some("2020-01-01T00:00:00Z"), &synthetic.entries),
+        0,
+    );
+    let expired_policy = SignedPackagePolicy::new(&trusted, 0, &expired_host).unwrap();
+    let expired_store = Store::new(synthetic.lib.path(), &expired_policy).unwrap();
+
+    let err = expired_store.open(&synthetic.installed[1].root).unwrap_err();
+    assert!(err.to_string().contains("expired"), "{err}");
+    let inventory = expired_store.inventory().unwrap();
+    assert!(inventory.rows.is_empty());
+    assert_eq!(inventory.rejected.len(), 2);
+    assert!(inventory
+        .rejected
+        .iter()
+        .all(|(_, reason)| reason.contains("expired")));
+    assert!(expired_policy
+        .select(&expired_store, &synthetic.installed[0].key, None)
+        .is_err());
+    assert!(expired_policy
+        .select_path(&expired_store, &synthetic.installed[1].root, None)
+        .is_err());
+    let err = expired_store.active(&synthetic.track).unwrap_err();
+    assert!(err.to_string().contains("expired"), "{err}");
+
+    assert_eq!(expired_store.state(&synthetic.track).unwrap(), saved);
+    assert_eq!(active_pointer_bytes(synthetic.lib.path()), pointer);
+}
+
+#[test]
+fn watermark_ahead_rejects_reopen_and_selection_without_changing_saved_state() {
+    let synthetic = setup_synthetic_library();
+    let (saved, pointer) = activate_saved_selection(&synthetic);
+    let cache = synthetic.lib.path().join("cache").join("engines");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("manifest-trust.json"), br#"{"sequence":8}"#).unwrap();
+
+    let trusted = fixture_trusted_manifest();
+    let host = synthetic_host(
+        synthetic.lib.path(),
+        synthetic_doc(Some("2099-01-01T00:00:00Z"), &synthetic.entries),
+        0,
+    );
+    let policy = SignedPackagePolicy::new(&trusted, 0, &host).unwrap();
+    let store = Store::new(synthetic.lib.path(), &policy).unwrap();
+
+    let err = store.open(&synthetic.installed[0].root).unwrap_err();
+    assert!(err.to_string().contains("newer engine manifest"), "{err}");
+    let inventory = store.inventory().unwrap();
+    assert!(inventory.rows.is_empty());
+    assert_eq!(inventory.rejected.len(), 2);
+    assert!(inventory
+        .rejected
+        .iter()
+        .all(|(_, reason)| reason.contains("newer engine manifest")));
+    assert!(policy
+        .select(&store, &synthetic.installed[0].key, None)
+        .is_err());
+    assert!(policy
+        .select_path(&store, &synthetic.installed[1].root, None)
+        .is_err());
+    let err = store.active(&synthetic.track).unwrap_err();
+    assert!(err.to_string().contains("newer engine manifest"), "{err}");
+
+    assert_eq!(store.state(&synthetic.track).unwrap(), saved);
+    assert_eq!(active_pointer_bytes(synthetic.lib.path()), pointer);
+}
+
+
+#[test]
+fn manifest_freshness_boundaries_match_install_rules_with_controlled_time() {
+    let dir = tempdir().unwrap();
+    let library = crate::Library::new(dir.path());
+    let doc = synthetic_doc(Some("2030-01-01T00:00:00Z"), &[]);
+    let expiry = crate::build_manifest::parse_rfc3339_utc("2030-01-01T00:00:00Z").unwrap();
+    assert_eq!(
+        manifest_freshness_at(&library, &doc, doc.sequence, expiry).unwrap(),
+        0
+    );
+    let err = manifest_freshness_at(&library, &doc, doc.sequence, expiry + 1).unwrap_err();
+    assert!(err.to_string().contains("expired"), "{err}");
+
+    let cache = dir.path().join("cache").join("engines");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("manifest-trust.json"),
+        format!(r#"{{"sequence":{}}}"#, doc.sequence + 1),
+    )
+    .unwrap();
+    let err = manifest_freshness_at(&library, &doc, doc.sequence, expiry).unwrap_err();
+    assert!(err.to_string().contains("newer engine manifest"), "{err}");
+    assert_eq!(
+        manifest_freshness_at(&library, &doc, doc.sequence + 1, expiry).unwrap(),
+        doc.sequence + 1
+    );
 }
