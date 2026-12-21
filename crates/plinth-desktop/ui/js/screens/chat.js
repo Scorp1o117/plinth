@@ -18,6 +18,7 @@ const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
+  dropParked();
   if (local()) return;
   forgetTurn();
   target.invalidate();
@@ -166,6 +167,18 @@ function spaceHtml() {
 
 // External drafts and answers never enter local chat history or settings.
 let external = { text: '' };
+// Unsent text from an idle verified preview, parked only across a Chat panel navigation
+// in this window. It holds no ticket, reply or status and must re-verify the same profile.
+let parked = null;
+let parkedEpoch = 0;
+function dropParked() {
+  parked = null;
+  parkedEpoch++;
+}
+function sameParked(state, draft) {
+  return !!draft && state.kind === 'verified' &&
+    state.keyRef === draft.keyRef && state.baseUrl === draft.baseUrl && state.model === draft.model;
+}
 function forgetTurn() {
   const old = external;
   external = { text: '' };
@@ -173,6 +186,13 @@ function forgetTurn() {
 }
 
 export function destroy() {
+  // Retire the ticket/reply/status as before; only unsent verified text stays in memory.
+  if (target.state.kind === 'verified') {
+    parked = !external.busy && external.text ? {
+      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+    } : null;
+    parkedEpoch++;
+  }
   forgetTurn();
   if (!local()) el()?.replaceChildren?.();
   target.local();
@@ -349,6 +369,7 @@ export function stopChat() {
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
   destroy();
+  dropParked();
   stopChat();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
   draft = '';
@@ -529,18 +550,34 @@ export async function summarize() {
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
-    // A verified recheck requires the same keyRef, URL and model in preview().
-    // Retire the ticket immediately. Only text can survive this exact recheck.
-    const draft = target.state.kind === 'verified' && !external.busy ? external.text : '';
+    // A verified recheck or a return from navigation requires the same keyRef, URL and model
+    // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
+    let draft = null;
+    if (target.state.kind === 'verified' && !external.busy) {
+      draft = external.text ? {
+        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+      } : null;
+      parked = draft;
+      parkedEpoch++;
+    } else if (local()) {
+      draft = parked;
+    } else {
+      dropParked();
+    }
+    const revision = parkedEpoch;
     forgetTurn();
     const cleared = external;
     const pending = target.preview();
     render();
     await pending;
-    if (external === cleared && target.state.kind === 'verified') external.text = draft;
+    if (external !== cleared) return;
+    if (parkedEpoch === revision) {
+      if (sameParked(target.state, draft)) external.text = draft.text;
+      dropParked();
+    }
     if (!local() && el() && !el().hidden) render();
   },
-  'chat-local'() { destroy(); render(); },
+  'chat-local'() { destroy(); dropParked(); render(); },
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;
