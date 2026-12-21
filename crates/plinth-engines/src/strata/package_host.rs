@@ -1111,6 +1111,398 @@ fn publication_left_destination(error: &io::Error, destination: &Path) -> bool {
     error.to_string().contains("cannot retract package") && destination.exists()
 }
 
+fn find_staging_dir_for_claim(library: &Path, component: &str) -> Result<Option<PathBuf>> {
+    if !component.starts_with(".strata-package-") {
+        return Ok(None);
+    }
+    let mut matches = Vec::new();
+    for entry in fs::read_dir(library)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".strata-package-") && name.to_lowercase() == component.to_lowercase() {
+            matches.push(entry.path());
+        }
+    }
+    if matches.len() > 1 {
+        return Err(invalid(format!(
+            "multiple interrupted staging directories match {component}; preserving all staging content, occupancy and evidence"
+        )));
+    }
+    Ok(matches.pop())
+}
+
+fn read_interrupted_record(
+    host: &VerifiedPackageHost,
+    asset: &Asset,
+) -> Result<Option<VerificationRecord>> {
+    let path = host.verification_record_path(&asset.key);
+    plain_path(&path)?;
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let record: VerificationRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        invalid(format!(
+            "interrupted verification record is invalid: {error}; preserving occupancy and staging evidence"
+        ))
+    })?;
+    require(
+        record.schema == RECORD_SCHEMA
+            && record.key == asset.key
+            && record.asset == *asset
+            && record.archive_name == asset.source.name
+            && record.archive_size == asset.source.size
+            && record.archive_sha256 == asset.source.sha256,
+        "interrupted verification record does not match this signed release; preserving occupancy and staging evidence",
+    )?;
+    Ok(Some(record))
+}
+
+fn reconcile_interrupted_install(
+    host: &VerifiedPackageHost,
+    asset: &Asset,
+    destination: &Path,
+    budget: &Budget,
+) -> Result<()> {
+    let library = host.library();
+    let destination_key = budget_ledger_key(library, destination)?;
+    let retained_path = host.verification_archive_path(&asset.key, &asset.source.name);
+    let retained_key = budget_ledger_key(library, &retained_path)?;
+    let needs_archive = needs_verified_archive(&asset.key.track.kind);
+    let claims = budget.claims().map_err(|error| crate_error(error.into()))?;
+    let payload_claims: Vec<ChargeClaim> = claims
+        .iter()
+        .filter(|claim| claim.to_key() == destination_key)
+        .cloned()
+        .collect();
+    let retained_claims: Vec<ChargeClaim> = if needs_archive {
+        claims
+            .iter()
+            .filter(|claim| claim.to_key() == retained_key)
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if payload_claims.is_empty() && retained_claims.is_empty() {
+        return Ok(());
+    }
+    if payload_claims.len() > 1 || retained_claims.len() > 1 {
+        return Err(invalid(format!(
+            "interrupted install has ambiguous ledger claims (payload={}, retained={}); preserving occupancy, staging evidence and diagnostics",
+            payload_claims.len(),
+            retained_claims.len()
+        )));
+    }
+    let payload_claim = payload_claims.first().cloned();
+    let retained_claim = retained_claims.first().cloned();
+    let mut stage_dir: Option<PathBuf> = None;
+    if let Some(claim) = &payload_claim {
+        let parts: Vec<&str> = claim.from_key().split('/').collect();
+        if parts.len() != 2 || !parts[0].starts_with(".strata-package-") || parts[1] != "unpacked" {
+            return Err(invalid(format!(
+                "interrupted payload claim {} has unexpected source key {}; preserving occupancy, staging content and evidence",
+                claim.token(),
+                claim.from_key()
+            )));
+        }
+        let dir = find_staging_dir_for_claim(library, parts[0])?.ok_or_else(|| {
+            invalid(format!(
+                "interrupted payload claim {} source staging directory {} is missing; preserving occupancy and evidence",
+                claim.token(),
+                parts[0]
+            ))
+        })?;
+        plain_path(&dir)?;
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() || metadata.is_symlink() {
+            return Err(invalid(format!(
+                "interrupted payload claim {} source staging path {} is not a plain directory; preserving occupancy and evidence",
+                claim.token(),
+                dir.display()
+            )));
+        }
+        let unpacked = dir.join("unpacked");
+        let actual_key = budget_ledger_key(library, &unpacked)?;
+        if actual_key != claim.from_key() {
+            return Err(invalid(format!(
+                "interrupted payload claim {} source key {} does not match staging path {}; preserving occupancy and evidence",
+                claim.token(),
+                claim.from_key(),
+                unpacked.display()
+            )));
+        }
+        stage_dir = Some(dir);
+    }
+    if let Some(claim) = &retained_claim {
+        if claim.bytes() != asset.source.size {
+            return Err(invalid(format!(
+                "interrupted retained archive claim {} has {} bytes but release archive is {} bytes; preserving occupancy and evidence",
+                claim.token(),
+                claim.bytes(),
+                asset.source.size
+            )));
+        }
+        let parts: Vec<&str> = claim.from_key().split('/').collect();
+        if parts.len() != 2 || !parts[0].starts_with(".strata-package-") {
+            return Err(invalid(format!(
+                "interrupted retained claim {} has unexpected source key {}; preserving occupancy, staging content and evidence",
+                claim.token(),
+                claim.from_key()
+            )));
+        }
+        let dir = find_staging_dir_for_claim(library, parts[0])?.ok_or_else(|| {
+            invalid(format!(
+                "interrupted retained claim {} source staging directory {} is missing; preserving occupancy and evidence",
+                claim.token(),
+                parts[0]
+            ))
+        })?;
+        plain_path(&dir)?;
+        let metadata = fs::symlink_metadata(&dir)?;
+        if !metadata.is_dir() || metadata.is_symlink() {
+            return Err(invalid(format!(
+                "interrupted retained claim {} source staging path {} is not a plain directory; preserving occupancy and evidence",
+                claim.token(),
+                dir.display()
+            )));
+        }
+        let staged_archive = dir.join(&asset.source.name);
+        let actual_key = budget_ledger_key(library, &staged_archive)?;
+        if actual_key != claim.from_key() {
+            return Err(invalid(format!(
+                "interrupted retained claim {} source key {} does not match staging path {}; preserving occupancy and evidence",
+                claim.token(),
+                claim.from_key(),
+                staged_archive.display()
+            )));
+        }
+        if let Some(existing) = &stage_dir {
+            if existing != &dir {
+                return Err(invalid(format!(
+                    "interrupted payload and retained-archive claims point to different staging directories ({} vs {}); preserving occupancy, staging content and evidence",
+                    existing.display(),
+                    dir.display()
+                )));
+            }
+        } else {
+            stage_dir = Some(dir);
+        }
+        plain_path(&retained_path)?;
+        if !exists(&retained_path)? {
+            return Err(invalid(format!(
+                "interrupted retained claim {} target {} is missing; preserving occupancy and evidence",
+                claim.token(),
+                retained_path.display()
+            )));
+        }
+        verify_archive_file(asset, &retained_path).map_err(|error| {
+            invalid(format!(
+                "interrupted retained archive {} cannot be verified: {error}; preserving occupancy and evidence",
+                retained_path.display()
+            ))
+        })?;
+    }
+    let Some(stage_dir) = stage_dir else { return Ok(()) };
+    plain_path(&stage_dir)?;
+    if retained_claim.is_none() && needs_archive && exists(&retained_path)? {
+        plain_path(&retained_path)?;
+        verify_archive_file(asset, &retained_path).map_err(|error| {
+            invalid(format!(
+                "existing retained archive {} cannot be verified: {error}; preserving occupancy and evidence",
+                retained_path.display()
+            ))
+        })?;
+    }
+    let record = read_interrupted_record(host, asset)?.ok_or_else(|| {
+        invalid(format!(
+            "interrupted install claim exists for {} but its verification record is missing; preserving occupancy and staging evidence",
+            asset.key.directory()
+        ))
+    })?;
+    let expected_files = canonical_files(&record.files)?;
+    let expected_payload_bytes = expected_files
+        .iter()
+        .map(|file| file.bytes)
+        .fold(0u64, u64::saturating_add);
+    if let Some(claim) = &payload_claim {
+        if claim.bytes() != expected_payload_bytes {
+            return Err(invalid(format!(
+                "interrupted payload claim {} has {} bytes but the verification record lists {} payload bytes; preserving occupancy and staging evidence",
+                claim.token(),
+                claim.bytes(),
+                expected_payload_bytes
+            )));
+        }
+    }
+    let mut child_names: Vec<String> = fs::read_dir(&stage_dir)?
+        .filter_map(|entry| entry.ok().map(|entry| entry.file_name().to_string_lossy().to_string()))
+        .collect();
+    child_names.sort();
+    let mut expected_names = vec!["unpacked".to_string()];
+    if !needs_archive {
+        expected_names.push(asset.source.name.clone());
+    }
+    expected_names.sort();
+    if child_names != expected_names {
+        return Err(invalid(format!(
+            "interrupted staging {} contains unexpected entries {:?} (expected {:?}); preserving concurrent files, occupancy, staging evidence and diagnostics",
+            stage_dir.display(),
+            child_names,
+            expected_names
+        )));
+    }
+    let unpacked = stage_dir.join("unpacked");
+    plain_path(&unpacked)?;
+    let unpacked_meta = fs::symlink_metadata(&unpacked)?;
+    if !unpacked_meta.is_dir() || unpacked_meta.is_symlink() {
+        return Err(invalid(format!(
+            "interrupted staging payload {} is not a plain directory; preserving occupancy and staging evidence",
+            unpacked.display()
+        )));
+    }
+    if !needs_archive {
+        let staged_archive = stage_dir.join(&asset.source.name);
+        plain_path(&staged_archive)?;
+        let meta = fs::symlink_metadata(&staged_archive)?;
+        if !meta.is_file() || meta.is_symlink() {
+            return Err(invalid(format!(
+                "interrupted staged archive {} is not a regular file; preserving occupancy and staging evidence",
+                staged_archive.display()
+            )));
+        }
+        verify_archive_file(asset, &staged_archive).map_err(|error| {
+            invalid(format!(
+                "interrupted staged archive {} cannot be verified: {error}; preserving occupancy and staging evidence",
+                staged_archive.display()
+            ))
+        })?;
+    }
+    verify_files(&unpacked, &expected_files).map_err(|error| {
+        invalid(format!(
+            "interrupted staging payload {} does not match its verification record: {error}; preserving concurrent files, occupancy, staging evidence and diagnostics",
+            unpacked.display()
+        ))
+    })?;
+
+    if let Some(claim) = &payload_claim {
+        budget.reverse_charge_claim(claim).map_err(|error| {
+            invalid(format!(
+                "could not reverse interrupted payload claim {} (from {} to {}): {error}; preserving occupancy, staging content and evidence",
+                claim.token(),
+                claim.from_key(),
+                claim.to_key()
+            ))
+        })?;
+    }
+    let mut removed_bytes = 0u64;
+    let mut cleanup_errors: Vec<String> = Vec::new();
+    let mut dirs = HashSet::new();
+    for file in &expected_files {
+        let path = unpacked.join(&file.path);
+        let mut current = path.parent();
+        while let Some(dir) = current {
+            if dir == unpacked || !dir.starts_with(&unpacked) {
+                break;
+            }
+            dirs.insert(dir.to_path_buf());
+            current = dir.parent();
+        }
+    }
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().collect();
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
+    for file in &expected_files {
+        let path = unpacked.join(&file.path);
+        match fs::remove_file(&path) {
+            Ok(()) => removed_bytes = removed_bytes.saturating_add(file.bytes),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => cleanup_errors.push(format!(
+                "interrupted staged file {} disappeared before reconciliation",
+                path.display()
+            )),
+            Err(error) => cleanup_errors.push(format!(
+                "could not remove interrupted staged file {}: {error}",
+                path.display()
+            )),
+        }
+    }
+    for dir in dirs {
+        match fs::remove_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => cleanup_errors.push(
+                format!(
+                    "preserved concurrent content in interrupted staging directory {}: {error}",
+                    dir.display()
+                ),
+            ),
+            Err(error) => cleanup_errors.push(format!(
+                "could not remove interrupted staging directory {}: {error}",
+                dir.display()
+            )),
+        }
+    }
+    match fs::remove_dir(&unpacked) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => cleanup_errors.push(format!(
+            "preserved interrupted staging directory {}: {error}",
+            unpacked.display()
+        )),
+    }
+    if !needs_archive {
+        let staged_archive = stage_dir.join(&asset.source.name);
+        match fs::remove_file(&staged_archive) {
+            Ok(()) => removed_bytes = removed_bytes.saturating_add(asset.source.size),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => cleanup_errors.push(format!(
+                "could not remove interrupted staged archive {}: {error}",
+                staged_archive.display()
+            )),
+        }
+    }
+    match fs::remove_dir(&stage_dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => cleanup_errors.push(format!(
+            "preserved interrupted staging directory {}: {error}",
+            stage_dir.display()
+        )),
+    }
+    if removed_bytes > 0 {
+        budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: stage_dir.clone(),
+                    freed: removed_bytes,
+                }],
+                "reconciled interrupted verified Strata staging",
+            )
+            .map_err(|error| {
+                invalid(format!(
+                    "could not refund removed interrupted staging bytes: {error}; remaining occupancy and staging evidence preserved"
+                ))
+            })?;
+    }
+    if !cleanup_errors.is_empty() {
+        return Err(invalid(format!(
+            "interrupted install reconciliation preserved remaining concurrent/unknown staging content and diagnostics: {}",
+            cleanup_errors.join("; ")
+        )));
+    }
+    if let Some(claim) = &retained_claim {
+        budget.commit_charge_claim(claim).map_err(|error| {
+            invalid(format!(
+                "could not commit interrupted retained archive claim {} (from {} to {}): {error}; retained archive, occupancy and evidence preserved",
+                claim.token(),
+                claim.from_key(),
+                claim.to_key()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Move the verified release archive under the library before publishing the
 /// package. Existing retained archives are verified without replacing them.
 /// The download charge follows the archive; a downloader that did not charge
@@ -1685,6 +2077,9 @@ fn install_verified_prepared(
         )?;
         host.current_manifest()?;
         return Ok(existing);
+    }
+    if let Some(budget) = &budget {
+        reconcile_interrupted_install(host, asset, &destination, budget)?;
     }
 
     let stage = tempfile::Builder::new()

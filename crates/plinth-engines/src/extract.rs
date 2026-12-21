@@ -278,21 +278,6 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
     result
 }
 
-/// Uncompressed size of a gzip file: every member decoded and counted. A gzip file may be many
-/// members laid end to end (the Strata engine packages are one member per 4 MiB block: 278 of them
-/// for 0.1.77, 496 for its CUDA12 sibling), and only the last member's trailer carries that
-/// member's own size (modulo 4 GiB), never the whole file's. `None` when the bytes are not a gzip,
-/// or a member of it is broken.
-fn gzip_isize(path: &Path) -> Option<u64> {
-    let f = File::open(path).ok()?;
-    gzip_isize_file(f)
-}
-
-fn gzip_isize_file(file: File) -> Option<u64> {
-    let mut d = flate2::read::MultiGzDecoder::new(file);
-    std::io::copy(&mut d, &mut std::io::sink()).ok()
-}
-
 /// The same size reading over an already opened cache handle (the install precheck opens it with
 /// no-recall flags after classifying it local). Resets the file to the start for any fallback zip
 /// scan when the bytes are not gzip.
@@ -363,10 +348,34 @@ pub fn extract_tar_gz_flat(archive: &Path, dest: &Path, task: &str, sink: &dyn P
 fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Progress, budget: Option<&Budget>, map: &dyn Fn(&Path) -> Option<PathBuf>) -> Result<u64> {
     let bad = |reason: String| Error::Archive { archive: archive.to_path_buf(), reason };
     let size = std::fs::metadata(archive).at(archive)?.len();
+    // Account for the regular file payload the extractor will actually write,
+    // not the inflated tar stream's headers and padding. The mapping rules
+    // mirror the extraction loop below: skipped/dir/link entries write no
+    // metered bytes, while each mapped regular file reports exactly its size.
+    let planned = {
+        let file = File::open(archive).at(archive)?;
+        let mut tar = tar::Archive::new(flate2::read::MultiGzDecoder::new(file));
+        let mut planned = 0u64;
+        for entry in tar.entries().map_err(|e| bad(e.to_string()))? {
+            let mut entry = entry.map_err(|e| bad(e.to_string()))?;
+            let kind = entry.header().entry_type();
+            if !kind.is_file() {
+                continue;
+            }
+            let path = entry.path().map_err(|e| bad(e.to_string()))?.into_owned();
+            if !safe_relative(&path) {
+                return Err(bad(format!("entry {} points outside the target folder", path.display())));
+            }
+            let Some(rel) = map(&path) else { continue };
+            if !safe_relative(&rel) {
+                return Err(bad(format!("entry {} maps to an unsafe path {}", path.display(), rel.display())));
+            }
+            planned = planned.saturating_add(entry.size());
+        }
+        planned
+    };
     let tally: Option<Tally> = match budget {
-        // every member counted, so a multi-member package asks for all of itself; `max(size)`
-        // still stands in for an archive the decoder cannot read, and for one over 4 GiB
-        Some(b) => Some(b.begin(task, gzip_isize(archive).unwrap_or(0).max(size))?),
+        Some(b) => Some(b.begin(task, planned)?),
         None => None,
     };
     let result = (|| -> Result<u64> {

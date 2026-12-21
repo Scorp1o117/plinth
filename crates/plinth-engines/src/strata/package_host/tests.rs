@@ -3684,3 +3684,439 @@ fn publication_not_retracted_preserves_payload_accounting_and_recovery_evidence(
     assert_eq!(budget_inspect.used().unwrap(), archive_bytes + unpacked);
     assert_eq!(budget_inspect.dead_records().unwrap().count, 0);
 }
+
+fn synthetic_tar_gz_archive_package(
+    payload: &[u8],
+    version: &str,
+    build: &str,
+    tag: &str,
+) -> SyntheticArchivePackage {
+    let source = tempdir().unwrap();
+    let root = source.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("strata.exe"), payload).unwrap();
+    let exe_sha = crate::download::sha256_file(&root.join("strata.exe")).unwrap();
+    let manifest = json!({
+        "schema_version": 2,
+        "id": "strata-engine",
+        "name": "strata-engine",
+        "shape": "",
+        "build_id": build,
+        "backend": "cuda",
+        "variant": "cuda13",
+        "archs": ["sm_89"],
+        "platform": "windows-x86_64",
+        "version": version,
+        "entrypoint": "strata.exe",
+        "features": ["strata_on_main"],
+        "files": [{"path": "strata.exe", "bytes": payload.len(), "sha256": exe_sha}]
+    });
+    fs::write(
+        root.join("engine-component.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+    let candidate = crate::strata::packages::inspect(&root, "windows-x86_64").unwrap();
+    let unpacked_bytes: u64 = candidate.files().iter().map(|file| file.bytes).sum();
+    let name = format!("strata-engine-{version}-windows-x86_64-cuda-cuda13.tar.gz");
+    let archive_path = source.path().join(&name);
+    {
+        let gz = flate2::write::GzEncoder::new(
+            File::create(&archive_path).unwrap(),
+            flate2::Compression::fast(),
+        );
+        let mut builder = tar::Builder::new(gz);
+        for file in candidate.files() {
+            let bytes = fs::read(root.join(&file.path)).unwrap();
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, &file.path, bytes.as_slice())
+                .unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let archive = fs::read(&archive_path).unwrap();
+    let archive_sha = hex::encode(Sha256::digest(&archive));
+    let source = Producer {
+        tag: tag.into(),
+        name: name.clone(),
+        url: format!("https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"),
+        size: archive.len() as u64,
+        sha256: archive_sha.clone(),
+    };
+    let asset = Asset {
+        key: candidate.key().clone(),
+        source,
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec!["sm_89".into()],
+    };
+    let target = TargetFile {
+        name: name.clone(),
+        url: asset.source.url.clone(),
+        size: asset.source.size,
+        sha256: Some(archive_sha.clone()),
+        trust: ChecksumTrust::SignedManifest,
+    };
+    let entry = SyntheticEntry {
+        version: version.into(),
+        tag: tag.into(),
+        name,
+        size: asset.source.size,
+        sha256: archive_sha,
+    };
+    SyntheticArchivePackage {
+        asset,
+        target,
+        archive,
+        unpacked_bytes,
+        entry,
+    }
+}
+
+fn package_staging_dirs(library: &Path) -> Vec<PathBuf> {
+    fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect()
+}
+
+#[test]
+fn budget_peak_tar_gz_counts_only_verified_file_bytes() {
+    for charge_download in [true, false] {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path().to_path_buf();
+        let package = synthetic_tar_gz_archive_package(
+            b"tar headroom inert payload that exceeds tar header overhead",
+            "0.1.77",
+            "build-tar-peak",
+            "v0.2.30",
+        );
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let archive_bytes = package.asset.source.size;
+        let unpacked_bytes = package.unpacked_bytes;
+        let peak = archive_bytes + 2 * unpacked_bytes;
+
+        let exact = Budget::new(&library, peak);
+        let (result, downloader) = install_archive_package(
+            &library,
+            &doc,
+            &package,
+            Some(exact.clone()),
+            &NoProgress,
+            charge_download,
+        );
+        let installed = result.unwrap_or_else(|error| {
+            panic!("tar.gz install at exact peak failed (charge_download={charge_download}): {error}")
+        });
+        assert_eq!(installed.key, package.asset.key);
+        assert_eq!(downloader.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exact.used().unwrap(), archive_bytes + unpacked_bytes);
+        assert!(installed.root.join(RECEIPT_FILE).is_file());
+        assert!(library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .join(&package.asset.source.name)
+            .is_file());
+        assert!(library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .is_file());
+        assert!(exact.claims().unwrap().is_empty());
+        assert_eq!(exact.dead_records().unwrap().count, 0);
+        assert_existing_and_user_intact(&existing);
+        no_proof_or_stage_leftovers(&library);
+
+        let insufficient_existing = existing_library_with_user_file();
+        let insufficient_library = insufficient_existing.synthetic.lib.path().to_path_buf();
+        let insufficient_doc =
+            synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let insufficient = Budget::new(&insufficient_library, peak - 1);
+        let (result, _) = install_archive_package(
+            &insufficient_library,
+            &insufficient_doc,
+            &package,
+            Some(insufficient.clone()),
+            &NoProgress,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Disk budget"), "{error}");
+        assert_eq!(insufficient.used().unwrap(), 0);
+        assert!(insufficient.claims().unwrap().is_empty());
+        assert_eq!(insufficient.dead_records().unwrap().count, 0);
+        assert_existing_and_user_intact(&insufficient_existing);
+        assert!(!insufficient_library
+            .join("engines/strata")
+            .join(package.asset.key.directory())
+            .exists());
+        assert!(!insufficient_library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .exists());
+        assert!(!insufficient_library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .exists());
+        no_proof_or_stage_leftovers(&insufficient_library);
+    }
+}
+
+#[test]
+fn real_install_process_killed_after_claim_retries_directly() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec = PackageSpec {
+        payload: "real process kill direct retry payload",
+        version: "0.1.77",
+        build: "build-real-direct",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let marker = library.join("real-direct-kill-marker");
+    let result_a = library.join("real-direct-kill-a.txt");
+    let log_a = library.join("real-direct-kill-a.log");
+    let result_b = library.join("real-direct-kill-b.txt");
+    let log_b = library.join("real-direct-kill-b.log");
+    let limit = archive_bytes + 3 * unpacked + 16_384;
+    let mut envs_a = worker_install_envs(library, spec, &result_a, true, limit);
+    envs_a.extend([
+        ("PLINTH_PH_HOOK", "pause_forever".to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", library.join("unused-direct-release").display().to_string()),
+    ]);
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    wait_for_path(&marker, "paused install marker before direct retry");
+    child_a.kill().unwrap();
+    assert!(!child_a.wait().unwrap().success());
+    assert!(!result_a.exists());
+    assert!(!destination.exists());
+    let budget = Budget::new(library, 2_000_000);
+    assert_eq!(budget.claims().unwrap().len(), 2);
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    drop(budget);
+
+    let envs_b = worker_install_envs(library, spec, &result_b, true, limit);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    let root_b = parse_install_root(&text_b);
+    assert_eq!(root_b, destination, "direct retry failed: {text_b}");
+    assert_eq!(parse_install_calls(&text_b), 1, "direct retry: {text_b}");
+    assert!(destination.join(RECEIPT_FILE).is_file());
+    assert_existing_and_user_intact(&existing);
+    let final_budget = Budget::new(library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty(), "claims: {:?}", final_budget.claims().unwrap());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    let charged = final_budget.charged_paths().unwrap();
+    assert_eq!(charged.len(), 2, "charged: {charged:?}");
+    let destination_key = budget_path_key(library, &destination).unwrap();
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &destination_key).map(|(_, v)| *v),
+        Some(unpacked)
+    );
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &retained_key).map(|(_, v)| *v),
+        Some(archive_bytes)
+    );
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn interrupted_install_reconciliation_preserves_unexpected_staging_file_and_claims() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "interrupted ambiguous staging payload",
+        version: "0.1.77",
+        build: "build-interrupt-extra",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let marker = library.join("interrupt-extra-marker");
+    let result_a = library.join("interrupt-extra-a.txt");
+    let log_a = library.join("interrupt-extra-a.log");
+    let result_b = library.join("interrupt-extra-b.txt");
+    let log_b = library.join("interrupt-extra-b.log");
+    let limit = archive_bytes + 3 * unpacked + 16_384;
+    let mut envs_a = worker_install_envs(&library, spec, &result_a, true, limit);
+    envs_a.extend([
+        ("PLINTH_PH_HOOK", "pause_forever".to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", library.join("unused-extra-release").display().to_string()),
+    ]);
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    wait_for_path(&marker, "paused install marker before staging mutation");
+    child_a.kill().unwrap();
+    assert!(!child_a.wait().unwrap().success());
+    let stages = package_staging_dirs(&library);
+    assert_eq!(stages.len(), 1, "stages: {stages:?}");
+    let stage = stages[0].clone();
+    let extra = stage.join("unpacked").join("concurrent-extra.txt");
+    fs::write(&extra, b"concurrent staging content").unwrap();
+
+    let envs_b = worker_install_envs(&library, spec, &result_b, true, limit);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    let error = text_b.trim().strip_prefix("err ").unwrap_or_else(|| panic!("retry should refuse ambiguous staging: {text_b}"));
+    assert!(error.contains("preserved") || error.contains("preserving"), "{error}");
+    assert!(
+        error.contains("occupancy") || error.contains("evidence") || error.contains("staging"),
+        "{error}"
+    );
+    assert!(!destination.exists());
+    assert_eq!(fs::read(&extra).unwrap(), b"concurrent staging content");
+    assert!(retained.is_file());
+    assert!(library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .is_file());
+    assert_existing_and_user_intact(&existing);
+    let budget = Budget::new(&library, 2_000_000);
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 2, "claims must remain preserved: {claims:?}");
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(budget.dead_records().unwrap().count, 1);
+    let destination_key = budget_path_key(&library, &destination).unwrap();
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &destination_key).map(|(_, v)| *v),
+        Some(unpacked)
+    );
+}
+
+#[test]
+fn interrupted_retry_preserves_concurrent_destination_file_without_deleting_it() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let spec = PackageSpec {
+        payload: "interrupted concurrent destination payload",
+        version: "0.1.77",
+        build: "build-interrupt-dest",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let marker = library.join("interrupt-dest-marker");
+    let result_a = library.join("interrupt-dest-a.txt");
+    let log_a = library.join("interrupt-dest-a.log");
+    let result_b = library.join("interrupt-dest-b.txt");
+    let log_b = library.join("interrupt-dest-b.log");
+    let limit = archive_bytes + 3 * unpacked + 16_384;
+    let mut envs_a = worker_install_envs(&library, spec, &result_a, true, limit);
+    envs_a.extend([
+        ("PLINTH_PH_HOOK", "pause_forever".to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", library.join("unused-dest-release").display().to_string()),
+    ]);
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    wait_for_path(&marker, "paused install marker before destination mutation");
+    child_a.kill().unwrap();
+    assert!(!child_a.wait().unwrap().success());
+    fs::create_dir_all(&destination).unwrap();
+    fs::write(destination.join("concurrent-owner.txt"), b"keep concurrent destination").unwrap();
+
+    let envs_b = worker_install_envs(&library, spec, &result_b, true, limit);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    let error = text_b.trim().strip_prefix("err ").unwrap_or_else(|| panic!("retry must refuse concurrent destination: {text_b}"));
+    assert!(error.contains("left untouched") || error.contains("cannot be verified"), "{error}");
+    assert_eq!(
+        fs::read(destination.join("concurrent-owner.txt")).unwrap(),
+        b"keep concurrent destination"
+    );
+    assert_eq!(package_staging_dirs(&library).len(), 1);
+    assert!(retained.is_file());
+    assert_existing_and_user_intact(&existing);
+    let budget = Budget::new(&library, 2_000_000);
+    assert_eq!(budget.claims().unwrap().len(), 2);
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+}
+
+#[test]
+fn unknown_destination_claim_without_staging_preserves_occupancy_and_diagnostic() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec = PackageSpec {
+        payload: "foreign destination claim payload",
+        version: "0.1.77",
+        build: "build-foreign-claim",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let foreign = library.join(".strata-package-foreign/unpacked");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(foreign.join("foreign.bin"), vec![7u8; unpacked as usize]).unwrap();
+    let budget = Budget::new(library, 2_000_000);
+    let tally = budget.begin("foreign owner", unpacked).unwrap();
+    tally.wrote(unpacked).unwrap();
+    tally.charge_path(&foreign.join("foreign.bin"), unpacked).unwrap();
+    tally.finish().unwrap();
+    let foreign_claim = budget.claim_charge_transfer(&foreign.join("foreign.bin"), &destination, unpacked).unwrap();
+    assert_eq!(budget.claims().unwrap(), vec![foreign_claim.clone()]);
+    let used_before = budget.used().unwrap();
+    let charged_before = budget.charged_paths().unwrap();
+    drop(budget);
+
+    let result_b = library.join("foreign-retry.txt");
+    let log_b = library.join("foreign-retry.log");
+    let envs_b = worker_install_envs(library, spec, &result_b, true, 2_000_000);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    let error = text_b.trim().strip_prefix("err ").unwrap_or_else(|| panic!("foreign claim retry should refuse: {text_b}"));
+    assert!(
+        error.contains("preserving") || error.contains("preserved") || error.contains("evidence"),
+        "{error}"
+    );
+    assert!(!destination.exists());
+    assert_existing_and_user_intact(&existing);
+    let after = Budget::new(library, 2_000_000);
+    assert_eq!(after.claims().unwrap(), vec![foreign_claim]);
+    assert_eq!(after.used().unwrap(), used_before);
+    assert_eq!(after.charged_paths().unwrap(), charged_before);
+}
