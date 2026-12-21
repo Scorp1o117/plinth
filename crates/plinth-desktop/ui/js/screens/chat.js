@@ -529,10 +529,15 @@ export async function summarize() {
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
+    // A verified recheck requires the same keyRef, URL and model in preview().
+    // Retire the ticket immediately. Only text can survive this exact recheck.
+    const draft = target.state.kind === 'verified' && !external.busy ? external.text : '';
     forgetTurn();
+    const cleared = external;
     const pending = target.preview();
     render();
     await pending;
+    if (external === cleared && target.state.kind === 'verified') external.text = draft;
     if (!local() && el() && !el().hidden) render();
   },
   'chat-local'() { destroy(); render(); },

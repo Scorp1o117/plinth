@@ -336,6 +336,7 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
   const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
   const profile = { keyRef: 'ref', baseUrl: 'https://example.invalid/custom/v1', model: 'M' };
   const seen = [];
+  let check = () => profile;
   let box, button, html, prepare, review, handed = false;
   const settle = () => new Promise(resolve => setImmediate(resolve));
   Object.defineProperty(view, 'innerHTML', {
@@ -350,7 +351,8 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
   document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_get') return profile;
+    if (cmd === 'byok_check_target') return check();
     if (cmd === 'byok_prepare_turn') return prepare();
     if (cmd === 'byok_review_turn') return review();
     if (cmd === 'byok_cancel_turn') return handed;
@@ -364,6 +366,12 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     await actions['chat-byok']();
     assert.match(html, /example\.invalid\/custom\/v1\/chat\/completions/);
     assert.equal(box.value, '');
+    const draft = '  保留\nunsent  ';
+    type(draft);
+    const before = seen.length;
+    await actions['chat-byok']();
+    assert.equal(box.value, draft);
+    assert.deepEqual(seen.slice(before), [['byok_check_target', { keyRef: 'ref' }]]);
     let release;
     prepare = () => new Promise(resolve => { release = resolve; });
     type('cancel first');
@@ -412,6 +420,43 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     release('wrong session');
     await settle();
     assert.doesNotMatch(html, /wrong session/);
+    await actions['chat-byok']();
+    type('in progress');
+    button.click();
+    await settle();
+    await actions['chat-byok']();
+    assert.ok(seen.slice(-2).some(([cmd, req]) => cmd === 'byok_cancel_turn' && req.id === 'ticket'));
+    release('retired answer');
+    await settle();
+    assert.doesNotMatch(html, /retired answer/);
+    assert.equal(box.value, '');
+
+    const rechecks = seen.length;
+    for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
+      type(draft);
+      check = () => ({ ...profile, ...change });
+      await actions['chat-byok']();
+      assert.equal(box, null);
+      check = () => profile;
+      await actions['chat-byok']();
+      assert.equal(box.value, '');
+    }
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    for (const invalidate of [() => byokChanges.dispatchEvent(new Event('change')), actions['chat-local']]) {
+      type(draft);
+      check = () => new Promise(resolve => { release = resolve; });
+      const pending = actions['chat-byok']();
+      invalidate();
+      check = () => profile;
+      await actions['chat-byok']();
+      type('fresh');
+      release(profile);
+      await pending;
+      assert.equal(box.value, 'fresh');
+    }
+    assert.ok(seen.slice(rechecks).every(([cmd]) => ['byok_get', 'byok_check_target'].includes(cmd)));
+    assert.ok(!JSON.stringify(seen).includes('unsent'));
+    actions['chat-local']();
     profile.baseUrl = 'http://127.0.0.1:12345/v1';
     await actions['chat-byok']();
     assert.equal(button, null);
