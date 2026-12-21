@@ -1,0 +1,34 @@
+name: Engine package tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'tools/engine-package/**'
+      - '.github/workflows/engine-package.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: engine-package-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: python3
+          - os: windows-latest
+            python: python
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Run engine package tests with the runner's Python
+        run: ${{ matrix.python }} -IBS tools/engine-package/ci.py
