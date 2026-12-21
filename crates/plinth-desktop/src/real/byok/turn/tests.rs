@@ -576,3 +576,248 @@ fn confirmed_snapshot_matches_the_only_wire_message() {
         assert_eq!(revoked, Err(STALE));
     });
 }
+
+fn lifecycle_session() -> (tempfile::TempDir, Arc<Session>, Profile) {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/turn-lifecycle").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://synthetic.invalid/v1".into(),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    (dir, session, profile)
+}
+
+fn turn_draft(profile: &Profile) -> super::super::Draft {
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }
+}
+
+fn approve_units(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec<u16>> {
+    assert!(live());
+    Some(doc.to_vec())
+}
+
+fn approve_listing(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec<u16>> {
+    assert!(live());
+    Some(doc.to_vec())
+}
+
+#[test]
+fn host_turns_require_verified_owner_token() {
+    type HostPresenter = fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>>;
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<HostTurns<HostPresenter>>();
+    assert_send_sync::<Arc<HostTurns<HostPresenter>>>();
+
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!main.owner.same(&forged));
+    assert!(host.stage(&forged, turn_draft(&profile), "forged-stage".into()).is_err());
+    assert!(host.review_with(&forged, "any", never).is_err());
+    assert!(host.cancel(&forged, "any").is_err());
+    assert!(host.close(&forged).is_err());
+    assert_eq!(*session.generation.borrow(), 0);
+    host.stage(&main.owner, turn_draft(&profile), "owner-only".into()).unwrap();
+    assert_eq!(
+        host.review_with(&main.owner, "owner-only", |_, _, _| Ok(|| Ok((200, answer("ok").into_bytes())))),
+        Ok("ok".into())
+    );
+}
+
+#[test]
+fn host_turns_same_label_replacement_revokes_old_ticket() {
+    let (_old_dir, old_session, old_profile) = lifecycle_session();
+    let (_new_dir, new_session, new_profile) = lifecycle_session();
+    let mut current = None;
+    let old_main = Main::attach(&mut current, "main", "main", 42, || old_session.clone()).unwrap();
+    let old_host = HostTurns::new(old_main.clone(), approve_units);
+    old_host.stage(&old_main.owner, turn_draft(&old_profile), "old".into()).unwrap();
+    let old_generation = *old_session.generation.borrow();
+    let new_generation = *new_session.generation.borrow();
+
+    let new_main = Main::attach(&mut current, "main", "main", 42, || new_session.clone()).unwrap();
+    assert!(old_main.owner.destroyed());
+    assert!(!new_main.owner.destroyed());
+    assert_eq!(*old_session.generation.borrow(), old_generation + 1);
+    assert_eq!(*new_session.generation.borrow(), new_generation);
+    let new_host = HostTurns::new(new_main.clone(), approve_units);
+
+    assert!(old_host.review_with(&old_main.owner, "old", never).is_err());
+    assert!(old_host.cancel(&old_main.owner, "old").is_err());
+    assert!(old_host.stage(&old_main.owner, turn_draft(&old_profile), "again".into()).is_err());
+    assert!(new_host.review_with(&new_main.owner, "old", never).is_err());
+    assert!(new_host.cancel(&new_main.owner, "old").is_err());
+    assert!(new_host.stage(&old_main.owner, turn_draft(&new_profile), "cross".into()).is_err());
+    assert!(old_host.stage(&new_main.owner, turn_draft(&old_profile), "cross".into()).is_err());
+    new_host.stage(&new_main.owner, turn_draft(&new_profile), "new".into()).unwrap();
+    assert!(old_host.review_with(&old_main.owner, "new", never).is_err());
+
+    let generation = *new_session.generation.borrow();
+    old_host.destroy();
+    old_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation);
+    assert_eq!(
+        new_host.review_with(&new_main.owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    let generation = *new_session.generation.borrow();
+    new_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation + 1);
+    new_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation + 1);
+}
+
+#[test]
+fn host_turns_tray_hide_cancel_close_and_destroy() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+
+    // Hiding to the tray does not destroy the WebView: no lifecycle destroy happens and the ticket stays usable.
+    host.stage(&owner, turn_draft(&profile), "tray".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!owner.destroyed());
+    assert_eq!(
+        host.review_with(&owner, "tray", |_, _, _| Ok(|| Ok((200, answer("tray-ok").into_bytes())))),
+        Ok("tray-ok".into())
+    );
+    assert_eq!(*session.generation.borrow(), generation);
+
+    host.stage(&owner, turn_draft(&profile), "cancel".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!host.cancel(&owner, "cancel").unwrap());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(host.review_with(&owner, "cancel", never).is_err());
+    assert!(host.cancel(&owner, "cancel").is_err());
+
+    host.stage(&owner, turn_draft(&profile), "close".into()).unwrap();
+    let generation = *session.generation.borrow();
+    host.close(&owner).unwrap();
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(!owner.destroyed());
+    assert!(host.stage(&owner, turn_draft(&profile), "after-close".into()).is_err());
+    assert!(host.review_with(&owner, "close", never).is_err());
+    assert!(host.cancel(&owner, "close").is_err());
+    assert!(host.close(&owner).is_err());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let main2 = Main::attach(&mut None, "main", "main", 42, || session2.clone()).unwrap();
+    let host2 = HostTurns::new(main2.clone(), approve_units);
+    host2.stage(&main2.owner, turn_draft(&profile2), "destroyed".into()).unwrap();
+    let generation = *session2.generation.borrow();
+    main2.destroy();
+    assert!(main2.owner.destroyed());
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    assert!(host2.review_with(&main2.owner, "destroyed", never).is_err());
+    assert!(host2.stage(&main2.owner, turn_draft(&profile2), "again".into()).is_err());
+    assert!(host2.cancel(&main2.owner, "destroyed").is_err());
+}
+
+#[test]
+fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presenter_main = main.clone();
+    let host = HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: &dyn Fn() -> bool| {
+        assert!(live());
+        presenter_main.destroy();
+        assert!(!live());
+        Some(doc.to_vec())
+    });
+    host.stage(&owner, turn_draft(&profile), "confirm".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "confirm", never), Err(CANCELLED));
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(host.cancel(&owner, "confirm").is_err());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let main2 = Main::attach(&mut None, "main", "main", 42, || session2.clone()).unwrap();
+    let host2 = HostTurns::new(main2.clone(), approve_units);
+    host2.stage(&main2.owner, turn_draft(&profile2), "late".into()).unwrap();
+    let waiter_main = main2.clone();
+    let result = host2.review_with(&main2.owner, "late", move |_, _, _| {
+        Ok(move || {
+            waiter_main.destroy();
+            Ok((200, answer("late-reply").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert!(main2.owner.destroyed());
+
+    let (_dir3, session3, profile3) = lifecycle_session();
+    let main3 = Main::attach(&mut None, "main", "main", 42, || session3.clone()).unwrap();
+    let host3 = Arc::new(HostTurns::new(main3.clone(), approve_units));
+    host3.stage(&main3.owner, turn_draft(&profile3), "cancel-late".into()).unwrap();
+    let owner3 = main3.owner.clone();
+    let cancel_host = host3.clone();
+    let result = host3.review_with(&main3.owner, "cancel-late", move |_, _, _| {
+        Ok(move || {
+            assert!(cancel_host.cancel(&owner3, "cancel-late").unwrap());
+            Ok((200, answer("late-cancel").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+}
+
+#[test]
+fn host_turns_and_listing_tickets_are_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let mut turn_current = None;
+    let turn_main = Main::attach(&mut turn_current, "main", "main", 42, || turn_session.clone()).unwrap();
+    assert!(!listing_main.owner.same(&turn_main.owner));
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let turn = HostTurns::new(turn_main.clone(), approve_units);
+
+    listing.stage(&listing_profile.key_ref, "list-ticket".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-ticket".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+
+    assert!(turn.review_with(&turn_main.owner, "list-ticket", never).is_err());
+    assert!(listing.cancel("turn-ticket").is_err());
+    assert!(!turn.cancel(&turn_main.owner, "turn-ticket").unwrap());
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+
+    listing.cancel("list-ticket").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+
+    listing.stage(&listing_profile.key_ref, "list-2".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-2".into()).unwrap();
+    let listing_before = *listing_session.generation.borrow();
+    let turn_before = *turn_session.generation.borrow();
+    assert_eq!(
+        turn.review_with(&turn_main.owner, "turn-2", |_, _, _| Ok(|| Ok((200, answer("turn-only").into_bytes())))),
+        Ok("turn-only".into())
+    );
+    assert_eq!(*listing_session.generation.borrow(), listing_before);
+    assert_eq!(*turn_session.generation.borrow(), turn_before);
+    listing.cancel("list-2").unwrap();
+
+    listing.stage(&listing_profile.key_ref, "list-3".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-3".into()).unwrap();
+    let listing_before = *listing_session.generation.borrow();
+    let turn_before = *turn_session.generation.borrow();
+    turn_main.destroy();
+    assert_eq!(*turn_session.generation.borrow(), turn_before + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_before);
+    listing.cancel("list-3").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_before + 1);
+    assert!(turn.review_with(&turn_main.owner, "turn-3", never).is_err());
+}

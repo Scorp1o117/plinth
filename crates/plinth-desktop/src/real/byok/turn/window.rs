@@ -79,9 +79,9 @@ impl Main {
 // No invoke handler. Keep the identity in the host callback, not in a lookup
 // by label or HWND. Hiding in the tray does not destroy a WebView.
 #[cfg(not(test))]
-pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+fn lifecycle<R: tauri::Runtime>(name: &'static str) -> tauri::plugin::TauriPlugin<R> {
     let mut current = None;
-    tauri::plugin::Builder::<R>::new("byok-list-lifecycle")
+    tauri::plugin::Builder::<R>::new(name)
         .on_webview_ready(move |view| {
             if view.label() != "main" {
                 return;
@@ -103,4 +103,16 @@ pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlug
             }
         })
         .build()
+}
+
+#[cfg(not(test))]
+pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    lifecycle("byok-list-lifecycle")
+}
+
+// A separate Main/Session for BYOK turns: replacing or destroying the listing
+// owner never cancels a turn ticket by sharing its generation, and vice versa.
+#[cfg(not(test))]
+pub(crate) fn turn_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    lifecycle("byok-turn-lifecycle")
 }

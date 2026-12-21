@@ -197,7 +197,9 @@ pub fn run() {
     let window_state = app_state.clone();
     let builder = tauri::Builder::default();
     #[cfg(all(windows, not(test)))]
-    let builder = builder.plugin(byok::listing_lifecycle());
+    let builder = builder
+        .plugin(byok::listing_lifecycle())
+        .plugin(byok::turn_lifecycle());
     let built = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())

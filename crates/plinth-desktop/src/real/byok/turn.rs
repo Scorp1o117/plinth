@@ -11,8 +11,10 @@ const CANCELLED: &str = "byok_cancelled";
 const FAILED: &str = "byok_request_failed";
 
 mod window;
+pub(crate) use window::Main;
+pub(crate) use window::Window;
 #[cfg(not(test))]
-pub(crate) use window::listing_lifecycle;
+pub(crate) use window::{listing_lifecycle, turn_lifecycle};
 
 struct Session {
     generation: watch::Sender<u64>,
@@ -267,6 +269,197 @@ impl<'a> Bridge<'a> {
         }
         self.session.invalidate()?;
         Ok(slot.take().ok_or(STALE)?.handed.load(Ordering::Acquire))
+    }
+}
+
+// Lifecycle-bound single-turn ticket holder. The host lifecycle supplies one
+// Main (distinct Window owner + cancellation Session) per actual WebView;
+// a caller must present that exact owner token, never a label or HWND.
+struct PendingTurn {
+    generation: u64,
+    expires: Instant,
+    target: Profile,
+    endpoint: String,
+    text: String,
+}
+
+struct TurnSlot {
+    id: String,
+    handed: Arc<AtomicBool>,
+    pending: Option<PendingTurn>,
+}
+
+#[derive(Default)]
+struct TurnState {
+    closed: bool,
+    slot: Option<TurnSlot>,
+}
+
+pub(crate) struct HostTurns<P> {
+    main: Arc<Main>,
+    state: Mutex<TurnState>,
+    present: P,
+}
+
+impl<P> HostTurns<P>
+where
+    P: Fn(usize, &[u16], &dyn Fn() -> bool) -> Option<Vec<u16>> + Send + Sync,
+{
+    pub(crate) fn new(main: Arc<Main>, present: P) -> Self {
+        Self { main, state: Mutex::default(), present }
+    }
+
+    fn authorize(&self, caller: &Window) -> Result<std::sync::MutexGuard<'_, TurnState>> {
+        // A label, recycled HWND or current/focused window is not caller identity.
+        if !self.main.owner.same(caller) || caller.destroyed() {
+            return Err(STALE);
+        }
+        let state = self.state.lock().map_err(|_| STORE)?;
+        if state.closed || self.main.owner.destroyed() {
+            return Err(STALE);
+        }
+        Ok(state)
+    }
+
+    pub(crate) fn prepare(&self, caller: &Window, req: super::Draft) -> Result<String> {
+        let id = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
+        self.stage(caller, req, id)
+    }
+
+    pub(crate) fn stage(&self, caller: &Window, req: super::Draft, id: String) -> Result<String> {
+        if req.text.contains('\0') || diag::contains_known_secret(&req.text) {
+            return Err(super::INVALID);
+        }
+        let mut state = self.authorize(caller)?;
+        state.slot = None;
+        let profile = self.main.session.locked(|store| super::preview_profile(store, &req.key_ref))?;
+        let turn = self.main.session.prepare(&profile, req.text)?;
+        https::destination(&turn.endpoint)?;
+        let Turn { generation, expires, target, endpoint, text, handed, .. } = turn;
+        if state.closed || self.main.owner.destroyed() {
+            return Err(STALE);
+        }
+        state.slot = Some(TurnSlot {
+            id: id.clone(),
+            handed,
+            pending: Some(PendingTurn { generation, expires, target, endpoint, text }),
+        });
+        Ok(id)
+    }
+
+    fn take(&self, caller: &Window, id: &str) -> Result<(PendingTurn, Arc<AtomicBool>)> {
+        let mut state = self.authorize(caller)?;
+        let slot = state.slot.as_mut().filter(|s| s.id == id).ok_or(STALE)?;
+        let pending = slot.pending.take().ok_or(STALE)?;
+        Ok((pending, slot.handed.clone()))
+    }
+
+    fn finish(&self, id: &str, handed: Arc<AtomicBool>, result: Result<String>) -> Result<String> {
+        let mut state = self.state.lock().map_err(|_| STORE)?;
+        let still_current = state.slot.as_ref().is_some_and(|s| s.id == id);
+        let closed = state.closed || self.main.owner.destroyed();
+        if still_current {
+            state.slot = None;
+        }
+        drop(state);
+        match result {
+            Ok(_) if closed || !still_current => {
+                Err(if handed.load(Ordering::Acquire) { "byok_after_handoff" } else { CANCELLED })
+            }
+            Err(_) if handed.load(Ordering::Acquire) => Err("byok_after_handoff"),
+            other => other,
+        }
+    }
+
+    pub(crate) fn review(&self, caller: &Window, id: &str) -> Result<String> {
+        let (pending, handed) = self.take(caller, id)?;
+        let live_owner = self.main.owner.clone();
+        let deadline = pending.expires;
+        let generation = pending.generation;
+        let live = self.main.session.generation.subscribe();
+        let hwnd = caller.hwnd.get();
+        let turn = Turn {
+            session: self.main.session.as_ref(),
+            generation,
+            expires: deadline,
+            target: pending.target,
+            endpoint: pending.endpoint,
+            text: pending.text,
+            handed: handed.clone(),
+        };
+        let result = turn.send_https(|doc| {
+            let alive = || !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation;
+            (self.present)(hwnd, &doc.units, &alive)
+        });
+        self.finish(id, handed, result)
+    }
+
+    #[cfg(test)]
+    fn review_with<Wait>(
+        &self,
+        caller: &Window,
+        id: &str,
+        post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
+    ) -> Result<String>
+    where
+        Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
+    {
+        let (pending, handed) = self.take(caller, id)?;
+        let live_owner = self.main.owner.clone();
+        let deadline = pending.expires;
+        let generation = pending.generation;
+        let live = self.main.session.generation.subscribe();
+        let hwnd = caller.hwnd.get();
+        let turn = Turn {
+            session: self.main.session.as_ref(),
+            generation,
+            expires: deadline,
+            target: pending.target,
+            endpoint: pending.endpoint,
+            text: pending.text,
+            handed: handed.clone(),
+        };
+        let result = turn.send_verified(|doc| {
+            let alive = || !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation;
+            (self.present)(hwnd, &doc.units, &alive)
+        }, post_once);
+        self.finish(id, handed, result)
+    }
+
+    pub(crate) fn cancel(&self, caller: &Window, id: &str) -> Result<bool> {
+        let mut state = self.authorize(caller)?;
+        if !state.slot.as_ref().is_some_and(|s| s.id == id) {
+            return Err(STALE);
+        }
+        self.main.session.invalidate()?;
+        let slot = state.slot.take().ok_or(STALE)?;
+        Ok(slot.handed.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn close(&self, caller: &Window) -> Result<()> {
+        let mut state = self.authorize(caller)?;
+        state.closed = true;
+        state.slot = None;
+        self.main.session.invalidate()?;
+        Ok(())
+    }
+
+    pub(crate) fn expire(&self, id: &str) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| STORE)?;
+        if state.slot.as_ref().is_some_and(|s| {
+            s.id == id && s.pending.as_ref().is_some_and(|p| Instant::now() >= p.expires)
+        }) {
+            state.slot = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn destroy(&self) {
+        self.main.destroy();
+        if let Ok(mut state) = self.state.lock() {
+            state.closed = true;
+            state.slot = None;
+        }
     }
 }
 

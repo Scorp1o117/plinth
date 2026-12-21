@@ -1040,49 +1040,24 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
-// Only the main window may request a host-owned, single-use confirmation.
+// A window label and the current window handle are not proof of the originating WebView. The lifecycle-bound
+// HostTurns API requires a host-owned Window token that an IPC argument cannot provide, so these commands fail closed.
 #[tauri::command]
 pub async fn byok_prepare_turn(window: tauri::WebviewWindow, req: super::byok::Draft) -> R<String> {
-    #[cfg(any(not(windows), test))]
     let _ = (window, req);
-    #[cfg(all(windows, not(test)))]
-    if window.label() == "main" {
-        let id = tokio::task::spawn_blocking(move || super::byok::turn::bridge().prepare(req))
-            .await.map_err(|_| "byok_request_failed")??;
-        let abandoned = id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            super::byok::turn::bridge().expire(&abandoned);
-        });
-        return Ok(id);
-    }
-    Err("byok_unavailable".into())
+    Err(super::byok::CALLER_UNVERIFIED.into())
 }
 
 #[tauri::command]
 pub async fn byok_cancel_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<bool> {
-    #[cfg(any(not(windows), test))]
     let _ = (window, req);
-    #[cfg(all(windows, not(test)))]
-    if window.label() == "main" {
-        return tokio::task::spawn_blocking(move || super::byok::turn::bridge().cancel(&req.id))
-            .await.map_err(|_| "byok_request_failed")?.map_err(String::from);
-    }
-    Err("byok_unavailable".into())
+    Err(super::byok::CALLER_UNVERIFIED.into())
 }
 
 #[tauri::command]
 pub async fn byok_review_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<String> {
-    #[cfg(any(not(windows), test))]
     let _ = (window, req);
-    #[cfg(all(windows, not(test)))]
-    if window.label() == "main" {
-        return tokio::task::spawn_blocking(move || {
-            let owner = window.hwnd().map_err(|_| "byok_unavailable")?;
-            super::byok::turn::bridge().review(&req.id, owner.0 as usize)
-        }).await.map_err(|_| "byok_request_failed")?.map_err(String::from);
-    }
-    Err("byok_unavailable".into())
+    Err(super::byok::CALLER_UNVERIFIED.into())
 }
 
 #[tauri::command]

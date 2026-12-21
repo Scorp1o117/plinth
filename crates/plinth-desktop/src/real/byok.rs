@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 mod gate;
 
 #[cfg(all(windows, not(test)))]
-pub(super) use turn::listing_lifecycle;
+pub(super) use turn::{listing_lifecycle, turn_lifecycle};
+
+/// The IPC layer exposes only a label and the current window handle, which do not identify the originating WebView.
+/// Until the host can pass a verified per-instance caller token, BYOK turn commands fail closed before any ticket.
+pub(crate) const CALLER_UNVERIFIED: &str = "byok_caller_unverified";
 
 const SLOT: &str = "byok_openai_v1";
 const STORE: &str = "byok_store";
