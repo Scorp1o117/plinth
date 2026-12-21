@@ -37,6 +37,27 @@ def choose(available, line):
     return text
 
 
+ENTRY_FIELDS = ("author", "id", "version", "name", "sha256", "source",
+                "digest_checked", "verified", "share")
+
+
+def revalidate(listed_catalog_id, catalog_id, listed, history, available):
+    if catalog_id != listed_catalog_id:
+        raise Unavailable("catalog changed since it was listed; refresh and choose again")
+    share = listed["share"]
+    record = history.get(share)
+    if record is None:
+        raise Unavailable("selection is no longer available; refresh and choose again")
+    if record.get("withdrawn"):
+        raise Unavailable("selection was withdrawn since it was listed; refresh and choose again")
+    current = next((item for item in available if item["share"] == share), None)
+    if current is None:
+        raise Unavailable("selection is no longer available; refresh and choose again")
+    if any(current.get(field) != listed.get(field) for field in ENTRY_FIELDS):
+        raise Unavailable("selection changed since it was listed; refresh and choose again")
+    return current
+
+
 def preview_selection(market, share, profile, engine, params):
     plan = link.plan(market, share, profile, engine, params=params)
     package = plan["package"]
@@ -125,23 +146,29 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         for choice in (profile, engine):
             author.require(not Path(choice).resolve().is_relative_to(root_resolved),
                            "keep profiles and selected files outside the catalog")
-        with catalog.locked(root) as catalog_id:
-            market, _, _ = catalog.restore(root / "catalog", catalog_id, None)
+        with catalog.locked(root) as listed_catalog_id:
+            market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None)
             available = entries(market)
-            prompt = err if as_json else out
-            print("Available packages:", file=prompt, flush=True)
-            if not available:
-                print("  (none)", file=prompt, flush=True)
-            for index, item in enumerate(available, 1):
-                print(f"  {index}. {item['share']} - {item['name']} "
-                      f"(source: {item['source']})", file=prompt, flush=True)
-            print("Select a package number or share (blank line cancels): ",
-                  end="", file=prompt, flush=True)
-            line = inp.readline()
-            choice = choose(available, line)
-            if choice is None:
-                result = {"status": "cancelled", "binding_written": False}
-            else:
+        prompt = err if as_json else out
+        print("Available packages:", file=prompt, flush=True)
+        if not available:
+            print("  (none)", file=prompt, flush=True)
+        for index, item in enumerate(available, 1):
+            print(f"  {index}. {item['share']} - {item['name']} "
+                  f"(source: {item['source']})", file=prompt, flush=True)
+        print("Select a package number or share (blank line cancels): ",
+              end="", file=prompt, flush=True)
+        line = inp.readline()
+        choice = choose(available, line)
+        if choice is None:
+            result = {"status": "cancelled", "binding_written": False}
+        else:
+            listed = next(item for item in available if item["share"] == choice)
+            with catalog.locked(root) as catalog_id:
+                history = {}
+                market, _, _ = catalog.restore(root / "catalog", catalog_id, None,
+                                                history=history)
+                revalidate(listed_catalog_id, catalog_id, listed, history, entries(market))
                 result = preview_selection(market, choice, profile, engine, params)
     except Unavailable:
         raise

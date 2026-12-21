@@ -179,11 +179,14 @@ Import and removal still require separate consent.
 只能查看变更。比较保留旧绑定，不生成确认值，导入和解绑仍需分别同意。
 
 Commands lock this catalog through the entire operation, including binding
-commit. Retry a busy command. Preserve a conflicting or damaged directory for
+commit; the interactive browser holds the lock only to list a snapshot and again
+to revalidate and preview after the selection, not while waiting for input.
+Retry a busy command. Preserve a conflicting or damaged directory for
 inspection. The checksum detects accidental damage, not forgery or rollback
 by its owner. Actor names simulate users under one OS account. No authentication,
 network or cross-catalog withdrawal service is provided. Always reopen the same
 directory. The standalone demo below has no access to this history.
+交互浏览器仅在列出快照和选择后重新校验、预览时持锁，等待输入时不持锁。
 占用时请重试。冲突或损坏时请保留现场。作者名仅模拟身份，校验不能防范目录所有者
 伪造或回滚。撤回只对同一目录有效，不会同步至其他目录或下方的独立演示。
 
@@ -252,6 +255,19 @@ missing profiles or files exit 1 with `unavailable:` and leave inputs untouched.
 文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。配置目录和所选文件须位于目录外；
 预览会显示所选本地路径，请保持输出私密。复用目录锁和恢复只读取目录并持有锁，可能更新访问时间，
 但不改目录内容、权限位、修改时间、配置目录或绑定存储。
+
+The browser releases the catalog lock while waiting for input, so another
+command can add or withdraw entries without waiting for the menu. After a choice
+it reacquires the lock and rechecks the catalog identity, the originally listed
+entry (including source, name, version and digest) and its withdrawal status.
+A number stays bound to the entry shown at listing time; a withdrawn, changed or
+unavailable selection is rejected with an `unavailable:` message asking to
+refresh and choose again, never silently switching to a same-name entry. A
+cancelled choice does not revalidate or write anything.
+浏览器等待输入时释放目录锁，其他命令可新增或撤回条目；选择后会重新取锁核对目录标识、
+原先列出条目（含来源、名称、版本、摘要）及撤回状态。编号始终绑定列出时的条目；已撤回、
+已变化或不可用的选择会以 `unavailable:` 拒绝并提示刷新重选，绝不静默换成同名条目；
+取消不回查也不写入任何文件。
 
 Keep the chosen profile and file outside the catalog directory; the preview shows
 the chosen local paths, so keep its output private. Reusing the catalog lock and

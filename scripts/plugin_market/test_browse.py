@@ -2,7 +2,6 @@
 
 from hashlib import sha256
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -50,16 +49,39 @@ class BrowseTest(unittest.TestCase):
                    json.dumps(self.params if params is None else params), *args]
         return subprocess.run(command, input=data, capture_output=True, timeout=10)
 
-    def snapshot(self, skip_content=()):
+    def start_browse(self):
+        return subprocess.Popen(
+            [sys.executable, "-IBS", str(TOOL), str(self.store), str(self.profile),
+             str(self.engine), json.dumps(self.params), "--json"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def finish_browse(self, proc, data):
+        try:
+            proc.stdin.write(data)
+            proc.stdin.flush()
+            proc.stdin.close()
+            stdout = proc.stdout.read()
+            stderr = proc.stderr.read()
+            returncode = proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=10)
+            if proc.stdin is not None and not proc.stdin.closed:
+                proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+        return returncode, stdout, stderr
+
+    def snapshot(self):
         # Read-only lock/restore may advance atime; content, modes, mtimes,
         # ctimes and identities must stay unchanged.
-        skip = {Path(path) for path in skip_content}
         result = {}
         for path in self.root.rglob("*"):
             info = path.stat()
             result[path.relative_to(self.root)] = (
                 info.st_mode, info.st_ctime_ns, info.st_mtime_ns, info.st_ino,
-                path.read_bytes() if path.is_file() and path not in skip else None)
+                path.read_bytes() if path.is_file() else None)
         return result
 
     def test_browse_select_shows_metadata_permissions_and_preview_without_writing(self):
@@ -132,52 +154,50 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(list(self.profile.iterdir()), [])
         self.assertEqual(self.snapshot(), before)
 
-    def test_browse_holds_lock_and_catalog_change_cannot_switch_package(self):
-        before = self.snapshot()
-        owner = self.store / "owner"
-        # A Windows byte-range lock denies reads of the locked owner byte from
-        # another process. Compare all other content and owner metadata while
-        # the browser holds the lock, then compare full bytes after it exits.
-        locked_before = self.snapshot(skip_content=(owner,)) if os.name == "nt" else before
-        proc = subprocess.Popen(
-            [sys.executable, "-IBS", str(TOOL), str(self.store), str(self.profile),
-             str(self.engine), json.dumps(self.params), "--json"],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            first = proc.stderr.readline()
-            second = proc.stderr.readline()
-            self.assertIn(b"Available packages:", first)
-            self.assertIn(SHARE.encode(), second)
-            blocked = subprocess.run(
-                [sys.executable, "-IBS", str(CATALOG), str(self.store),
-                 "withdraw", "alice", SHARE], capture_output=True, timeout=10)
-            self.assertEqual(blocked.returncode, 1)
-            self.assertIn(b"catalog busy", blocked.stderr)
-            if os.name == "nt":
-                self.assertEqual(self.snapshot(skip_content=(owner,)), locked_before)
-            else:
-                self.assertEqual(self.snapshot(), before)
-            proc.stdin.write(b"1\n")
-            proc.stdin.flush()
-            proc.stdin.close()
-            stdout = proc.stdout.read()
-            stderr = proc.stderr.read()
-            self.assertEqual(proc.wait(timeout=10), 0)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=10)
-            if proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.close()
-            proc.stdout.close()
-            proc.stderr.close()
+    def test_browse_releases_lock_while_waiting_and_rejects_stale_withdrawal(self):
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        newer_sha = sha256(newer).hexdigest()
+        self.catalog("submit", "alice", newer_sha, data=newer)
+        proc = self.start_browse()
+        first = proc.stderr.readline()
+        self.assertIn(b"Available packages:", first)
+        # The listing lock is released before the menu is printed, so this
+        # withdrawal completes while the browser is waiting for input.
+        self.catalog("withdraw", "alice", SHARE)
+        changed = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"unavailable:", stderr)
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again", stderr)
+        self.assertNotIn(b"Preview before import", stderr)
+        # Old number 1 stays bound to withdrawn v1 and must not switch to v2,
+        # which now has the same name and occupies the first position.
+        self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.engine.read_bytes(), SECRET)
+        self.assertEqual([item["share"] for item in self.catalog("search")],
+                         ["alice/firefly-demo@2.0.0"])
+
+    def test_browse_other_entry_change_preserves_selected_entry(self):
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        newer_sha = sha256(newer).hexdigest()
+        self.catalog("submit", "alice", newer_sha, data=newer)
+        proc = self.start_browse()
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", SHARE)
+        changed = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"2\n")
+        self.assertEqual(rc, 0, stderr)
         view = json.loads(stdout)
-        self.assertEqual(view["selection"]["share"], SHARE)
-        self.assertEqual(view["version"], "1.0.0")
-        self.assertIn(b"Select a package number or share", stderr)
-        self.assertEqual(self.snapshot(), before)
-        # The browse command released its lock; a later catalog command opens it.
-        self.assertEqual(self.catalog("search")[0]["share"], SHARE)
+        self.assertEqual(view["selection"]["share"], "alice/firefly-demo@2.0.0")
+        self.assertEqual(view["version"], "2.0.0")
+        self.assertEqual(view["preview"]["package"]["sha256"], newer_sha)
+        self.assertEqual(view["source"], "catalog")
+        self.assertFalse(view["permissions"]["binding_written"])
+        self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
+        self.assertEqual(self.engine.read_bytes(), SECRET)
 
     def test_browse_cancel_leaves_inputs_untouched(self):
         before = self.snapshot()
@@ -193,6 +213,17 @@ class BrowseTest(unittest.TestCase):
         text = self.browse(data=b"\n")
         self.assertEqual(text.returncode, 0, text.stderr)
         self.assertIn("Cancelled", text.stdout.decode())
+        # Cancelling after another process changes the catalog still returns
+        # cancelled without revalidating, previewing or writing anything.
+        proc = self.start_browse()
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", SHARE)
+        changed = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"\n")
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(json.loads(stdout), {"status": "cancelled", "binding_written": False})
+        self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_unavailable_branches_leave_no_writes(self):
         before = self.snapshot()
