@@ -6,11 +6,35 @@ use std::{
     path::Path,
 };
 
+/// A read grant for one inspection only. Never grants execution or release trust.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReferenceUse {
+    Executable,
+    Metadata,
+    Payload,
+}
+
+/// Absolute paths bound by the host to pre-approved open objects and roles.
+pub type ReferenceFiles = std::collections::BTreeMap<PathBuf, (ReferenceUse, File)>;
+
 /// Implemented by the host, never by downloaded metadata. No permissive default.
 /// Require the existing signature, expiry/replay, producer, archive, extraction
 /// and installed-record checks (including a complete file table for Control).
 /// Local imports stay local. A mutable receipt cannot grant release trust.
 pub trait Policy {
+    /// Resolve an independent, current host approval for this registration
+    /// and executable. Neither the writable record nor a path is authority.
+    /// Do not open objects based solely on these untrusted arguments.
+    fn authorize_reference_inspection(
+        &self,
+        _registration: &Path,
+        _executable: &Path,
+    ) -> Result<ReferenceFiles> {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "external Strata inspection not authorized",
+        ))
+    }
     fn authorize_import(&self, staged: &Candidate) -> Result<()>;
     fn authorize(&self, asset: &Asset, staged: &Candidate) -> Result<()>;
     fn recheck(&self, package: &Installed) -> Result<()>;
@@ -176,17 +200,23 @@ impl<'a> Store<'a> {
             }
             installed(&c, root, r.source, false)
         } else {
-            let j: serde_json::Value = serde_json::from_slice(&read(&root.join("engine.json"))?)?;
+            let record = read(&root.join("engine.json"))?;
+            let j: serde_json::Value = serde_json::from_slice(&record)?;
             let backend = j["backend"]
                 .as_str()
                 .ok_or_else(|| invalid("legacy backend missing"))?;
             let entry = j["server_exe"]
                 .as_str()
                 .ok_or_else(|| invalid("legacy executable missing"))?;
-            require(
-                entry.split('/').all(inspect::leaf),
-                "unsafe legacy executable",
-            )?;
+            let referenced = j["mode"] == "referenced";
+            if !referenced {
+                require(
+                    entry.split('/').all(inspect::leaf),
+                    "unsafe legacy executable",
+                )?;
+            } else {
+                require(Path::new(entry).is_absolute(), "absolute reference required")?;
+            }
             let exe = root.join(entry);
             let dir = exe
                 .parent()
@@ -196,7 +226,29 @@ impl<'a> Store<'a> {
             } else {
                 "linux-x86_64"
             };
-            let c = inspect::inspect_legacy(dir, platform)?;
+            let grants;
+            let access = if referenced {
+                let version = j["version"].as_str().ok_or_else(|| invalid("missing version"))?;
+                require(
+                    j["engine"] == "strata"
+                        && j["manifest"] == false
+                        && component_parts(version).is_ok()
+                        && inspect::leaf(backend)
+                        && root == self.engines().join(format!("{version}-{backend}"))
+                        && j["imported_from"].as_str().map(Path::new) == Some(dir)
+                        && j["bin_dir"].as_str().map(Path::new) == Some(dir)
+                        && exe.file_name().and_then(|s| s.to_str()).is_some_and(inspect::leaf),
+                    "inconsistent external registration",
+                )?;
+                // No external filesystem access before the host grants inspection.
+                grants = self.policy.authorize_reference_inspection(root, &exe)?;
+                let access = inspect::Access::Reference(&exe, &grants);
+                access.verify(dir, &grants)?;
+                access
+            } else {
+                inspect::Access::Local
+            };
+            let c = inspect::inspect_legacy(dir, platform, access)?;
             require(
                 matches!(c.key.track.kind, Kind::Q4Lite | Kind::Engine)
                     && j["engine"] == "strata"
@@ -208,6 +260,16 @@ impl<'a> Store<'a> {
             )?;
             let mut p = installed(&c, root, None, true);
             p.entry = entry.into();
+            if referenced {
+                self.policy.recheck(&p)?;
+                let current = self.policy.authorize_reference_inspection(root, &exe)?;
+                access.verify(dir, &current)?;
+                require(
+                    !exists(&receipt)? && read(&root.join("engine.json"))? == record,
+                    "external registration changed",
+                )?;
+                return Ok(p);
+            }
             p
         };
         self.policy.recheck(&package)?;
@@ -281,7 +343,8 @@ impl<'a> Store<'a> {
             if exists(&p)? {
                 // A broken alias is never repaired, overwritten or considered proof of identity.
                 if let Ok(old) = self.open(&p) {
-                    if old.key == c.key {
+                    // Inspection of a reference is not consent to redirect an import.
+                    if old.key == c.key && !Path::new(&old.entry).is_absolute() {
                         hits.push(old);
                     }
                 }

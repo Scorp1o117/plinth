@@ -743,3 +743,312 @@ fn review_control_update_rejects_rebound_local_engine() {
     let after = store.update(track, 1, next.clone()).unwrap();
     assert_eq!(after.active, Some(next));
 }
+
+mod referenced {
+    use super::*;
+    use std::{cell::Cell, fs::File, path::PathBuf};
+
+    struct Host {
+        root: PathBuf,
+        exe: PathBuf,
+        pins: ReferenceFiles,
+        revoked: Cell<bool>,
+        revoke_at_recheck: Cell<bool>,
+        replace_at_recheck: Cell<bool>,
+        rewrite_record: Cell<bool>,
+        allow_local_import: bool,
+        inspections: Cell<usize>,
+    }
+
+    impl Policy for Host {
+        fn authorize_reference_inspection(
+            &self,
+            root: &Path,
+            exe: &Path,
+        ) -> Result<ReferenceFiles> {
+            self.inspections.set(self.inspections.get() + 1);
+            require(!self.revoked.get() && root == self.root && exe == self.exe, "not approved")?;
+            self.pins.iter().map(|(path, (purpose, file))| {
+                Ok((path.clone(), (*purpose, file.try_clone()?)))
+            }).collect()
+        }
+        fn recheck(&self, row: &Installed) -> Result<()> {
+            if self.revoke_at_recheck.get() {
+                self.revoked.set(true);
+            }
+            if self.rewrite_record.get() {
+                fs::write(self.root.join("engine.json"), b"{}")?;
+            }
+            if self.replace_at_recheck.get() {
+                replace(&self.exe);
+            }
+            require(row.source.is_none() && (row.legacy || self.allow_local_import), "not an authorized import")
+        }
+        fn authorize_import(&self, _: &Candidate) -> Result<()> {
+            require(self.allow_local_import, "inspection only")
+        }
+        fn authorize(&self, _: &Asset, _: &Candidate) -> Result<()> {
+            Err(invalid("inspection only"))
+        }
+        fn control_support(&self, _: &Installed, _: &Installed) -> Result<Option<String>> {
+            Err(invalid("inspection only"))
+        }
+        fn smoke(&self, _: &Activation) -> Result<()> {
+            panic!("inspection never grants permission to run")
+        }
+    }
+
+    fn replace(path: &Path) {
+        fs::rename(path, path.with_extension("displaced")).unwrap();
+        fs::write(path, b"synthetic").unwrap();
+    }
+
+    fn fixture(lib: &Path, external: &Path) -> Host {
+        let root = lib.join("engines/strata/0.1.83-cuda13");
+        let exe = external.join("strata.exe");
+        write(external, &manifest(external, "", "fixture"));
+        file(&root, "engine.json", &serde_json::to_vec(&json!({
+            "engine":"strata", "version":"0.1.83", "backend":"cuda13",
+            "mode":"referenced", "server_exe":exe, "imported_from":external,
+            "bin_dir":external.to_string_lossy().replace('\\', "/"), "manifest":false
+        })).unwrap());
+        let pins = [
+            (exe.clone(), ReferenceUse::Executable),
+            (external.join(inspect::MANIFEST), ReferenceUse::Metadata),
+        ].into_iter().map(|(p, role)| {
+            let handle = File::open(&p).unwrap();
+            (p, (role, handle))
+        }).collect();
+        Host {
+            root, exe, pins, revoked: Cell::new(false), revoke_at_recheck: Cell::new(false),
+            replace_at_recheck: Cell::new(false), inspections: Cell::new(0),
+            rewrite_record: Cell::new(false),
+            allow_local_import: false,
+        }
+    }
+
+    #[test]
+    fn approved_original_and_revocation() {
+        let lib = tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let external = tempfile::tempdir_in("/dev/shm").or_else(|_| tempdir()).unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let external = tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            println!("devices library={} reference={}",
+                fs::metadata(lib.path()).unwrap().dev(), fs::metadata(external.path()).unwrap().dev());
+        }
+        let host = fixture(lib.path(), external.path());
+        let store = Store::new(lib.path(), &host).unwrap();
+        let row = store.open(&host.root).unwrap();
+        assert_eq!(row.entry, host.exe.to_str().unwrap());
+        assert_eq!(row.root, host.root);
+        assert!(row.legacy && row.source.is_none());
+        assert_eq!(store.inventory().unwrap().rows, [row]);
+        assert!(!store.destination(&store.open(&host.root).unwrap().key).exists());
+        host.revoke_at_recheck.set(true);
+        assert!(store.open(&host.root).is_err());
+        assert!(host.revoked.get());
+        assert!(store.inventory().unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn refused_before_content_and_role_bound() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let mut host = fixture(lib.path(), ext.path());
+        let meta = ext.path().join(inspect::MANIFEST);
+        #[cfg(target_os = "linux")]
+        let witnesses = [&meta, &host.exe].map(|p| {
+            let f = File::options().write(true).open(p).unwrap();
+            f.set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH)).unwrap();
+            f
+        });
+        let default = FakeHost::default();
+        assert_eq!(Store::new(lib.path(), &default).unwrap().open(&host.root).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied);
+        host.revoked.set(true);
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+        host.revoked.set(false);
+        host.pins.get_mut(&meta).unwrap().0 = ReferenceUse::Payload;
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+        host.pins.get_mut(&meta).unwrap().0 = ReferenceUse::Metadata;
+        let pin = host.pins.remove(&host.exe).unwrap();
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+        #[cfg(target_os = "linux")]
+        for witness in &witnesses {
+            assert_eq!(witness.metadata().unwrap().accessed().unwrap(), std::time::UNIX_EPOCH);
+        }
+        host.pins.insert(host.exe.clone(), pin);
+        Store::new(lib.path(), &host).unwrap().open(&host.root).unwrap();
+        #[cfg(target_os = "linux")]
+        println!("metadata and entry access after denial=[false,false], after approval={:?}",
+            witnesses.map(|w| w.metadata().unwrap().accessed().unwrap() != std::time::UNIX_EPOCH));
+    }
+
+    #[test]
+    fn replacement_before_and_during_inspection() {
+        for during in [false, true] {
+            let lib = tempdir().unwrap();
+            let ext = tempdir().unwrap();
+            let host = fixture(lib.path(), ext.path());
+            host.replace_at_recheck.set(during);
+            if !during {
+                replace(&host.exe);
+            }
+            let store = Store::new(lib.path(), &host).unwrap();
+            assert!(store.open(&host.root).is_err());
+            assert!(host.inspections.get() > 0);
+            assert!(host.exe.with_extension("displaced").is_file());
+        }
+    }
+
+    #[test]
+    fn same_path_wrong_object_wrong_registration_and_unlisted_payload() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let mut host = fixture(lib.path(), ext.path());
+        let foreign = tempdir().unwrap();
+        let other = fixture(foreign.path(), ext.path());
+        let other_store = Store::new(foreign.path(), &host).unwrap();
+        assert!(other_store.open(&other.root).is_err());
+        let meta = ext.path().join(inspect::MANIFEST);
+        let original = host.pins.remove(&meta).unwrap();
+        let copy = ext.path().join("copy");
+        fs::copy(&meta, &copy).unwrap();
+        host.pins.insert(meta.clone(), (ReferenceUse::Metadata, File::open(copy).unwrap()));
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+        host.pins.insert(meta.clone(), original);
+        let mut m: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
+        let extra = file(ext.path(), "extra.dll", b"unapproved");
+        m["files"].as_array_mut().unwrap().push(json!(extra));
+        write(ext.path(), &m);
+        let store = Store::new(lib.path(), &host).unwrap();
+        let error = store.open(&host.root).unwrap_err();
+        assert!(error.to_string().contains("reference file not approved"));
+        let path = ext.path().join("extra.dll");
+        host.pins.insert(path.clone(), (ReferenceUse::Payload, File::open(path).unwrap()));
+        let store = Store::new(lib.path(), &host).unwrap();
+        assert!(store.open(&host.root).is_ok());
+        host.rewrite_record.set(true);
+        assert!(store.open(&host.root).unwrap_err().to_string().contains("registration changed"));
+    }
+
+    #[test]
+    fn bare_reference_requires_each_approved_object() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let mut host = fixture(lib.path(), ext.path());
+        let meta = ext.path().join(inspect::MANIFEST);
+        host.pins.remove(&meta);
+        fs::remove_file(meta).unwrap();
+        for (name, role, bytes) in [
+            ("BUILD.json", ReferenceUse::Metadata, &br#"{"backend":"cuda","cuda":"13.0","version":"0.1.83"}"#[..]),
+            ("strata-vision.exe", ReferenceUse::Payload, &b"reader"[..]),
+            ("cudart64_13.dll", ReferenceUse::Payload, &b"runtime"[..]),
+        ] {
+            file(ext.path(), name, bytes);
+            let p = ext.path().join(name);
+            host.pins.insert(p.clone(), (role, File::open(p).unwrap()));
+        }
+        let store = Store::new(lib.path(), &host).unwrap();
+        assert!(store.open(&host.root).unwrap().key.build_id.starts_with("bare-"));
+        host.pins.remove(&ext.path().join("strata-vision.exe"));
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+    }
+
+    #[test]
+    fn ordinary_registration_never_requests_external_access() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let host = fixture(lib.path(), ext.path());
+        let root = &host.root;
+        write(root, &manifest(root, "", "local"));
+        file(root, "engine.json", br#"{"engine":"strata","version":"0.1.83","backend":"cuda13","server_exe":"strata.exe"}"#);
+        host.revoked.set(true);
+        let store = Store::new(lib.path(), &host).unwrap();
+        assert_eq!(store.open(root).unwrap().entry, "strata.exe");
+        assert_eq!(host.inspections.get(), 0);
+    }
+
+    #[test]
+    fn linux_bare_runtime_comes_only_from_the_grant() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let mut host = fixture(lib.path(), ext.path());
+        fs::remove_file(ext.path().join(inspect::MANIFEST)).unwrap();
+        host.exe = ext.path().join("strata");
+        host.pins.clear();
+        file(&host.root, "engine.json", &serde_json::to_vec(&json!({
+            "engine":"strata", "version":"0.1.83", "backend":"cuda13",
+            "mode":"referenced", "server_exe":host.exe, "imported_from":ext.path(),
+            "bin_dir":ext.path().to_string_lossy().replace('\\', "/"), "manifest":false
+        })).unwrap());
+        // An unapproved runtime sorts first on disk. It is not an alternative.
+        file(ext.path(), "libcudart.so.13", b"not authorized");
+        for (name, role, bytes) in [
+            ("BUILD.json", ReferenceUse::Metadata, &br#"{"backend":"cuda","cuda":"13.0","version":"0.1.83"}"#[..]),
+            ("strata", ReferenceUse::Executable, &b"engine"[..]),
+            ("strata-vision", ReferenceUse::Payload, &b"reader"[..]),
+            ("libcudart.so.13.1", ReferenceUse::Payload, &b"approved"[..]),
+        ] {
+            file(ext.path(), name, bytes);
+            let p = ext.path().join(name);
+            host.pins.insert(p.clone(), (role, File::open(p).unwrap()));
+        }
+        let row = Store::new(lib.path(), &host).unwrap().open(&host.root).unwrap();
+        assert_eq!(row.key.track.platform.as_deref(), Some("linux-x86_64"));
+        assert_eq!(Path::new(&row.entry), host.exe);
+        host.pins.remove(&ext.path().join("libcudart.so.13.1"));
+        assert!(Store::new(lib.path(), &host).unwrap().open(&host.root).is_err());
+    }
+
+    #[test]
+    fn reference_does_not_redirect_an_explicit_same_key_import() {
+        let lib = tempdir().unwrap();
+        let ext = tempdir().unwrap();
+        let mut host = fixture(lib.path(), ext.path());
+        let dir = lib.path().join("selected");
+        let selected = candidate(&dir, "", "fixture");
+        host.allow_local_import = true;
+        let store = Store::new(lib.path(), &host).unwrap();
+        let referenced = store.open(&host.root).unwrap();
+        assert_eq!(selected.key(), &referenced.key);
+        let imported = store.import(&selected).unwrap();
+        assert_eq!(imported.root, store.destination(selected.key()));
+        assert_ne!(imported.root, referenced.root);
+        assert_eq!(store.open(&host.root).unwrap(), referenced);
+        assert!(matches!(
+            choose(&store.inventory().unwrap().rows, Some(selected.key()), None, None),
+            Choice::Ambiguous(_)
+        ));
+    }
+}
+
+#[test]
+fn catalog_revision_order_keeps_same_version_variants_apart() {
+    let row = |version: &str, variant: &str| json!({
+        "platform": WIN, "version": version, "format": "tar.gz",
+        "backend": "hip", "variant": variant, "archs": ["gfx1151"],
+        "build_id": "same", "sha256": hash(b"a"), "manifest_sha256": hash(b"b"),
+        "min_runtime": "0.1.75.2", "size": 8,
+        "url": format!("strata-engine-{version}-windows-x86_64-hip-{variant}.tar.gz")
+    });
+    let doc = json!({
+        "feed":"strata-updates", "schema_version":1, "channel":"stable", "sequence":5,
+        "engine":{"packages":[row("0.1.75.10","rdna3"), row("0.1.75.2","strix"),
+            row("0.1.75.2","rdna3"), row("0.1.75.1","rdna3")]},
+        "dsv41":{"packages":[]}, "shape_engines":{"packages":[]}, "drafters":{"packages":[]}
+    });
+    let rows = catalog(Feed::Main, "v0.2.35", &serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(rows[0].key.version, "0.1.75.10");
+    assert_ne!(rows[1].key.directory(), rows[2].key.directory());
+    assert!(!rows[1].updates(&rows[2].key) && !rows[2].updates(&rows[1].key));
+    assert!(rows[0].updates(&rows[2].key) && !rows[2].updates(&rows[0].key));
+    let mut track: Vec<_> = rows.iter().filter(|a| a.key.track == rows[0].key.track).collect();
+    track.sort_by(|a, b| a.version_order(&b.key).unwrap());
+    assert_eq!(track.iter().map(|a| a.key.version.as_str()).collect::<Vec<_>>(),
+        ["0.1.75.1", "0.1.75.2", "0.1.75.10"]);
+}

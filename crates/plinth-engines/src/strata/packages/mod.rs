@@ -7,7 +7,7 @@ mod store;
 
 pub use catalog::{catalog, Asset, Feed, Producer};
 pub use inspect::{inspect, inspect_drafter, scan, scan_components, Candidate, FileEntry, Scan};
-pub use store::{Activation, Installed, Inventory, Policy, State, Store};
+pub use store::{Activation, Installed, Inventory, Policy, ReferenceFiles, ReferenceUse, State, Store};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

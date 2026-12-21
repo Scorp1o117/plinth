@@ -96,7 +96,80 @@ pub(super) fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path)
 }
 
+/// Local inspection reads the library, referenced inspection reads only
+/// handles whose identity and role match an independent host grant.
+#[derive(Clone, Copy)]
+pub(super) enum Access<'a> {
+    Local,
+    Reference(&'a Path, &'a ReferenceFiles),
+}
+
+impl Access<'_> {
+    fn open(self, path: &Path, role: ReferenceUse) -> Result<fs::File> {
+        use plinth_runtime::filelock::file_identity;
+        let pin = match self {
+            Self::Local => None,
+            Self::Reference(_, grants) => {
+                let (allowed, handle) = grants.get(path)
+                    .ok_or_else(|| invalid("reference file not approved"))?;
+                require(*allowed == role, "wrong reference purpose")?;
+                Some(file_identity(handle).ok_or_else(|| invalid("missing file identity"))?)
+            }
+        };
+        plain(path)?;
+        require(fs::metadata(path)?.is_file(), "not a package file")?;
+        let file = fs::File::open(path)?;
+        if let Some(id) = pin {
+            require(file_identity(&file) == Some(id), "reference file replaced")?;
+        }
+        Ok(file)
+    }
+
+    fn metadata(self, path: &Path) -> Result<Vec<u8>> {
+        use std::io::Read;
+        let file = self.open(path, ReferenceUse::Metadata)?;
+        let mut bytes = Vec::new();
+        file.take(8 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        require(bytes.len() <= 8 * 1024 * 1024, "invalid metadata file")?;
+        Ok(bytes)
+    }
+
+    fn payload(self, path: &Path) -> Result<fs::File> {
+        let role = match self {
+            Self::Reference(entry, _) if path == entry => ReferenceUse::Executable,
+            _ => ReferenceUse::Payload,
+        };
+        self.open(path, role)
+    }
+
+    pub(super) fn verify(self, root: &Path, current: &ReferenceFiles) -> Result<()> {
+        use plinth_runtime::filelock::file_identity;
+        if let Self::Reference(entry, pins) = self {
+            require(pins.len() == current.len(), "reference grant changed")?;
+            require(
+                matches!(pins.get(entry), Some((ReferenceUse::Executable, _))),
+                "entry not approved",
+            )?;
+            for (path, (role, pin)) in pins {
+                require(path.starts_with(root), "grant outside package")?;
+                let (now, handle) = current.get(path)
+                    .ok_or_else(|| invalid("reference approval revoked"))?;
+                require(
+                    role == now && file_identity(pin) == file_identity(handle),
+                    "reference grant changed",
+                )?;
+                self.open(path, *role)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn check_files(root: &Path, files: &[FileEntry]) -> Result<()> {
+    check_with(root, files, Access::Local)
+}
+
+fn check_with(root: &Path, files: &[FileEntry], access: Access<'_>) -> Result<()> {
     let mut seen = HashSet::new();
     require(!files.is_empty(), "empty file table")?;
     for f in files {
@@ -112,13 +185,17 @@ pub(super) fn check_files(root: &Path, files: &[FileEntry]) -> Result<()> {
             "unsafe, duplicate or invalid file entry",
         )?;
         let path = root.join(&f.path);
-        plain(&path)?;
-        let m = fs::metadata(&path)?;
+        let file = if f.path == MANIFEST {
+            access.open(&path, ReferenceUse::Metadata)?
+        } else {
+            access.payload(&path)?
+        };
+        let m = file.metadata()?;
         require(
             m.is_file() && m.len() == f.bytes,
             "missing file or size mismatch",
         )?;
-        let (n, sha) = file_digest(&path)?;
+        let (n, sha) = file_digest(file)?;
         if n != f.bytes || sha != f.sha256 {
             return Err(invalid(format!("digest mismatch for {}", f.path)));
         }
@@ -173,14 +250,14 @@ fn aliases(t: &Track, archs: &[String]) -> Vec<String> {
 /// Manifest recognition never executes the entrypoint or promotes local
 /// checksums to a trusted installation. Caller supplies the expected platform.
 pub fn inspect(root: &Path, platform: &str) -> Result<Candidate> {
-    inspect_manifest(root, platform, false)
+    inspect_manifest(root, platform, false, Access::Local)
 }
-pub(super) fn inspect_legacy(root: &Path, platform: &str) -> Result<Candidate> {
+pub(super) fn inspect_legacy(root: &Path, platform: &str, access: Access<'_>) -> Result<Candidate> {
     plain(root)?;
     match fs::symlink_metadata(root.join(MANIFEST)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => bare(root, platform),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => bare(root, platform, access),
         Err(e) => Err(e),
-        Ok(_) => inspect_manifest(root, platform, true),
+        Ok(_) => inspect_manifest(root, platform, true, access),
     }
 }
 #[derive(Deserialize)]
@@ -192,7 +269,7 @@ struct DualReceipt {
 }
 
 impl DualReceipt {
-    fn inspect(self, root: &Path, platform: &str, fingerprint: String) -> Result<Candidate> {
+    fn inspect(self, root: &Path, platform: &str, fingerprint: String, access: Access<'_>) -> Result<Candidate> {
         require(
             matches!(self.backend.as_str(), "cuda12" | "cuda13"),
             "unrecognized dual-program backend",
@@ -218,7 +295,7 @@ impl DualReceipt {
             fingerprint,
         };
         key.check()?;
-        check_files(root, &self.files)?;
+        check_with(root, &self.files, access)?;
         Ok(Candidate {
             src: root.into(),
             key,
@@ -231,13 +308,13 @@ impl DualReceipt {
     }
 }
 
-fn inspect_manifest(root: &Path, platform: &str, legacy: bool) -> Result<Candidate> {
-    let bytes = read(&root.join(MANIFEST))?;
+fn inspect_manifest(root: &Path, platform: &str, legacy: bool, access: Access<'_>) -> Result<Candidate> {
+    let bytes = access.metadata(&root.join(MANIFEST))?;
     // Only a registered legacy row can use the original unversioned
     // dual-program receipt. Never downgrade a malformed modern manifest.
     if legacy {
         if let Ok(old) = serde_json::from_slice::<DualReceipt>(&bytes) {
-            return old.inspect(root, platform, hash(&bytes));
+            return old.inspect(root, platform, hash(&bytes), access);
         }
     }
     let m: Manifest = serde_json::from_slice(&bytes)?;
@@ -318,7 +395,7 @@ fn inspect_manifest(root: &Path, platform: &str, legacy: bool) -> Result<Candida
         bytes: bytes.len() as u64,
         sha256: key.fingerprint.clone(),
     });
-    check_files(root, &files)?;
+    check_with(root, &files, access)?;
     Ok(Candidate {
         src: root.into(),
         key,
@@ -417,8 +494,8 @@ pub fn scan(roots: impl IntoIterator<Item = PathBuf>, platform: &str) -> Scan {
 
 /// Only for a recorded old generic engine, never a fallback on a parse error.
 /// Bind the BUILD, binary, reader and declared runtime without editing them.
-fn bare(root: &Path, platform: &str) -> Result<Candidate> {
-    let build = read(&root.join("BUILD.json"))?;
+fn bare(root: &Path, platform: &str, access: Access<'_>) -> Result<Candidate> {
+    let build = access.metadata(&root.join("BUILD.json"))?;
     let b: serde_json::Value = serde_json::from_slice(&build)?;
     let version = b["version"]
         .as_str()
@@ -448,10 +525,24 @@ fn bare(root: &Path, platform: &str) -> Result<Candidate> {
     } else {
         let n = format!("libcudart.so.{major}");
         let mut names = vec![];
-        for item in fs::read_dir(root)? {
-            let name = item?.file_name().to_string_lossy().into_owned();
+        let mut consider = |name: String| {
             if name == n || name.starts_with(&format!("{n}.")) {
                 names.push(name)
+            }
+        };
+        match access {
+            Access::Local => {
+                for item in fs::read_dir(root)? {
+                    consider(item?.file_name().to_string_lossy().into_owned());
+                }
+            }
+            // Never enumerate the external directory to discover siblings.
+            Access::Reference(_, pins) => {
+                for p in pins.keys().filter(|p| p.parent() == Some(root)) {
+                    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                        consider(name.into());
+                    }
+                }
             }
         }
         names.sort();
@@ -463,13 +554,17 @@ fn bare(root: &Path, platform: &str) -> Result<Candidate> {
     let mut files = vec![];
     for name in ["BUILD.json", exe, reader, &runtime] {
         let path = root.join(name);
-        plain(&path)?;
-        let meta = fs::metadata(&path)?;
+        let file = if name == "BUILD.json" {
+            access.open(&path, ReferenceUse::Metadata)?
+        } else {
+            access.payload(&path)?
+        };
+        let meta = file.metadata()?;
         require(
             leaf(name) && meta.is_file() && meta.len() > 0,
             "invalid bare component",
         )?;
-        let (_, sha256) = file_digest(&path)?;
+        let (_, sha256) = file_digest(file)?;
         files.push(FileEntry {
             path: name.into(),
             bytes: meta.len(),
@@ -501,11 +596,10 @@ fn bare(root: &Path, platform: &str) -> Result<Candidate> {
     })
 }
 
-fn file_digest(path: &Path) -> Result<(u64, String)> {
+fn file_digest(mut file: fs::File) -> Result<(u64, String)> {
     let mut hasher = Sha256::new();
 
     use std::io::Read;
-    let mut file = fs::File::open(path)?;
     let mut buf = [0u8; 64 * 1024];
     let mut n = 0u64;
     loop {
