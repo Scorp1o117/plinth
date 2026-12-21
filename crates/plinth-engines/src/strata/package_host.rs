@@ -1161,44 +1161,60 @@ fn extract_archive(
     plain_path(dest)?;
     if matches!(asset.key.track.kind, Kind::Drafter { .. }) {
         let path = dest.join(&asset.source.name);
+        if sink.cancelled() {
+            return Err(crate_error(crate::Error::Cancelled));
+        }
         let size = fs::metadata(archive)?.len();
-        if let Some(budget) = budget {
-            let tally = budget
-                .begin("unpack verified Strata drafter", size)
-                .map_err(|error| crate_error(error.into()))?;
-            let result = (|| -> Result<u64> {
-                let mut source = File::open(archive)?;
-                let mut output = File::create(&path)?;
-                let mut buffer = [0u8; 64 * 1024];
-                let mut total = 0u64;
-                loop {
-                    let read = source.read(&mut buffer)?;
-                    if read == 0 {
-                        break;
-                    }
-                    output.write_all(&buffer[..read])?;
-                    total = total.saturating_add(read as u64);
+        let tally = match budget {
+            Some(budget) => Some(
+                budget
+                    .begin("unpack verified Strata drafter", size)
+                    .map_err(|error| crate_error(error.into()))?,
+            ),
+            None => None,
+        };
+        let result = (|| -> Result<u64> {
+            let mut source = File::open(archive)?;
+            let mut output = File::create(&path)?;
+            let mut buffer = [0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                if sink.cancelled() {
+                    return Err(crate_error(crate::Error::Cancelled));
+                }
+                let read = source.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                output.write_all(&buffer[..read])?;
+                total = total.saturating_add(read as u64);
+                if let Some(tally) = &tally {
                     tally
                         .wrote(read as u64)
                         .map_err(|error| crate_error(error.into()))?;
                 }
-                output.sync_all()?;
+            }
+            if sink.cancelled() {
+                return Err(crate_error(crate::Error::Cancelled));
+            }
+            output.sync_all()?;
+            if let Some(tally) = &tally {
                 tally
                     .charge_path(dest, total)
                     .map_err(|error| crate_error(error.into()))?;
                 tally
                     .finish()
                     .map_err(|error| crate_error(error.into()))?;
-                Ok(total)
-            })();
-            if result.is_err() {
-                tally.refund();
-                let _ = fs::remove_file(&path);
             }
-            return result;
+            Ok(total)
+        })();
+        if result.is_err() {
+            if let Some(tally) = &tally {
+                tally.refund();
+            }
+            let _ = fs::remove_file(&path);
         }
-        let copied = fs::copy(archive, &path)?;
-        return Ok(copied);
+        return result;
     }
     let name = asset.source.name.as_str();
     if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
@@ -1396,6 +1412,9 @@ fn install_verified_prepared(
         }
     };
 
+    if sink.cancelled() {
+        return Err(crate_error(crate::Error::Cancelled));
+    }
     let sequence = host.current_manifest()?.sequence;
     let record = VerificationRecord {
         schema: RECORD_SCHEMA,
@@ -1432,6 +1451,9 @@ fn install_verified_prepared(
     };
     persist_record(host, &record)?;
     guard.record_touched = true;
+    if sink.cancelled() {
+        return Err(crate_error(crate::Error::Cancelled));
+    }
 
     // Route every staging error after persistence through the same rollback.
     let publish = || match &asset.key.track.kind {

@@ -1052,6 +1052,7 @@ struct ArchiveDownloader {
     bytes: Vec<u8>,
     budget: Option<Budget>,
     calls: AtomicUsize,
+    cancel_after_download: Option<Arc<AtomicBool>>,
 }
 
 impl Downloader for ArchiveDownloader {
@@ -1067,12 +1068,15 @@ impl Downloader for ArchiveDownloader {
             tally.charge_path(&req.dest, len)?;
             tally.wrote(len)?;
             tally.finish()?;
-            return Ok(());
+        } else {
+            fs::write(&req.dest, &self.bytes).map_err(|source| crate::Error::Io {
+                path: req.dest.clone(),
+                source,
+            })?;
         }
-        fs::write(&req.dest, &self.bytes).map_err(|source| crate::Error::Io {
-            path: req.dest.clone(),
-            source,
-        })?;
+        if let Some(cancel) = &self.cancel_after_download {
+            cancel.store(true, Ordering::SeqCst);
+        }
         Ok(())
     }
 }
@@ -1085,10 +1089,32 @@ fn install_archive_package(
     sink: &dyn Progress,
     charge_download: bool,
 ) -> (Result<Installed>, Arc<ArchiveDownloader>) {
+    install_archive_package_with_cancel(
+        library,
+        doc,
+        package,
+        budget,
+        sink,
+        charge_download,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_archive_package_with_cancel(
+    library: &Path,
+    doc: &Doc,
+    package: &SyntheticArchivePackage,
+    budget: Option<Budget>,
+    sink: &dyn Progress,
+    charge_download: bool,
+    cancel_after_download: Option<Arc<AtomicBool>>,
+) -> (Result<Installed>, Arc<ArchiveDownloader>) {
     let downloader = Arc::new(ArchiveDownloader {
         bytes: package.archive.clone(),
         budget: if charge_download { budget.clone() } else { None },
         calls: AtomicUsize::new(0),
+        cancel_after_download,
     });
     let updater = Updater::new(Library::new(library), &[], None)
         .unwrap()
@@ -1842,5 +1868,262 @@ fn successful_engine_and_control_installs_transfer_payload_charge_and_refund() {
             synthetic_control_archive_package(b"payload transfer control", "0.1.77", "v0.2.30"),
             charge_download,
         );
+    }
+}
+
+struct ExistingLibrary {
+    synthetic: SyntheticLibrary,
+    pointer: Vec<u8>,
+    receipts: Vec<Vec<u8>>,
+    user_file: PathBuf,
+}
+
+fn existing_library_with_user_file() -> ExistingLibrary {
+    let synthetic = setup_synthetic_library();
+    let (_, pointer) = activate_saved_selection(&synthetic);
+    let receipts = synthetic
+        .installed
+        .iter()
+        .map(|installed| fs::read(installed.root.join(RECEIPT_FILE)).unwrap())
+        .collect();
+    let user_file = synthetic.lib.path().join("user-notes.txt");
+    fs::write(&user_file, b"do not delete user file").unwrap();
+    ExistingLibrary {
+        synthetic,
+        pointer,
+        receipts,
+        user_file,
+    }
+}
+
+fn assert_existing_and_user_intact(existing: &ExistingLibrary) {
+    let library = existing.synthetic.lib.path();
+    assert_eq!(active_pointer_bytes(library), existing.pointer);
+    assert_eq!(
+        fs::read(&existing.user_file).unwrap(),
+        b"do not delete user file"
+    );
+    for (installed, receipt) in existing
+        .synthetic
+        .installed
+        .iter()
+        .zip(&existing.receipts)
+    {
+        assert!(installed.root.is_dir());
+        assert_eq!(
+            fs::read(installed.root.join(RECEIPT_FILE)).unwrap(),
+            *receipt
+        );
+    }
+}
+
+fn assert_no_new_package_artifacts(library: &Path, package: &SyntheticArchivePackage) {
+    assert!(!library
+        .join("engines/strata")
+        .join(package.asset.key.directory())
+        .exists());
+    assert!(!library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .exists());
+    assert!(!library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .exists());
+    no_proof_or_stage_leftovers(library);
+}
+
+fn assert_zero_budget_after_failure(budget: Option<&Budget>, library: &Path) {
+    match budget {
+        Some(budget) => {
+            assert_eq!(budget.used().unwrap(), 0);
+            assert_eq!(budget.dead_records().unwrap().count, 0);
+            assert!(
+                budget.charged_paths().unwrap().is_empty(),
+                "charged paths left after rollback: {:?}",
+                budget.charged_paths().unwrap()
+            );
+        }
+        None => {
+            assert!(!library.join(".budget.json").exists());
+        }
+    }
+}
+
+struct CancelFlagSink(Arc<AtomicBool>);
+
+impl Progress for CancelFlagSink {
+    fn event(&self, _: crate::adapter::ProgressEvent) {}
+    fn cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+struct CancelOnRecord {
+    record: PathBuf,
+}
+
+impl Progress for CancelOnRecord {
+    fn event(&self, _: crate::adapter::ProgressEvent) {}
+    fn cancelled(&self) -> bool {
+        self.record.exists()
+    }
+}
+
+struct CancelWhenUnpackedAtLeast {
+    library: PathBuf,
+    name: String,
+    bytes: u64,
+}
+
+impl Progress for CancelWhenUnpackedAtLeast {
+    fn event(&self, _: crate::adapter::ProgressEvent) {}
+    fn cancelled(&self) -> bool {
+        let Ok(entries) = fs::read_dir(&self.library) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(".strata-package-") {
+                continue;
+            }
+            let file = entry
+                .path()
+                .join("unpacked")
+                .join("synthetic.pack");
+            if fs::metadata(&file).is_ok_and(|metadata| metadata.len() >= self.bytes) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn drafter_cancel_cases() -> [(bool, bool); 3] {
+    [(false, false), (true, true), (true, false)]
+}
+
+#[test]
+fn drafter_cancel_after_download_rolls_back_with_and_without_budget() {
+    for (budgeted, charge_download) in drafter_cancel_cases() {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path();
+        let package = synthetic_drafter_archive_package(&[4u8; 16 * 1024], "1", "v0.2.30");
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = budgeted.then(|| Budget::new(library, package.archive.len() as u64 * 2 + 4096));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sink = CancelFlagSink(cancel.clone());
+        let (result, _) = install_archive_package_with_cancel(
+            library,
+            &doc,
+            &package,
+            budget.clone(),
+            &sink,
+            charge_download,
+            Some(cancel),
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("cancel"), "{error}");
+        assert_existing_and_user_intact(&existing);
+        assert_no_new_package_artifacts(library, &package);
+        assert_zero_budget_after_failure(budget.as_ref(), library);
+    }
+}
+
+#[test]
+fn drafter_cancel_during_copy_rolls_back_with_and_without_budget() {
+    for (budgeted, charge_download) in drafter_cancel_cases() {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path();
+        let package = synthetic_drafter_archive_package(&[6u8; 160 * 1024], "1", "v0.2.30");
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = budgeted.then(|| Budget::new(library, package.archive.len() as u64 * 2 + 4096));
+        let sink = CancelWhenUnpackedAtLeast {
+            library: library.to_path_buf(),
+            name: "synthetic.pack".into(),
+            bytes: 1,
+        };
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            budget.clone(),
+            &sink,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("cancel"), "{error}");
+        assert_existing_and_user_intact(&existing);
+        assert_no_new_package_artifacts(library, &package);
+        assert_zero_budget_after_failure(budget.as_ref(), library);
+    }
+}
+
+#[test]
+fn drafter_cancel_before_publication_rolls_back_with_and_without_budget() {
+    for (budgeted, charge_download) in drafter_cancel_cases() {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path();
+        let package = synthetic_drafter_archive_package(&[7u8; 64], "1", "v0.2.30");
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = budgeted.then(|| Budget::new(library, package.archive.len() as u64 * 2 + 4096));
+        let record = library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()));
+        let sink = CancelOnRecord {
+            record: record.clone(),
+        };
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            budget.clone(),
+            &sink,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("cancel"), "{error}");
+        assert!(!record.exists());
+        assert_existing_and_user_intact(&existing);
+        assert_no_new_package_artifacts(library, &package);
+        assert_zero_budget_after_failure(budget.as_ref(), library);
+    }
+}
+
+#[test]
+fn engine_cancel_before_publication_rolls_back_without_publishing() {
+    for charge_download in [true, false] {
+        let existing = existing_library_with_user_file();
+        let library = existing.synthetic.lib.path();
+        let package = synthetic_archive_package(
+            b"engine pre-publication cancel",
+            "0.1.77",
+            "build-pre-publish-cancel",
+            "v0.2.30",
+        );
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = Some(Budget::new(
+            library,
+            package.asset.source.size + 2 * package.unpacked_bytes + 4096,
+        ));
+        let record = library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()));
+        let sink = CancelOnRecord { record: record.clone() };
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            budget.clone(),
+            &sink,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().to_lowercase().contains("cancel"), "{error}");
+        assert!(!record.exists());
+        assert_existing_and_user_intact(&existing);
+        assert_no_new_package_artifacts(library, &package);
+        assert_zero_budget_after_failure(budget.as_ref(), library);
     }
 }
