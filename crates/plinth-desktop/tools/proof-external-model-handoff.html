@@ -1,0 +1,89 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>External candidate handoff</title>
+<!-- Serve alongside ui/ on an isolated loopback origin. No application boot or real endpoints. -->
+<main></main>
+<pre role="log"></pre>
+<script type="module">
+import { externalModelPreview } from '../ui/js/external-model-preview.mjs';
+
+const root = document.querySelector('main');
+const changes = new EventTarget();
+const saved = { protocol: 'openai', baseUrl: 'https://one.invalid', keyRef: 'fixture-only', model: 'saved' };
+const other = { protocol: 'ollama', baseUrl: 'http://[::1]:11434' };
+const received = [];
+const receive = candidate => received.push(candidate);
+const tick = () => new Promise(resolve => setTimeout(resolve, 0));
+function check(ok, label) {
+  if (!ok) throw new Error(label);
+  document.querySelector('pre').textContent += 'OK ' + label + '\n';
+}
+function mount() {
+  const host = {
+    checkByokTarget: () => saved,
+    listModels: target => target.protocol === 'openai'
+      ? { data: [{ id: 'Same' }] } : { models: [{ name: 'Same' }] },
+  };
+  return externalModelPreview(root, { host, localModel: 'Local', lang: 'en', changes });
+}
+async function choose(view, profile = saved) {
+  view.prepare(profile);
+  root.querySelector('button').click();
+  await tick();
+  const picker = root.querySelector('select');
+  picker.selectedIndex = 1;
+  picker.dispatchEvent(new Event('change'));
+  root.querySelector('button').click();
+  await tick();
+  if (view.candidate?.model !== 'Same') throw new Error('No selected candidate');
+  return view.candidate;
+}
+function refused(view, copy, label) {
+  const before = received.length;
+  check(view.handoff(copy, receive) === false && received.length === before, label);
+}
+
+async function run() {
+  const view = mount();
+  const display = await choose(view);
+  refused(view, { ...display }, 'an identical object is not the displayed selection');
+  Object.assign(display, { model: 'replacement', baseUrl: 'https://changed.invalid', keyRef: 'fake' });
+  check(view.handoff(display, receive) && received.length === 1 && received[0] !== display
+    && received[0].model === 'Same' && received[0].baseUrl === saved.baseUrl
+    && received[0].protocol === 'openai' && !('keyRef' in received[0]),
+    'the receiver gets fresh public fields, never values from the caller');
+
+  const beforeChange = view.candidate;
+  const delayed = Promise.resolve().then(() => refused(view, beforeChange, 'change during a queued action'));
+  changes.dispatchEvent(new Event('change'));
+  await delayed;
+  const beforeRevoke = await choose(view);
+  view.revoke();
+  refused(view, beforeRevoke, 'direct revocation');
+  const beforeSwitch = await choose(view);
+  await choose(view, other);
+  refused(view, beforeSwitch, 'same model ID at another source');
+  const current = await choose(view);
+  refused(view, beforeSwitch, 'returning to the same source and ID does not revive old copies');
+  refused(view, beforeRevoke, 'a new selection cannot restore a revoked copy');
+  view.cancel();
+  refused(view, current, 'cancellation');
+
+  const beforeDestroy = await choose(view);
+  view.destroy();
+  const next = mount();
+  const fresh = await choose(next);
+  refused(view, beforeDestroy, 'destroyed view');
+  refused(next, beforeDestroy, 'old copy on a remounted view');
+  check(next.handoff(fresh, receive) && received.length === 2 && root.textContent.includes('Local model · Local'),
+    'only the remounted selection reaches the receiver and local choice stays intact');
+  next.destroy();
+}
+try {
+  await run();
+  document.title = 'PASS external candidate handoff';
+} catch (error) {
+  document.title = 'FAIL ' + error.message;
+  throw error;
+}
+</script>

@@ -169,3 +169,39 @@ for (const action of ['cancel', 'destroy']) {
     assert.equal(view.candidate, undefined);
   });
 }
+
+test('handoff re-reads public fields and rejects copies after any selection change', async () => {
+  const { view, first, pick, changes } = mount('en', target =>
+    target.protocol === 'openai' ? result : { models: [{ name: 'Same' }] });
+  const received = [];
+  const receive = value => received.push(value);
+  async function choose(target = profile) {
+    view.prepare(target);
+    await first().click();
+    pick(1);
+    await first().click();
+    assert.equal(view.candidate.model, 'Same');
+    return view.candidate;
+  }
+
+  const displayed = await choose();
+  assert.equal(view.handoff({ ...displayed }, receive), false);
+  Object.assign(displayed, { model: 'changed', keyRef: 'fixture' });
+  assert.equal(view.handoff(displayed, receive), true);
+  assert.notEqual(received[0], displayed);
+  assert.deepEqual(received[0], { protocol: 'openai', baseUrl: profile.baseUrl, model: 'Same' });
+
+  const queued = Promise.resolve().then(() => view.handoff(displayed, receive));
+  changes.dispatchEvent(new Event('change'));
+  assert.equal(await queued, false);
+  for (const invalidate of [view.revoke, view.cancel, () => choose(other), view.destroy]) {
+    const stale = await choose();
+    await invalidate();
+    assert.equal(view.handoff(stale, receive), false);
+    if (invalidate !== view.destroy) {
+      await choose();
+      assert.equal(view.handoff(stale, receive), false);
+    }
+  }
+  assert.equal(received.length, 1);
+});

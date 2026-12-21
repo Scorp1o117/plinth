@@ -97,6 +97,13 @@ export function externalModelPreview(root, { host, localModel, lang, changes }) 
     session.revoke();
     render(copy.revoked);
   }
+  // Keep only the render revision for a displayed copy, never a stale profile.
+  const issued = new WeakMap();
+  function readCandidate() {
+    const { kind, target, model } = session.state;
+    if (kind === 'selected') return { protocol: target.protocol, baseUrl: target.baseUrl, model };
+  }
+
   changes?.addEventListener('change', revoke);
   return {
     prepare(profile) {
@@ -106,8 +113,19 @@ export function externalModelPreview(root, { host, localModel, lang, changes }) 
       render();
     },
     get candidate() {
-      const { kind, target, model } = session.state;
-      if (kind === 'selected') return { protocol: target.protocol, baseUrl: target.baseUrl, model };
+      const copy = readCandidate();
+      if (copy) issued.set(copy, revision);
+      return copy;
+    },
+    // Pass the original display object back after any UI wait. Never forward its
+    // fields. This synchronous handoff is not permission to send: the host must
+    // recheck the saved binding under its own lock before dispatch.
+    handoff(displayed, receive) {
+      if (destroyed || issued.get(displayed) !== revision) return false;
+      const current = readCandidate();
+      if (!current) return false;
+      receive(current);
+      return true;
     },
     cancel() { if (!destroyed) { session.cancel(); render(); } },
     revoke,
