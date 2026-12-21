@@ -7,6 +7,7 @@
 
 pub mod app_id;
 pub mod audio_contract;
+mod custom_engine_binding_menu;
 mod custom_engine_preview;
 pub mod i18n;
 pub mod release;
@@ -61,6 +62,10 @@ pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl F
         .on_menu_event(move |app, ev| match ev.id.as_ref() {
             "show" => show_window_rt(app),
             "quit" => on_quit(app),
+            #[cfg(not(test))]
+            id if custom_engine_binding_menu::format_from_menu_id(id).is_some() => {
+                custom_engine_binding_menu::start_from_menu(app, id)
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
@@ -73,6 +78,17 @@ pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl F
 }
 
 /// The tray menu in the current language.
+#[cfg(not(test))]
+fn tray_menu<R: tauri::Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
+    let show = MenuItem::with_id(app, "show", i18n::tr("tray.open", &[]), true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", i18n::tr("tray.quit", &[]), true, None::<&str>)?;
+    let bind = custom_engine_binding_menu::tray_submenu(app)?;
+    let items: [&dyn tauri::menu::IsMenuItem<R>; 3] = [&show, &bind, &quit];
+    Menu::with_items(app, &items)
+}
+
+/// The tray menu in unit-test builds (no Tauri integration module).
+#[cfg(test)]
 fn tray_menu<R: tauri::Runtime, M: Manager<R>>(app: &M) -> tauri::Result<Menu<R>> {
     let show = MenuItem::with_id(app, "show", i18n::tr("tray.open", &[]), true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", i18n::tr("tray.quit", &[]), true, None::<&str>)?;
@@ -109,7 +125,10 @@ pub fn run() {
 pub fn run() {
     use std::sync::Arc;
     let mock = Arc::new(Mock::new());
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(not(test))]
+    let builder = builder.plugin(custom_engine_binding_menu::plugin());
+    builder
         .plugin(tauri_plugin_dialog::init())
         .manage(mock.clone())
         .invoke_handler(tauri::generate_handler![
