@@ -144,6 +144,22 @@ pub(crate) fn installed_pair(s: &Store, root: &Path, build: &str, version: &str)
     Activation { package, control }
 }
 
+pub(crate) fn installed_hip_pair(s: &Store, root: &Path, build: &str, version: &str) -> Activation {
+    let engine_root = root.join("engine");
+    let mut m = manifest(&engine_root, "", build);
+    m["backend"] = json!("hip");
+    m["variant"] = json!("rdna");
+    m["archs"] = json!(["gfx1030", "gfx1100"]);
+    write(&engine_root, &m);
+    let c = inspect(&engine_root, WIN).unwrap();
+    assert_eq!(c.aliases, ["hip_rdna2", "hip_rdna3"]);
+    let mut row = asset(c.key());
+    row.archs = c.archs.clone();
+    let package = s.install(&row, &c).unwrap();
+    let control = Some(control(s, &root.join("control"), version));
+    Activation { package, control }
+}
+
 #[test]
 fn same_slot_all_shapes_and_distinct_builds() {
     let t = tempdir().unwrap();

@@ -140,16 +140,89 @@ fn contended_pair_rechecks_then_releases_to_successor() {
         let path = location(&next).join(ENGINE_JSON);
         let after = (identity(&path).unwrap(), fs::read(&path).unwrap());
         assert!(s.rollback(track, initial.generation).is_err());
-        let mut stale = tempfile::NamedTempFile::new_in(root).unwrap();
-        stale.write_all(&original).unwrap();
+        let stale = tempfile::tempdir_in(root).unwrap();
+        fs::write(stale.path().join(ENGINE_JSON), &original).unwrap();
         let (_locks, dir) = acquire(s, &next, CUDA).unwrap();
-        assert!(commit(stale.into_temp_path(), &dir).is_err());
+        assert!(commit(stale.path(), &dir).is_err());
         drop(_locks);
         assert_eq!((identity(&path).unwrap(), fs::read(&path).unwrap()), after);
         assert_eq!(s.state(track).unwrap(), successor);
         assert_eq!(fs::read(&old).unwrap(), original);
         reopen_in(s, &next, CUDA, m).unwrap().recheck_in(s).unwrap();
     });
+}
+
+const HIP_ROLE: &str = "PLINTH_TEST_STRATA_PAIR_HIP_CHILD";
+const HIP_CASE: &str = "engine_build::strata_pair::tests::process::dual_hip_alias_pair_reopens_across_processes";
+
+fn spawn_hip(root: &Path, a: &Activation, first: Backend, second: Backend) -> Child {
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", HIP_CASE, "--test-threads=1"])
+        .env(HIP_ROLE, "1")
+        .current_dir(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &(root, a, first, second)).unwrap();
+    child
+}
+
+fn hip_child() {
+    let (root, a, first, second): (PathBuf, Activation, Backend, Backend) =
+        serde_json::from_reader(std::io::stdin().lock()).unwrap();
+    assert_eq!(fs::canonicalize(&root).unwrap(), fs::canonicalize(".").unwrap());
+    let host = FakeHost::default();
+    let store = Store::new(&root, &host).unwrap();
+    let m = manifest();
+    assert!(reopen_in(&store, &a, first, &m).is_err());
+    assert!(register_in(&store, &a, first, &m).unwrap().is_some());
+    let dir = location(&a);
+    let file = dir.join(ENGINE_JSON);
+    let original = fs::read(&file).unwrap();
+    let original_id = identity(&file).unwrap();
+    assert!(register_in(&store, &a, second, &m).unwrap().is_some());
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(identity(&file).unwrap(), original_id);
+    for backend in [first, second] {
+        let guard = reopen_in(&store, &a, backend, &m).unwrap();
+        assert_eq!(guard.build().build.backend, backend);
+        guard.recheck_in(&store).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+    assert!(register_in(&store, &a, Backend::HipRdna4, &m).is_err());
+    assert!(reopen_in(&store, &a, Backend::HipRdna4, &m).is_err());
+    assert_eq!(fs::read(&file).unwrap(), original);
+    File::create_new(root.join("hip-child-done")).unwrap();
+}
+
+#[test]
+fn dual_hip_alias_pair_reopens_across_processes() {
+    if std::env::var(HIP_ROLE).is_ok() {
+        return hip_child();
+    }
+    for (first, second) in [(HIP_RDNA2, HIP_RDNA3), (HIP_RDNA3, HIP_RDNA2)] {
+        setup_hip(|s, a, m, root| {
+            let child = spawn_hip(root, a, first, second);
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "hip child failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(root.join("hip-child-done").is_file());
+            let file = location(a).join(ENGINE_JSON);
+            let original = identity(&file).unwrap();
+            for backend in [first, second] {
+                let guard = reopen_in(s, a, backend, m).unwrap();
+                assert_eq!(guard.build().build.backend, backend);
+                guard.recheck_in(s).unwrap();
+            }
+            assert_eq!(identity(&file).unwrap(), original);
+            assert!(s.state(&a.package.key.track).unwrap().active.is_none());
+        });
+    }
 }
 
 #[test]

@@ -1,11 +1,13 @@
 use super::*;
 use crate::engine_manifest::Trust;
 use crate::engine_build::{imported_from, installed_builds, installed_from};
-use crate::strata::packages::tests::{installed_pair, FakeHost};
+use crate::strata::packages::tests::{installed_hip_pair, installed_pair, FakeHost};
 use std::sync::Barrier;
 use tempfile::tempdir;
 
 const CUDA: Backend = Backend::Cuda13;
+const HIP_RDNA2: Backend = Backend::HipRdna2;
+const HIP_RDNA3: Backend = Backend::HipRdna3;
 
 // The fixture signer is not a production key. The store fixture only exercises
 // the transaction; a separate test checks rejection by the real public APIs.
@@ -25,6 +27,15 @@ fn setup(run: impl FnOnce(&Store<'_>, &Activation, &TrustedManifest, &Path)) {
     let host = FakeHost::default();
     let store = Store::new(root, &host).unwrap();
     let a = installed_pair(&store, &root.join("first"), "one", "0.1.85");
+    run(&store, &a, &manifest(), root);
+}
+
+fn setup_hip(run: impl FnOnce(&Store<'_>, &Activation, &TrustedManifest, &Path)) {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let host = FakeHost::default();
+    let store = Store::new(root, &host).unwrap();
+    let a = installed_hip_pair(&store, &root.join("first"), "hip-one", "0.1.85");
     run(&store, &a, &manifest(), root);
 }
 
@@ -193,9 +204,9 @@ fn publication_failure_rolls_back_only_the_new_slot() {
         let original = fs::read(location(a).join(ENGINE_JSON)).unwrap();
         let b = installed_pair(s, &root.join("second"), "two", "0.1.85");
         let (_locks, dir) = acquire(s, &b, CUDA).unwrap();
-        let stage = tempfile::NamedTempFile::new_in(root).unwrap().into_temp_path();
-        fs::remove_file(&stage).unwrap();
-        assert!(commit(stage, &dir).is_err());
+        let stage = tempfile::tempdir_in(root).unwrap();
+        let missing = stage.path().join("missing");
+        assert!(commit(&missing, &dir).is_err());
         assert!(!dir.exists());
         assert_eq!(fs::read(location(a).join(ENGINE_JSON)).unwrap(), original);
         assert!(s.state(&a.package.key.track).unwrap().active.is_none());
@@ -215,6 +226,134 @@ fn public_api_refuses_override_and_unlisted_archive_even_with_a_valid_row() {
         let err = register(&updater, a, CUDA).unwrap_err();
         assert!(err.to_string().contains("override"), "{err}");
         assert!(reopen(&updater, a, CUDA).is_err());
+    });
+}
+
+#[test]
+fn dual_hip_alias_pair_registers_and_reopens_in_both_orders_preserving_record() {
+    for (first, second) in [(HIP_RDNA2, HIP_RDNA3), (HIP_RDNA3, HIP_RDNA2)] {
+        setup_hip(|s, a, m, root| {
+            assert!(reopen_in(s, a, first, m).is_err());
+            assert!(register_in(s, a, first, m).unwrap().is_some());
+            let dir = location(a);
+            let file = dir.join(ENGINE_JSON);
+            let original = fs::read(&file).unwrap();
+            let original_id = identity(&file).unwrap();
+            assert!(register_in(s, a, second, m).unwrap().is_some());
+            assert_eq!(fs::read(&file).unwrap(), original);
+            assert_eq!(identity(&file).unwrap(), original_id);
+            for backend in [first, second] {
+                let guard = reopen_in(s, a, backend, m).unwrap();
+                assert_eq!(guard.build().build.backend, backend);
+                assert_eq!(guard.build().root, dir);
+                assert_eq!(guard.build().server_exe, a.package.root.join(&a.package.entry));
+                guard.recheck_in(s).unwrap();
+                assert_eq!(fs::read(&file).unwrap(), original);
+            }
+            for bad in [Backend::HipRdna4, Backend::Cuda13] {
+                assert!(register_in(s, a, bad, m).is_err());
+                assert!(reopen_in(s, a, bad, m).is_err());
+                assert_eq!(fs::read(&file).unwrap(), original);
+            }
+            assert!(s.state(&a.package.key.track).unwrap().active.is_none());
+            assert!(installed_builds(&Library::new(root), EngineId::Strata).is_empty());
+        });
+    }
+}
+
+#[test]
+fn dual_hip_alias_reopen_holds_five_locks_and_other_pair_row_lock_is_free() {
+    setup_hip(|s, a, m, root| {
+        register_in(s, a, HIP_RDNA2, m).unwrap();
+        let guard = reopen_in(s, a, HIP_RDNA2, m).unwrap();
+        let mut handles = vec![];
+        for dir in ["package-host", "imports"] {
+            for entry in fs::read_dir(root.join(".locks").join(dir)).unwrap() {
+                let file = File::options()
+                    .read(true)
+                    .write(true)
+                    .open(entry.unwrap().path())
+                    .unwrap();
+                if file.try_lock().is_err() {
+                    handles.push(file);
+                }
+            }
+        }
+        assert_eq!(handles.len(), 5);
+        let other = installed_pair(s, &root.join("other"), "two", "0.1.86");
+        let other_dir = location(&other);
+        assert_ne!(other_dir, location(a));
+        let (other_locks, acquired_other_dir) = acquire(s, &other, CUDA).unwrap();
+        assert_eq!(acquired_other_dir, other_dir);
+        let row_path = |selection: &Activation| {
+            let name = directory(&selection.package.key, &control(selection).unwrap().key);
+            let hash = plinth_core::hash::sha256_bytes(format!("strata\0{name}").as_bytes());
+            root.join(".locks/imports").join(format!("strata-{hash}.lock"))
+        };
+        let other_path = row_path(&other);
+        let other_file = File::options().read(true).write(true).open(&other_path).unwrap();
+        assert!(other_file.try_lock().is_err());
+        drop(other_file);
+        let first_path = row_path(a);
+        let first_file = File::options().read(true).write(true).open(&first_path).unwrap();
+        assert!(first_file.try_lock().is_err());
+        drop(first_file);
+        drop(other_locks);
+        let other_file = File::options().read(true).write(true).open(&other_path).unwrap();
+        other_file.try_lock().unwrap();
+        drop(other_file);
+        drop(guard);
+        for f in handles {
+            f.try_lock().unwrap();
+        }
+    });
+}
+
+#[test]
+fn empty_slot_is_preserved_and_leftover_staging_does_not_block_retry() {
+    setup(|s, a, m, root| {
+        let dir = location(a);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(register_in(s, a, CUDA, m).is_err());
+        assert!(reopen_in(s, a, CUDA, m).is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(&dir).unwrap();
+        let locks = root.join(".locks");
+        fs::create_dir_all(&locks).unwrap();
+        let stale = tempfile::Builder::new()
+            .prefix(".strata-pair-stage-")
+            .tempdir_in(&locks)
+            .unwrap();
+        let row = record(a, CUDA, crate::library::utc_iso(std::time::SystemTime::now())).unwrap();
+        fs::write(
+            stale.path().join(ENGINE_JSON),
+            serde_json::to_vec_pretty(&row).unwrap(),
+        )
+        .unwrap();
+        let stale_path = stale.keep();
+        assert!(register_in(s, a, CUDA, m).unwrap().is_some());
+        let guard = reopen_in(s, a, CUDA, m).unwrap();
+        guard.recheck_in(s).unwrap();
+        assert!(stale_path.is_dir());
+        fs::remove_dir_all(&stale_path).unwrap();
+    });
+}
+
+#[test]
+fn interruption_after_staging_leaves_no_final_slot_and_retry_succeeds() {
+    setup(|s, a, m, _root| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            set_after_pair_stage_hook(|| panic!("simulated interruption before publication"));
+            register_in(s, a, CUDA, m)
+        }));
+        clear_after_pair_stage_hook();
+        assert!(result.is_err());
+        assert!(!location(a).exists(), "interrupted staging must not create a final slot");
+        assert!(reopen_in(s, a, CUDA, m).is_err());
+        assert!(register_in(s, a, CUDA, m).unwrap().is_some());
+        let guard = reopen_in(s, a, CUDA, m).unwrap();
+        guard.recheck_in(s).unwrap();
+        assert_eq!(s.state(&a.package.key.track).unwrap().active, None);
     });
 }
 

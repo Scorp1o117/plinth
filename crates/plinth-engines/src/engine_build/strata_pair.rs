@@ -162,12 +162,51 @@ fn read(dir: &Path, a: &Activation, backend: Backend) -> Result<(InstalledBuild,
     }
     let bytes = fs::read(&file)?;
     let stored: EngineJson = serde_json::from_slice(&bytes)?;
-    let expected = record(a, backend, stored.created_at)?;
-    if bytes != serde_json::to_vec_pretty(&expected)? || identity(&file)? != id {
+    // A multi-architecture package can be reopened with any backend alias it
+    // declares. The persisted locator keeps its creator's backend byte-for-byte;
+    // validate that complete row against the stored backend, then return the
+    // explicitly requested backend without rewriting the existing record.
+    if !a.package.aliases.iter().any(|alias| alias == stored.backend.as_str())
+        || !a.package.aliases.iter().any(|alias| alias == backend.as_str())
+    {
+        return Err(invalid("Strata pair registration uses an undeclared backend"));
+    }
+    let persisted = record(a, stored.backend, stored.created_at.clone())?;
+    if bytes != serde_json::to_vec_pretty(&persisted)? || identity(&file)? != id {
         return Err(invalid("Strata pair registration changed or belongs to another selection"));
     }
+    let expected = record(a, backend, stored.created_at)?;
     let build = installed_record(dir, expected).ok_or_else(|| invalid("missing registered entry"))?;
     Ok((build, format!("{id}:{}", plinth_core::hash::sha256_bytes(&bytes))))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PAIR_STAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn set_after_pair_stage_hook(hook: impl FnOnce() + 'static) {
+    AFTER_PAIR_STAGE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+fn clear_after_pair_stage_hook() {
+    AFTER_PAIR_STAGE_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn run_after_pair_stage_hook() {
+    #[cfg(test)]
+    AFTER_PAIR_STAGE_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
 }
 
 fn publish(store: &Store<'_>, dir: &Path, a: &Activation, backend: Backend) -> Result<()> {
@@ -177,21 +216,35 @@ fn publish(store: &Store<'_>, dir: &Path, a: &Activation, backend: Backend) -> R
         Err(err) => return Err(err),
     }
     let row = record(a, backend, utc_iso(SystemTime::now()))?;
-    let mut staged = tempfile::NamedTempFile::new_in(store.library_root().join(".locks"))?;
-    staged.write_all(&serde_json::to_vec_pretty(&row)?)?;
-    staged.as_file().sync_all()?;
-    commit(staged.into_temp_path(), dir)
+    let bytes = serde_json::to_vec_pretty(&row)?;
+    let locks = store.library_root().join(".locks");
+    plain_path(&locks)?;
+    fs::create_dir_all(&locks)?;
+    plain_path(&locks)?;
+    // Stage a complete directory, then publish the whole slot with one
+    // no-replace rename. A stop before the rename leaves only hidden staging,
+    // never a final empty directory that blocks later registrations.
+    let staged = tempfile::Builder::new()
+        .prefix(".strata-pair-stage-")
+        .tempdir_in(&locks)?;
+    plain_path(staged.path())?;
+    let staged_file = staged.path().join(ENGINE_JSON);
+    let mut file = File::create(&staged_file)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    run_after_pair_stage_hook();
+    commit(staged.path(), dir)?;
+    let _ = staged.keep();
+    Ok(())
 }
 
-fn commit(staged: tempfile::TempPath, dir: &Path) -> Result<()> {
-    // Commit only a complete row. Never replace an old or unrecognised slot.
+fn commit(staged: &Path, dir: &Path) -> Result<()> {
+    // Publish only a complete staged directory. Never replace an old,
+    // empty, or unrecognised slot.
+    plain_path(staged)?;
     plain_path(dir)?;
-    fs::create_dir(dir)?;
-    if let Err(err) = staged.persist_noclobber(dir.join(ENGINE_JSON)) {
-        // Only the empty directory created above can be removed.
-        let _ = fs::remove_dir(dir);
-        return Err(err.error);
-    }
+    crate::fsretry::move_file_no_replace(staged, dir)?;
     Ok(())
 }
 
