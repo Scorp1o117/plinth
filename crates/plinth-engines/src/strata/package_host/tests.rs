@@ -2780,3 +2780,708 @@ fn retained_archive_rollback_preserves_same_amount_replacement_and_evidence() {
     assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
     assert_existing_and_user_intact(&existing);
 }
+
+// ---------------------------------------------------------------------------
+// Real-process package installation tests (synthetic inert archives only)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct PackageSpec {
+    payload: &'static str,
+    version: &'static str,
+    build: &'static str,
+    tag: &'static str,
+}
+
+impl PackageSpec {
+    fn package(self) -> SyntheticArchivePackage {
+        synthetic_archive_package(
+            self.payload.as_bytes(),
+            self.version,
+            self.build,
+            self.tag,
+        )
+    }
+
+    fn envs(self) -> Vec<(&'static str, String)> {
+        vec![
+            ("PLINTH_PH_PAYLOAD", self.payload.to_string()),
+            ("PLINTH_PH_VERSION", self.version.to_string()),
+            ("PLINTH_PH_BUILD", self.build.to_string()),
+            ("PLINTH_PH_TAG", self.tag.to_string()),
+        ]
+    }
+
+    fn from_env() -> Self {
+        Self {
+            payload: Box::leak(env_string("PLINTH_PH_PAYLOAD").into_boxed_str()),
+            version: Box::leak(env_string("PLINTH_PH_VERSION").into_boxed_str()),
+            build: Box::leak(env_string("PLINTH_PH_BUILD").into_boxed_str()),
+            tag: Box::leak(env_string("PLINTH_PH_TAG").into_boxed_str()),
+        }
+    }
+}
+
+fn env_string(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("missing environment variable {name}"))
+}
+
+fn wait_for_path(path: &Path, what: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !path.exists() {
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for {what} at {}", path.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
+fn spawn_package_host_worker(envs: &[(&str, String)], log_path: &Path) -> std::process::Child {
+    let exe = std::env::current_exe().unwrap();
+    let log = File::create(log_path).unwrap();
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(["--ignored", "--nocapture", "package_host_process_worker"])
+        .stdout(std::process::Stdio::from(log.try_clone().unwrap()))
+        .stderr(std::process::Stdio::from(log))
+        .env("PLINTH_PH_LOG", log_path);
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.spawn().unwrap()
+}
+
+fn wait_worker_result(
+    child: &mut std::process::Child,
+    result_path: &Path,
+    log_path: &Path,
+) -> (std::process::ExitStatus, String) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+    while !result_path.exists() {
+        if let Some(status) = child.try_wait().unwrap() {
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            panic!(
+                "worker exited with {status:?} before writing {}; log:\n{}",
+                result_path.display(),
+                log
+            );
+        }
+        if std::time::Instant::now() >= deadline {
+            let log = fs::read_to_string(log_path).unwrap_or_default();
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "timed out waiting for worker result {}; log:\n{}",
+                result_path.display(),
+                log
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let text = fs::read_to_string(result_path).unwrap();
+    let status = child.wait().unwrap();
+    (status, text)
+}
+
+fn worker_install_envs(
+    library: &Path,
+    spec: PackageSpec,
+    result: &Path,
+    charge_download: bool,
+    limit: u64,
+) -> Vec<(&'static str, String)> {
+    let mut envs = vec![
+        ("PLINTH_PH_MODE", "install".to_string()),
+        ("PLINTH_PH_LIB", library.display().to_string()),
+        ("PLINTH_PH_RESULT", result.display().to_string()),
+        ("PLINTH_PH_LIMIT", limit.to_string()),
+        (
+            "PLINTH_PH_CHARGE_DOWNLOAD",
+            if charge_download { "1" } else { "0" }.to_string(),
+        ),
+    ];
+    envs.extend(spec.envs());
+    envs
+}
+
+fn worker_package_and_library() -> (PathBuf, SyntheticArchivePackage) {
+    let library = PathBuf::from(env_string("PLINTH_PH_LIB"));
+    let spec = PackageSpec::from_env();
+    (library, spec.package())
+}
+
+fn worker_hook_paths(_library: &Path, destination: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        PathBuf::from(env_string("PLINTH_PH_MARKER")),
+        PathBuf::from(env_string("PLINTH_PH_RELEASE")),
+        destination.to_path_buf(),
+    )
+}
+
+fn worker_run_install() -> std::result::Result<String, String> {
+    let (library, package) = worker_package_and_library();
+    let limit: u64 = env_string("PLINTH_PH_LIMIT").parse().map_err(|e| format!("limit: {e}"))?;
+    let charge_download = env_string("PLINTH_PH_CHARGE_DOWNLOAD") == "1";
+    let result = PathBuf::from(env_string("PLINTH_PH_RESULT"));
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let budget = Budget::new(&library, limit);
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    if let Ok(barrier) = std::env::var("PLINTH_PH_BARRIER") {
+        wait_for_path(Path::new(&barrier), "start barrier");
+    }
+    if let Ok(hook) = std::env::var("PLINTH_PH_HOOK") {
+        let (marker, release, destination) = worker_hook_paths(&library, &destination);
+        set_after_payload_claim_hook(move || {
+            fs::write(&marker, b"claimed").unwrap();
+            match hook.as_str() {
+                "pause_forever" => loop {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                },
+                "pause_then_sabotage_dest" => {
+                    wait_for_path(&release, "hook release");
+                    fs::create_dir_all(&destination).unwrap();
+                    fs::write(destination.join("user-kept.txt"), b"replacement kept").unwrap();
+                }
+                other => panic!("unknown hook mode {other}"),
+            }
+        });
+    }
+    let _ = result;
+    let (install, downloader) = install_archive_package(
+        &library,
+        &doc,
+        &package,
+        Some(budget),
+        &NoProgress,
+        charge_download,
+    );
+    match install {
+        Ok(installed) => Ok(format!(
+            "ok {} calls={}",
+            installed.root.display(),
+            downloader.calls.load(Ordering::SeqCst)
+        )),
+        Err(error) => Err(format!("{error}")),
+    }
+}
+
+fn parse_install_root(text: &str) -> PathBuf {
+    let rest = text
+        .trim()
+        .strip_prefix("ok ")
+        .unwrap_or_else(|| panic!("worker install did not succeed: {text}"));
+    PathBuf::from(rest.split(" calls=").next().unwrap())
+}
+
+fn parse_install_calls(text: &str) -> u64 {
+    text.trim()
+        .rsplit_once(" calls=")
+        .unwrap_or_else(|| panic!("missing calls in worker result: {text}"))
+        .1
+        .parse()
+        .unwrap()
+}
+
+fn worker_run_replace_same_amount() -> std::result::Result<String, String> {
+    let library = PathBuf::from(env_string("PLINTH_PH_LIB"));
+    let limit: u64 = env_string("PLINTH_PH_LIMIT").parse().map_err(|e| format!("limit: {e}"))?;
+    let target = PathBuf::from(env_string("PLINTH_PH_TARGET"));
+    let bytes: u64 = env_string("PLINTH_PH_BYTES").parse().map_err(|e| format!("bytes: {e}"))?;
+    let other = library.join("real-process-replacement-charge");
+    let budget = Budget::new(&library, limit);
+    let tally = budget
+        .begin("real process same-amount replacement", bytes)
+        .map_err(|e| format!("begin: {e}"))?;
+    tally.wrote(bytes).map_err(|e| format!("wrote: {e}"))?;
+    tally
+        .charge_path(&other, bytes)
+        .map_err(|e| format!("charge_path: {e}"))?;
+    tally.finish().map_err(|e| format!("finish: {e}"))?;
+    let moved = budget
+        .rename_charged(&other, &target)
+        .map_err(|e| format!("rename_charged: {e}"))?;
+    Ok(format!("ok {moved}"))
+}
+
+fn worker_run_recover_kill() -> std::result::Result<String, String> {
+    let (library, package) = worker_package_and_library();
+    let limit: u64 = env_string("PLINTH_PH_LIMIT").parse().map_err(|e| format!("limit: {e}"))?;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record_path = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let destination_key = budget_path_key(&library, &destination).ok_or("destination key")?;
+    let retained_key = budget_path_key(&library, &retained_path).ok_or("retained key")?;
+    let budget = Budget::new(&library, limit);
+    let claims = budget.claims().map_err(|e| format!("claims: {e}"))?;
+    if claims.len() != 2 {
+        return Err(format!("expected 2 claims after kill, got {claims:?}"));
+    }
+    let payload_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == destination_key)
+        .cloned()
+        .ok_or("missing payload claim")?;
+    let retained_claim = claims
+        .iter()
+        .find(|claim| claim.to_key() == retained_key)
+        .cloned()
+        .ok_or("missing retained archive claim")?;
+    if payload_claim.bytes() != package.unpacked_bytes
+        || retained_claim.bytes() != package.asset.source.size
+    {
+        return Err(format!(
+            "claim bytes differ: payload={} expected={} retained={} expected={}",
+            payload_claim.bytes(),
+            package.unpacked_bytes,
+            retained_claim.bytes(),
+            package.asset.source.size
+        ));
+    }
+    budget
+        .reverse_charge_claim(&payload_claim)
+        .map_err(|e| format!("reverse payload: {e}"))?;
+    budget
+        .reverse_charge_claim(&retained_claim)
+        .map_err(|e| format!("reverse retained: {e}"))?;
+    let stage_dirs: Vec<PathBuf> = fs::read_dir(&library)
+        .map_err(|e| format!("read_dir: {e}"))?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    if stage_dirs.len() != 1 {
+        return Err(format!("expected one staging dir, got {stage_dirs:?}"));
+    }
+    let stage = stage_dirs[0].clone();
+    let staged_archive = stage.join(&package.asset.source.name);
+    let removed_retained = match fs::remove_file(&retained_path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("remove retained: {error}")),
+    };
+    if removed_retained {
+        let freed = package.asset.source.size;
+        budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: staged_archive.clone(),
+                    freed,
+                }],
+                "real process recovery removed retained archive",
+            )
+            .map_err(|e| format!("refund retained: {e}"))?;
+    }
+    if record_path.exists() {
+        fs::remove_file(&record_path).map_err(|e| format!("remove record: {e}"))?;
+    }
+    let freed = tree_file_bytes(&stage);
+    fs::remove_dir_all(&stage).map_err(|e| format!("remove staging: {e}"))?;
+    if freed > 0 {
+        budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: stage.clone(),
+                    freed,
+                }],
+                "real process recovery removed staging",
+            )
+            .map_err(|e| format!("refund staging: {e}"))?;
+    }
+    if let Some(parent) = retained_path.parent() {
+        if let Err(error) = fs::remove_dir(parent) {
+            if error.kind() != io::ErrorKind::NotFound
+                && error.kind() != io::ErrorKind::DirectoryNotEmpty
+            {
+                return Err(format!("remove retained parent: {error}"));
+            }
+        }
+    }
+    if destination.exists() {
+        return Err("destination was published before the kill".into());
+    }
+    let remaining_claims = budget.claims().map_err(|e| format!("claims after: {e}"))?;
+    let charged = budget.charged_paths().map_err(|e| format!("charged: {e}"))?;
+    let used = budget.used().map_err(|e| format!("used: {e}"))?;
+    let dead = budget.dead_records().map_err(|e| format!("dead: {e}"))?;
+    if !remaining_claims.is_empty() || !charged.is_empty() || used != 0 || dead.count != 0 {
+        return Err(format!(
+            "recovery not clean: claims={remaining_claims:?} charged={charged:?} used={used} dead={}",
+            dead.count
+        ));
+    }
+    Ok("ok recovered=2 cleaned=true".into())
+}
+
+#[test]
+#[ignore]
+fn package_host_process_worker() {
+    let result_path = PathBuf::from(env_string("PLINTH_PH_RESULT"));
+    let mode = env_string("PLINTH_PH_MODE");
+    let outcome = match mode.as_str() {
+        "install" => worker_run_install(),
+        "replace_same_amount" => worker_run_replace_same_amount(),
+        "recover_kill" => worker_run_recover_kill(),
+        other => Err(format!("unknown worker mode {other}")),
+    };
+    let text = match outcome {
+        Ok(text) => text,
+        Err(error) => format!("err {error}"),
+    };
+    fs::write(&result_path, text).unwrap();
+}
+
+#[test]
+fn real_install_processes_contend_for_same_package() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec = PackageSpec {
+        payload: "real process contention inert payload",
+        version: "0.1.77",
+        build: "build-real-race",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let limit = archive_bytes + 2 * unpacked + 8192;
+    let barrier = library.join("real-race-barrier");
+    let result_a = library.join("real-race-a.txt");
+    let result_b = library.join("real-race-b.txt");
+    let log_a = library.join("real-race-a.log");
+    let log_b = library.join("real-race-b.log");
+    let mut envs_a = worker_install_envs(library, spec, &result_a, true, limit);
+    envs_a.push(("PLINTH_PH_BARRIER", barrier.display().to_string()));
+    let mut envs_b = worker_install_envs(library, spec, &result_b, true, limit);
+    envs_b.push(("PLINTH_PH_BARRIER", barrier.display().to_string()));
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    fs::write(&barrier, b"go").unwrap();
+    let (status_a, text_a) = wait_worker_result(&mut child_a, &result_a, &log_a);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_a.success());
+    assert!(status_b.success());
+    let outcomes = [text_a.trim(), text_b.trim()];
+    let roots: Vec<_> = outcomes.iter().map(|text| parse_install_root(text)).collect();
+    assert_eq!(roots[0], roots[1], "both processes must converge on one root: {outcomes:?}");
+    let calls = outcomes.iter().map(|text| parse_install_calls(text)).sum::<u64>();
+    assert_eq!(calls, 1, "install lock must let exactly one process fetch/download: {outcomes:?}");
+    let installed_root = roots[0].clone();
+    assert!(installed_root.join(RECEIPT_FILE).is_file());
+    assert_existing_and_user_intact(&existing);
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    assert!(retained.is_file());
+    assert!(library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()))
+        .is_file());
+    let budget = Budget::new(library, 1_000_000);
+    assert!(budget.claims().unwrap().is_empty(), "claims: {:?}", budget.claims().unwrap());
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(charged.len(), 2, "charged paths: {charged:?}");
+    let root_key = budget_path_key(library, &installed_root).unwrap();
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &root_key).map(|(_, v)| *v),
+        Some(unpacked)
+    );
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &retained_key).map(|(_, v)| *v),
+        Some(archive_bytes)
+    );
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn real_install_processes_install_distinct_same_size_packages_concurrently() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec_a = PackageSpec {
+        payload: "real process distinct payload alpha",
+        version: "0.1.77",
+        build: "build-real-aa",
+        tag: "v0.2.30",
+    };
+    let spec_b = PackageSpec {
+        payload: "real process distinct payload bravo",
+        version: "0.1.77",
+        build: "build-real-bb",
+        tag: "v0.2.30",
+    };
+    let package_a = spec_a.package();
+    let package_b = spec_b.package();
+    let archive_a = package_a.asset.source.size;
+    let archive_b = package_b.asset.source.size;
+    let unpacked_a = package_a.unpacked_bytes;
+    let unpacked_b = package_b.unpacked_bytes;
+    assert_eq!(unpacked_a, unpacked_b, "same-size synthetic payloads must match");
+    let limit = archive_a + archive_b + 2 * unpacked_a + 2 * unpacked_b + 16_384;
+    let barrier = library.join("real-distinct-barrier");
+    let result_a = library.join("real-distinct-a.txt");
+    let result_b = library.join("real-distinct-b.txt");
+    let log_a = library.join("real-distinct-a.log");
+    let log_b = library.join("real-distinct-b.log");
+    let mut envs_a = worker_install_envs(library, spec_a, &result_a, true, limit);
+    envs_a.push(("PLINTH_PH_BARRIER", barrier.display().to_string()));
+    let mut envs_b = worker_install_envs(library, spec_b, &result_b, true, limit);
+    envs_b.push(("PLINTH_PH_BARRIER", barrier.display().to_string()));
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    fs::write(&barrier, b"go").unwrap();
+    let (status_a, text_a) = wait_worker_result(&mut child_a, &result_a, &log_a);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_a.success() && status_b.success());
+    let root_a = parse_install_root(&text_a);
+    let root_b = parse_install_root(&text_b);
+    assert_eq!(parse_install_calls(&text_a), 1, "worker A: {text_a}");
+    assert_eq!(parse_install_calls(&text_b), 1, "worker B: {text_b}");
+    assert_ne!(root_a, root_b);
+    assert!(root_a.join(RECEIPT_FILE).is_file());
+    assert!(root_b.join(RECEIPT_FILE).is_file());
+    assert_existing_and_user_intact(&existing);
+    let budget = Budget::new(library, 2_000_000);
+    assert!(budget.claims().unwrap().is_empty(), "claims: {:?}", budget.claims().unwrap());
+    assert_eq!(
+        budget.used().unwrap(),
+        archive_a + unpacked_a + archive_b + unpacked_b
+    );
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(charged.len(), 4, "charged paths: {charged:?}");
+    for package in [&package_a, &package_b] {
+        let retained = library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .join(&package.asset.source.name);
+        assert!(retained.is_file());
+        assert!(library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .is_file());
+    }
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn real_install_same_amount_replacement_preserves_new_owner_and_evidence() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec = PackageSpec {
+        payload: "real process same-amount replacement payload",
+        version: "0.1.77",
+        build: "build-real-replace",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let marker = library.join("real-replace-marker");
+    let release = library.join("real-replace-release");
+    let result_a = library.join("real-replace-a.txt");
+    let result_b = library.join("real-replace-b.txt");
+    let log_a = library.join("real-replace-a.log");
+    let log_b = library.join("real-replace-b.log");
+    let limit = archive_bytes + 5 * unpacked + 16_384;
+    let mut envs_a = worker_install_envs(library, spec, &result_a, true, limit);
+    envs_a.extend([
+        ("PLINTH_PH_HOOK", "pause_then_sabotage_dest".to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", release.display().to_string()),
+    ]);
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    wait_for_path(&marker, "paused install marker");
+    let envs_b = vec![
+        ("PLINTH_PH_MODE", "replace_same_amount".to_string()),
+        ("PLINTH_PH_LIB", library.display().to_string()),
+        ("PLINTH_PH_LIMIT", limit.to_string()),
+        ("PLINTH_PH_TARGET", destination.display().to_string()),
+        ("PLINTH_PH_BYTES", unpacked.to_string()),
+        ("PLINTH_PH_RESULT", result_b.display().to_string()),
+    ];
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    assert_eq!(text_b.trim(), format!("ok {unpacked}"), "replacement: {text_b}");
+    fs::write(&release, b"go").unwrap();
+    let (status_a, text_a) = wait_worker_result(&mut child_a, &result_a, &log_a);
+    assert!(status_a.success());
+    let text_a = text_a.trim();
+    assert!(text_a.starts_with("err "), "install should fail on rollback: {text_a}");
+    assert!(text_a.contains("rollback failed"), "{text_a}");
+    assert!(text_a.contains("could not reverse payload charge claim"), "{text_a}");
+    assert!(text_a.contains("no longer owns") || text_a.contains("ClaimLost"), "{text_a}");
+    assert!(text_a.contains("preserved staging evidence"), "{text_a}");
+    assert!(text_a.contains("preserved retained archive evidence"), "{text_a}");
+    assert_eq!(
+        fs::read(destination.join("user-kept.txt")).unwrap(),
+        b"replacement kept"
+    );
+    assert!(!destination.join(RECEIPT_FILE).exists());
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    let stage_paths: Vec<_> = fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert!(!stage_paths.is_empty(), "staging evidence must be preserved");
+    assert_existing_and_user_intact(&existing);
+    let budget = Budget::new(library, 2_000_000);
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    let destination_key = budget_path_key(library, &destination).unwrap();
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 1, "claims after rollback failure: {claims:?}");
+    assert_eq!(claims[0].to_key(), retained_key);
+    assert_eq!(claims[0].bytes(), archive_bytes);
+    let charged = budget.charged_paths().unwrap();
+    assert_eq!(charged.len(), 2, "charged paths: {charged:?}");
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &destination_key).map(|(_, v)| *v),
+        Some(unpacked),
+        "same-amount replacement must not be moved/refunded: {charged:?}"
+    );
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &retained_key).map(|(_, v)| *v),
+        Some(archive_bytes)
+    );
+    assert_eq!(budget.used().unwrap(), archive_bytes + 2 * unpacked);
+}
+
+#[test]
+fn real_install_process_killed_after_claim_reopens_recovers_and_retries() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path();
+    let spec = PackageSpec {
+        payload: "real process kill reopen payload",
+        version: "0.1.77",
+        build: "build-real-kill",
+        tag: "v0.2.30",
+    };
+    let package = spec.package();
+    let archive_bytes = package.asset.source.size;
+    let unpacked = package.unpacked_bytes;
+    let destination = library
+        .join("engines/strata")
+        .join(package.asset.key.directory());
+    let retained = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let limit = archive_bytes + 3 * unpacked + 16_384;
+    let marker = library.join("real-kill-marker");
+    let result_a = library.join("real-kill-a.txt");
+    let log_a = library.join("real-kill-a.log");
+    let mut envs_a = worker_install_envs(library, spec, &result_a, true, limit);
+    envs_a.extend([
+        ("PLINTH_PH_HOOK", "pause_forever".to_string()),
+        ("PLINTH_PH_MARKER", marker.display().to_string()),
+        ("PLINTH_PH_RELEASE", library.join("unused-release").display().to_string()),
+    ]);
+    let mut child_a = spawn_package_host_worker(&envs_a, &log_a);
+    wait_for_path(&marker, "paused install marker before kill");
+    child_a.kill().unwrap();
+    let killed_status = child_a.wait().unwrap();
+    assert!(!killed_status.success());
+    assert!(!result_a.exists(), "killed worker must not report a completed result");
+    assert!(!destination.exists());
+    assert!(retained.is_file());
+    assert!(record.is_file());
+    let budget = Budget::new(library, 2_000_000);
+    let claims = budget.claims().unwrap();
+    assert_eq!(claims.len(), 2, "persisted claims after kill: {claims:?}");
+    let destination_key = budget_path_key(library, &destination).unwrap();
+    let retained_key = budget_path_key(library, &retained).unwrap();
+    let payload_claim = claims.iter().find(|c| c.to_key() == destination_key).unwrap();
+    let retained_claim = claims.iter().find(|c| c.to_key() == retained_key).unwrap();
+    assert_eq!(payload_claim.bytes(), unpacked);
+    assert!(payload_claim.from_key().starts_with(".strata-package-"));
+    assert_eq!(retained_claim.bytes(), archive_bytes);
+    assert!(retained_claim.from_key().starts_with(".strata-package-"));
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked);
+    let stage_paths: Vec<_> = fs::read_dir(library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            name.starts_with(".strata-package-").then(|| entry.path())
+        })
+        .collect();
+    assert_eq!(stage_paths.len(), 1, "staging after kill: {stage_paths:?}");
+    let dead = budget.dead_records().unwrap();
+    assert_eq!(dead.count, 1, "unpublished destination charge is a visible dead record");
+    assert_eq!(dead.bytes, unpacked);
+    drop(budget);
+
+    let result_b = library.join("real-kill-recover.txt");
+    let log_b = library.join("real-kill-recover.log");
+    let mut envs_b = vec![
+        ("PLINTH_PH_MODE", "recover_kill".to_string()),
+        ("PLINTH_PH_LIB", library.display().to_string()),
+        ("PLINTH_PH_LIMIT", limit.to_string()),
+        ("PLINTH_PH_RESULT", result_b.display().to_string()),
+    ];
+    envs_b.extend(spec.envs());
+    let mut child_b = spawn_package_host_worker(&envs_b, &log_b);
+    let (status_b, text_b) = wait_worker_result(&mut child_b, &result_b, &log_b);
+    assert!(status_b.success());
+    assert_eq!(text_b.trim(), "ok recovered=2 cleaned=true", "recovery: {text_b}");
+    let recovered = Budget::new(library, 2_000_000);
+    assert!(recovered.claims().unwrap().is_empty());
+    assert!(recovered.charged_paths().unwrap().is_empty());
+    assert_eq!(recovered.used().unwrap(), 0);
+    assert_eq!(recovered.dead_records().unwrap().count, 0);
+    assert!(!retained.exists());
+    assert!(!record.exists());
+    assert!(!destination.exists());
+    no_proof_or_stage_leftovers(library);
+    assert_existing_and_user_intact(&existing);
+
+    let result_c = library.join("real-kill-retry.txt");
+    let log_c = library.join("real-kill-retry.log");
+    let envs_c = worker_install_envs(library, spec, &result_c, true, limit);
+    let mut child_c = spawn_package_host_worker(&envs_c, &log_c);
+    let (status_c, text_c) = wait_worker_result(&mut child_c, &result_c, &log_c);
+    assert!(status_c.success());
+    let installed_root = parse_install_root(&text_c);
+    assert_eq!(parse_install_calls(&text_c), 1, "retry: {text_c}");
+    assert_eq!(installed_root, destination);
+    assert!(installed_root.join(RECEIPT_FILE).is_file());
+    let final_budget = Budget::new(library, 2_000_000);
+    assert!(final_budget.claims().unwrap().is_empty());
+    assert_eq!(final_budget.used().unwrap(), archive_bytes + unpacked);
+    assert_eq!(final_budget.dead_records().unwrap().count, 0);
+    assert_eq!(final_budget.charged_paths().unwrap().len(), 2);
+    assert_existing_and_user_intact(&existing);
+    no_proof_or_stage_leftovers(library);
+}
