@@ -1,4 +1,4 @@
-"""Linux only: python3 -IBS verified_stream.py -v with rustc on PATH.
+"""Linux or Windows: python3 -IBS verified_stream.py -v with rustc on PATH.
 
 Use the real binding gate and a simulated registry slot. Only the fixed Rust
 test peer runs. Its four-byte fixture check does not freeze a file's contents.
@@ -26,7 +26,7 @@ class VerifiedStream(unittest.TestCase):
     def setUpClass(cls):
         build = tempfile.TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
-        cls.peer = Path(build.name) / "consumer"
+        cls.peer = Path(build.name) / ("consumer.exe" if os.name == "nt" else "consumer")
         subprocess.run(["rustc", "--edition=2021", str(HERE / "verified_stream.rs"),
                         "-o", str(cls.peer)], check=True, timeout=60)
 
@@ -51,7 +51,7 @@ class VerifiedStream(unittest.TestCase):
             return (view["start_confirmation"], view["instance_sha256"],
                     view["local"]["identity"][:2])
 
-    def confirm(self, ticket, before_read=None):
+    def confirm(self, ticket, before_read=None, *, stall=False):
         token, expected, identity = ticket
         with self.slot:
             current = fixture.author.encode(self.current)
@@ -64,9 +64,24 @@ class VerifiedStream(unittest.TestCase):
                 if before_read:
                     before_read()
                 self.assertEqual(os.lseek(verified.fileno(), 0, os.SEEK_CUR), 0)
-                reply = subprocess.run([str(self.peer), sha256(current).hexdigest()],
-                                       stdin=stream, capture_output=True, timeout=10, check=True)
-                self.assertEqual(reply.stdout, f"{expected} {identity[0]} {identity[1]}\n".encode())
+                command = [str(self.peer), sha256(current).hexdigest()]
+                if stall:
+                    with subprocess.Popen([*command, "--stall"], stdin=stream,
+                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as peer:
+                        try:
+                            peer.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            peer.kill()
+                            output, _ = peer.communicate(timeout=5)
+                            self.assertNotEqual(peer.returncode, 0)
+                            self.assertEqual(output, f"{expected}\n".encode())
+                            self.assertEqual(os.lseek(verified.fileno(), 0, os.SEEK_CUR), 4)
+                            raise
+                        self.fail("peer exited before the timeout")
+                reply = subprocess.run(command, stdin=stream, capture_output=True,
+                                       timeout=10, check=True)
+                suffix = "" if os.name == "nt" else f" {identity[0]} {identity[1]}"
+                self.assertEqual(reply.stdout, f"{expected}{suffix}\n".encode())
                 # Even reopening the same inode would leave this cursor at zero.
                 self.assertEqual(os.lseek(verified.fileno(), 0, os.SEEK_CUR), 4)
                 self.assertTrue(self.slot.locked() and binding._store_lock.locked())
@@ -85,13 +100,32 @@ class VerifiedStream(unittest.TestCase):
         def replace():
             other = self.root / "replacement"
             other.write_bytes(b"swap")
-            other.replace(self.file)
+            if os.name == "nt":
+                with self.assertRaises(PermissionError):
+                    other.replace(self.file)
+            else:
+                other.replace(self.file)
 
         self.confirm(ticket, replace)
+        if os.name == "nt":
+            self.assertEqual(self.file.read_bytes(), b"data")
+            (self.root / "replacement").replace(self.file)
         self.assertEqual(self.file.read_bytes(), b"swap")
         self.assertTrue(self.borrowed[0].closed)
         self.assertRaises(fixture.author.Invalid, self.confirm, ticket)
         self.assertEqual(self.accepted, [self.current])
+
+    if os.name == "nt":
+        def test_timeout_reaps_peer_and_consumes_confirmation(self):
+            ticket = self.request()
+            with self.assertRaises(subprocess.TimeoutExpired) as failure:
+                self.confirm(ticket, stall=True)
+            self.assertEqual(failure.exception.timeout, 3)
+            self.assertEqual(self.accepted, [])
+            self.assertTrue(self.borrowed[0].closed)
+            self.assertFalse(self.slot.locked() or binding._store_lock.locked())
+            self.assertRaisesRegex(fixture.author.Invalid, "confirm this start", self.confirm, ticket)
+            self.file.unlink()  # No inherited file handle remains open.
 
     def test_changed_definition_runner_or_generation_never_reaches_peer(self):
         original = self.current
