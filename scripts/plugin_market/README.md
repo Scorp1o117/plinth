@@ -223,6 +223,36 @@ The author is simulated and `verified` stays false. Nothing is installed or run.
 Run the cross-module tests / 运行跨模块测试
 `python -IBS scripts/plugin_market/test_preview.py -v`.
 
+## Browse a private catalog before import / 导入前浏览私有目录
+
+Browse an existing private catalog directory, choose an active package, show its
+source, version, permissions and a read-only pre-import preview without writing
+a binding. The browser reuses the private catalog lock/restore and the preview
+confirmation from `link.py`; it never downloads, installs, trusts, changes
+permissions, or runs an engine.
+打开已有的私有目录，选择可用包，显示来源、版本、权限及只读的导入前预览；不会写入绑定，
+也不会下载、安装、写入信任、修改权限或运行引擎。
+
+```sh
+python -IBS scripts/plugin_market/browse.py "$DIR" "$PROFILE" "$FILE" '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}'
+```
+
+Enter a listed number or exact share. A blank line, `q` or `cancel` stops
+without showing a preview or writing anything. `--json` emits the structured
+result on stdout and keeps the menu and prompt on stderr. The permissions block
+reports the effective authorization boundary because v1 packages declare no OS
+permission scopes: trust is external, verified is false, execution/installation/
+network/trust/permission writes are not granted, and a later import still needs
+its own explicit confirmation. Unavailable catalogs, withdrawn/unknown choices,
+missing profiles or files exit 1 with `unavailable:` and leave inputs untouched.
+输入列表编号或完整分享标识；空行、`q` 或 `cancel` 会取消且不显示预览、不写任何文件。
+`--json` 在标准输出给出结构化结果，菜单和提示留在标准错误。v1 包没有系统权限字段，
+权限块显示实际授权边界：trust 为 external、verified 为 false，不授予执行、安装、联网、
+信任写入或权限修改，之后导入仍需单独明确确认。目录不可用、目标已撤回或未知、配置或
+文件缺失时以 1 退出并输出 `unavailable:`，保持输入不变。
+
+Run the browser tests / 运行浏览测试 `python -IBS scripts/plugin_market/test_browse.py -v`.
+
 ## Confirm a local reference / 确认本机引用
 
 Choose an existing private profile directory and an absolute regular file
