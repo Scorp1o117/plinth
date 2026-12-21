@@ -19,6 +19,7 @@ const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
   if (local()) return;
+  forgetTurn();
   target.invalidate();
   if (el() && !el().hidden) render();
 });
@@ -167,6 +168,68 @@ function spaceHtml() {
     ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${pendingFiles || c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
 }
 
+// External drafts and answers never enter local chat history or settings.
+let external = { text: '' };
+function forgetTurn() {
+  const old = external;
+  external = { text: '' };
+  if (old.id) void api.cancelTurn(old.id).catch(() => {});
+}
+
+export function destroy() {
+  forgetTurn();
+  if (!local()) el()?.replaceChildren?.();
+  target.local();
+}
+
+async function cancelTurn() {
+  const old = external;
+  if (!old.busy) return;
+  const stopped = external = { text: old.text, status: 'chat.turn_cancelled' };
+  if (old.id) {
+    stopped.status = 'chat.turn_stopped';
+    if (!await api.cancelTurn(old.id).catch(() => true)) stopped.status = 'chat.turn_cancelled';
+  }
+  if (external === stopped) render();
+}
+
+async function reviewTurn() {
+  const profile = target.state;
+  const text = $('#byok-text')?.value;
+  if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
+  const job = external = { text, busy: true, status: 'chat.turn_wait' };
+  const same = () => job === external && target.state === profile;
+  render();
+  try {
+    const id = await api.prepareTurn(profile.keyRef, text);
+    if (!same()) {
+      await api.cancelTurn(id);
+      return;
+    }
+    job.id = id;
+    // Only the host's native question can authorize the immutable snapshot.
+    const answer = await api.reviewTurn(id);
+    if (same()) external = { text: '', answer, status: 'chat.turn_reply' };
+  } catch (e) {
+    if (!same()) return;
+    external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
+      : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
+      : e?.raw === 'byok_stale' ? 'chat.turn_stale' : 'chat.turn_failed' };
+  }
+  if (target.state === profile) render();
+}
+
+function turnHtml(url) {
+  if (!url.startsWith('https://')) return `<p>${t('chat.turn_https')}</p>`;
+  const { busy, status, answer } = external;
+  return `<label>${t('chat.turn_text')}
+      <textarea class="input" id="byok-text" rows="6" autocomplete="off" spellcheck="false" ${busy ? 'readonly' : ''}></textarea>
+    </label>
+    <button type="button" class="btn btn-primary" id="byok-review">${t(busy ? 'chat.turn_stop' : 'chat.turn_review')}</button>
+    <p role="status">${status ? t(status) : ''}</p>
+    ${answer == null ? '' : `<div class="msg assistant"><p>${esc(answer)}</p></div>`}`;
+}
+
 function renderPreview() {
   const { kind, displayUrl, model } = target.state;
   const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
@@ -176,13 +239,23 @@ function renderPreview() {
       <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
       <section class="card">
         <h2 class="t-card">${t('chat.target_preview')}</h2>
-        ${kind === 'verified' ? `<p class="t-item">${esc(model)}</p><p class="t-meta">${esc(displayUrl)}</p>` : ''}
-        <p role="status">${t(label)}</p>
+        ${kind === 'verified' ? `<div class="msg"><p><bdi>${esc(model)}</bdi></p><p dir="ltr">${esc(displayUrl)}/chat/completions</p></div>` : ''}
+        <p role="status">${kind === 'verified' && !displayUrl.startsWith('https://') ? '' : t(label)}</p>
+        ${kind === 'verified' ? turnHtml(displayUrl) : ''}
         <div class="chips">
           <button class="btn btn-primary" data-action="chat-local">${t('chat.target_return')}</button>
           ${kind === 'checking' ? '' : `<button class="btn btn-outline" data-action="chat-byok">${t('chat.target_retry')}</button>`}
         </div>
       </section>`;
+    const box = $('#byok-text');
+    if (box) {
+      box.value = external.text;
+      box.addEventListener('input', () => {
+        if (external.busy) { void cancelTurn(); return; }
+        external.text = box.value;
+      });
+      $('#byok-review').addEventListener('click', external.busy ? cancelTurn : reviewTurn);
+    }
   });
 }
 
@@ -247,6 +320,7 @@ export function render() {
 }
 
 export function update(what) {
+  if (!local() && document.activeElement?.id === 'byok-text') return;
   if (!local() || what !== 'chat') return render();
   // streaming: patch the last message and stats, keep the composer and its focus alone
   const c = S.chat, l = $('#chat-list');
@@ -278,6 +352,7 @@ export function stopChat() {
 /** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
+  destroy();
   stopChat();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
   draft = '';
@@ -461,12 +536,18 @@ export async function summarize() {
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
+    // A verified recheck requires the same keyRef, URL and model in preview().
+    // Retire the ticket immediately. Only text can survive this exact recheck.
+    const draft = target.state.kind === 'verified' && !external.busy ? external.text : '';
+    forgetTurn();
+    const cleared = external;
     const pending = target.preview();
     render();
     await pending;
+    if (external === cleared && target.state.kind === 'verified') external.text = draft;
     if (!local() && el() && !el().hidden) render();
   },
-  'chat-local'() { target.local(); render(); },
+  'chat-local'() { destroy(); render(); },
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;

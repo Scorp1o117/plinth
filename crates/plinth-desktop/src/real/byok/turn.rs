@@ -3,6 +3,7 @@
 use super::super::{chat::CHAT_COMPLETIONS, diag};
 use super::{check_raw_url, read_binding, Binding, Profile, Result, SecretStore, STALE, STORE};
 use serde_json::{json, Value};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -26,6 +27,7 @@ struct Turn<'a> {
     target: Profile,
     endpoint: String,
     text: String,
+    handed: Arc<AtomicBool>,
 }
 
 // Only called under the same credential gate as save and delete.
@@ -92,6 +94,7 @@ impl Session {
             target,
             endpoint,
             text,
+            handed: Arc::default(),
         })
     }
 }
@@ -105,9 +108,9 @@ impl Turn<'_> {
         Ok(generation)
     }
 
-    fn send<Wait>(
+    fn send_verified<Wait>(
         self,
-        confirm: impl FnOnce(&str, &str, &str) -> bool,
+        confirm: impl FnOnce(&confirmation::Document) -> Option<Vec<u16>>,
         post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
     ) -> Result<String>
     where
@@ -117,7 +120,9 @@ impl Turn<'_> {
         if Instant::now() >= self.expires {
             return Err(STALE);
         }
-        if !confirm(&self.endpoint, &self.target.model, &self.text) {
+        let doc = confirmation::Document::new(&self.endpoint, &self.target.model, &self.text)
+            .ok_or(super::INVALID)?;
+        if !confirm(&doc).is_some_and(|data| doc.matches(&data)) {
             return Err(CANCELLED);
         }
         let body = serde_json::to_vec(&json!({
@@ -134,7 +139,9 @@ impl Turn<'_> {
             if Instant::now() >= self.expires {
                 return Err(STALE);
             }
-            post_once(&self.endpoint, &binding.api_key, &body).map_err(|_| FAILED)
+            let wait = post_once(&self.endpoint, &binding.api_key, &body).map_err(|_| FAILED)?;
+            self.handed.store(true, Ordering::Release);
+            Ok(wait)
         })?;
 
         // Check registered secrets without filtering ordinary user-facing content.
@@ -167,6 +174,97 @@ impl Turn<'_> {
 }
 
 mod https;
+mod confirmation;
+mod native;
+
+// One main WebView. A ticket can open the native question once. It is never
+// proof of consent. Keep cancellation addressable while the worker is waiting.
+struct Slot<'a> {
+    id: String,
+    pending: Option<Turn<'a>>,
+    handed: Arc<AtomicBool>,
+}
+
+pub struct Bridge<'a> {
+    session: &'a Session,
+    slot: Mutex<Option<Slot<'a>>>,
+}
+
+#[cfg(not(test))]
+pub fn bridge() -> &'static Bridge<'static> {
+    use std::sync::OnceLock;
+    static SESSION: OnceLock<Session> = OnceLock::new();
+    static BRIDGE: OnceLock<Bridge<'static>> = OnceLock::new();
+    BRIDGE.get_or_init(|| Bridge {
+        session: SESSION.get_or_init(Session::new),
+        slot: Mutex::default(),
+    })
+}
+
+impl<'a> Bridge<'a> {
+    pub fn prepare(&self, req: super::Draft) -> Result<String> {
+        let id = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
+        self.stage(req, id)
+    }
+
+    fn stage(&self, req: super::Draft, id: String) -> Result<String> {
+        if req.text.contains('\0') || diag::contains_known_secret(&req.text) {
+            return Err(super::INVALID);
+        }
+        let profile = self.session.locked(|store| super::preview_profile(store, &req.key_ref))?;
+        let mut slot = self.slot.lock().map_err(|_| STORE)?;
+        let turn = self.session.prepare(&profile, req.text)?;
+        https::destination(&turn.endpoint)?;
+        *slot = Some(Slot { id: id.clone(), handed: turn.handed.clone(), pending: Some(turn) });
+        Ok(id)
+    }
+
+    // If the renderer disappeared between the two commands, release the
+    // abandoned text too. Never expire a later ticket or an in-flight request.
+    pub fn expire(&self, id: &str) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if slot.as_ref().is_some_and(|s| s.id == id && s.pending.is_some()) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn take(&self, id: &str) -> Result<Turn<'a>> {
+        self.slot.lock().map_err(|_| STORE)?.as_mut()
+            .filter(|s| s.id == id).and_then(|s| s.pending.take()).ok_or(STALE)
+    }
+
+    #[cfg(not(test))]
+    pub fn review(&self, id: &str, owner: usize) -> Result<String> {
+        let turn = self.take(id)?;
+        let handed = turn.handed.clone();
+        let deadline = turn.expires;
+        let generation = turn.generation;
+        let live = self.session.generation.subscribe();
+        let result = turn.send_https(|doc| {
+            native::show(owner, doc, move || Instant::now() < deadline && *live.borrow() == generation)
+        });
+        let result = match result {
+            Err(_) if handed.load(Ordering::Acquire) => Err("byok_after_handoff"),
+            other => other,
+        };
+        let mut slot = self.slot.lock().map_err(|_| STORE)?;
+        if slot.as_ref().is_some_and(|s| s.id == id) {
+            *slot = None;
+        }
+        result
+    }
+
+    // Unknown/completed is conservatively reported as possibly handed off.
+    pub fn cancel(&self, id: &str) -> Result<bool> {
+        let mut slot = self.slot.lock().map_err(|_| STORE)?;
+        if !slot.as_ref().is_some_and(|s| s.id == id) {
+            return Ok(true);
+        }
+        self.session.invalidate()?;
+        Ok(slot.take().ok_or(STALE)?.handed.load(Ordering::Acquire))
+    }
+}
 
 #[cfg(test)]
 mod tests;

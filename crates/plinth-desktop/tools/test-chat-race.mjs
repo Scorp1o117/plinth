@@ -505,3 +505,144 @@ test('offline BYOK selection sends only the reference and never dispatches the l
     document.querySelector = orig;
   }
 });
+
+test('BYOK review and stop clicks isolate drafts, tickets, failed and late replies', async () => {
+  reset();
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref', baseUrl: 'https://example.invalid/custom/v1', model: 'M' };
+  const seen = [];
+  let check = () => profile;
+  let box, button, html, prepare, review, handed = false;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args.req]);
+    if (cmd === 'byok_get') return profile;
+    if (cmd === 'byok_check_target') return check();
+    if (cmd === 'byok_prepare_turn') return prepare();
+    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_cancel_turn') return handed;
+    throw new Error('unexpected bridge call');
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    assert.match(html, /example\.invalid\/custom\/v1\/chat\/completions/);
+    assert.equal(box.value, '');
+    const draft = '  保留\nunsent  ';
+    type(draft);
+    const before = seen.length;
+    await actions['chat-byok']();
+    assert.equal(box.value, draft);
+    assert.deepEqual(seen.slice(before), [['byok_check_target', { keyRef: 'ref' }]]);
+    let release;
+    prepare = () => new Promise(resolve => { release = resolve; });
+    type('cancel first');
+    button.click();
+    box.dispatchEvent(new Event('input'));
+    release('edited');
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'edited' }]);
+    type('cancel first');
+    button.click();
+    button.click();
+    release('old');
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'old' }]);
+    assert.ok(!seen.some(([cmd]) => cmd === 'byok_review_turn'));
+    prepare = () => 'ticket';
+    review = () => '<reply>';
+    const text = '  文本\n<only>  ';
+    type(text);
+    button.click();
+    await settle();
+    assert.deepEqual(seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: 'ref', text }], ['byok_review_turn', { id: 'ticket' }],
+    ]);
+    assert.match(html, /&lt;reply&gt;/);
+    assert.equal(box.value, '');
+    review = () => { throw 'private diagnostic'; };
+    type('new text');
+    button.click();
+    await settle();
+    assert.doesNotMatch(html, /private diagnostic/);
+    assert.equal(box.value, 'new text');
+    review = () => new Promise(resolve => { release = resolve; });
+    handed = true;
+    button.click();
+    await settle();
+    button.click();
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'ticket' }]);
+    release('late answer');
+    await settle();
+    assert.doesNotMatch(html, /late answer/);
+    button.click();
+    await settle();
+    actions['chat-local']();
+    release('wrong session');
+    await settle();
+    assert.doesNotMatch(html, /wrong session/);
+    await actions['chat-byok']();
+    type('in progress');
+    button.click();
+    await settle();
+    await actions['chat-byok']();
+    assert.ok(seen.slice(-2).some(([cmd, req]) => cmd === 'byok_cancel_turn' && req.id === 'ticket'));
+    release('retired answer');
+    await settle();
+    assert.doesNotMatch(html, /retired answer/);
+    assert.equal(box.value, '');
+
+    const rechecks = seen.length;
+    for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
+      type(draft);
+      check = () => ({ ...profile, ...change });
+      await actions['chat-byok']();
+      assert.equal(box, null);
+      check = () => profile;
+      await actions['chat-byok']();
+      assert.equal(box.value, '');
+    }
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    for (const invalidate of [() => byokChanges.dispatchEvent(new Event('change')), actions['chat-local']]) {
+      type(draft);
+      check = () => new Promise(resolve => { release = resolve; });
+      const pending = actions['chat-byok']();
+      invalidate();
+      check = () => profile;
+      await actions['chat-byok']();
+      type('fresh');
+      release(profile);
+      await pending;
+      assert.equal(box.value, 'fresh');
+    }
+    assert.ok(seen.slice(rechecks).every(([cmd]) => ['byok_get', 'byok_check_target'].includes(cmd)));
+    assert.ok(!JSON.stringify(seen).includes('unsent'));
+    actions['chat-local']();
+    profile.baseUrl = 'http://127.0.0.1:12345/v1';
+    await actions['chat-byok']();
+    assert.equal(button, null);
+    actions['chat-local']();
+    assert.equal(chat.draftText(), 'local draft');
+    assert.equal(S.chat.messages[0].content, 'local history');
+    assert.equal(S.chat.attachments[0].text, 'private');
+    assert.doesNotMatch(JSON.stringify(seen), /local history|private|local draft|chat_send/);
+  } finally {
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
