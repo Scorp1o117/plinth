@@ -357,7 +357,12 @@ fn mixed_same_identity_blocked_reference_never_downgrades_to_in_library_package(
     let installed = policy.import_third_party(&store, &candidate).unwrap();
     let control_source = tempdir().unwrap();
     let control = local_control(&store, control_source.path(), "0.1.77");
-    let blocked_root = lib.path().join("engines/strata/0.1.77-cuda13");
+    let blocked_root = lib
+        .path()
+        .join("engines")
+        .join("strata")
+        .join("0.1.77-cuda13");
+    let expected_root: std::path::PathBuf = blocked_root.components().collect();
     let (record, exe, meta) = blocked_record(&blocked_root, external.path(), "0.1.77", "cuda13");
 
     let inventory = store.inventory().unwrap();
@@ -366,6 +371,7 @@ fn mixed_same_identity_blocked_reference_never_downgrades_to_in_library_package(
     assert!(inventory.rows.iter().any(|r| r.key == control.key));
     assert_eq!(inventory.blocked.len(), 1);
     assert_eq!(inventory.blocked[0].root, blocked_root);
+    assert_eq!(inventory.blocked[0].root, expected_root);
     assert_eq!(inventory.blocked[0].version.as_deref(), Some("0.1.77"));
     assert_eq!(inventory.blocked[0].backend.as_deref(), Some("cuda13"));
     assert_eq!(inventory.rejected.len(), 1);
@@ -378,8 +384,20 @@ fn mixed_same_identity_blocked_reference_never_downgrades_to_in_library_package(
     assert!(err
         .to_string()
         .contains("external Strata registration is preserved"), "{err}");
-    assert!(err.to_string().contains(&blocked_root.display().to_string()), "{err}");
+    assert!(err.to_string().contains(&expected_root.display().to_string()), "{err}");
     assert_eq!(store.state(&installed.key.track).unwrap(), Default::default());
+
+    // A different root with the same leaf name is not treated as the blocked registration.
+    let wrong_root = lib
+        .path()
+        .join("engines")
+        .join("strata")
+        .join("other")
+        .join("0.1.77-cuda13");
+    assert_eq!(
+        inventory.choose(None, Some(&wrong_root), None).unwrap(),
+        Choice::Missing
+    );
 
     // A mixed legacy selector matching both candidates must also refuse rather than downgrade.
     let err = inventory
