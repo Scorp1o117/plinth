@@ -129,7 +129,7 @@ impl Library {
         let src = self.import_source(src)?;
         let target = whole_folder_target(&src)?;
         let model_dir = self.model_dir("local", &target.repo, "imported")?;
-        let _settings_lock = settings_lock::FolderSettingsLock::acquire(&model_dir)
+        let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&model_dir)
             .map_err(settings_lock::SettingsLockError::into_error)?;
         self.import_one(&mut cas, &target, on, sink)
     }
@@ -159,7 +159,7 @@ impl Library {
             .iter()
             .map(|target| self.model_dir("local", &target.repo, "imported"))
             .collect::<Result<Vec<_>>>()?;
-        let _settings_locks = settings_lock::FolderSettingsLock::acquire_many(&model_dirs)
+        let _settings_locks = settings_lock::FolderSettingsLock::acquire_many_existing(&model_dirs)
             .map_err(settings_lock::SettingsLockError::into_error)?;
         for target in &targets {
             self.check_import_target(target, on)?;

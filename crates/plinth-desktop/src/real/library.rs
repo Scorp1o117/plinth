@@ -4713,11 +4713,6 @@ mod tests {
                 if path.is_dir() {
                     walk(root, &path, out);
                 } else if path.is_file() {
-                    // The runtime lock creates this sidecar even on a refused attempt; compare
-                    // real model and recovery files, not that empty lock metadata.
-                    if path.file_name().and_then(|name| name.to_str()) == Some("plinth.model.json.lock") {
-                        continue;
-                    }
                     let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
                     out.insert(rel, std::fs::read(&path).unwrap());
                 }

@@ -2195,4 +2195,76 @@ mod tests {
         assert_eq!(launch.options.mmproj, Some(MmprojChoice::Off));
         assert_eq!(tree(&dir), before, "reading existing public settings with pending recovery must not change files");
     }
+
+    #[test]
+    fn in_place_removal_creates_no_lock_sidecar_and_preserves_a_user_file_with_that_name() {
+        use plinth_runtime::progress::NullSink;
+        struct NoLinks;
+        impl plinth_core::cas::Linker for NoLinks {
+            fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+                Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+            }
+        }
+
+        // Normal in-place import: a refused removal must not create a lock sidecar in the model folder,
+        // and the later plan and removal receipt must agree on the two real library files and their bytes.
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("elsewhere").join("Model-F16");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("m.gguf"), b"weights on another volume").unwrap();
+        let lib = plinth_runtime::Library::open(d.path().join("lib")).unwrap();
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        lib.import_folder_with(cas, &src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "Model-F16", "imported").unwrap();
+        assert!(!dir.join("plinth.model.json.lock").exists(), "import itself must not add a lock sidecar");
+        let running = plinth_runtime::filelock::start_lock(&src.join("m.gguf")).unwrap();
+        assert!(matches!(
+            lib.remove_model("local/Model-F16@imported", false),
+            Err(plinth_runtime::Error::ModelInUse(_))
+        ));
+        drop(running);
+        assert!(!dir.join("plinth.model.json.lock").exists(), "a refused removal must not create a lock sidecar");
+        let plan = lib.model_removal("local/Model-F16@imported", false).unwrap();
+        assert_eq!(plan.library_files.len(), 2, "only the manifest and the import sidecar are in the library: {plan:?}");
+        assert_eq!(plan.sources.len(), 1);
+        assert_eq!(plan.frees_now_bytes, plan.library_files.iter().filter(|f| f.link_count == Some(1)).map(|f| f.size).sum::<u64>());
+        let out = lib.remove_model("local/Model-F16@imported", false).unwrap();
+        assert_eq!(out.plan, plan, "removal receipt must match the previewed plan");
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(src.join("m.gguf")).unwrap(), b"weights on another volume");
+
+        // Existing user file named like the lock sidecar: it must be locked/read, counted in the
+        // plan and receipt, and never ignored by filename or truncated/deleted out of turn.
+        let d2 = tempfile::tempdir().unwrap();
+        let src2 = d2.path().join("same-volume").join("LockNamed");
+        let user_data = b"user lock-named file bytes";
+        std::fs::create_dir_all(&src2).unwrap();
+        std::fs::write(src2.join("m.gguf"), b"weights").unwrap();
+        std::fs::write(src2.join("plinth.model.json.lock"), user_data).unwrap();
+        let lib2 = plinth_runtime::Library::open(d2.path().join("lib")).unwrap();
+        lib2.import_folder(&src2, &NullSink).unwrap();
+        let dir2 = lib2.model_dir("local", "LockNamed", "imported").unwrap();
+        let user_link = dir2.join("plinth.model.json.lock");
+        assert_eq!(std::fs::read(&user_link).unwrap(), user_data);
+        let running2 = plinth_runtime::filelock::start_lock(&dir2.join("m.gguf")).unwrap();
+        assert!(matches!(
+            lib2.remove_model("local/LockNamed@imported", false),
+            Err(plinth_runtime::Error::ModelInUse(_))
+        ));
+        assert_eq!(std::fs::read(&user_link).unwrap(), user_data, "locking an existing user file must not change its bytes");
+        drop(running2);
+        let plan2 = lib2.model_removal("local/LockNamed@imported", false).unwrap();
+        let listed = plan2
+            .library_files
+            .iter()
+            .find(|f| f.path == user_link)
+            .expect("user file named like the lock sidecar must be counted, not ignored by filename");
+        assert_eq!(listed.size, user_data.len() as u64);
+        let out2 = lib2.remove_model("local/LockNamed@imported", false).unwrap();
+        assert_eq!(out2.plan, plan2);
+        assert!(out2.plan.library_files.iter().any(|f| f.path == user_link));
+        assert!(!dir2.exists(), "the library folder and its managed links are removed");
+        assert_eq!(std::fs::read(src2.join("plinth.model.json.lock")).unwrap(), user_data, "the user's source file is untouched");
+        assert_eq!(std::fs::read(src2.join("m.gguf")).unwrap(), b"weights");
+    }
 }

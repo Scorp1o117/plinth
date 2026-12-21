@@ -117,7 +117,11 @@ impl Library {
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
         let folder = self.resolve_model_folder(id)?;
-        let _settings_lock = settings_lock::FolderSettingsLock::acquire(&folder)
+        // Removal must not create a new lock sidecar in a folder it may refuse
+        // to touch (for example while a model is running): it holds the stable
+        // central lock for the whole operation and additionally waits for the
+        // legacy sidecar only when that file already exists.
+        let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&folder)
             .map_err(settings_lock::SettingsLockError::into_error)?;
         self.remove_folder_locked(&folder, delete_sources, expected, recycler)
     }
@@ -806,5 +810,63 @@ mod tests {
         assert!(matches!(lib.model_removal("local/nope@imported", false), Err(Error::ModelNotFound(_))));
         assert!(matches!(lib.model_removal("local", false), Err(Error::ModelNotFound(_))));
         assert!(matches!(lib.model_removal("../elsewhere", false), Err(Error::InvalidRequest(_))));
+    }
+
+    #[test]
+    fn normal_in_place_import_and_removal_plan_bytes_and_receipt_agree() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("elsewhere").join("Normal-F16");
+        write(&src.join("m.gguf"), b"weights on another volume");
+        let lib = lib_in(&d);
+        let cas = plinth_core::cas::Cas::open_with_linker(lib.store_dir(), Box::new(NoLinks)).unwrap();
+        lib.import_folder_with(cas, &src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "Normal-F16", "imported").unwrap();
+        assert!(!dir.join("plinth.model.json.lock").exists(), "in-place import must not create a settings lock sidecar");
+
+        let plan = lib.model_removal("local/Normal-F16@imported", false).unwrap();
+        assert_eq!(plan.library_files.len(), 2, "only the manifest and the import sidecar are in the library: {plan:?}");
+        assert_eq!(plan.sources.len(), 1);
+        assert_eq!(plan.library_bytes, meta_bytes(&plan));
+        assert_eq!(plan.frees_now_bytes, plan.library_bytes, "the user's weights stay where they are: {plan:?}");
+
+        let out = lib.remove_model("local/Normal-F16@imported", false).unwrap();
+        assert_eq!(out.plan, plan, "removal receipt must match the previewed plan");
+        assert_eq!(out.frees_now_bytes, plan.frees_now_bytes);
+        assert!(out.recycled.is_empty());
+        assert!(!dir.exists());
+        assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights on another volume");
+    }
+
+    #[test]
+    fn a_user_file_named_like_the_settings_lock_is_counted_and_preserved() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("same-volume").join("LockNamed");
+        let user_data = b"user lock-named file bytes";
+        write(&src.join("m.gguf"), b"weights");
+        write(&src.join("plinth.model.json.lock"), user_data);
+        let lib = lib_in(&d);
+        lib.import_folder(&src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "LockNamed", "imported").unwrap();
+        let user_link = dir.join("plinth.model.json.lock");
+        assert_eq!(fs::read(&user_link).unwrap(), user_data);
+
+        let running = filelock::start_lock(&dir.join("m.gguf")).unwrap();
+        assert!(matches!(lib.remove_model("local/LockNamed@imported", false), Err(Error::ModelInUse(_))));
+        assert_eq!(fs::read(&user_link).unwrap(), user_data, "locking an existing user file must not change its bytes");
+        drop(running);
+
+        let plan = lib.model_removal("local/LockNamed@imported", false).unwrap();
+        let listed = plan
+            .library_files
+            .iter()
+            .find(|f| f.path == user_link)
+            .expect("user file named like the lock sidecar must be counted, not ignored by filename");
+        assert_eq!(listed.size, user_data.len() as u64);
+        let out = lib.remove_model("local/LockNamed@imported", false).unwrap();
+        assert_eq!(out.plan, plan);
+        assert!(out.plan.library_files.iter().any(|f| f.path == user_link));
+        assert!(!dir.exists());
+        assert_eq!(fs::read(src.join("plinth.model.json.lock")).unwrap(), user_data, "the user's source file is untouched");
+        assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights");
     }
 }

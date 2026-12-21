@@ -4,17 +4,16 @@
 //!
 //! The settings sidecar inside the model folder remains the compatibility
 
-//! lock used by ordinary writers. A stable path-keyed lock in a subfolder of
-
-//! the shared lock directory is acquired first and held for the whole
-
-//! operation, so a waiter cannot hold a stale sidecar handle after the folder
-
-//! is deleted or recreated, and the sidecar itself can safely be removed with
-
-//! the folder. The subfolder is outside the top-level stale-lock sweep, which
-
-//! must never unlink a lock name another process is waiting on.
+//! lock used by ordinary writers. Settings writers use `acquire` (creating the
+//! sidecar when it is absent); removal and import planning/refresh use
+//! `acquire_existing`, which waits for an existing sidecar holder without
+//! adding a file to a folder that may be refused or left unchanged. A stable
+//! path-keyed lock in a subfolder of the shared lock directory is acquired
+//! first and held for the whole operation, so a waiter cannot hold a stale
+//! sidecar handle after the folder is deleted or recreated, and the sidecar
+//! itself can safely be removed with the folder. The subfolder is outside the
+//! top-level stale-lock sweep, which must never unlink a lock name another
+//! process is waiting on.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -166,7 +165,7 @@ pub struct FolderSettingsLock {
     key: String,
 }
 
-fn acquire_with_key(dir: &Path, key: String) -> Result<FolderSettingsLock, SettingsLockError> {
+fn acquire_with_key(dir: &Path, key: String, create_sidecar: bool) -> Result<FolderSettingsLock, SettingsLockError> {
     let display = dir.join(SETTINGS_FILE);
     let nested = HELD_KEYS.with(|held| held.borrow().iter().any(|held| held == &key));
     if nested {
@@ -180,7 +179,27 @@ fn acquire_with_key(dir: &Path, key: String) -> Result<FolderSettingsLock, Setti
     lock_until(&central, &display)?;
     let sidecar = if dir.is_dir() {
         let path = dir.join(SIDECAR_LOCK);
-        let file = open_lock_file(&path, &display)?;
+        let file = if create_sidecar {
+            open_lock_file(&path, &display)?
+        } else {
+            match OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    HELD_KEYS.with(|held| held.borrow_mut().push(key.clone()));
+                    return Ok(FolderSettingsLock {
+                        _central: central,
+                        _sidecar: None,
+                        key,
+                    });
+                }
+                Err(e) => {
+                    return Err(SettingsLockError::Io(format!(
+                        "cannot lock {}: {e}",
+                        display.display()
+                    )))
+                }
+            }
+        };
         lock_until(&file, &display)?;
         Some(file)
     } else {
@@ -194,36 +213,56 @@ fn acquire_with_key(dir: &Path, key: String) -> Result<FolderSettingsLock, Setti
     })
 }
 
+fn acquire_many_impl(dirs: &[PathBuf], create_sidecar: bool) -> Result<Vec<FolderSettingsLock>, SettingsLockError> {
+    let mut unique: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for dir in dirs {
+        let key = folder_lock_key(dir);
+        let entry = unique.entry(key).or_insert_with(|| dir.clone());
+        if !entry.is_dir() && dir.is_dir() {
+            *entry = dir.clone();
+        }
+    }
+    for (key, dir) in &unique {
+        let held = HELD_KEYS.with(|held| held.borrow().iter().any(|held| held == key));
+        if held {
+            return Err(SettingsLockError::Nested(format!(
+                "{} is already being changed by this Plinth process; finish that change and try again.",
+                dir.join(SETTINGS_FILE).display()
+            )));
+        }
+    }
+    let mut guards = Vec::with_capacity(unique.len());
+    for (key, dir) in unique {
+        guards.push(acquire_with_key(&dir, key, create_sidecar)?);
+    }
+    Ok(guards)
+}
+
 impl FolderSettingsLock {
+    /// Acquire the central lock and create/reuse and hold the legacy sidecar.
+    /// Used by writers that change the folder's settings file.
     pub fn acquire(dir: &Path) -> Result<Self, SettingsLockError> {
-        acquire_with_key(dir, folder_lock_key(dir))
+        acquire_with_key(dir, folder_lock_key(dir), true)
+    }
+
+    /// Acquire the central lock and hold the legacy sidecar only if it already
+    /// exists, without creating a file in the folder. Used by removal and
+    /// import planning/replacement so a refused or read-only attempt does not
+    /// add a lock file to the model folder, while any existing sidecar holder
+    /// is still waited for.
+    pub fn acquire_existing(dir: &Path) -> Result<Self, SettingsLockError> {
+        acquire_with_key(dir, folder_lock_key(dir), false)
     }
 
     /// Acquire locks for several target folders in one consistent order, keyed
     /// by their stable path identity, deduplicating aliases and missing paths.
     pub fn acquire_many(dirs: &[PathBuf]) -> Result<Vec<Self>, SettingsLockError> {
-        let mut unique: BTreeMap<String, PathBuf> = BTreeMap::new();
-        for dir in dirs {
-            let key = folder_lock_key(dir);
-            let entry = unique.entry(key).or_insert_with(|| dir.clone());
-            if !entry.is_dir() && dir.is_dir() {
-                *entry = dir.clone();
-            }
-        }
-        for (key, dir) in &unique {
-            let held = HELD_KEYS.with(|held| held.borrow().iter().any(|held| held == key));
-            if held {
-                return Err(SettingsLockError::Nested(format!(
-                    "{} is already being changed by this Plinth process; finish that change and try again.",
-                    dir.join(SETTINGS_FILE).display()
-                )));
-            }
-        }
-        let mut guards = Vec::with_capacity(unique.len());
-        for (key, dir) in unique {
-            guards.push(acquire_with_key(&dir, key)?);
-        }
-        Ok(guards)
+        acquire_many_impl(dirs, true)
+    }
+
+    /// [`Self::acquire_many`] without creating a new sidecar in any folder.
+    pub fn acquire_many_existing(dirs: &[PathBuf]) -> Result<Vec<Self>, SettingsLockError> {
+        acquire_many_impl(dirs, false)
     }
 }
 
