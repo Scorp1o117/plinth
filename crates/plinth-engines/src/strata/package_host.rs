@@ -832,6 +832,67 @@ fn remove_retained_archive(asset: &Asset, retained: &RetainedArchive, budget: Op
     }
 }
 
+fn budget_ledger_key(library: &Path, path: &Path) -> Result<String> {
+    let relative = path
+        .strip_prefix(library)
+        .map_err(|_| invalid("budget path is outside the library"))?;
+    let mut key = String::new();
+    for part in relative.components() {
+        let part = part.as_os_str().to_string_lossy().to_lowercase();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if !key.is_empty() {
+            key.push('/');
+        }
+        key.push_str(&part);
+    }
+    require(!key.is_empty(), "empty budget path")?;
+    Ok(key)
+}
+
+/// Account for a downloaded archive that an injected downloader did not
+/// charge before extracting it. A charge already recorded for the exact
+/// archive path (the normal downloader transfers its partial-file charge to
+/// the destination) is left untouched, so a metered download is never charged
+/// twice.
+fn ensure_archive_charged(
+    budget: &Budget,
+    library: &Path,
+    archive: &Path,
+    size: u64,
+) -> Result<()> {
+    let key = budget_ledger_key(library, archive)?;
+    let already = budget
+        .charged_paths()
+        .map_err(|error| crate_error(error.into()))?
+        .into_iter()
+        .filter(|(path, _)| path == &key)
+        .map(|(_, bytes)| bytes)
+        .sum::<u64>();
+    if already >= size {
+        return Ok(());
+    }
+    let missing = size - already;
+    let charge = (|| -> std::result::Result<(), plinth_runtime::budget::BudgetError> {
+        let tally = budget.begin("account for verified Strata archive before extraction", missing)?;
+        if let Err(error) = tally.wrote(missing) {
+            tally.refund();
+            return Err(error);
+        }
+        if let Err(error) = tally.charge_path(archive, missing) {
+            tally.refund();
+            return Err(error);
+        }
+        if let Err(error) = tally.finish() {
+            tally.refund();
+            return Err(error);
+        }
+        Ok(())
+    })();
+    charge.map_err(|error| crate_error(error.into()))
+}
+
 fn tree_file_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut dirs = vec![root.to_path_buf()];
@@ -1123,7 +1184,7 @@ fn extract_archive(
                 }
                 output.sync_all()?;
                 tally
-                    .charge_path(&path, total)
+                    .charge_path(dest, total)
                     .map_err(|error| crate_error(error.into()))?;
                 tally
                     .finish()
@@ -1287,9 +1348,12 @@ fn install_verified_prepared(
         .fetch_release_file(target, &archive, sink)
         .map_err(crate_error)?;
     verify_archive_file(asset, &archive)?;
+    if let Some(budget) = &budget {
+        ensure_archive_charged(budget, host.library(), &archive, asset.source.size)?;
+    }
 
     let unpacked = stage_path.join("unpacked");
-    extract_archive(asset, &archive, &unpacked, sink, budget.as_ref())?;
+    let unpacked_bytes = extract_archive(asset, &archive, &unpacked, sink, budget.as_ref())?;
     plain_path(&unpacked)?;
 
     let mut candidate: Option<Candidate> = None;
@@ -1406,6 +1470,16 @@ fn install_verified_prepared(
             )));
         }
         return Err(error);
+    }
+    if let Some(budget) = &budget {
+        let moved = budget
+            .rename_charged(&unpacked, &installed.root)
+            .map_err(|error| crate_error(error.into()))?;
+        if moved != unpacked_bytes {
+            return Err(invalid(format!(
+                "staged payload charge ({moved} bytes) differs from extracted payload ({unpacked_bytes} bytes)"
+            )));
+        }
     }
     if !needs_verified_archive(&asset.key.track.kind)
         && fs::remove_file(&archive).is_ok()

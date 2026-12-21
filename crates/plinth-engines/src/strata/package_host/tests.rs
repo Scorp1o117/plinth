@@ -5,7 +5,7 @@ use crate::{
     strata::packages::{catalog, Choice, Feed, Policy, Producer, State, Track},
     Library,
 };
-use plinth_runtime::budget::Budget;
+use plinth_runtime::budget::{Budget, Deleted};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -1531,4 +1531,316 @@ fn feed_refresh_does_not_bypass_manifest_withdrawal_or_archive_integrity() {
     assert_eq!(downloader.calls.load(Ordering::SeqCst), 0);
     assert_eq!(fs::read(&receipt_path).unwrap(), receipt_before);
     no_proof_or_stage_leftovers(lib);
+}
+
+fn synthetic_drafter_archive_package(
+    payload: &[u8],
+    version: &str,
+    tag: &str,
+) -> SyntheticArchivePackage {
+    let name = "synthetic.pack";
+    let sha = hex::encode(Sha256::digest(payload));
+    let key = Key {
+        track: Track {
+            kind: Kind::Drafter {
+                name: name.into(),
+                base: "base".into(),
+            },
+            platform: None,
+            backends: vec!["cuda".into()],
+            variant: String::new(),
+        },
+        version: version.into(),
+        build_id: format!("build-{version}"),
+        fingerprint: sha.clone(),
+    };
+    let source = Producer {
+        tag: tag.into(),
+        name: name.into(),
+        url: format!(
+            "https://github.com/Niko1221/Strata/releases/download/{tag}/{name}"
+        ),
+        size: payload.len() as u64,
+        sha256: sha.clone(),
+    };
+    let asset = Asset {
+        key,
+        source,
+        min_runtime: None,
+        feed: Feed::Main,
+        release: tag.into(),
+        sequence: 1,
+        feed_sha256: hex::encode(Sha256::digest(b"feed")),
+        archs: vec![],
+    };
+    let target = TargetFile {
+        name: name.into(),
+        url: asset.source.url.clone(),
+        size: asset.source.size,
+        sha256: Some(sha.clone()),
+        trust: ChecksumTrust::SignedManifest,
+    };
+    let entry = SyntheticEntry {
+        version: version.into(),
+        tag: tag.into(),
+        name: name.into(),
+        size: asset.source.size,
+        sha256: sha,
+    };
+    SyntheticArchivePackage {
+        asset,
+        target,
+        archive: payload.to_vec(),
+        unpacked_bytes: payload.len() as u64,
+        entry,
+    }
+}
+
+#[derive(Default)]
+struct TrackingProgress {
+    events: AtomicUsize,
+}
+
+impl Progress for TrackingProgress {
+    fn event(&self, _: crate::adapter::ProgressEvent) {
+        self.events.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn budget_path_key(library: &Path, path: &Path) -> Option<String> {
+    let rel = path.strip_prefix(library).ok()?;
+    let mut out = String::new();
+    for part in rel.components() {
+        let part = part.as_os_str().to_string_lossy().to_lowercase();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&part);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn assert_installed_payload_charge_transfer_and_refund(
+    package: SyntheticArchivePackage,
+    charge_download: bool,
+) {
+    let synthetic = setup_synthetic_library();
+    let (_, pointer) = activate_saved_selection(&synthetic);
+    let library = synthetic.lib.path();
+    let archive_bytes = package.asset.source.size;
+    let unpacked_bytes = package.unpacked_bytes;
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let budget = Budget::new(library, archive_bytes + 2 * unpacked_bytes);
+    let (result, _) = install_archive_package(
+        library,
+        &doc,
+        &package,
+        Some(budget.clone()),
+        &NoProgress,
+        charge_download,
+    );
+    let installed = result.unwrap();
+    assert_eq!(budget.used().unwrap(), archive_bytes + unpacked_bytes);
+    let dead = budget.dead_records().unwrap();
+    assert_eq!(dead.count, 0, "dead records after success: {dead:?}");
+    let charged = budget.charged_paths().unwrap();
+    let root_key = budget_path_key(library, &installed.root).unwrap();
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &root_key).map(|(_, bytes)| *bytes),
+        Some(unpacked_bytes),
+        "installed payload charge not transferred: {charged:?}"
+    );
+    let archive_path = library
+        .join(".strata-verified-archives")
+        .join(package.asset.key.directory())
+        .join(&package.asset.source.name);
+    let archive_key = budget_path_key(library, &archive_path).unwrap();
+    assert_eq!(
+        charged.iter().find(|(key, _)| key == &archive_key).map(|(_, bytes)| *bytes),
+        Some(archive_bytes),
+        "download archive must be charged exactly once: {charged:?}"
+    );
+    assert!(!charged.iter().any(|(key, _)| key.contains(".strata-package-")));
+    assert_eq!(active_pointer_bytes(library), pointer);
+
+    let installed_freed = tree_file_bytes(&installed.root);
+    fs::remove_dir_all(&installed.root).unwrap();
+    let refund = budget
+        .give_back_deleted(
+            &[Deleted {
+                path: installed.root.clone(),
+                freed: installed_freed,
+            }],
+            "test delete installed payload",
+        )
+        .unwrap();
+    assert_eq!(refund.bytes, unpacked_bytes);
+    assert_eq!(budget.used().unwrap(), archive_bytes);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+
+    let archive_dir = archive_path.parent().unwrap();
+    let archive_freed = tree_file_bytes(archive_dir);
+    fs::remove_dir_all(archive_dir).unwrap();
+    let refund_archive = budget
+        .give_back_deleted(
+            &[Deleted {
+                path: archive_dir.to_path_buf(),
+                freed: archive_freed,
+            }],
+            "test delete retained archive",
+        )
+        .unwrap();
+    assert_eq!(refund_archive.bytes, archive_bytes);
+    assert_eq!(budget.used().unwrap(), 0);
+    assert_eq!(budget.dead_records().unwrap().count, 0);
+    no_proof_or_stage_leftovers(library);
+}
+
+#[test]
+fn unmetered_download_archive_is_charged_before_engine_extraction() {
+    for charge_download in [true, false] {
+        let synthetic = setup_synthetic_library();
+        let (_, pointer) = activate_saved_selection(&synthetic);
+        let library = synthetic.lib.path();
+        let package = synthetic_archive_package(
+            b"pre-extraction payload",
+            "0.1.77",
+            "build-pre-extract",
+            "v0.2.30",
+        );
+        let archive_bytes = package.asset.source.size;
+        let unpacked_bytes = package.unpacked_bytes;
+        assert!(archive_bytes > 1 && unpacked_bytes > 1);
+        let limit = archive_bytes.max(unpacked_bytes) + 1;
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = Budget::new(library, limit);
+        let sink = TrackingProgress::default();
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            Some(budget.clone()),
+            &sink,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Disk budget"), "{error}");
+        assert_eq!(
+            sink.events.load(Ordering::SeqCst),
+            0,
+            "extraction must not begin before archive plus unpacked fits (charged={charge_download}, limit={limit}, A={archive_bytes}, U={unpacked_bytes})"
+        );
+        assert_eq!(budget.used().unwrap(), 0);
+        assert_eq!(budget.dead_records().unwrap().count, 0);
+        assert_eq!(active_pointer_bytes(library), pointer);
+        assert!(!library
+            .join("engines/strata")
+            .join(package.asset.key.directory())
+            .exists());
+        assert!(!library
+            .join(".strata-verified-archives")
+            .join(package.asset.key.directory())
+            .exists());
+        assert!(!library
+            .join(".strata-verifications")
+            .join(format!("{}.json", package.asset.key.directory()))
+            .exists());
+        no_proof_or_stage_leftovers(library);
+    }
+}
+
+#[test]
+fn unmetered_downloader_drafter_peak_is_charged_before_copy_and_refunds() {
+    for charge_download in [true, false] {
+        let synthetic = setup_synthetic_library();
+        let (_, pointer) = activate_saved_selection(&synthetic);
+        let library = synthetic.lib.path();
+        let package = synthetic_drafter_archive_package(&[9u8; 4096], "1", "v0.2.30");
+        let archive_bytes = package.asset.source.size;
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = Budget::new(library, archive_bytes + 1);
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            Some(budget.clone()),
+            &NoProgress,
+            charge_download,
+        );
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("Disk budget"), "{error}");
+        assert_eq!(budget.used().unwrap(), 0);
+        assert_eq!(budget.dead_records().unwrap().count, 0);
+        assert_eq!(active_pointer_bytes(library), pointer);
+        assert!(!library
+            .join("engines/strata")
+            .join(package.asset.key.directory())
+            .exists());
+        no_proof_or_stage_leftovers(library);
+
+        let synthetic = setup_synthetic_library();
+        let (_, pointer) = activate_saved_selection(&synthetic);
+        let library = synthetic.lib.path();
+        let package = synthetic_drafter_archive_package(&[9u8; 4096], "1", "v0.2.30");
+        let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+        let budget = Budget::new(library, archive_bytes * 2);
+        let (result, _) = install_archive_package(
+            library,
+            &doc,
+            &package,
+            Some(budget.clone()),
+            &NoProgress,
+            charge_download,
+        );
+        let installed = result.unwrap();
+        assert_eq!(budget.used().unwrap(), archive_bytes);
+        let dead = budget.dead_records().unwrap();
+        assert_eq!(dead.count, 0, "drafter dead records: {dead:?}");
+        let charged = budget.charged_paths().unwrap();
+        let root_key = budget_path_key(library, &installed.root).unwrap();
+        assert_eq!(
+            charged.iter().find(|(key, _)| key == &root_key).map(|(_, bytes)| *bytes),
+            Some(archive_bytes),
+            "drafter payload charge not transferred: {charged:?}"
+        );
+        assert!(!charged.iter().any(|(key, _)| key.contains(".strata-package-")));
+        assert_eq!(active_pointer_bytes(library), pointer);
+        let freed = tree_file_bytes(&installed.root);
+        fs::remove_dir_all(&installed.root).unwrap();
+        let refund = budget
+            .give_back_deleted(
+                &[Deleted {
+                    path: installed.root.clone(),
+                    freed,
+                }],
+                "test delete installed drafter",
+            )
+            .unwrap();
+        assert_eq!(refund.bytes, archive_bytes);
+        assert_eq!(budget.used().unwrap(), 0);
+        assert_eq!(budget.dead_records().unwrap().count, 0);
+        no_proof_or_stage_leftovers(library);
+    }
+}
+
+#[test]
+fn successful_engine_and_control_installs_transfer_payload_charge_and_refund() {
+    for charge_download in [true, false] {
+        assert_installed_payload_charge_transfer_and_refund(
+            synthetic_archive_package(
+                b"payload transfer engine",
+                "0.1.77",
+                "build-transfer-engine",
+                "v0.2.30",
+            ),
+            charge_download,
+        );
+        assert_installed_payload_charge_transfer_and_refund(
+            synthetic_control_archive_package(b"payload transfer control", "0.1.77", "v0.2.30"),
+            charge_download,
+        );
+    }
 }
