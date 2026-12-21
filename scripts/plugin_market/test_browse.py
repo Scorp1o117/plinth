@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -49,15 +50,16 @@ class BrowseTest(unittest.TestCase):
                    json.dumps(self.params if params is None else params), *args]
         return subprocess.run(command, input=data, capture_output=True, timeout=10)
 
-    def snapshot(self):
+    def snapshot(self, skip_content=()):
         # Read-only lock/restore may advance atime; content, modes, mtimes,
         # ctimes and identities must stay unchanged.
+        skip = {Path(path) for path in skip_content}
         result = {}
         for path in self.root.rglob("*"):
             info = path.stat()
             result[path.relative_to(self.root)] = (
                 info.st_mode, info.st_ctime_ns, info.st_mtime_ns, info.st_ino,
-                path.read_bytes() if path.is_file() else None)
+                path.read_bytes() if path.is_file() and path not in skip else None)
         return result
 
     def test_browse_select_shows_metadata_permissions_and_preview_without_writing(self):
@@ -132,6 +134,11 @@ class BrowseTest(unittest.TestCase):
 
     def test_browse_holds_lock_and_catalog_change_cannot_switch_package(self):
         before = self.snapshot()
+        owner = self.store / "owner"
+        # A Windows byte-range lock denies reads of the locked owner byte from
+        # another process. Compare all other content and owner metadata while
+        # the browser holds the lock, then compare full bytes after it exits.
+        locked_before = self.snapshot(skip_content=(owner,)) if os.name == "nt" else before
         proc = subprocess.Popen(
             [sys.executable, "-IBS", str(TOOL), str(self.store), str(self.profile),
              str(self.engine), json.dumps(self.params), "--json"],
@@ -146,7 +153,10 @@ class BrowseTest(unittest.TestCase):
                  "withdraw", "alice", SHARE], capture_output=True, timeout=10)
             self.assertEqual(blocked.returncode, 1)
             self.assertIn(b"catalog busy", blocked.stderr)
-            self.assertEqual(self.snapshot(), before)
+            if os.name == "nt":
+                self.assertEqual(self.snapshot(skip_content=(owner,)), locked_before)
+            else:
+                self.assertEqual(self.snapshot(), before)
             proc.stdin.write(b"1\n")
             proc.stdin.flush()
             proc.stdin.close()
