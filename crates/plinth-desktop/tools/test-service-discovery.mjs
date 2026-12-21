@@ -62,3 +62,31 @@ test('distinguish empty catalogs from errors, wrong protocols and broken rows', 
   }
   assert.throws(() => parseModels('ollama', { models: [{ id: 'wrong' }] }), TypeError);
 });
+
+test('one origin can expose both protocols without mixing names or falling back', () => {
+  const origin = 'http://127.0.0.1:11434';
+  const openai = describeService('openai', origin);
+  const ollama = describeService('ollama', origin);
+  assert.equal(openai.modelsUrl, origin + '/v1/models');
+  assert.equal(ollama.modelsUrl, origin + '/api/tags');
+  const payload = {
+    data: [{ id: 'Same' }, { id: 'compatible' }],
+    models: [{ name: 'Same', model: 'Same' }, { name: 'Same', model: 'native:7b' }],
+  };
+  assert.deepEqual(parseModels(openai.protocol, payload), [{ id: 'Same' }, { id: 'compatible' }]);
+  assert.deepEqual(parseModels(ollama.protocol, payload), [{ id: 'Same' }, { id: 'native:7b' }]);
+  assert.deepEqual(parseModels('ollama', { ...payload, models: [] }), []);
+  assert.deepEqual(parseModels('openai', { ...payload, data: [] }), []);
+  assert.throws(() => parseModels('ollama', { data: payload.data }), TypeError);
+  assert.throws(() => parseModels('ollama', { ...payload, error: 'fixture' }), TypeError);
+});
+
+test('a malformed Ollama model field cannot silently select the display name', () => {
+  for (const model of [false, 0, [], { id: 'bad' }]) {
+    const models = [{ name: 'valid' }, { model, name: 'different' }];
+    assert.throws(() => parseModels('ollama', { models }), /Invalid model identifier/);
+  }
+  assert.deepEqual(parseModels('ollama', { models: [
+    { name: 'legacy' }, { model: '', name: 'blank' }, { model: null, name: 'missing' },
+  ] }), [{ id: 'legacy' }, { id: 'blank' }, { id: 'missing' }]);
+});

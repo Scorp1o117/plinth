@@ -48,8 +48,11 @@ export function parseModels(protocol, payload) {
   }
   const ids = new Set();
   for (const row of rows) {
-    const id = protocol === 'openai' ? row?.id
-      : validId(row?.model) ? row.model : row?.name;
+    let id = protocol === 'openai' ? row?.id : row?.model;
+    // Older Ollama rows may omit the tag. A malformed tag must not redirect to the display name.
+    if (protocol === 'ollama' && (id == null || (typeof id === 'string' && !id.trim()))) {
+      id = row?.name;
+    }
     if (!validId(id)) throw new TypeError('Invalid model identifier');
     ids.add(id);
   }
