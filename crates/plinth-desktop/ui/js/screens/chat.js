@@ -168,12 +168,19 @@ function spaceHtml() {
 // External drafts and answers never enter local chat history or settings.
 let external = { text: '' };
 // Unsent text from an idle verified preview, parked only across a Chat panel navigation
-// in this window. It holds no ticket, reply or status and must re-verify the same profile.
+// in this window. It holds no ticket or reply and must re-verify the same profile.
+// Text whose outcome may already have left the app (or is unknown) keeps its existing
+// warning instead of returning as an unsent draft. Cancel-before-handoff, stale and
+// unverified results are definitely unsent and return without a possible-delivery warning.
+const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
 let parked = null;
 let parkedEpoch = 0;
 function dropParked() {
   parked = null;
   parkedEpoch++;
+}
+function cautionStatus(status) {
+  return MAYBE_SENT.has(status) ? status : null;
 }
 function sameParked(state, draft) {
   return !!draft && state.kind === 'verified' &&
@@ -186,10 +193,12 @@ function forgetTurn() {
 }
 
 export function destroy() {
-  // Retire the ticket/reply/status as before; only unsent verified text stays in memory.
+  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
+  // or unknown outcome also keeps its warning across navigation.
   if (target.state.kind === 'verified') {
     parked = !external.busy && external.text ? {
       keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+      status: cautionStatus(external.status),
     } : null;
     parkedEpoch++;
   }
@@ -556,6 +565,7 @@ export const actions = {
     if (target.state.kind === 'verified' && !external.busy) {
       draft = external.text ? {
         keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
+        status: cautionStatus(external.status),
       } : null;
       parked = draft;
       parkedEpoch++;
@@ -572,7 +582,10 @@ export const actions = {
     await pending;
     if (external !== cleared) return;
     if (parkedEpoch === revision) {
-      if (sameParked(target.state, draft)) external.text = draft.text;
+      if (sameParked(target.state, draft)) {
+        external.text = draft.text;
+        if (draft.status) external.status = draft.status;
+      }
       dropParked();
     }
     if (!local() && el() && !el().hidden) render();
