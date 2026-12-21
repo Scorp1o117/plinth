@@ -12,8 +12,8 @@ from scripts.plugin_market import link, private_catalog as catalog
 from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
-USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--json] or "
-         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] --pec")
+USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--json] or "
+         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] --pec")
 
 
 class Unavailable(ValueError):
@@ -146,11 +146,36 @@ def render(result):
     return "\n".join(lines) + "\n"
 
 
+def split_query(args):
+    query = ""
+    found = False
+    rest = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == "--query":
+            author.require(index + 1 < len(args), "expected a query after --query")
+            author.require(not found, "use --query once")
+            query = args[index + 1]
+            found = True
+            index += 2
+        elif arg.startswith("--query="):
+            author.require(not found, "use --query once")
+            query = arg[len("--query="):]
+            found = True
+            index += 1
+        else:
+            rest.append(arg)
+            index += 1
+    return query, rest
+
+
 def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     args = list(args)
     as_json = "--json" in args
     as_pec = "--pec" in args
     args = [arg for arg in args if arg not in ("--json", "--pec")]
+    query, args = split_query(args)
     author.require(not (as_json and as_pec), "choose --json or --pec, not both")
     if as_pec:
         author.require(len(args) in (1, 3, 4), USAGE)
@@ -175,9 +200,11 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
                                "keep profiles and selected files outside the catalog")
         with catalog.locked(root) as listed_catalog_id:
             market, _, _ = catalog.restore(root / "catalog", listed_catalog_id, None)
-            available = entries(market)
+            available = entries(market, query)
         prompt = err if (as_json or as_pec) else out
         print("Available packages:", file=prompt, flush=True)
+        if query.strip():
+            print(f"  filter: {query.strip()!r}", file=prompt, flush=True)
         if not available:
             print("  (none)", file=prompt, flush=True)
         for index, item in enumerate(available, 1):

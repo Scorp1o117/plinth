@@ -23,6 +23,7 @@ if os.name == "posix":
 BROWSE_REQUIRED = (
     "BrowseTest.test_browse_select_shows_metadata_permissions_and_preview_without_writing",
     "BrowseTest.test_browse_lists_and_selects_versions_by_number_and_share_without_swap",
+    "BrowseTest.test_browse_query_filters_snapshot_numbering_and_rechecks_changes",
     "BrowseTest.test_browse_releases_lock_while_waiting_and_rejects_stale_withdrawal",
     "BrowseTest.test_browse_other_entry_change_preserves_selected_entry",
     "BrowseTest.test_browse_rejects_same_share_changed_entry_after_revalidation",

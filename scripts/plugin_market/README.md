@@ -243,6 +243,17 @@ permissions, or runs an engine.
 python -IBS scripts/plugin_market/browse.py "$DIR" "$PROFILE" "$FILE" '{"build":"/demo/build","model":"/demo/model.gguf","format":"gguf","port":9300,"context":2048,"gpu_layers":0}'
 ```
 
+Use `--query QUERY` (or `--query=QUERY`) to filter the initial list with the
+existing catalog search: a case-insensitive substring over the share key
+(`author/id@version`) and public name (v1 packages have no separate description
+field). Numbers refer only to the filtered snapshot and remain bound to those
+entries during the lock/revalidation step; an empty filter result cancels safely,
+and withdrawal, cancel and `--pec` behavior are unchanged.
+用 `--query QUERY`（或 `--query=QUERY`）复用现有目录搜索按分享键
+（`author/id@version`）与公开名称做不区分大小写子串筛选（v1 包没有独立描述字段）；
+编号只对应筛选后的原快照，在重取锁复核时仍绑定原条目；无匹配可安全取消，撤回、取消与
+`--pec` 纯输出行为不变。
+
 Enter a listed number or exact share. A blank line, `q` or `cancel` stops
 without showing a preview or writing anything. `--json` emits the structured
 result on stdout and keeps the menu and prompt on stderr. The permissions block
