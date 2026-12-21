@@ -75,6 +75,20 @@ printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-
 python3 -IBS tools/engine-package/pi_author.py pec
 ```
 
+`export` takes the same optional `overrides` and returns the copyable public
+package text in `text`: byte-identical to `author.py export` with an empty
+`local` object, at most 16 KiB UTF-8, with only the six package envelope fields
+(`id`, `version`, `name`, `kind`, `schemaVersion`, `engine`) and no local
+settings, private paths, hashes or wrapper. It is intentionally separate from
+`pec`: `pec` is the engine description for the desktop preview, while `export`
+is the full public package for a catalog submission. It accepts no local or
+path input, writes no file, and never submits, uploads, binds or authorizes.
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py export
+```
+
 `preview` takes the same optional `overrides`, a local author `profile` (the
 same fields as `author.py preview`), and optionally both `private_profile` and
 `selected_file` for the existing local binding preview. It returns the private
@@ -117,8 +131,9 @@ for one session with:
 pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
-It registers one `plinth_author` tool with the `describe`, `preview`, `pec`
-and `cancel` actions, mapping them to the existing `pi_author.py` entry. It uses
+It registers one `plinth_author` tool with the `describe`, `preview`, `pec`,
+`export` and `cancel` actions, mapping them to the existing `pi_author.py`
+entry. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
@@ -154,6 +169,30 @@ never reads model-selected paths, writes no file, and creates no binding,
 authorization or execution. `describe` remains available for structured
 inspection (`package`, `description`, digests and boundary flags); use `pec` for
 the directly copyable text.
+
+### Share a public package for a catalog submission
+
+Call `plinth_author` with `action:"export"` and optional public `overrides`;
+the returned content text is the exact public package bytes (identical to
+`author.py export` with `local:{}`), not the engine description and not a JSON
+wrapper. It contains exactly the six closed package envelope fields `id`,
+`version`, `name`, `kind`, `schemaVersion` and `engine`, is at most 16 KiB
+UTF-8 and has no trailing newline, local settings, private path, digest or log
+line:
+
+```json
+{"action":"export","overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}
+```
+
+This is deliberately separate from `pec` (the six-field PEC description for
+the Engines desktop preview). To share the package, the user must explicitly
+review the public fields, manually save the returned text unchanged to a file,
+derive its SHA-256 independently (including exact bytes/whitespace), and pass
+it to a chosen catalog submission workflow only if they decide to; for example
+`scripts/plugin_market/private_catalog.py DIR submit AUTHOR SHA256` reads raw
+package bytes from stdin. The tool never writes that file, hashes it, uploads,
+submits, binds, authorizes or executes anything, accepts no file/path/local
+input, and keeps `cancel` as a separate no-side-effect action.
 
 The extension is offline-simulated with the recorded tool interface and the
 real `pi_author.py` CLI, without loading Pi or touching the Orca runtime:

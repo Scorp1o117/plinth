@@ -19,9 +19,10 @@ class PiExtensionOffline(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("offline simulation (no Pi runtime, no plugin load): ok",
                       result.stdout)
-        self.assertIn("13 rejected requests and abort/refusal paths passed",
+        self.assertIn("18 rejected requests and abort/refusal paths passed",
                       result.stdout)
         self.assertIn("matches_author_pec", result.stdout)
+        self.assertIn("matches_author_export", result.stdout)
 
 
 if __name__ == "__main__":

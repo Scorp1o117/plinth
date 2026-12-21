@@ -21,7 +21,7 @@ const PYTHON = process.platform === "win32" ? "python" : "python3";
 const MAX_REQUEST = 16 * 1024;
 const MAX_OUTPUT = 64 * 1024;
 const TIMEOUT_MS = 15000;
-const ACTIONS = ["describe", "preview", "pec", "cancel"];
+const ACTIONS = ["describe", "preview", "pec", "export", "cancel"];
 const OVERRIDES = ["id", "version", "name", "executable", "args", "formats"];
 const PROFILE = ["build", "format", "model", "port", "context", "gpu_layers"];
 const FORMATS = ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"];
@@ -51,7 +51,7 @@ const PARAMETERS = {
     action: {
       type: "string",
       enum: ACTIONS,
-      description: "describe adapts the fixed template; preview maps a local profile; pec returns copyable public PEC text; cancel touches nothing",
+      description: "describe adapts the fixed template; preview maps a local profile; pec returns copyable public PEC text; export returns copyable public package text; cancel touches nothing",
     },
     overrides: {
       type: "object",
@@ -108,14 +108,16 @@ function requestFor(params) {
   if (!isRecord(params)) throw new RequestError("expected an object");
   if (!ACTIONS.includes(params.action)) throw new RequestError("unknown action");
   const allowed = params.action === "cancel" ? ["action"]
-    : params.action === "describe" || params.action === "pec" ? ["action", "overrides"]
+    : params.action === "describe" || params.action === "pec" || params.action === "export"
+      ? ["action", "overrides"]
       : ["action", "overrides", "profile"];
   for (const key of Object.keys(params)) {
     if (!allowed.includes(key)) throw new RequestError("unexpected field");
   }
   if (params.action === "cancel") return { action: "cancel", body: null };
   const overrides = pick(params.overrides, OVERRIDES);
-  if (params.action === "describe" || params.action === "pec") {
+  if (params.action === "describe" || params.action === "pec"
+      || params.action === "export") {
     const body = JSON.stringify({ overrides });
     if (Buffer.byteLength(body, "utf8") > MAX_REQUEST) {
       throw new RequestError("request exceeds 16 KiB");
@@ -209,20 +211,26 @@ function runAuthor(action, body, signal) {
       try {
         const output = JSON.parse(Buffer.concat(stdoutChunks).toString("utf8"));
         if (!isRecord(output) || output.action !== action) throw new Error("bad output");
-        if (action === "pec") {
+        if (action === "pec" || action === "export") {
           if (typeof output.text !== "string") throw new Error("bad output");
           const bytes = Buffer.byteLength(output.text, "utf8");
           if (bytes > MAX_REQUEST) throw new Error("bad output");
           const parsed = JSON.parse(output.text);
-          const fields = ["schema", "contract", "engine_id", "executable", "args", "formats"];
+          const fields = action === "pec"
+            ? ["schema", "contract", "engine_id", "executable", "args", "formats"]
+            : ["id", "version", "name", "kind", "schemaVersion", "engine"];
           if (!isRecord(parsed) || Object.keys(parsed).length !== fields.length
               || fields.some((key) => !Object.prototype.hasOwnProperty.call(parsed, key))) {
+            throw new Error("bad output");
+          }
+          if (action === "export" && (parsed.kind !== "engine"
+              || parsed.schemaVersion !== 1 || !isRecord(parsed.engine))) {
             throw new Error("bad output");
           }
           return finish({
             content: [{ type: "text", text: output.text }],
             details: {
-              action: "pec", bytes, writes_nothing: true,
+              action, bytes, writes_nothing: true,
               authorized: false, executed: false,
             },
           });
@@ -251,11 +259,12 @@ export default function plinthAuthorExtension(pi) {
   pi.registerTool({
     name: "plinth_author",
     label: "Plinth Author",
-    description: "Generate an adapted Plinth engine description from the fixed Firefly template (structured describe or copyable public PEC text with pec), preview it locally, or cancel. Only local description work: never imports, binds, launches, installs or authorizes anything, and never reads model-selected local paths or writes files.",
-    promptSnippet: "Generate, preview, copy or cancel a local Plinth engine author description",
+    description: "Generate an adapted Plinth engine description from the fixed Firefly template (structured describe, copyable public PEC text with pec, or copyable public package text with export), preview it locally, or cancel. Only local authoring work: never imports, binds, launches, submits, installs or authorizes anything, and never reads model-selected local paths or writes files.",
+    promptSnippet: "Generate, preview, copy or cancel a local Plinth engine author package",
     promptGuidelines: [
-      "Use plinth_author only for local template description generation, preview, copyable PEC text or cancel; never use it to import, bind, launch, install or authorize an engine.",
+      "Use plinth_author only for local template description generation, preview, copyable PEC/package text or cancel; never use it to import, bind, launch, submit, install or authorize an engine.",
       "plinth_author action pec returns only public PEC description text suitable for pasting into the Plinth Engines custom preview; it has no wrapper or local paths and is at most 16 KiB UTF-8.",
+      "plinth_author action export returns only the public package envelope text byte-identical to author.py export with empty local; the user must manually save, review and submit it if desired; the tool never uploads, writes files or submits.",
       "plinth_author preview profile.build and profile.model are display labels only and are never opened; private_profile and selected_file are not accepted.",
     ],
     parameters: PARAMETERS,

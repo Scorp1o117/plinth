@@ -35,7 +35,8 @@ const tool = registered.get("plinth_author");
 assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
-assert.deepEqual(tool.parameters.properties.action.enum, ["describe", "preview", "pec", "cancel"]);
+assert.deepEqual(tool.parameters.properties.action.enum,
+  ["describe", "preview", "pec", "export", "cancel"]);
 assert.deepEqual(tool.parameters.properties.overrides.properties.formats.items.enum,
   ["gguf", "strata_pack", "basalt_pack", "sherpa_onnx"]);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -123,6 +124,38 @@ try {
     matches_author_pec: true, keys: Object.keys(parsedPec),
   }));
 
+  const exportResult = await tool.execute(
+    "export-1", { action: "export", overrides: adapterUtf8 });
+  assert.equal(exportResult.isError, undefined);
+  assert.equal(exportResult.content.length, 1);
+  assert.equal(exportResult.content[0].type, "text");
+  const exportText = exportResult.content[0].text;
+  const exportBytes = Buffer.byteLength(exportText, "utf8");
+  assert.deepEqual(exportResult.details, {
+    action: "export", bytes: exportBytes, writes_nothing: true,
+    authorized: false, executed: false,
+  });
+  assert.ok(exportBytes <= 16 * 1024);
+  assert.ok(exportBytes > exportText.length);
+  assert.ok(!exportText.endsWith("\n"));
+  assert.ok(!exportText.includes("PRIVATE") && !exportText.includes("/synthetic"));
+  const parsedExport = JSON.parse(exportText);
+  assert.deepEqual(Object.keys(parsedExport),
+    ["id", "version", "name", "kind", "schemaVersion", "engine"]);
+  assert.equal(parsedExport.id, adapter.id);
+  assert.equal(parsedExport.engine.executable, adapterUtf8.executable);
+  const authorExport = spawnSync(PYTHON, ["-I", "-B", AUTHOR, "export"], {
+    input: JSON.stringify({ package: describedUtf8.package,
+      local: { build: "PRIVATE" } }), encoding: null, timeout: 15000,
+  });
+  assert.equal(authorExport.status, 0, String(authorExport.stderr));
+  assert.ok(Buffer.isBuffer(authorExport.stdout));
+  assert.ok(authorExport.stdout.equals(Buffer.from(exportText, "utf8")));
+  console.log("export:", JSON.stringify({
+    action: exportResult.details.action, bytes: exportBytes,
+    matches_author_export: true, keys: Object.keys(parsedExport),
+  }));
+
   const previewed = parseSuccess(await tool.execute(
     "preview-1", { action: "preview", overrides: adapter, profile }));
   assert.equal(previewed.action, "preview");
@@ -178,6 +211,22 @@ try {
     ["pec command", {
       action: "pec", overrides: adapter, command: "PRIVATE",
     }, "unexpected field"],
+    ["export profile", {
+      action: "export", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["export private", {
+      action: "export", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["export local", {
+      action: "export", overrides: adapter, local: { build: "PRIVATE" },
+    }, "unexpected field"],
+    ["export command", {
+      action: "export", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["oversized export", {
+      action: "export", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
+    }, "request exceeds 16 KiB"],
   ];
   for (const [name, params, expected] of rejected) {
     const result = await tool.execute(name, params);
@@ -205,7 +254,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`describe/preview/pec/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`describe/preview/pec/export/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

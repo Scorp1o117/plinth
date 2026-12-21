@@ -105,6 +105,58 @@ class PiAuthor(unittest.TestCase):
             cli(TOOL, "pec", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_export_text_matches_author_and_catalog_submit(self):
+        root = TOOL.resolve().parents[2]
+        catalog = root / "scripts/plugin_market/private_catalog.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            adapter = dict(ADAPTER, id="share-fixture", name="Synthetic 适配",
+                           executable="bin/合成")
+            result = json.loads(cli(TOOL, "export", data={"overrides": adapter},
+                                    cwd=cwd))
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("export", True, False, False))
+            text = result["text"]
+            raw = text.encode("utf-8")
+            self.assertEqual(result["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertNotIn("PRIVATE", text)
+            self.assertNotIn("/synthetic", text)
+            self.assertFalse(text.endswith("\n"))
+            parsed = json.loads(text)
+            self.assertEqual(list(parsed), ["id", "version", "name", "kind",
+                                            "schemaVersion", "engine"])
+            self.assertEqual((parsed["id"], parsed["name"],
+                              parsed["engine"]["executable"]),
+                             (adapter["id"], adapter["name"], adapter["executable"]))
+            package = json.loads(cli(TOOL, "describe",
+                                     data={"overrides": adapter}, cwd=cwd))["package"]
+            exported = cli(AUTHOR, "export", data={
+                "package": package, "local": {"build": "PRIVATE"}}, cwd=cwd)
+            self.assertEqual(raw, exported)
+            catalog_dir = directory / "private catalog"
+
+            def market(*args, data=b""):
+                command = [sys.executable, "-IBS", str(catalog), str(catalog_dir),
+                           *map(str, args)]
+                return subprocess.check_output(command, input=data, timeout=10)
+
+            market("init")
+            digest = sha256(raw).hexdigest()
+            share = json.loads(market("submit", "alice", digest, data=raw))["share"]
+            self.assertEqual(market("fetch", share), raw)
+            for extra in ({"profile": PARAMS}, {"private_profile": "PRIVATE"},
+                          {"selected_file": "PRIVATE"},
+                          {"local": {"build": "PRIVATE"}},
+                          {"command": "PRIVATE"}):
+                cli(TOOL, "export", data=dict({"overrides": adapter}, **extra),
+                    invalid=True, cwd=cwd)
+            cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_preview_normal_flow_reuses_author_and_binding_without_writes(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
