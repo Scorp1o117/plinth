@@ -2123,3 +2123,146 @@ test('actively edited summary reaches confirmation as the visible textarea text 
     document.querySelector = original;
   }
 });
+
+test('a cancelled or replaced local summary cannot fill a new session, overwrite an edited draft, or enter BYOK preview', async () => {
+  reset();
+  chat.destroy();
+  S.instance = {
+    state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const oldMessages = [
+    { role: 'user', content: 'OLD-ORIGINAL-USER', done: true },
+    { role: 'assistant', content: 'OLD-ORIGINAL-ANSWER', done: true },
+    { role: 'user', content: 'OLD-RECENT-USER', done: true },
+    { role: 'assistant', content: 'OLD-RECENT-ASSISTANT', done: true, stats: { total_tokens: 120 } },
+  ];
+  const newSessionMessage = { role: 'user', content: 'NEW-SESSION-USER-MARKER', done: true };
+  try {
+    // Active cancel while a local summary stream is pending; edit the draft and deliver a late summary.
+    S.chat = {
+      messages: oldMessages,
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    const oldOriginal = S.chat.messages;
+    const oldOriginalJson = JSON.stringify(oldOriginal);
+    chat.onInput({ target: { id: 'chat-in', value: 'DRAFT-DURING-SUMMARY' } });
+    chatBehavior = () => 'summary-late-1';
+    const pending = chat.summarize();
+    await settle();
+    chat.onInput({ target: { id: 'chat-in', value: 'EDITED-DRAFT-AFTER-CANCEL-MARKER' } });
+    assert.equal(chat.draftText(), 'EDITED-DRAFT-AFTER-CANCEL-MARKER');
+    chat.stopChat();
+    emit({ id: 'summary-late-1', delta: 'LATE-SUMMARY-CANCEL-MARKER', done: false });
+    emit({ id: 'summary-late-1', delta: '', done: true });
+    await pending;
+    assert.equal(S.chat.messages, oldOriginal, 'cancelled late summary must not replace old messages');
+    assert.equal(JSON.stringify(S.chat.messages), oldOriginalJson);
+    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-SUMMARY-CANCEL-MARKER'), false);
+    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
+    assert.equal(S.chat.summaryError, null);
+    assert.equal(chat.draftText(), 'EDITED-DRAFT-AFTER-CANCEL-MARKER');
+    assert.equal(S.chat.busy, false);
+    assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req?.id === 'summary-late-1'));
+    const beforePreview = calls.length;
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.equal(calls.slice(beforePreview).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+
+    // Switch to a new session while another summary stream is pending; late old summary events must not touch it.
+    reset();
+    S.instance = {
+      state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
+    };
+    S.chat = {
+      messages: oldMessages.map(m => ({ ...m })),
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    const oldSessionMessages = S.chat.messages;
+    const oldSessionJson = JSON.stringify(oldSessionMessages);
+    chat.onInput({ target: { id: 'chat-in', value: 'OLD-SESSION-DRAFT' } });
+    chatBehavior = () => 'summary-late-2';
+    const pendingSwitch = chat.summarize();
+    await settle();
+    clearChat();
+    S.chat.messages = [newSessionMessage];
+    chat.onInput({ target: { id: 'chat-in', value: 'NEW-SESSION-DRAFT-MARKER' } });
+    emit({ id: 'summary-late-2', delta: 'LATE-SUMMARY-SESSION-MARKER', done: false });
+    emit({ id: 'summary-late-2', delta: '', done: true });
+    await pendingSwitch;
+    assert.equal(JSON.stringify(oldSessionMessages), oldSessionJson);
+    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-SUMMARY-SESSION-MARKER'), false);
+    assert.equal(S.chat.messages.length, 1);
+    assert.equal(S.chat.messages[0], newSessionMessage);
+    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
+    assert.equal(S.chat.summaryError ?? null, null);
+    assert.equal(chat.draftText(), 'NEW-SESSION-DRAFT-MARKER');
+    assert.equal(S.chat.busy, false);
+    assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req?.id === 'summary-late-2'));
+    const beforePreview2 = calls.length;
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.equal(calls.slice(beforePreview2).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(JSON.stringify(calls).includes('NEW-SESSION-DRAFT-MARKER'), false);
+  } finally {
+    chatBehavior = null;
+    clearChat();
+    chat.destroy();
+  }
+});
+
+test('cancelling a summary before chat_send returns its id preserves the edited draft and never triggers BYOK preview', async () => {
+  reset();
+  chat.destroy();
+  S.instance = {
+    state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
+  };
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const original = [
+    { role: 'user', content: 'PRE-ID-ORIGINAL-USER', done: true },
+    { role: 'assistant', content: 'PRE-ID-ORIGINAL-ANSWER', done: true },
+    { role: 'user', content: 'PRE-ID-RECENT-USER', done: true },
+    { role: 'assistant', content: 'PRE-ID-RECENT-ASSISTANT', done: true, stats: { total_tokens: 120 } },
+  ];
+  let resolveSummaryId;
+  try {
+    S.chat = {
+      messages: original,
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    const originalJson = JSON.stringify(original);
+    chat.onInput({ target: { id: 'chat-in', value: 'DRAFT-BEFORE-ID' } });
+    chatBehavior = () => new Promise(resolve => { resolveSummaryId = resolve; });
+    const pendingSummary = actions['chat-compact']();
+    await settle();
+    assert.ok(calls.some(([name, req]) => name === 'chat_send' && req?.summary_tokens === 256), 'summary request reached bridge');
+    assert.equal(S.chat.busy, true);
+    assert.ok(S.chat.summary, 'summary job is pending before its id arrives');
+    // Cancel through the same action the Stop button uses while the summary id has not arrived.
+    actions['chat-stop']();
+    assert.equal(S.chat.busy, true, 'pre-id cancel waits for the id before busy clears');
+    assert.equal(calls.some(([name]) => name === 'chat_cancel'), false, 'no id yet: cancel command cannot be sent until id arrives');
+    chat.onInput({ target: { id: 'chat-in', value: 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER' } });
+    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
+    resolveSummaryId('summary-preid-1');
+    await pendingSummary;
+    assert.equal(S.chat.busy, false);
+    assert.equal(S.chat.summary, null);
+    assert.equal(JSON.stringify(S.chat.messages), originalJson);
+    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
+    assert.equal(S.chat.summaryError ?? null, null);
+    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
+    assert.deepEqual(calls.find(([name]) => name === 'chat_cancel'), ['chat_cancel', { id: 'summary-preid-1' }]);
+    // Late summary stream events after the late id/cancel must be dropped, not committed or previewed.
+    emit({ id: 'summary-preid-1', delta: 'LATE-PREID-SUMMARY-MARKER', done: false });
+    emit({ id: 'summary-preid-1', delta: '', done: true });
+    await settle();
+    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-PREID-SUMMARY-MARKER'), false);
+    assert.equal(JSON.stringify(S.chat.messages), originalJson);
+    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
+    assert.equal(calls.some(([name]) => name === 'byok_prepare_turn' || name === 'byok_review_turn'), false);
+    assert.equal(calls.some(([name]) => name === 'byok_get' || name === 'byok_check_target'), false);
+  } finally {
+    chatBehavior = null;
+    clearChat();
+    chat.destroy();
+  }
+});
