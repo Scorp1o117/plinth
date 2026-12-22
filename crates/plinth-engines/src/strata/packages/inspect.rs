@@ -147,6 +147,14 @@ struct Manifest {
     #[serde(default)]
     features: Vec<String>,
 }
+/// The backend aliases the package manifest declares for one track. Reads only
+/// the small manifest metadata; file digests are verified by the package store.
+pub(crate) fn manifest_aliases(root: &Path, track: &Track) -> Result<Vec<String>> {
+    let raw = read(&root.join(MANIFEST))?;
+    let manifest: Manifest = serde_json::from_slice(&raw)?;
+    Ok(aliases(track, &manifest.archs))
+}
+
 fn aliases(t: &Track, archs: &[String]) -> Vec<String> {
     match t.backends[0].as_str() {
         "cuda" => vec![t.variant.clone()],

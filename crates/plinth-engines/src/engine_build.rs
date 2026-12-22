@@ -388,7 +388,20 @@ pub fn installed_builds(lib: &Library, engine: EngineId) -> Vec<InstalledBuild> 
     if engine == EngineId::LlamaCpp {
         return crate::llama_cpp::builds::installed(lib);
     }
-    let v: Vec<InstalledBuild> = candidate_build_dirs(lib, engine).into_iter().filter_map(|path| installed_from(&path)).collect();
+    let mut paths = candidate_build_dirs(lib, engine);
+    if engine == EngineId::Strata {
+        paths.extend(strata_pair::registered_dirs(lib));
+    }
+    let v: Vec<InstalledBuild> = paths
+        .into_iter()
+        .filter_map(|path| {
+            if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.starts_with(strata_pair::PREFIX)) {
+                strata_pair::installed_registered(&path).ok()
+            } else {
+                installed_from(&path)
+            }
+        })
+        .collect();
     order_installed_builds(lib, engine, v)
 }
 
@@ -401,10 +414,22 @@ pub(crate) fn installed_builds_checked(lib: &Library, engine: EngineId, selected
     }
     let selected_name = selected.map(BuildRef::dir_name);
     let active_name = selected.is_none().then(|| crate::active::read(lib, engine)).flatten().map(|p| p.active);
+    let mut paths = candidate_build_dirs(lib, engine);
+    if engine == EngineId::Strata {
+        paths.extend(strata_pair::registered_dirs(lib));
+    }
     let mut v = Vec::new();
     let mut first_damage = None;
-    for path in candidate_build_dirs(lib, engine) {
-        match installed_from_checked(&path) {
+    for path in paths {
+        let pair = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(strata_pair::PREFIX));
+        let outcome = if pair {
+            strata_pair::installed_registered(&path)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        } else {
+            installed_from_checked(&path)
+        };
+        match outcome {
             Ok(Some(b)) => v.push(b),
             Ok(None) => {}
             Err(why) => {

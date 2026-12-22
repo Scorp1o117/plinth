@@ -798,12 +798,26 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
 /// verified host, then register, reopen and recheck their out-of-package pair.
 fn ensure_verified_strata_installed(app: &Arc<App>, h: &AppHandle, root: &Path, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
     let a = make(app, root, EngineId::Strata).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
+        return Ok(b);
+    }
+    if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
+        app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(EngineId::Strata), f.version, f.root.display()));
+        match a.import(&f, sink) {
+            Ok(b) => return Ok(b),
+            Err(plinth_engines::Error::Cancelled) => return Err(plinth_engines::Error::Cancelled),
+            Err(e @ plinth_engines::Error::ImportConflict(_)) => return Err(e),
+            Err(e) => app.log(h, "warn", "engines", format!("The {} on this PC cannot be linked as it is ({e}); installing verified packages instead", label(EngineId::Strata))),
+        }
+    }
     let build = install::download_build(a.as_ref(), facts)?;
     let updater = super::engupd::make_updater(app.as_ref(), root).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let offer = updater.trusted_strata_pair_offer(build.backend, false)?;
-    let total = offer.engine_target.size.saturating_add(offer.control_target.size);
-    if total > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
-        return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} verified package download ({} bytes). Reopen the install plan and confirm the current package.", label(EngineId::Strata), build.backend.label(), total)));
+    let plan = plinth_engines::strata::package_host::plan_verified_strata_pair(&updater, &offer)
+        .map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?;
+    let needed = plan.download_bytes;
+    if needed > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
+        return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} verified package download ({} bytes). Reopen the install plan and confirm the current package.", label(EngineId::Strata), build.backend.label(), needed)));
     }
     app.log(h, "info", "engines", format!("Installing Strata verified packages from the trusted feed: {} + {}", offer.control.source.name, offer.engine.source.name));
     let installed = plinth_engines::strata::package_host::install_verified_strata_pair(&updater, &offer, sink)
@@ -1189,6 +1203,25 @@ fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free
     let installed = installed_for(a.as_ref(), facts);
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
+    if id == EngineId::Strata && standalone && installed.is_empty() {
+        let build = install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
+        let updater = super::engupd::make_updater(app, root)?;
+        let offer = updater.trusted_strata_pair_offer(build.backend, false).map_err(|e| errors::from_engines(&e))?;
+        let pp = plinth_engines::strata::package_host::plan_verified_strata_pair(&updater, &offer)
+            .map_err(|e| errors::from_engines(&plinth_engines::Error::Unsupported(e.to_string())))?;
+        let dl = pp.download_bytes;
+        let ip = install::plan_install_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+        let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+        return Ok(json!({
+            "engine": id.as_str(), "engine_name": label(id), "installed": false,
+            "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
+            "download_bytes": dl, "confirm": big.json(), "note": ip.note,
+            "parts": [
+                { "name": "control", "label": "Strata Control", "bytes": offer.control_target.size, "present": pp.control_present },
+                { "name": "engine", "label": format!("{} engine, {} package ({})", label(id), build.backend.label(), offer.engine.source.name), "bytes": offer.engine_target.size, "present": pp.engine_present },
+            ],
+        }));
+    }
     if standalone && needs_download {
         install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
     }

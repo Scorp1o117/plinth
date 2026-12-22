@@ -1694,6 +1694,92 @@ pub fn install_verified_package(
     install_verified_prepared(updater, host, policy, store, asset, target, sink, budget)
 }
 
+/// What an explicit verified Engine + Control package install still needs to
+/// download. Existing destinations are reopened with the same signed manifest
+/// and archive proofs used by installation.
+#[derive(Debug, Clone)]
+pub struct StrataPairPlan {
+    pub backend: crate::types::Backend,
+    pub control_present: bool,
+    pub engine_present: bool,
+    pub control_bytes: u64,
+    pub engine_bytes: u64,
+    pub download_bytes: u64,
+}
+
+fn existing_verified_package(
+    host: &VerifiedPackageHost,
+    store: &Store<'_>,
+    asset: &Asset,
+    target: &TargetFile,
+) -> Result<Option<Installed>> {
+    check_target(host.current_manifest()?, asset, target)?;
+    let destination = store.destination(&asset.key);
+    if !exists(&destination)? {
+        return Ok(None);
+    }
+    let existing = store.open(&destination).map_err(|error| {
+        invalid(format!(
+            "an existing package at the destination cannot be verified and was left untouched: {error}"
+        ))
+    })?;
+    require(
+        existing.key == asset.key,
+        "destination holds another package",
+    )?;
+    require(
+        existing
+            .source
+            .as_ref()
+            .is_some_and(|old| same_verified_release(old, asset)),
+        "another release already occupies this package destination; refusing to replace it",
+    )?;
+    host.current_manifest()?;
+    Ok(Some(existing))
+}
+
+/// Plan the same verified package offer used by installation, including which
+/// destinations already verify and need no download.
+pub fn plan_verified_strata_pair(
+    updater: &Updater,
+    offer: &crate::update::other::StrataPairOffer,
+) -> Result<StrataPairPlan> {
+    let lib = updater.library();
+    let manifest = updater
+        .trusted_manifest()
+        .map_err(|e| unavailable(&e.sentence()))?;
+    let sequence = current_sequence(lib, &manifest)?;
+    let budget = updater.budget().map_err(crate_error)?;
+    let host = VerifiedPackageHost::new(lib.root(), &manifest, sequence)?
+        .with_budget(budget.clone());
+    let policy = SignedPackagePolicy::new(&manifest, sequence, &host)?;
+    let store = Store::new(lib.root(), &policy)?;
+    let control_present =
+        existing_verified_package(&host, &store, &offer.control, &offer.control_target)?
+            .is_some();
+    let engine_present =
+        existing_verified_package(&host, &store, &offer.engine, &offer.engine_target)?
+            .is_some();
+    let control_bytes = if control_present {
+        0
+    } else {
+        offer.control_target.size
+    };
+    let engine_bytes = if engine_present {
+        0
+    } else {
+        offer.engine_target.size
+    };
+    Ok(StrataPairPlan {
+        backend: offer.backend,
+        control_present,
+        engine_present,
+        control_bytes,
+        engine_bytes,
+        download_bytes: control_bytes.saturating_add(engine_bytes),
+    })
+}
+
 /// The installed verified Engine + Control packages and their out-of-package
 /// pair registration, reopened and rechecked before being returned.
 pub struct InstalledStrataPair {
@@ -1752,27 +1838,10 @@ fn install_verified_prepared(
     let _install_lock = install_lock(host.library(), &asset.key)?;
     host.current_manifest()?;
 
-    let destination = store.destination(&asset.key);
-    if exists(&destination)? {
-        let existing = store.open(&destination).map_err(|error| {
-            invalid(format!(
-                "an existing package at the destination cannot be verified and was left untouched: {error}"
-            ))
-        })?;
-        require(
-            existing.key == asset.key,
-            "destination holds another package",
-        )?;
-        require(
-            existing
-                .source
-                .as_ref()
-                .is_some_and(|old| same_verified_release(old, asset)),
-            "another release already occupies this package destination; refusing to replace it",
-        )?;
-        host.current_manifest()?;
+    if let Some(existing) = existing_verified_package(host, store, asset, target)? {
         return Ok(existing);
     }
+    let destination = store.destination(&asset.key);
 
     let stage = tempfile::Builder::new()
         .prefix(".strata-package-")

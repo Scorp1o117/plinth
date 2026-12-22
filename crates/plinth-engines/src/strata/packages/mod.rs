@@ -7,6 +7,7 @@ mod store;
 
 pub use catalog::{catalog, Asset, Feed, Producer};
 pub use inspect::{inspect, inspect_drafter, scan, scan_components, Candidate, FileEntry, Scan};
+pub(crate) use inspect::manifest_aliases;
 pub use store::{Activation, BlockedReference, Installed, Inventory, Policy, State, Store, BLOCKED_REFERENCE_REASON};
 #[cfg(test)]
 pub(crate) use store::{clear_after_publish_rename_hook, set_after_publish_rename_hook};

@@ -45,7 +45,7 @@ fn location(a: &Activation) -> PathBuf {
 }
 
 #[test]
-fn explicit_pair_reopens_both_paths_without_becoming_the_default() {
+fn explicit_pair_reopens_both_paths_and_is_discoverable_without_activation() {
     setup(|s, a, m, root| {
         assert!(reopen_in(s, a, CUDA, m).is_err());
         assert!(register_in(s, a, CUDA, m).unwrap().is_some());
@@ -63,7 +63,12 @@ fn explicit_pair_reopens_both_paths_without_becoming_the_default() {
         for package in [&a.package, ctl] {
             assert!(!package.root.join(ENGINE_JSON).exists());
         }
-        assert!(installed_builds(&Library::new(root), EngineId::Strata).is_empty());
+        let listed = installed_builds(&Library::new(root), EngineId::Strata);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(&listed[0], b);
+        assert_eq!(crate::engine_build::installed_builds_checked(&Library::new(root), EngineId::Strata, Some(&b.build)).unwrap(), listed);
+        use crate::adapter::EngineAdapter;
+        assert_eq!(crate::strata::StrataAdapter::new(Library::new(root)).installed(), listed);
         let inventory = s.inventory().unwrap();
         assert_eq!(inventory.rows.len(), 2);
         assert!(inventory.rejected.is_empty());
@@ -256,7 +261,9 @@ fn dual_hip_alias_pair_registers_and_reopens_in_both_orders_preserving_record() 
                 assert_eq!(fs::read(&file).unwrap(), original);
             }
             assert!(s.state(&a.package.key.track).unwrap().active.is_none());
-            assert!(installed_builds(&Library::new(root), EngineId::Strata).is_empty());
+            let listed = installed_builds(&Library::new(root), EngineId::Strata);
+            assert_eq!(listed.len(), 1);
+            assert_eq!(listed[0].root, dir);
         });
     }
 }
@@ -354,6 +361,33 @@ fn interruption_after_staging_leaves_no_final_slot_and_retry_succeeds() {
         let guard = reopen_in(s, a, CUDA, m).unwrap();
         guard.recheck_in(s).unwrap();
         assert_eq!(s.state(&a.package.key.track).unwrap().active, None);
+    });
+}
+
+#[test]
+fn ordinary_discovery_rejects_changed_pair_record_or_package_file() {
+    setup(|_, a, m, root| {
+        let host = FakeHost::default();
+        let s = Store::new(root, &host).unwrap();
+        register_in(&s, a, CUDA, m).unwrap();
+        let dir = location(a);
+        assert_eq!(installed_builds(&Library::new(root), EngineId::Strata).len(), 1);
+        let entry = a.package.root.join("strata.exe");
+        let saved = root.join("saved-strata.exe");
+        fs::rename(&entry, &saved).unwrap();
+        fs::write(&entry, b"replaced").unwrap();
+        assert!(installed_builds(&Library::new(root), EngineId::Strata).is_empty());
+        fs::remove_file(&entry).unwrap();
+        fs::rename(&saved, &entry).unwrap();
+        assert_eq!(installed_builds(&Library::new(root), EngineId::Strata).len(), 1);
+        let record = dir.join(ENGINE_JSON);
+        let bytes = fs::read(&record).unwrap();
+        let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        value["version"] = serde_json::json!("0.1.84");
+        fs::write(&record, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+        assert!(installed_builds(&Library::new(root), EngineId::Strata).is_empty());
+        fs::write(&record, bytes).unwrap();
+        assert_eq!(installed_builds(&Library::new(root), EngineId::Strata).len(), 1);
     });
 }
 
