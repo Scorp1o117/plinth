@@ -13,7 +13,11 @@
 //! explicit native consent dialog that states the registration is temporary for this window,
 //! is cleared when the window closes, and does not authorize execution or launch. Only that
 //! explicit consent registers the confirmed binding in memory; decline, cancel, close, errors
-//! and stale callbacks register nothing. An explicit native revoke item clears it again.
+//! and stale callbacks register nothing. An explicit native revoke item clears it again,
+//! even while another native dialog flow is busy, and CloseRequested clears the same instance
+//! even when the tray policy hides instead of destroying the window. Both invalidate in-flight
+//! attempts by epoch and advance the revocation watermark, while a fresh confirmation after
+//! revoke/close/reopen can register normally.
 //!
 //! The pure lifecycle/flow core below is compiled by the isolated synthetic-fixture tests.
 //! The `desktop` module (Tauri 2 native menu/dialog hooks) is excluded from `cfg(test)` so unit
@@ -123,6 +127,21 @@ fn menu_action_from_id(id: &str) -> Option<MenuAction> {
 
 pub(crate) fn handles_menu_id(id: &str) -> bool {
     menu_action_from_id(id).is_some()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuDispatch {
+    RevokeImmediate,
+    IgnoredBusy,
+    RunBlocking,
+}
+
+fn menu_dispatch(action: MenuAction, busy: bool) -> MenuDispatch {
+    match action {
+        MenuAction::Revoke => MenuDispatch::RevokeImmediate,
+        _ if busy => MenuDispatch::IgnoredBusy,
+        _ => MenuDispatch::RunBlocking,
+    }
 }
 
 /// Fixed host-flow errors. No variant carries a path, filename, window label, description or
@@ -402,6 +421,7 @@ impl<T> LifecycleCore<T> {
 /// or registers anything.
 pub(crate) struct WindowSession {
     generation: u64,
+    epoch: u64,
     pub(crate) host: HostBindingSession,
     pub(crate) registration: SessionBindingRegistration,
 }
@@ -410,6 +430,7 @@ impl WindowSession {
     pub(crate) fn new(generation: u64) -> Self {
         Self {
             generation,
+            epoch: 0,
             host: HostBindingSession::new("main"),
             registration: SessionBindingRegistration::new("main"),
         }
@@ -419,14 +440,128 @@ impl WindowSession {
         HostWindow::new("main", self.generation)
     }
 
-    /// Host window destroyed/replaced: cancel any pending read-only selection/plan and clear
-    /// any staged/registered binding for this incarnation, advancing the revocation watermark
-    /// so older confirmations and offers cannot be reused. This is memory-only cleanup; it
-    /// does not authorize, persist or execute anything.
-    pub(crate) fn retire(&mut self) {
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.saturating_add(1);
+    }
+
+    fn cancel_host_attempt(&mut self) {
         let window = self.host_window();
         let _ = self.host.cancel(&window);
+    }
+
+    /// Explicit revoke or user-visible close request: invalidate all in-flight menu attempts,
+    /// cancel any pending picker plan, clear the in-memory registration and advance its
+    /// revocation watermark. The live window generation remains usable for a fresh,
+    /// separately confirmed registration after reopen. This is memory-only cleanup.
+    pub(crate) fn revoke_current(&mut self) -> Result<(), HostFlowError> {
+        self.bump_epoch();
+        self.cancel_host_attempt();
+        let window = self.host_window();
+        revoke_window_registration(&mut self.registration, &window)
+    }
+
+    /// CloseRequested may hide to the tray instead of destroying the window; clear the same
+    /// way as an explicit revoke so the consent promise holds while keeping the window's
+    /// generation alive for a fresh confirmation after reopen.
+    pub(crate) fn close_requested(&mut self) -> Result<(), HostFlowError> {
+        self.revoke_current()
+    }
+
+    /// Host window destroyed/replaced: invalidate in-flight attempts, cancel any pending
+    /// read-only selection/plan and clear any staged/registered binding for this incarnation,
+    /// advancing the revocation watermark so older confirmations and offers cannot be reused.
+    pub(crate) fn retire(&mut self) {
+        self.bump_epoch();
+        self.cancel_host_attempt();
+        let window = self.host_window();
         let _ = self.registration.destroy(&window);
+    }
+
+    pub(crate) fn invalidate_attempt(&mut self, epoch: u64) {
+        if self.epoch == epoch {
+            let window = self.host_window();
+            let _ = self.host.invalidate(&window);
+        }
+    }
+
+    pub(crate) fn begin_attempt(
+        &mut self,
+        epoch: u64,
+        format: ModelFormat,
+        pec_path: &Path,
+    ) -> Result<SelectionTicket, HostFlowError> {
+        if self.epoch != epoch {
+            return Err(HostFlowError::WindowUnavailable);
+        }
+        let window = self.host_window();
+        begin_from_pec(&mut self.host, &window, format, pec_path)
+    }
+
+    pub(crate) fn complete_attempt(
+        &mut self,
+        epoch: u64,
+        ticket: SelectionTicket,
+        executable_path: &Path,
+    ) -> Result<HostBindingOffer, HostFlowError> {
+        if self.epoch != epoch {
+            return Err(HostFlowError::WindowUnavailable);
+        }
+        let window = self.host_window();
+        complete_from_executable(&mut self.host, &window, ticket, executable_path)
+    }
+
+    pub(crate) fn confirm_attempt(
+        &mut self,
+        epoch: u64,
+        handle: PlanHandle,
+        format: ModelFormat,
+        pec_path: &Path,
+    ) -> Result<HostBindingSummary, HostFlowError> {
+        if self.epoch != epoch {
+            return Err(HostFlowError::WindowUnavailable);
+        }
+        let window = self.host_window();
+        confirm_from_pec(&mut self.host, &window, handle, format, pec_path)
+    }
+
+    pub(crate) fn registered_attempt(
+        &mut self,
+        epoch: u64,
+    ) -> Result<Option<SessionRegistrationSummary>, HostFlowError> {
+        if self.epoch != epoch {
+            return Err(HostFlowError::WindowUnavailable);
+        }
+        let window = self.host_window();
+        self.registration
+            .registered(&window)
+            .map_err(map_registration_error)
+    }
+
+    pub(crate) fn confirm_and_register_attempt(
+        &mut self,
+        epoch: u64,
+        handle: PlanHandle,
+        format: ModelFormat,
+        pec_path: &Path,
+        explicit_consent: bool,
+    ) -> Result<Option<SessionRegistrationSummary>, HostFlowError> {
+        if self.epoch != epoch {
+            return Err(HostFlowError::WindowUnavailable);
+        }
+        let window = self.host_window();
+        confirm_and_maybe_register(
+            &mut self.host,
+            &mut self.registration,
+            &window,
+            handle,
+            format,
+            pec_path,
+            explicit_consent,
+        )
     }
 }
 
@@ -481,6 +616,21 @@ mod desktop {
             }
         }
 
+        fn close_requested(&self, token: &OwnerToken) {
+            let owner = {
+                let core = lock(&self.lifecycle);
+                if core.is_current(token) {
+                    core.current().map(|(_, owner)| owner)
+                } else {
+                    None
+                }
+            };
+            if let Some(owner) = owner {
+                let mut state = lock(&owner.session);
+                let _ = state.close_requested();
+            }
+        }
+
         fn is_current(&self, token: &OwnerToken) -> bool {
             lock(&self.lifecycle).is_current(token)
         }
@@ -504,14 +654,6 @@ mod desktop {
         }
     }
 
-    fn with_session<R: Runtime, T>(
-        owner: &HostOwner<R>,
-        action: impl FnOnce(&mut HostBindingSession) -> T,
-    ) -> T {
-        let mut state = lock(&owner.session);
-        action(&mut state.host)
-    }
-
     fn with_state<R: Runtime, T>(
         owner: &HostOwner<R>,
         action: impl FnOnce(&mut WindowSession) -> T,
@@ -520,9 +662,31 @@ mod desktop {
         action(&mut state)
     }
 
-    fn invalidate_session<R: Runtime>(owner: &HostOwner<R>, host_window: &HostWindow) {
+    fn attempt_current<R: Runtime>(
+        registry: &HostRegistry<R>,
+        owner: &HostOwner<R>,
+        token: &OwnerToken,
+        epoch: u64,
+    ) -> bool {
+        registry.is_current(token) && with_state(owner, |state| state.epoch() == epoch)
+    }
+
+    fn invalidate_attempt<R: Runtime>(owner: &HostOwner<R>, epoch: u64) {
         let mut state = lock(&owner.session);
-        let _ = state.host.invalidate(host_window);
+        state.invalidate_attempt(epoch);
+    }
+
+    fn show_error_if_attempt<R: Runtime>(
+        registry: &HostRegistry<R>,
+        owner: &HostOwner<R>,
+        token: &OwnerToken,
+        epoch: u64,
+        window: &Window<R>,
+        error: HostFlowError,
+    ) {
+        if attempt_current(registry, owner, token, epoch) {
+            show_error(registry, token, window, error);
+        }
     }
 
     fn format_label(format: ModelFormat) -> String {
@@ -713,15 +877,15 @@ mod desktop {
         token: OwnerToken,
         owner: Arc<HostOwner<R>>,
         format: ModelFormat,
+        epoch: u64,
     ) {
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let window = owner.window.clone();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        let host_window = HostWindow::new("main", token.generation());
 
         let pec_filter = crate::i18n::tr("engines.custom_preview_description_label", &[]);
         let Some(pec_path) = pick_file(
@@ -731,20 +895,19 @@ mod desktop {
         ) else {
             return;
         };
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
-        let ticket = match with_session(&owner, |session| {
-            begin_from_pec(session, &host_window, format, &pec_path)
+        let ticket = match with_state(&owner, |state| {
+            state.begin_attempt(epoch, format, &pec_path)
         }) {
             Ok(ticket) => ticket,
             Err(error) => {
-                show_error(&registry, &token, &window, error);
+                show_error_if_attempt(&registry, &owner, &token, epoch, &window, error);
                 return;
             }
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let Some(executable_path) = pick_file(
@@ -752,24 +915,22 @@ mod desktop {
             crate::i18n::tr("host_binding.pick_executable_title", &[]),
             None,
         ) else {
-            invalidate_session(&owner, &host_window);
+            invalidate_attempt(&owner, epoch);
             return;
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
-        let offer = match with_session(&owner, |session| {
-            complete_from_executable(session, &host_window, ticket, &executable_path)
+        let offer = match with_state(&owner, |state| {
+            state.complete_attempt(epoch, ticket, &executable_path)
         }) {
             Ok(offer) => offer,
             Err(error) => {
-                show_error(&registry, &token, &window, error);
+                show_error_if_attempt(&registry, &owner, &token, epoch, &window, error);
                 return;
             }
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let confirmed = ask_confirm(
@@ -779,25 +940,26 @@ mod desktop {
             &crate::i18n::tr("host_binding.confirm", &[]),
             &crate::i18n::tr("common.cancel", &[]),
         );
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         if !confirmed {
-            invalidate_session(&owner, &host_window);
+            invalidate_attempt(&owner, epoch);
             return;
         }
-        let confirmed_summary = match with_session(&owner, |session| {
-            confirm_from_pec(session, &host_window, offer.handle, format, &pec_path)
+        let confirmed_summary = match with_state(&owner, |state| {
+            state.confirm_attempt(epoch, offer.handle, format, &pec_path)
         }) {
             Ok(summary) => summary,
             Err(error) => {
-                invalidate_session(&owner, &host_window);
-                show_error(&registry, &token, &window, error);
+                if attempt_current(&registry, &owner, &token, epoch) {
+                    invalidate_attempt(&owner, epoch);
+                    show_error(&registry, &token, &window, error);
+                }
                 return;
             }
         };
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         show_info(
@@ -814,21 +976,18 @@ mod desktop {
         token: OwnerToken,
         owner: Arc<HostOwner<R>>,
         format: ModelFormat,
+        epoch: u64,
     ) {
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let window = owner.window.clone();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        let host_window = HostWindow::new("main", token.generation());
 
-        let existing = with_state(&owner, |state| {
-            let host_window = state.host_window();
-            state.registration.registered(&host_window)
-        });
-        if !registry.is_current(&token) {
+        let existing = with_state(&owner, |state| state.registered_attempt(epoch));
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         match existing {
@@ -843,7 +1002,7 @@ mod desktop {
             }
             Ok(None) => {}
             Err(error) => {
-                show_error(&registry, &token, &window, map_registration_error(error));
+                show_error_if_attempt(&registry, &owner, &token, epoch, &window, error);
                 return;
             }
         }
@@ -856,20 +1015,19 @@ mod desktop {
         ) else {
             return;
         };
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
-        let ticket = match with_session(&owner, |session| {
-            begin_from_pec(session, &host_window, format, &pec_path)
+        let ticket = match with_state(&owner, |state| {
+            state.begin_attempt(epoch, format, &pec_path)
         }) {
             Ok(ticket) => ticket,
             Err(error) => {
-                show_error(&registry, &token, &window, error);
+                show_error_if_attempt(&registry, &owner, &token, epoch, &window, error);
                 return;
             }
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let Some(executable_path) = pick_file(
@@ -877,24 +1035,22 @@ mod desktop {
             crate::i18n::tr("host_binding.pick_executable_title", &[]),
             None,
         ) else {
-            invalidate_session(&owner, &host_window);
+            invalidate_attempt(&owner, epoch);
             return;
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
-        let offer = match with_session(&owner, |session| {
-            complete_from_executable(session, &host_window, ticket, &executable_path)
+        let offer = match with_state(&owner, |state| {
+            state.complete_attempt(epoch, ticket, &executable_path)
         }) {
             Ok(offer) => offer,
             Err(error) => {
-                show_error(&registry, &token, &window, error);
+                show_error_if_attempt(&registry, &owner, &token, epoch, &window, error);
                 return;
             }
         };
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let consent = ask_confirm(
@@ -904,60 +1060,58 @@ mod desktop {
             &crate::i18n::tr("host_binding.register_confirm", &[]),
             &crate::i18n::tr("host_binding.register_decline", &[]),
         );
-        if !registry.is_current(&token) {
-            invalidate_session(&owner, &host_window);
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let result = with_state(&owner, |state| {
-            let WindowSession {
-                host, registration, ..
-            } = state;
-            confirm_and_maybe_register(
-                host,
-                registration,
-                &host_window,
+            state.confirm_and_register_attempt(
+                epoch,
                 offer.handle,
                 format,
                 &pec_path,
                 consent,
             )
         });
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         match result {
-            Ok(Some(summary)) => show_info(
-                &window,
-                &crate::i18n::tr("host_binding.register_done_title", &[]),
-                &registration_done_body(&summary),
-                &crate::i18n::tr("host_binding.close", &[]),
-                false,
-            ),
+            Ok(Some(summary)) => {
+                show_info(
+                    &window,
+                    &crate::i18n::tr("host_binding.register_done_title", &[]),
+                    &registration_done_body(&summary),
+                    &crate::i18n::tr("host_binding.close", &[]),
+                    false,
+                );
+            }
             Ok(None) => {}
-            Err(error) => show_error(&registry, &token, &window, error),
+            Err(error) => show_error_if_attempt(
+                &registry,
+                &owner,
+                &token,
+                epoch,
+                &window,
+                error,
+            ),
         }
     }
 
-    fn run_revoke_flow<R: Runtime>(
+    fn finish_revoke_flow<R: Runtime>(
         registry: Arc<HostRegistry<R>>,
         token: OwnerToken,
         owner: Arc<HostOwner<R>>,
+        epoch: u64,
+        result: Result<(), HostFlowError>,
     ) {
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         let window = owner.window.clone();
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        if !registry.is_current(&token) {
-            return;
-        }
-        let result = with_state(&owner, |state| {
-            let host_window = state.host_window();
-            revoke_window_registration(&mut state.registration, &host_window)
-        });
-        if !registry.is_current(&token) {
+        if !attempt_current(&registry, &owner, &token, epoch) {
             return;
         }
         match result {
@@ -990,11 +1144,11 @@ mod desktop {
                 if let Some(old) = replaced {
                     ready_registry.retire(old);
                 }
-                let destroy_registry = ready_registry.clone();
-                window.on_window_event(move |event| {
-                    if matches!(event, WindowEvent::Destroyed) {
-                        destroy_registry.detach(&token);
-                    }
+                let event_registry = ready_registry.clone();
+                window.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { .. } => event_registry.close_requested(&token),
+                    WindowEvent::Destroyed => event_registry.detach(&token),
+                    _ => {}
                 });
             })
             .build()
@@ -1075,24 +1229,60 @@ mod desktop {
         let Some((token, owner)) = registry.current() else {
             return;
         };
-        if owner
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return;
-        }
-        let guard = BusyGuard(owner.clone());
-        tauri::async_runtime::spawn_blocking(move || {
-            let _guard = guard;
-            match action {
-                MenuAction::ReadOnly(format) => run_flow(registry, token, owner, format),
-                MenuAction::Register(format) => {
-                    run_registration_flow(registry, token, owner, format)
+        let busy = owner.busy.load(Ordering::Acquire);
+        match menu_dispatch(action, busy) {
+            MenuDispatch::IgnoredBusy => {}
+            MenuDispatch::RevokeImmediate => {
+                // Explicit withdrawal is independent of the blocking-dialog BusyGuard:
+                // clear the current window instance synchronously before any feedback UI.
+                if !registry.is_current(&token) {
+                    return;
                 }
-                MenuAction::Revoke => run_revoke_flow(registry, token, owner),
+                let result = with_state(&owner, |state| state.revoke_current());
+                if !registry.is_current(&token) {
+                    return;
+                }
+                if busy {
+                    return;
+                }
+                if owner
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let epoch = with_state(&owner, |state| state.epoch());
+                let guard = BusyGuard(owner.clone());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = guard;
+                    finish_revoke_flow(registry, token, owner, epoch, result);
+                });
             }
-        });
+            MenuDispatch::RunBlocking => {
+                let epoch = with_state(&owner, |state| state.epoch());
+                if owner
+                    .busy
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    return;
+                }
+                let guard = BusyGuard(owner.clone());
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = guard;
+                    match action {
+                        MenuAction::ReadOnly(format) => {
+                            run_flow(registry, token, owner, format, epoch)
+                        }
+                        MenuAction::Register(format) => {
+                            run_registration_flow(registry, token, owner, format, epoch)
+                        }
+                        MenuAction::Revoke => {}
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -1151,6 +1341,11 @@ mod tests {
         let offer = pick_offer(host, window, fixture);
         host.confirm_binding(window, offer.handle, PEC, ModelFormat::Gguf)
             .unwrap()
+    }
+
+    fn current_registration(state: &mut WindowSession) -> Option<SessionRegistrationSummary> {
+        let epoch = state.epoch();
+        state.registered_attempt(epoch).unwrap()
     }
 
     #[test]
@@ -1678,6 +1873,324 @@ mod tests {
                 .registered(&new_window)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn revoke_invalidates_inflight_selection_and_allows_fresh_consent() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let first_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(first_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        assert_eq!(state.revoke_current(), Ok(()));
+        assert_ne!(state.epoch(), first_epoch);
+        assert_eq!(
+            state
+                .complete_attempt(first_epoch, ticket, &fixture.exe)
+                .unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+        assert_eq!(current_registration(&mut state), None);
+
+        // Repeated explicit revoke while no dialog is tracked is safe and idempotent.
+        assert_eq!(state.revoke_current(), Ok(()));
+        assert_eq!(state.revoke_current(), Ok(()));
+        assert_eq!(current_registration(&mut state), None);
+
+        // A fresh selection and fresh explicit consent work after revoke.
+        let fresh_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(fresh_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let offer = state
+            .complete_attempt(fresh_epoch, ticket, &fixture.exe)
+            .unwrap();
+        assert_eq!(
+            state
+                .confirm_and_register_attempt(
+                    first_epoch,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec,
+                    true,
+                )
+                .unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+        let registered = state
+            .confirm_and_register_attempt(
+                fresh_epoch,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap()
+            .expect("fresh explicit registration after revoke");
+        assert!(registered.registered);
+        assert!(state.registered_attempt(fresh_epoch).unwrap().unwrap().registered);
+    }
+
+    #[test]
+    fn revoke_invalidates_preissued_confirmation_and_late_register_callback() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+        let mut old_host = HostBindingSession::new("main");
+        let pre_revoke = confirmation(&mut old_host, &window, &fixture);
+        let old_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(old_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let offer = state
+            .complete_attempt(old_epoch, ticket, &fixture.exe)
+            .unwrap();
+
+        assert_eq!(state.revoke_current(), Ok(()));
+        assert_eq!(
+            register_confirmed_binding(&mut state.registration, &window, pre_revoke),
+            Err(HostFlowError::RegistrationWindowUnavailable)
+        );
+        assert_eq!(current_registration(&mut state), None);
+        assert_eq!(
+            state
+                .confirm_and_register_attempt(
+                    old_epoch,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec,
+                    true,
+                )
+                .unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+        assert_eq!(current_registration(&mut state), None);
+
+        let fresh_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(fresh_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let offer = state
+            .complete_attempt(fresh_epoch, ticket, &fixture.exe)
+            .unwrap();
+        let fresh = state
+            .confirm_and_register_attempt(
+                fresh_epoch,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap()
+            .expect("fresh confirmation after revoked old confirmation");
+        assert!(fresh.registered);
+    }
+
+    #[test]
+    fn close_requested_clears_active_selection_and_confirmation_and_allows_fresh_consent() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+        let epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let offer = state
+            .complete_attempt(epoch, ticket, &fixture.exe)
+            .unwrap();
+        let first = state
+            .confirm_and_register_attempt(
+                epoch,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap()
+            .expect("initial explicit registration");
+        assert!(first.registered);
+
+        let mut pre_close_host = HostBindingSession::new("main");
+        let pre_close = confirmation(&mut pre_close_host, &window, &fixture);
+        let close_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(close_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let pending = state
+            .complete_attempt(close_epoch, ticket, &fixture.exe)
+            .unwrap();
+
+        // CloseRequested may hide to tray instead of destroying the window; it must still
+        // clear the registration and invalidate this in-flight attempt.
+        assert_eq!(state.close_requested(), Ok(()));
+        assert_ne!(state.epoch(), close_epoch);
+        assert_eq!(state.host_window().generation(), 1);
+        assert_eq!(current_registration(&mut state), None);
+        assert_eq!(
+            state.registered_attempt(close_epoch).unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+        assert_eq!(
+            register_confirmed_binding(&mut state.registration, &window, pre_close),
+            Err(HostFlowError::RegistrationWindowUnavailable)
+        );
+        assert_eq!(
+            state
+                .confirm_and_register_attempt(
+                    close_epoch,
+                    pending.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec,
+                    true,
+                )
+                .unwrap_err(),
+            HostFlowError::WindowUnavailable
+        );
+        assert_eq!(current_registration(&mut state), None);
+
+        // Repeated close cleanup is safe and remains empty.
+        assert_eq!(state.close_requested(), Ok(()));
+        assert_eq!(current_registration(&mut state), None);
+
+        // Fresh selection, confirmation and explicit consent work after the close/reopen.
+        let fresh_epoch = state.epoch();
+        let ticket = state
+            .begin_attempt(fresh_epoch, ModelFormat::Gguf, &fixture.pec)
+            .unwrap();
+        let offer = state
+            .complete_attempt(fresh_epoch, ticket, &fixture.exe)
+            .unwrap();
+        let fresh = state
+            .confirm_and_register_attempt(
+                fresh_epoch,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap()
+            .expect("fresh explicit registration after close/reopen");
+        assert!(fresh.registered);
+    }
+
+    #[test]
+    fn close_requested_old_callbacks_do_not_pollute_new_generation() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut core: LifecycleCore<std::sync::Mutex<WindowSession>> = LifecycleCore::new();
+        let (old_token, old_owner, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        assert!(replaced.is_none());
+        let old_window;
+        let old_epoch;
+        let old_offer;
+        let old_confirmed;
+        {
+            let mut state = old_owner.lock().unwrap();
+            old_window = state.host_window();
+            old_epoch = state.epoch();
+            let mut host = HostBindingSession::new("main");
+            old_confirmed = confirmation(&mut host, &old_window, &fixture);
+            old_offer = pick_offer(&mut state.host, &old_window, &fixture);
+            assert_eq!(state.close_requested(), Ok(()));
+            assert_eq!(state.close_requested(), Ok(()));
+            assert_eq!(current_registration(&mut state), None);
+        }
+        {
+            let mut old_state = old_owner.lock().unwrap();
+            assert_eq!(
+                old_state
+                    .confirm_and_register_attempt(
+                        old_epoch,
+                        old_offer.handle,
+                        ModelFormat::Gguf,
+                        &fixture.pec,
+                        true,
+                    )
+                    .unwrap_err(),
+                HostFlowError::WindowUnavailable
+            );
+            assert_eq!(
+                register_confirmed_binding(&mut old_state.registration, &old_window, old_confirmed),
+                Err(HostFlowError::RegistrationWindowUnavailable)
+            );
+            assert_eq!(current_registration(&mut old_state), None);
+        }
+
+        let (new_token, new_owner, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        let old = replaced.expect("same-label reopen returns old owner");
+        old.lock().unwrap().retire();
+        assert!(!core.is_current(&old_token));
+        assert!(core.close(&old_token).is_none());
+        assert!(core.is_current(&new_token));
+
+        {
+            let mut state = new_owner.lock().unwrap();
+            let window = state.host_window();
+            assert_eq!(window.generation(), 2);
+            let epoch = state.epoch();
+            let ticket = state
+                .begin_attempt(epoch, ModelFormat::Gguf, &fixture.pec)
+                .unwrap();
+            let offer = state
+                .complete_attempt(epoch, ticket, &fixture.exe)
+                .unwrap();
+            let fresh = state
+                .confirm_and_register_attempt(
+                    epoch,
+                    offer.handle,
+                    ModelFormat::Gguf,
+                    &fixture.pec,
+                    true,
+                )
+                .unwrap()
+                .expect("fresh registration on reopened generation");
+            assert!(fresh.registered);
+        }
+        // Late old cleanup cannot affect the newly registered generation.
+        {
+            let mut old_state = old_owner.lock().unwrap();
+            let _ = old_state.revoke_current();
+            let _ = old_state.close_requested();
+        }
+        {
+            let mut state = new_owner.lock().unwrap();
+            let epoch = state.epoch();
+            assert!(state.registered_attempt(epoch).unwrap().unwrap().registered);
+            assert_eq!(state.revoke_current(), Ok(()));
+            assert_eq!(current_registration(&mut state), None);
+        }
+    }
+
+    #[test]
+    fn menu_dispatch_revoke_bypasses_busy_guard_while_blocking_actions_are_dropped() {
+        assert_eq!(
+            menu_dispatch(MenuAction::Revoke, true),
+            MenuDispatch::RevokeImmediate
+        );
+        assert_eq!(
+            menu_dispatch(MenuAction::Revoke, false),
+            MenuDispatch::RevokeImmediate
+        );
+        assert_eq!(
+            menu_dispatch(MenuAction::ReadOnly(ModelFormat::Gguf), true),
+            MenuDispatch::IgnoredBusy
+        );
+        assert_eq!(
+            menu_dispatch(MenuAction::Register(ModelFormat::Gguf), true),
+            MenuDispatch::IgnoredBusy
+        );
+        assert_eq!(
+            menu_dispatch(MenuAction::ReadOnly(ModelFormat::Gguf), false),
+            MenuDispatch::RunBlocking
+        );
+        assert_eq!(
+            menu_dispatch(MenuAction::Register(ModelFormat::Gguf), false),
+            MenuDispatch::RunBlocking
         );
     }
 
