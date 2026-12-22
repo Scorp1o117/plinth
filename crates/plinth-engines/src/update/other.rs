@@ -225,7 +225,7 @@ fn polystrata_tokenizer_rebuild() -> DerivedCompat {
         CompatStatus::SmallRebuild,
         "tokenizer",
         format!(
-            "The updated PolyStrata build needs a new tokenizer. If the update restarts a running model, Plinth can rebuild it then. Otherwise use Prepare (or `plinth engine prepare`) before starting. API requests do not rebuild it. About {} for the verified files; the size may differ for your model.",
+            "The updated PolyStrata build may need a new tokenizer for some models. Check that model's preparation status; if it is already prepared, there is no need to rebuild it. If the update restarts a running model, Plinth can rebuild it then. Otherwise use Prepare (or `plinth engine prepare`) before starting. API requests do not rebuild it. About {} for the verified files; the size may differ for your model.",
             plinth_core::tmpl::fmt_bytes(TOKENIZER_BYTES as f64, false)
         ),
     )
@@ -2801,10 +2801,18 @@ mod tests {
         let s = polystrata_tokenizer_rebuild();
         assert_eq!((s.status, s.what.as_str()), (CompatStatus::SmallRebuild, "tokenizer"));
         assert_eq!((s.conversion_bytes, s.conversion_minutes), (Some(14_000_000), Some(1)));
+        // `plinth engine check-updates` and `plinth engine update` print this detail verbatim
+        // (crates/plinth-cli/src/engine_update.rs:161,282).
+        assert!(s.detail.contains("may need a new tokenizer for some models"));
+        assert!(s.detail.contains("Check that model's preparation status"));
+        assert!(s.detail.contains("if it is already prepared, there is no need to rebuild it"));
+        assert!(!s.detail.contains("The updated PolyStrata build needs a new tokenizer"));
         assert!(s.detail.contains("If the update restarts a running model"));
         assert!(s.detail.contains("Otherwise use Prepare"));
+        assert!(s.detail.contains("plinth engine prepare"));
         assert!(s.detail.contains("API requests do not rebuild"));
         assert!(s.detail.contains("14 MB for the verified files"));
+        assert!(s.detail.contains("the size may differ for your model"));
         assert!(!s.detail.contains("at the next start"));
         let u = DerivedCompat::new(CompatStatus::Unknown, "gguf", "x");
         assert_eq!((u.conversion_bytes, u.conversion_minutes), (None, None));
