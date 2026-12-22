@@ -77,6 +77,8 @@ Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Li
 2. **选择模型。** 跟随首次使用引导搜索模型，或导入已有的本地模型。确认下载前先查看兼容性提示。
 3. **开始对话。** 用推荐参数启动模型，等模型就绪后发出第一条消息。需要调整上下文时，打开该模型的启动参数页。
 
+如果你已经把分片 GGUF 手动放进模型库（`models/local/<模型>/`），桌面端模型列表可能不显示它，导入对话框也会拒绝已在模型库内的文件夹。[手动放入的分片 GGUF：用显式路径做只读预览](docs/hand-placed-model-preview.md) 说明如何用 `plinth run <第一片> --dry-run` 检查它，而不移动、复制或登记文件。
+
 ### 在 Linux 上（x86_64）
 
 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[.deb](https://plinth.sc117.org/download/deb/) · [AppImage](https://plinth.sc117.org/download/appimage/)。
