@@ -3371,6 +3371,31 @@ mod tests {
     }
 
     #[test]
+    fn kv_evidence_copy_follows_the_build_version_without_changing_the_decision() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, mut prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
+        prepared.build.build.version = "v0.10.0".into();
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the word and launch behavior are unchanged");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("Upstream Basalt v0.10.0") && notes.contains("Plinth has not tested this imported build"), "{notes}");
+        assert!(notes.contains("upstream documentation is not a support promise") && notes.contains("does not check other GPUs"), "{notes}");
+        assert!(!notes.contains("has no batch attention kernels") && !notes.contains("documents nvfp4 for one card only") && !notes.contains("was not measured on that model") && !notes.contains("stays idle") && !notes.contains("not changing"), "{notes}");
+        let plan = kv_plan_warnings(&prepared.build, &prepared.model, &prepared.options).join("\n");
+        assert!(plan.contains("kv: \"nvfp4\"") && plan.contains("Upstream Basalt v0.10.0"), "{plan}");
+        // Another imported version is not assumed to inherit either v0.7.1 or v0.10.0 evidence.
+        prepared.build.build.version = "v0.7.2".into();
+        let spec = a.launch_spec(&prepared, &a.presets()[0], &HardwareFacts::default());
+        let v: Value = serde_json::from_str(&spec.files[0].contents).unwrap();
+        assert_eq!(v["models"][0]["kv"], "nvfp4", "the word and launch behavior are still unchanged");
+        let notes = a.launch_notes(&prepared, &HardwareFacts::default()).join("\n");
+        assert!(notes.contains("checked only the Basalt v0.7.1 guide/build") && notes.contains("has not measured nvfp4") && notes.contains("has no KV evidence for this build"), "{notes}");
+        assert!(notes.contains("does not check other GPUs"), "{notes}");
+        assert!(!notes.contains("Upstream Basalt v0.10.0") && !notes.contains("not measured on that model") && !notes.contains("verified nvfp4") && !notes.contains("has verified") && !notes.contains("stays idle"), "{notes}");
+    }
+
+    #[test]
     fn the_notes_say_the_value_is_the_requested_one_not_the_engines_report() {
         let t = tempfile::tempdir().unwrap();
         let (a, prepared) = kv_fixture(t.path(), Some(CacheType::Nvfp4));
