@@ -60,7 +60,12 @@ const settingsView = fakeEl({ id: 'settings-view' });
 const fontInput = fakeEl({ id: 's-ui-font', tagName: 'INPUT', type: 'text', value: '' });
 const fontPreview = fakeEl({ id: 'ui-font-preview', tagName: 'DIV' });
 const fontStatus = fakeEl({ id: 'ui-font-status', tagName: 'SPAN' });
-settingsView.contains = (node) => [fontInput, fontPreview, fontStatus, settingsView].includes(node);
+const fontButtons = {
+  'ui-font-apply': fakeEl({ id: 'ui-font-apply', tagName: 'BUTTON', disabled: false }),
+  'ui-font-cancel': fakeEl({ id: 'ui-font-cancel', tagName: 'BUTTON', disabled: false }),
+  'ui-font-reset': fakeEl({ id: 'ui-font-reset', tagName: 'BUTTON', disabled: false }),
+};
+settingsView.contains = (node) => [fontInput, fontPreview, fontStatus, ...Object.values(fontButtons), settingsView].includes(node);
 Object.defineProperty(settingsView, 'innerHTML', {
   get() { return this._html || ''; },
   set(v) { this._html = v; },
@@ -77,6 +82,8 @@ globalThis.document = {
     if (s === '#main') return main;
     if (s === '#project-body') return projectBody;
     if (s === '#settings-project') return project;
+    const action = /^\[data-action="(ui-font-(?:apply|cancel|reset))"\]$/.exec(s);
+    if (action) return fontButtons[action[1]];
     return null;
   },
   querySelectorAll: () => [],
@@ -89,6 +96,8 @@ const clone = (v) => structuredClone(v);
 let disk = { ui_font: '' };
 let failSet = null;
 let failGet = null;
+let readback = null;
+let gateArm = null;
 const calls = [];
 globalThis.window.__TAURI__ = {
   core: {
@@ -97,11 +106,21 @@ globalThis.window.__TAURI__ = {
       calls.push([cmd, clone(req)]);
       if (cmd === 'settings_get') {
         if (failGet) throw failGet;
-        return clone(disk);
+        return clone(readback ?? disk);
       }
       if (cmd === 'settings_set') {
-        if (failSet) throw JSON.stringify({ code: 'settings_not_saved', params: { detail: failSet } });
         const patch = clone(req.patch || {});
+        if (gateArm) {
+          const g = gateArm;
+          gateArm = null;
+          g.request = patch;
+          g.markStarted();
+          await g.promise;
+          if (g.fail) throw JSON.stringify({ code: 'settings_not_saved', params: { detail: g.detail || 'delayed failure' } });
+          disk = { ...disk, ...patch };
+          return clone(disk);
+        }
+        if (failSet) throw JSON.stringify({ code: 'settings_not_saved', params: { detail: failSet } });
         disk = { ...disk, ...patch };
         return clone(disk);
       }
@@ -124,6 +143,20 @@ const setCalls = () => calls.filter(([cmd]) => cmd === 'settings_set');
 const defaultText = '"Resource Han Rounded", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
 const defaultDisplay = '"Resource Han Rounded", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
 
+function holdNextSet() {
+  let markStarted;
+  let release;
+  const gate = {
+    request: null, fail: false, detail: '',
+    started: new Promise((r) => { markStarted = r; }),
+    promise: new Promise((r) => { release = r; }),
+    markStarted: () => markStarted(),
+    release: () => release(),
+  };
+  gateArm = gate;
+  return gate;
+}
+
 function reset(uiFont = '') {
   settings.actions['ui-font-cancel']();
   disk = { ui_font: uiFont };
@@ -133,8 +166,12 @@ function reset(uiFont = '') {
   toasts.length = 0;
   failSet = null;
   failGet = null;
+  readback = null;
+  gateArm = null;
   document.documentElement.style = trackingStyle();
   fontInput.value = '';
+  fontInput.disabled = false;
+  for (const b of Object.values(fontButtons)) b.disabled = false;
   fontPreview.style.fontFamily = '';
   fontStatus.textContent = '';
   settings.render();
@@ -153,6 +190,12 @@ test('the setting has bilingual accessible controls, a marked preview and unchan
     assert.equal(typeof en[key], 'string', `en ${key}`);
     assert.equal(typeof zh[key], 'string', `zh ${key}`);
   }
+  assert.doesNotMatch(en['settings.ui_font_not_saved'], /\{detail\}|not saved|unchanged|restart|remain/i);
+  assert.match(en['settings.ui_font_not_saved'], /confirm/i);
+  assert.match(en['settings.ui_font_not_saved'], /check.*try again/i);
+  assert.doesNotMatch(zh['settings.ui_font_not_saved'], /\{detail\}|未保存|保持原样|重启|保留/);
+  assert.match(zh['settings.ui_font_not_saved'], /确认/);
+  assert.match(zh['settings.ui_font_not_saved'], /检查.*重试/);
   assert.equal(font.DEFAULT_TEXT_STACK, defaultText);
   assert.equal(font.DEFAULT_DISPLAY_STACK, defaultDisplay);
   const tokens = readFileSync(new URL('../../../design/tokens/tokens.css', import.meta.url), 'utf8');
@@ -336,12 +379,13 @@ test('composition Enter/Escape and keyCode 229 are left to the IME; normal keys 
   assert.equal(fontPreview.style.fontFamily, `"Unfinished Family", ${defaultText}`);
 });
 
-test('save failure reverts to the applied value, keeps the input for retry and succeeds on the second apply', async () => {
+test('save failure keeps the fixed message, never echoes raw errors, retains input and succeeds on retry', async () => {
   reset('Saved');
   const raw = 'Retry "font" \\ 中文';
   const expected = 'Retry "font" \\ 中文';
   inputAndPreview(raw);
-  failSet = 'disk full';
+  failSet = 'C:/private/raw-save-path.txt: disk full';
+  const fixedError = en['settings.ui_font_not_saved'];
   const before = document.documentElement.style.getPropertyValue('--font-text');
   await settings.actions['ui-font-apply']({});
   assert.equal(setCalls().length, 1);
@@ -349,13 +393,14 @@ test('save failure reverts to the applied value, keeps the input for retry and s
   assert.equal(document.documentElement.style.getPropertyValue('--font-text'), before, 'failed save does not apply the draft globally');
   assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved", ${defaultText}`);
   assert.equal(fontInput.value, raw, 'failed input is preserved for retry');
-  assert.ok(fontStatus.textContent.includes('disk full'), 'inline error carries the failure detail');
-  assert.ok(toastText().some((m) => m.includes('disk full')), 'error toast carries the detail');
+  assert.equal(fontStatus.textContent, fixedError, 'inline error uses the fixed safe copy');
+  assert.ok(toastText().some((m) => m.includes(fixedError)), 'error toast uses the fixed safe copy');
   assert.ok(!toastText().some((m) => /Settings saved/i.test(m)), 'failure never claims success');
+  assert.ok([fontStatus.textContent, ...toastText()].every((m) => !m.includes('disk full') && !m.includes('C:/private')), 'raw errors and paths are not echoed');
   assert.equal(fontPreview.style.fontFamily, `"Retry \\"font\\" \\\\ 中文", ${defaultText}`, 'preview keeps the pending draft');
   settings.render();
   assert.equal(fontInput.value, raw, 'a redraw keeps the retryable failed input');
-  assert.ok(fontStatus.textContent.includes('disk full'), 'the inline error survives a redraw');
+  assert.equal(fontStatus.textContent, fixedError, 'the inline error survives a redraw');
   assert.equal(document.documentElement.style.getPropertyValue('--font-text'), before, 'redraw still leaves the applied font unchanged');
 
   calls.length = 0;
@@ -371,12 +416,13 @@ test('save failure reverts to the applied value, keeps the input for retry and s
 
   // A reset save failure likewise leaves the saved font applied and allows retrying.
   calls.length = 0;
-  failSet = 'read-only preference file';
+  failSet = 'C:/private/read-only-preference-with-secret.txt';
   await settings.actions['ui-font-reset']({});
   assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Retry \\"font\\" \\\\ 中文", ${defaultText}`);
   assert.deepEqual(disk, { ui_font: expected });
   assert.equal(fontInput.value, '');
-  assert.ok(fontStatus.textContent.includes('read-only preference file'));
+  assert.equal(fontStatus.textContent, fixedError);
+  assert.ok(!fontStatus.textContent.includes('read-only-preference'));
   calls.length = 0;
   toasts.length = 0;
   failSet = null;
@@ -384,4 +430,127 @@ test('save failure reverts to the applied value, keeps the input for retry and s
   assert.deepEqual(disk, { ui_font: '' });
   assert.deepEqual(document.documentElement.style.keys(), []);
   assert.equal(fontInput.value, '');
+});
+
+test('save failure with changed readback applies the readback value, keeps the failed draft and hides raw errors', async () => {
+  reset('Initial');
+  readback = { ui_font: 'Readback Changed' };
+  failSet = 'C:/private/secret-permission-denied.txt';
+  inputAndPreview('Draft To Retry');
+  await settings.actions['ui-font-apply']({});
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(disk, { ui_font: 'Initial' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Readback Changed", ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-display'), `"Readback Changed", ${defaultDisplay}`);
+  assert.equal(S.settings.ui_font, 'Readback Changed');
+  assert.equal(fontInput.value, 'Draft To Retry');
+  const fixed = en['settings.ui_font_not_saved'];
+  assert.equal(fontStatus.textContent, fixed);
+  assert.ok(toastText().some((m) => m.includes(fixed)));
+  for (const message of [fontStatus.textContent, ...toastText()]) {
+    assert.ok(!/secret-permission|permission-denied|C:\/private|not saved|unchanged|restart/i.test(message), message);
+  }
+  assert.equal(fontInput.disabled, false);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [false, false, false]);
+  readback = null; failSet = null; calls.length = 0; toasts.length = 0;
+  await settings.actions['ui-font-apply']({});
+  assert.deepEqual(disk, { ui_font: 'Draft To Retry' });
+  assert.equal(fontInput.value, 'Draft To Retry');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Draft To Retry", ${defaultText}`);
+});
+
+test('save failure with failing readback keeps the previous font, fixed message, draft and retry', async () => {
+  reset('Saved Previous');
+  failSet = 'C:/private/save-error.txt';
+  failGet = 'C:/private/readback-error.txt';
+  inputAndPreview('Retry After Failed Readback');
+  const fixed = en['settings.ui_font_not_saved'];
+  await settings.actions['ui-font-apply']({});
+  assert.deepEqual(disk, { ui_font: 'Saved Previous' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Previous", ${defaultText}`);
+  assert.equal(fontInput.value, 'Retry After Failed Readback');
+  assert.equal(fontStatus.textContent, fixed);
+  assert.ok(toastText().some((m) => m.includes(fixed)));
+  assert.ok([fontStatus.textContent, ...toastText()].every((m) => !m.includes('C:/private') && !m.includes('save-error') && !m.includes('readback-error')));
+  assert.equal(fontInput.disabled, false);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [false, false, false]);
+  settings.render();
+  assert.equal(fontInput.value, 'Retry After Failed Readback');
+  assert.equal(fontStatus.textContent, fixed);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Previous", ${defaultText}`);
+  failSet = null; failGet = null; calls.length = 0; toasts.length = 0;
+  await settings.actions['ui-font-apply']({});
+  assert.deepEqual(disk, { ui_font: 'Retry After Failed Readback' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Retry After Failed Readback", ${defaultText}`);
+  assert.equal(fontStatus.textContent, '');
+});
+
+test('a delayed save disables only font controls across redraws, ignores edits/actions and restores availability afterwards', async () => {
+  reset('Saved');
+  const gate = holdNextSet();
+  inputAndPreview('Pending Family');
+  calls.length = 0; toasts.length = 0;
+  const pending = settings.actions['ui-font-apply']({});
+  await gate.started;
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(gate.request, { ui_font: 'Pending Family' });
+  assert.equal(fontInput.disabled, true);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [true, true, true]);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved", ${defaultText}`);
+  settings.render();
+  assert.match(settingsView.innerHTML, /id="s-ui-font"[^>]*disabled/);
+  for (const action of ['ui-font-apply', 'ui-font-cancel', 'ui-font-reset']) {
+    assert.match(settingsView.innerHTML, new RegExp(`data-action="${action}"[^>]*disabled`), action);
+  }
+  assert.equal(fontInput.disabled, true);
+  assert.equal(fontInput.value, 'Pending Family');
+  fontInput.value = 'Late Edit';
+  settings.onInput({ target: fontInput });
+  assert.equal(fontInput.value, 'Pending Family', 'late input event cannot replace the in-flight draft');
+  fontInput.value = 'Late Change';
+  settings.onChange({ target: fontInput });
+  assert.equal(fontInput.value, 'Pending Family');
+  const count = setCalls().length;
+  await settings.actions['ui-font-apply']({});
+  settings.actions['ui-font-cancel']();
+  await settings.actions['ui-font-reset']({});
+  let prevented = false;
+  settings.onKey({ key: 'Enter', target: fontInput, preventDefault() { prevented = true; } });
+  settings.onKey({ key: 'Escape', target: fontInput, preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, 'busy font keys do not intercept');
+  assert.equal(setCalls().length, count);
+  assert.equal(fontInput.value, 'Pending Family');
+  assert.equal(fontInput.disabled, true);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [true, true, true]);
+  gate.release();
+  await pending;
+  assert.equal(fontInput.disabled, false);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [false, false, false]);
+  assert.equal(fontInput.value, 'Pending Family');
+  assert.deepEqual(disk, { ui_font: 'Pending Family' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Pending Family", ${defaultText}`);
+  assert.equal(fontStatus.textContent, '');
+
+  const gate2 = holdNextSet();
+  inputAndPreview('Delayed Failure');
+  calls.length = 0; toasts.length = 0;
+  const fixed = en['settings.ui_font_not_saved'];
+  const pending2 = settings.actions['ui-font-apply']({});
+  await gate2.started;
+  assert.equal(fontInput.disabled, true);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [true, true, true]);
+  gate2.fail = true;
+  gate2.detail = 'C:/private/delayed-error.txt';
+  gate2.release();
+  await pending2;
+  assert.equal(fontInput.disabled, false);
+  assert.deepEqual(Object.values(fontButtons).map((b) => b.disabled), [false, false, false]);
+  assert.equal(fontInput.value, 'Delayed Failure');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Pending Family", ${defaultText}`);
+  assert.equal(fontStatus.textContent, fixed);
+  assert.ok(toastText().some((m) => m.includes(fixed)));
+  assert.ok(toastText().every((m) => !m.includes('delayed-error') && !m.includes('C:/private')));
+  calls.length = 0; toasts.length = 0;
+  await settings.actions['ui-font-apply']({});
+  assert.deepEqual(disk, { ui_font: 'Delayed Failure' });
 });

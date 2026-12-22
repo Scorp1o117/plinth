@@ -771,13 +771,13 @@ function advancedCard() {
     <div class="stack-sm">
       <div class="field"><span class="lbl">${t('settings.appearance')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.appearance')}">${[['system', t('common.follow_system')], ['light', t('common.light')], ['dark', t('common.dark')]].map(([k, l]) => `<label><input type="radio" name="theme" value="${k}" ${(s.theme || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <div class="field"><span class="lbl">${t('settings.language')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.language')}">${[['system', t('common.follow_system')], ['zh-CN', t('lang.zh-CN')], ['en', t('lang.en')]].map(([k, l]) => `<label><input type="radio" name="ui_language" value="${k}" ${(s.ui_language || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.language_note')}</span></div>
-      <div class="field font-field">
+      <div class="field font-field" id="field-ui-font" aria-busy="${T.fontBusy ? 'true' : 'false'}">
         <label for="s-ui-font">${t('settings.ui_font')}</label>
         <div class="input-row">
-          <input class="input" id="s-ui-font" type="text" maxlength="200" value="${esc(fontDraftValue())}" placeholder="${esc(t('settings.ui_font_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ui-font-hint ui-font-status">
-          <button class="btn btn-primary sm" type="button" data-action="ui-font-apply">${t('settings.ui_font_apply')}</button>
-          <button class="btn btn-ghost sm" type="button" data-action="ui-font-cancel">${t('settings.ui_font_cancel')}</button>
-          <button class="btn btn-outline sm" type="button" data-action="ui-font-reset">${t('settings.ui_font_reset')}</button>
+          <input class="input" id="s-ui-font" type="text" maxlength="200" value="${esc(fontDraftValue())}" placeholder="${esc(t('settings.ui_font_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ui-font-hint ui-font-status" ${T.fontBusy ? 'disabled' : ''}>
+          <button class="btn btn-primary sm" type="button" data-action="ui-font-apply" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_apply')}</button>
+          <button class="btn btn-ghost sm" type="button" data-action="ui-font-cancel" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_cancel')}</button>
+          <button class="btn btn-outline sm" type="button" data-action="ui-font-reset" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_reset')}</button>
         </div>
         <span class="hint" id="ui-font-hint">${t('settings.ui_font_hint')}</span>
         <span class="hint" id="ui-font-status" role="status" aria-live="polite"></span>
@@ -955,6 +955,17 @@ function fontDraftValue() {
 function fontErrorText() {
   return T.fontError ? t(T.fontError.key, T.fontError.params || {}) : '';
 }
+function syncFontControls() {
+  const disabled = !!T.fontBusy;
+  const input = document.getElementById('s-ui-font');
+  if (input) input.disabled = disabled;
+  for (const action of ['ui-font-apply', 'ui-font-cancel', 'ui-font-reset']) {
+    const button = document.querySelector(`[data-action="${action}"]`);
+    if (button) button.disabled = disabled;
+  }
+  const field = document.getElementById('field-ui-font');
+  if (field) field.setAttribute('aria-busy', disabled ? 'true' : 'false');
+}
 /** Paints only the local preview/status and the draft input value; the global root font changes on apply only. */
 function paintFontField() {
   const raw = fontDraftValue();
@@ -969,8 +980,10 @@ function paintFontField() {
   }
   if (preview) preview.style.fontFamily = composeFontStacks(raw).text;
   if (status) status.textContent = T.fontError ? fontErrorText() : (fontInputState(raw).error ? t('settings.ui_font_invalid') : '');
+  syncFontControls();
 }
 function rememberFontDraft(value) {
+  if (T.fontBusy) { paintFontField(); return; }
   T.fontDraft = typeof value === 'string' ? value : '';
   T.fontError = fontInputState(T.fontDraft).error ? { key: 'settings.ui_font_invalid' } : null;
   paintFontField();
@@ -986,6 +999,7 @@ async function saveUiFont(target, rawForRetry) {
   T.fontBusy = true;
   T.fontDraft = rawForRetry;
   T.fontError = null;
+  syncFontControls();
   try {
     const ans = await api.setSettings({ ui_font: target });
     let saved = target;
@@ -1000,18 +1014,17 @@ async function saveUiFont(target, rawForRetry) {
     paintFontField();
     toast(t('settings.settings_saved'));
     return true;
-  } catch (e) {
-    const detail = e?.message || String(e);
+  } catch {
     try {
       const now = await api.settings();
       if (now && typeof now === 'object') S.settings = { ...(S.settings || {}), ...now };
     } catch { /* keep the previous saved snapshot for the revert */ }
     applyUiFont(S.settings?.ui_font);
     T.fontDraft = rawForRetry;
-    T.fontError = { key: 'settings.ui_font_not_saved', params: { detail } };
+    T.fontError = { key: 'settings.ui_font_not_saved' };
     T.fontBusy = false;
     paintFontField();
-    toast(t(T.fontError.key, T.fontError.params), 'error');
+    toast(t('settings.ui_font_not_saved'), 'error');
     return false;
   }
 }
@@ -1433,6 +1446,7 @@ export function onKey(e) {
   if (e.target?.id === 's-ui-font') {
     // Leave Enter/Escape to the IME while a Chinese/Japanese composition is active, including legacy keyCode 229.
     if (e.isComposing || e.keyCode === 229) return;
+    if (T.fontBusy) return;
     if (e.key === 'Enter') { e.preventDefault(); return actions['ui-font-apply'](); }
     if (e.key === 'Escape') { e.preventDefault(); cancelFontDraft(); return; }
     return;
@@ -1443,7 +1457,7 @@ export function onKey(e) {
 }
 export async function onChange(e) {
   const box = e.target;
-  if (box.id === 's-ui-font') { if (!T.fontBusy) rememberFontDraft(box.value); return; }
+  if (box.id === 's-ui-font') { rememberFontDraft(box.value); return; }
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
   if (box.dataset?.cli === 'path') return cliPathChange(box);

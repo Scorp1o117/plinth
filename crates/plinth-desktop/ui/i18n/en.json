@@ -3047,7 +3047,7 @@
   "settings.ui_font_preview_text": "Plinth interface · English · 1234 → ✓",
   "settings.ui_font_preview_mono": "plinth run --model example.gguf",
   "settings.ui_font_invalid": "Enter one font family name without line breaks or control characters (maximum 200 characters).",
-  "settings.ui_font_not_saved": "The font was not saved: {detail}. The applied font is unchanged; you can try again.",
+  "settings.ui_font_not_saved": "The save result could not be confirmed. Check the current font and try again.",
   "settings.let_other_devices_manage_models": "Let other devices manage models?",
   "settings.let_other_devices_on_the": "Let other devices on the local network use this PC?",
   "settings.let_other_devices_use_it": "Let other devices use it",
