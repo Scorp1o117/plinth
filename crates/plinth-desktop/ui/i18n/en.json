@@ -1196,6 +1196,7 @@
   "instances.next_unreadable": "The file is kept untouched. Fix the record in the instances folder (or rewrite it with the plinth instance command line), then read the list again.",
   "instances.no_run_dir": "No run folder yet",
   "instances.port": "Port {port}",
+  "instances.process_id": "Launched process PID: {pid}",
   "instances.reload": "Read the list again",
   "instances.restart": "Restart",
   "instances.restarted": "{alias} is restarted.",

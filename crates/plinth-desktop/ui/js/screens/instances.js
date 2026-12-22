@@ -115,6 +115,8 @@ function rowHtml(row) {
   const url = serving(row) ? urlOf(row) : '';
   // A stopped instance shows the last line its engine said on the way out; a running one shows what it serves.
   const exit = row.last_exit?.line ? `<span class="t-meta ins-exit">${esc(t('instances.last_exit', { line: row.last_exit.line }))}</span>` : '';
+  const launchPid = st === 'running' && Number.isSafeInteger(row.pid) && row.pid > 0 ? row.pid : null;
+  const processId = launchPid === null ? '' : `<span class="t-meta ins-pid">${esc(t('instances.process_id', { pid: launchPid }))}</span>`;
   return `<div class="row ins-row" data-alias="${esc(row.alias)}" data-state="${st}">
     <span class="thumb th-${ENGINE_BADGE[d?.engine?.id] || 'mist'}">${ico(ENGINE_ICON[d?.engine?.id] || 'terminal')}</span>
     <span class="grow">
@@ -124,6 +126,7 @@ function rowHtml(row) {
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
+      ${processId}
     </span>
     <span class="ins-act"><span class="chips">
       <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
