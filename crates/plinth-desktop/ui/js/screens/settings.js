@@ -1430,8 +1430,13 @@ export function onInput(e) {
   if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
 }
 export function onKey(e) {
-  if (e.target?.id === 's-ui-font' && e.key === 'Enter') { e.preventDefault(); return actions['ui-font-apply'](); }
-  if (e.target?.id === 's-ui-font' && e.key === 'Escape') { e.preventDefault(); cancelFontDraft(); return; }
+  if (e.target?.id === 's-ui-font') {
+    // Leave Enter/Escape to the IME while a Chinese/Japanese composition is active, including legacy keyCode 229.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); return actions['ui-font-apply'](); }
+    if (e.key === 'Escape') { e.preventDefault(); cancelFontDraft(); return; }
+    return;
+  }
   if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }

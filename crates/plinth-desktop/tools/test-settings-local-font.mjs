@@ -298,6 +298,44 @@ test('invalid and stored arbitrary values stay safe, reject saving and never for
   assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved", ${defaultText}`, 'applied font is unchanged');
 });
 
+test('composition Enter/Escape and keyCode 229 are left to the IME; normal keys still apply and cancel afterwards', async () => {
+  reset('Saved Family');
+  inputAndPreview('Unfinished Family');
+  for (const ev of [
+    { key: 'Enter', isComposing: true, keyCode: 13 },
+    { key: 'Escape', isComposing: true, keyCode: 27 },
+    { key: 'Enter', isComposing: false, keyCode: 229 },
+    { key: 'Escape', isComposing: false, keyCode: 229 },
+  ]) {
+    let prevented = false;
+    const out = settings.onKey({ ...ev, target: fontInput, preventDefault() { prevented = true; } });
+    if (out?.then) await out;
+    assert.equal(prevented, false, `${ev.key} (isComposing=${ev.isComposing}, keyCode=${ev.keyCode}) is not intercepted`);
+  }
+  assert.equal(setCalls().length, 0, 'composition keys never save');
+  assert.deepEqual(disk, { ui_font: 'Saved Family' });
+  assert.equal(fontInput.value, 'Unfinished Family', 'composition does not discard the draft');
+  assert.equal(fontPreview.style.fontFamily, `"Unfinished Family", ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Family", ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-display'), `"Saved Family", ${defaultDisplay}`);
+
+  // After composition ends, normal Enter still applies explicitly.
+  let prevented = false;
+  await settings.onKey({ key: 'Enter', isComposing: false, keyCode: 13, target: fontInput, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'normal Enter is handled');
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(disk, { ui_font: 'Unfinished Family' });
+  assert.equal(fontInput.value, 'Unfinished Family');
+
+  // After composition ends, normal Escape still cancels a fresh draft.
+  inputAndPreview('Another Draft');
+  prevented = false;
+  settings.onKey({ key: 'Escape', isComposing: false, keyCode: 27, target: fontInput, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true, 'normal Escape is handled');
+  assert.equal(fontInput.value, 'Unfinished Family');
+  assert.equal(fontPreview.style.fontFamily, `"Unfinished Family", ${defaultText}`);
+});
+
 test('save failure reverts to the applied value, keeps the input for retry and succeeds on the second apply', async () => {
   reset('Saved');
   const raw = 'Retry "font" \\ 中文';
