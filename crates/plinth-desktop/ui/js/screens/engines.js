@@ -208,6 +208,11 @@ function pointerAbnormal(e) {
   return ['missing', 'broken'].includes(e?.active_state)
     || ['missing', 'broken', 'same_as_active'].includes(e?.previous_state);
 }
+function prepareEntrySupported(e, builds) {
+  // Prepare's build selector exists for specialist engines with at least one selectable installed build,
+  // never for llama.cpp. The entry only navigates there; it does not choose or change anything.
+  return e?.id !== 'llama_cpp' && builds.length > 0;
+}
 
 /** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
 function installedBuildsCard() {
@@ -227,10 +232,13 @@ function installedBuildsCard() {
     if (incomplete) notes.push(th('engines.installed_builds_incomplete'));
     if (!builds.length && !incomplete) notes.push(th(unavailable ? 'engines.installed_builds_unavailable' : 'engines.installed_builds_none'));
     for (const key of pointerNotes(e)) notes.push(th(key));
+    const abnormal = pointerAbnormal(e);
+    const pointerActions = abnormal ? `${prepareEntrySupported(e, builds) ? `<p class="chips eng-pointer-actions"><button class="btn btn-outline sm" type="button" data-action="goto" data-to="prepare">${ico('prepare', true)}${t('engines.pointer.open_prepare')}</button></p><p class="t-meta">${t('engines.pointer.open_prepare_hint')}</p>` : ''}<details class="eng-pointer-recovery"><summary class="t-meta">${t('engines.pointer.recovery_entry')}</summary><p class="t-meta">${th('engines.installed_builds_recover')}</p></details>` : '';
     return `<div class="eng-installed-row" data-engine="${esc(e.id || '')}">
       <p class="t-item">${esc(e.name || ENGINE_NAME[e.id] || e.id || t('common.unknown'))}</p>
       ${list ? `<ul class="eng-build-list">${list}</ul>` : ''}
       ${notes.map((note) => `<p class="t-meta">${note}</p>`).join('')}
+      ${pointerActions}
     </div>`;
   }).join('');
   return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
