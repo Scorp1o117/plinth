@@ -243,10 +243,9 @@ export function render() {
 }
 
 function load() {
-  S.instances.reading = true;
+  // loadInstances owns the loading flag so a superseded read cannot clear a newer one.
   loadInstances()
-    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ })
-    .finally(() => { S.instances.reading = false; });
+    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ });
 }
 
 /** Anything else that changed: the definitions, their logs, or the gateway address the header shows. */

@@ -151,16 +151,21 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   notify('refresh');
 }
 
+let instancesRead = 0;
+
 /**
  * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
  * store's own notes, plus whether `/v1` routes them and which switch decided that, and what the eager migration did. A
  * failure is kept on the state (`error`), never thrown at the page that asked: the page words it and offers the next
- * step.
+ * step. Only the latest read may write back or finish loading: an older answer or error settling late is ignored.
  */
 export async function loadInstances() {
   const i = S.instances;
+  const seq = ++instancesRead;
+  i.reading = true;
   try {
     const r = await api.instancesList();
+    if (seq !== instancesRead) return i;
     i.rows = r?.instances || [];
     i.routing = !!r?.routing?.enabled;
     // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
@@ -171,9 +176,11 @@ export async function loadInstances() {
     i.library = r?.library || '';
     i.error = null;
   } catch (e) {
+    if (seq !== instancesRead) return i;
     i.error = e?.coded || { code: null };
   }
   i.loaded = true;
+  i.reading = false;
   notify('instances');
   return i;
 }
