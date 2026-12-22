@@ -41,6 +41,28 @@ impl Lab {
     }
 }
 
+/// A fixture under the repository's target directory so a relative path can be exercised without changing the
+/// process-wide working directory (other tests run in parallel).
+fn cwd_lab(name: &str) -> Lab {
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!(
+            "kvmem-cwd-{name}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    Lab(root)
+}
+
+fn relative_to_cwd(path: &Path) -> PathBuf {
+    path.strip_prefix(std::env::current_dir().unwrap())
+        .expect("fixture must live under the current directory")
+        .to_path_buf()
+}
+
 fn sha(bytes: &[u8]) -> String {
     plinth_core::hash::sha256_bytes(bytes)
 }
@@ -678,6 +700,89 @@ fn variants_coexist_without_sharing_library_state_or_touching_stock_poly_strata(
         .unwrap_err()
         .to_string()
         .contains("no longer matches"));
+}
+
+#[test]
+fn relative_scan_directories_write_absolute_readable_registrations_and_reimport_idempotently() {
+    let lab = cwd_lab("relative-scan");
+    let pkg = package(lab.path(), Variant::NvidiaRtx50);
+    let scan = pkg.parent().unwrap().to_path_buf();
+    let relative_scan = relative_to_cwd(&scan);
+    assert!(!relative_scan.is_absolute());
+    let lib = Library::new(lab.path().join("library"));
+    let adapter = KvmemAdapter::new(lib.clone()).with_scan_dir(relative_scan, "relative scan");
+    let found = adapter.discover_existing_readonly();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].root, pkg);
+    assert!(found[0].root.is_absolute());
+    assert_eq!(found[0].server_exe, pkg.join("runtime/python/python.exe"));
+
+    let built = adapter.import(&found[0], &NoProgress).unwrap();
+    assert_eq!(built.server_exe, pkg.join("runtime/python/python.exe"));
+    assert!(built.server_exe.is_absolute());
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(built.root.join("engine.json")).unwrap()).unwrap();
+    assert!(Path::new(record["server_exe"].as_str().unwrap()).is_absolute(), "server_exe must be absolute: {record}");
+    for (key, value) in record["components"].as_object().unwrap() {
+        assert!(
+            Path::new(value.as_str().unwrap()).is_absolute(),
+            "component {key} must be absolute: {value}"
+        );
+    }
+    let loaded = crate::engine_build::installed_from(&built.root).expect("registration loads after import");
+    assert_eq!(loaded.server_exe, built.server_exe);
+
+    // Re-importing with the same relative scan and with an absolute scan reuses the readable registration.
+    let again = adapter.import(&found[0], &NoProgress).unwrap();
+    assert_eq!(again.root, built.root);
+    let absolute_adapter = KvmemAdapter::new(lib).with_scan_dir(scan, "absolute scan");
+    let found_abs = absolute_adapter.discover_existing_readonly();
+    assert_eq!(found_abs.len(), 1, "{found_abs:?}");
+    assert_eq!(found_abs[0].root, pkg);
+    let third = absolute_adapter.import(&found_abs[0], &NoProgress).unwrap();
+    assert_eq!(third.root, built.root);
+    assert_eq!(
+        crate::engine_build::installed_from(&built.root).unwrap().server_exe,
+        built.server_exe
+    );
+}
+
+#[test]
+fn relative_gguf_path_is_fixed_absolute_before_the_run_folder_becomes_cwd() {
+    let lab = cwd_lab("relative-model");
+    let (adapter, _build, _pkg) = adapter_with_package(&lab, Variant::NvidiaRtx50);
+    let model_path = lab.path().join("relative model.gguf");
+    let bytes = inert("GGUF marker, not a model");
+    fs::write(&model_path, &bytes).unwrap();
+    let relative_model = relative_to_cwd(&model_path);
+    assert!(!relative_model.is_absolute());
+    let model = ModelFiles {
+        name: "relative model".into(),
+        shards: vec![relative_model],
+        total_bytes: bytes.len() as u64,
+        facts: GgufFacts {
+            architecture: Some("qwen4exp".into()),
+            ..Default::default()
+        },
+        companions: Vec::new(),
+    };
+    let hw = astral_hw();
+    let plan = adapter
+        .plan_for_hardware(&model, &LaunchOptions::default(), &hw)
+        .unwrap();
+    let plan = adapter.resolve_inputs(plan, &NoProgress).unwrap();
+    let prepared = adapter.prepare(&plan, &NoProgress).unwrap();
+    let preset = adapter
+        .presets()
+        .into_iter()
+        .find(|p| p.id == PresetId::Balanced)
+        .unwrap();
+    let spec = adapter.launch_spec(&prepared, &preset, &hw);
+    let arg = flag_value(&spec.args, "--model");
+    assert!(Path::new(arg).is_absolute(), "launch --model must be absolute: {arg}");
+    assert_eq!(Path::new(arg), std::path::absolute(&model_path).unwrap().as_path());
+    assert_eq!(spec.cwd, PathBuf::from(RUN_DIR));
+    assert!(Path::new(arg).is_file(), "the absolute launch argument still names the opened file");
 }
 
 #[test]

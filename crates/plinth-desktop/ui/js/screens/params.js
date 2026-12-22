@@ -31,8 +31,10 @@ const T = {
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
-// The copied NInfer command is disabled on Windows (where copies use PowerShell), while the preview stays readable.
-const copyCommandDisabled = () => T.engine === 'ninfer' && onWindows();
+// The copied NInfer command is disabled on Windows (where copies use PowerShell), and KVMem's preview is a
+// placeholder template on every platform because it has no resolved package paths, backend, GPU or run folder.
+const copyCommandDisabled = () => T.engine === 'kvmem' || (T.engine === 'ninfer' && onWindows());
+const copyCommandHint = () => T.engine === 'kvmem' ? 'params.kvmem_command_template' : 'params.ninfer_command_shell';
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
 const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
@@ -1368,7 +1370,7 @@ export async function render() {
         <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
-        ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
+        ${copyCommandDisabled() ? `<p class="t-meta" id="${T.engine === 'kvmem' ? 'params-cmd-template' : 'params-cmd-shell'}">${t(copyCommandHint())}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${T.engine === 'kvmem' ? `<p class="t-meta" id="params-kvmem-note">${t('params.kvmem_note')}</p>` : ''}
         ${visionConfig()}

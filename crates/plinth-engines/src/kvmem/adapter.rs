@@ -212,6 +212,21 @@ fn device_plan(
     Ok((arg, plan))
 }
 
+/// Resolve a relative caller path against the current working directory without following links, so the
+/// package's own symlink/reparse checks still see the folder the caller named.
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::path::absolute(path).map_err(|e| {
+            Error::Unsupported(format!(
+                "cannot resolve the relative path {} against the current working directory: {e}",
+                path.display()
+            ))
+        })
+    }
+}
+
 fn component_path(build: &InstalledBuild, key: &str) -> Result<PathBuf> {
     build
         .components
@@ -317,6 +332,9 @@ impl KvmemAdapter {
 
     pub fn with_scan_dir(mut self, dir: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
         let dir = dir.into();
+        // The scan folder is fixed relative to the caller's original working directory; the launch child later
+        // runs in a different directory. Keep the lexical path (do not resolve a symlinked package root).
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
         if !self.scan_dirs.iter().any(|(d, _)| d == &dir) {
             self.scan_dirs.push((dir, origin.into()));
         }
@@ -328,10 +346,13 @@ impl KvmemAdapter {
         let mut rejected = Vec::new();
         let mut candidates: Vec<(PathBuf, String)> = Vec::new();
         for (root, origin) in &self.scan_dirs {
+            let Ok(root) = absolute_path(root) else {
+                continue;
+            };
             if !root.is_dir() {
                 continue;
             }
-            for server in crate::engine_build::find_files(root, "server.py", 5) {
+            for server in crate::engine_build::find_files(&root, "server.py", 5) {
                 let path_text = server.to_string_lossy().replace('\\', "/");
                 if !path_text.ends_with("tools/polystrata/server.py") {
                     continue;
@@ -459,6 +480,10 @@ impl KvmemAdapter {
         let worker = component_path(build, "worker")
             .unwrap_or_else(|_| package_root.join(WORKER_REL));
         let context = context_for(preset.id, &prepared.options);
+        // The run folder is this launch's cwd, so a model opened through a relative CLI argument must be fixed to
+        // the caller's original directory before it is handed to the packaged launcher.
+        let model_path = std::path::absolute(prepared.model.first())
+            .unwrap_or_else(|_| prepared.model.first().to_path_buf());
         let request = token_request(&prepared.options, context).unwrap_or(TokenRequest {
             block: 32,
             budget: 32_768,
@@ -475,10 +500,7 @@ impl KvmemAdapter {
         }
         push!("--source", source.to_string_lossy().into_owned());
         push!("--worker", worker.to_string_lossy().into_owned());
-        push!(
-            "--model",
-            prepared.model.first().to_string_lossy().into_owned(),
-        );
+        push!("--model", model_path.to_string_lossy().into_owned());
         push!("--backend", identity::Variant::from_backend(backend).map(|v| v.launcher_backend()).unwrap_or(if backend.is_hip() { "hip" } else { "cuda" }).to_string());
         push!("--gpu", gpu_arg.to_string());
         push!("--model-alias", alias.clone());
@@ -619,16 +641,17 @@ impl EngineAdapter for KvmemAdapter {
         if found.engine != EngineId::Kvmem {
             return Err(Error::Unsupported("this build is not a KVMem build".into()));
         }
-        let info = inspect_package(&found.root).map_err(|why| {
+        let root = absolute_path(&found.root)?;
+        let info = inspect_package(&root).map_err(|why| {
             Error::Unsupported(format!(
                 "The KVMem package in {} is not the reviewed release: {why}",
-                found.root.display()
+                root.display()
             ))
         })?;
         if found.version != info.version || found.backend != info.backend {
             return Err(Error::Unsupported(format!(
                 "the scanned KVMem build at {} changed before import; scan the folder again.",
-                found.root.display()
+                root.display()
             )));
         }
         let build = BuildRef {
@@ -648,9 +671,10 @@ impl EngineAdapter for KvmemAdapter {
                     found.root.display()
                 )));
             };
-            let same = match (done.server_exe.canonicalize(), found.server_exe.canonicalize()) {
+            let expected_server = root.join(PYTHON_REL);
+            let same = match (done.server_exe.canonicalize(), expected_server.canonicalize()) {
                 (Ok(a), Ok(b)) => a == b,
-                _ => done.server_exe == found.server_exe,
+                _ => done.server_exe == expected_server,
             };
             if same {
                 return Ok(done);
@@ -659,11 +683,11 @@ impl EngineAdapter for KvmemAdapter {
                 "the KVMem registration '{}' already references {}. Importing {} would replace that registration while leaving both packages on disk. Remove the old registration first, or keep only one package of that variant.",
                 dir_name,
                 done.server_exe.display(),
-                found.root.display()
+                root.display()
             )));
         }
         let items = vec![LinkItem {
-            from: found.root.clone(),
+            from: root.clone(),
             to: PathBuf::from("."),
         }];
         let meta = BuildMeta {
@@ -671,11 +695,17 @@ impl EngineAdapter for KvmemAdapter {
             commit: Some(info.source_revision.to_string()),
             server_exe_rel: PathBuf::from(PYTHON_REL),
             linked_components: Vec::new(),
-            external_components: package_components(&found.root).into_iter().collect(),
+            external_components: package_components(&root).into_iter().collect(),
             library_components: Vec::new(),
-            imported_from: found.root.clone(),
+            imported_from: root.clone(),
         };
-        write_referenced(&dest, &meta, &items)
+        let written = write_referenced(&dest, &meta, &items);
+        if written.is_err() {
+            // This destination did not exist before this import and is still under its lock. Never leave a
+            // partial/unreadable registration behind; an existing record was handled above and left untouched.
+            let _ = std::fs::remove_dir_all(&dest);
+        }
+        written
     }
 
     fn installed(&self) -> Vec<InstalledBuild> {

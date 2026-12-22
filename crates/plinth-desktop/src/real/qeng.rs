@@ -583,7 +583,17 @@ fn already_imported_from(installed: &[InstalledBuild], r: &RejectedBuild) -> boo
 
 fn existing_builds(a: &dyn EngineAdapter, root: &Path, facts: &HardwareFacts) -> Vec<FoundBuild> {
     let wanted = a.recommend_build(facts);
-    a.discover_existing().into_iter().filter(|f| !f.root.starts_with(root) && (wanted.is_none() || install::usable_build(a.id(), facts, f.backend))).collect()
+    // KVMem is never downloadable, so `recommend_build` is None; still never auto-import a vendor's package
+    // that cannot run on this PC's cards. The plan preview and the automatic import both read this same set.
+    let filter_by_launch = a.id() == EngineId::Kvmem;
+    a.discover_existing().into_iter().filter(|f| {
+        !f.root.starts_with(root)
+            && (if filter_by_launch {
+                install::usable_build(a.id(), facts, f.backend)
+            } else {
+                wanted.is_none() || install::usable_build(a.id(), facts, f.backend)
+            })
+    }).collect()
 }
 
 /// Threshold for PolyStrata's RAM advisory. The 11.5 GB PLE table can page from disk when RAM is scarce.
@@ -1693,6 +1703,99 @@ mod tests {
         hw.gpus[0].driver_version = Some("576.02".into());
         assert_eq!(install::download_build(a.as_ref(), &hw).unwrap().backend, plinth_engines::Backend::Cuda12);
         assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
+    }
+
+    fn kvmem_test_package(root: &Path, variant: plinth_engines::kvmem::identity::Variant) -> PathBuf {
+        use plinth_engines::kvmem::identity::{PACKAGE_VERSION, REQUIRED_FILES, UPSTREAM};
+        let root = root.join(format!("pkg-{}", variant.target()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("VERSION"), format!("{PACKAGE_VERSION}
+")).unwrap();
+        let build = json!({
+            "backend": "polystrata",
+            "gpu_backend": variant.launcher_backend(),
+            "target": variant.target(),
+            "offline_python_included": true,
+            "source": { "upstream": UPSTREAM },
+            "capability_scope": { "gpu_count": 1 },
+        });
+        std::fs::write(root.join("BUILD-INFO.json"), serde_json::to_vec_pretty(&build).unwrap()).unwrap();
+        let mut sums = String::new();
+        for name in REQUIRED_FILES {
+            if *name == "SHA256SUMS" {
+                continue;
+            }
+            let path = root.join(name);
+            if !path.is_file() {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let bytes = format!("INERT SYNTHETIC FIXTURE
+{name}
+").into_bytes();
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            sums.push_str(&format!("{}  {}
+", plinth_core::hash::sha256_bytes(&bytes), name));
+        }
+        std::fs::write(root.join("SHA256SUMS"), sums).unwrap();
+        root
+    }
+
+    #[test]
+    fn kvmem_plan_and_auto_import_only_consider_packages_matching_the_gpu_vendor() {
+        use plinth_engines::kvmem::identity::Variant;
+        let t = tempfile::tempdir().unwrap();
+        let app_dir = t.path().join("app");
+        let lib = app_dir.join("library");
+        let scan = t.path().join("scan");
+        std::fs::create_dir_all(&lib).unwrap();
+        let hip = kvmem_test_package(&scan, Variant::AmdRx7000);
+        let cuda = kvmem_test_package(&scan, Variant::NvidiaRtx50);
+        assert!(hip < cuda, "the HIP folder sorts first, reproducing the review's failure order");
+        let app = App::for_test(&app_dir);
+        let mut hw = HardwareFacts {
+            gpus: vec![plinth_engines::GpuFacts {
+                name: "Synthetic RTX".into(),
+                vendor: plinth_engines::GpuVendor::Nvidia,
+                vram_total_mib: 16_000,
+                vram_free_mib: Some(16_000),
+                compute_capability: Some((12, 0)),
+                driver_version: Some("621.47".into()),
+                uuid: Some("GPU-00000000-0000-0000-0000-000000000001".into()),
+            }],
+            ..Default::default()
+        };
+        let adapter: Arc<dyn EngineAdapter> =
+            Arc::new(KvmemAdapter::new(EngLibrary::new(&lib)).with_scan_dir(&scan, "test"));
+        let found = existing_builds(adapter.as_ref(), &lib, &hw);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].root, cuda);
+        let preview = engine_plan_with(&app, &lib, EngineId::Kvmem, &hw, None, false, None, adapter.clone())
+            .unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(Path::new(preview["link_existing"].as_str().unwrap()), cuda.as_path(), "{preview}");
+        assert_eq!(preview["download_available"], json!(false), "{preview}");
+        let imported = adapter.import(&found[0], &plinth_engines::NoProgress).unwrap();
+        assert_eq!(imported.build.backend, plinth_engines::Backend::Cuda13);
+        assert!(
+            !lib.join("engines/kvmem").join("0.20.poly2-hip_rdna3").exists(),
+            "the incompatible vendor package was not registered"
+        );
+
+        // An AMD-only PC keeps the HIP package and ignores the CUDA one.
+        hw.gpus[0].vendor = plinth_engines::GpuVendor::Amd;
+        hw.gpus[0].name = "Synthetic RX".into();
+        hw.gpus[0].compute_capability = None;
+        hw.gpus[0].uuid = None;
+        let lib_amd = t.path().join("lib-amd");
+        std::fs::create_dir_all(&lib_amd).unwrap();
+        let adapter_amd: Arc<dyn EngineAdapter> =
+            Arc::new(KvmemAdapter::new(EngLibrary::new(&lib_amd)).with_scan_dir(&scan, "test"));
+        let found_amd = existing_builds(adapter_amd.as_ref(), &lib_amd, &hw);
+        assert_eq!(found_amd.len(), 1, "{found_amd:?}");
+        assert_eq!(found_amd[0].root, hip);
+        let preview_amd = engine_plan_with(&app, &lib_amd, EngineId::Kvmem, &hw, None, false, None, adapter_amd)
+            .unwrap_or_else(|e| panic!("{}", e.plain()));
+        assert_eq!(Path::new(preview_amd["link_existing"].as_str().unwrap()), hip.as_path(), "{preview_amd}");
     }
 
     fn external_strata_folder(scan: &Path) -> PathBuf {

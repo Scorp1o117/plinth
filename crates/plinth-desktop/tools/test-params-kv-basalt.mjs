@@ -90,6 +90,11 @@ const CATALOG = [
   spec('extra_args', 'advanced', 'params.extra_args', 'params.extra_args_why', { kind: 'raw', supported: false, why_not: 'engine_has_no_option' }),
 ];
 
+const KV_CATALOG = CATALOG.map((x) => ({
+  ...x,
+  engines: ['kvmem'],
+  ...(x.key === 'tuning.cache_type' ? { options: ['f16', 'q8_0'], notes: [] } : {}),
+}));
 const onDisk = new Map();
 const writes = [];
 const saveCalls = [];
@@ -112,7 +117,10 @@ globalThis.window.__TAURI__ = {
         case 'hub_call': {
           const { method, path: p } = req;
           if (p === '/models') return { status: 200, body: { data: [] } };
-          if (p === '/params/catalog') return { status: 200, body: { schemaVersion: 1, engine: 'basalt', native: false, owned_flags: [], params: CATALOG } };
+          if (p === '/params/catalog') {
+            const engine = new URLSearchParams(req.query || '').get('engine') || 'basalt';
+            return { status: 200, body: { schemaVersion: 1, engine, native: false, owned_flags: [], params: engine === 'kvmem' ? KV_CATALOG : CATALOG } };
+          }
           if (p === '/models/fit') return { status: 200, body: { fits: true, estimated: false } };
           if (p === '/models/settings' && method === 'GET') return { status: 200, body: { model: ID, settings: { profiles: [] } } };
           if (p === '/models/params' && method === 'GET') {
@@ -253,4 +261,35 @@ test('a launch that asks for nothing previews the default word', async () => {
   await open(launchFile(ID, { context: 8192 }));
   assert.match(params.argv(), /models\[0\]\.kv = "fp16"/);
   lacks('--kv', 'no --kv flag is invented for an engine that takes none');
+});
+
+
+async function openKvmem() {
+  nextModel();
+  FILE = FILE.replace(/\.basalt$/i, '.gguf');
+  ID = `${REPO}/${REV}/${FILE}`;
+  viewEl.innerHTML = '';
+  calls.length = 0;
+  S.library = [row()];
+  S.cards = new Map([[REPO, { engines: ['kvmem'] }]]);
+  S.current = { repo: REPO, file: FILE, engine: 'kvmem', revision: REV };
+  S.instance = { state: 'stopped' };
+  S.hw = { os: 'Windows', gpus: [] };
+  onDisk.set(ID, { schemaVersion: 1, model: ID, engine: 'kvmem', preset: 'balanced', context: 4096 });
+  location.hash = `#/models/params/${encodeURIComponent(ID)}`;
+  await params.render();
+}
+
+test('the KVMem preview is a labeled, non-copyable template', async () => {
+  await openKvmem();
+  const preview = params.argv();
+  assert.match(preview, /<cuda\|hip>/, `the preview has unresolved placeholders: ${preview}`);
+  assert.ok(preview.includes('runtime\\python\\python.exe tools\\polystrata\\server.py'), `expected reviewed launcher paths: ${preview}`);
+  has(EN['params.kvmem_command_template'], 'the template warning is drawn');
+  has(EN['params.kvmem_note'], 'the state-isolation note is drawn');
+  lacks('data-action="params-copy"', 'no copy button is drawn for the KVMem template');
+  let copied = 0;
+  Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async () => { copied++; } } }, configurable: true });
+  await params.actions['params-copy'](btn());
+  assert.equal(copied, 0, 'the copy action is guarded even if invoked directly');
 });

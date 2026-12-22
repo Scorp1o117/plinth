@@ -500,9 +500,10 @@ export async function render() {
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
       </section>
       <section class="card" aria-labelledby="h-cmd">
-        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="tune-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
+        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${cur.engine === 'kvmem' ? '' : `<button class="btn btn-pebble sm" data-action="tune-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('tuning.this_is_the_exact_command')}</p>
+        ${cur.engine === 'kvmem' ? `<p class="t-meta" id="tune-cmd-template">${t('params.kvmem_command_template')}</p>` : ''}
         ${cur.engine === 'polystrata' ? `<p class="t-meta" id="tune-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
       </section>
     </div>
@@ -588,7 +589,7 @@ export const actions = {
     for (const box of el()?.querySelectorAll('input[data-draft]') || []) clearDraft(box);
     T.vals = defaults(c, fileOf(c, S.current.file)); T.extraErr = ''; render(); toast(t('tuning.restored_recommended_values'), 'reset');
   },
-  async 'tune-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
+  async 'tune-copy'(b) { if (S.current?.engine === 'kvmem') return; if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
   // The extra arguments are judged where they were typed (js/extraargs.js, the same rules the backend enforces at the
   // start): a refusal is said here and nothing is saved or started, never silently dropped. `tune-start` judges again,
   // because the field may have been left with text that parses differently than it reads.
