@@ -16,6 +16,7 @@ mod models_cmds;
 mod out;
 mod remote;
 mod runtime_cmds;
+mod services_cmds;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -104,6 +105,13 @@ and only return once it has rebuilt its routing map; with no gateway they write 
     Instance {
         #[command(subcommand)]
         command: instances_cmds::InstanceCommand,
+    },
+    /// External inference services: list, add or remove explicit addresses in settings.json (metadata only: no
+    /// networking, probing, forwarding, key collection or local instance changes).
+    #[command(alias = "services")]
+    Service {
+        #[command(subcommand)]
+        command: services_cmds::ServiceCommand,
     },
     /// Global auto-load settings (wait time, idle unload, other devices, switching models on request).
     Autoload {
@@ -280,6 +288,7 @@ fn run(cli: Cli) -> Res<u8> {
         Command::Stop(args) => instance::stop(args),
         Command::Models { command } => models_cmds::models(command),
         Command::Instance { command } => instances_cmds::run(command),
+        Command::Service { command } => services_cmds::run(command),
         Command::Autoload { command } => models_cmds::autoload(command),
         Command::Bench { command } => models_cmds::bench_cmd(command),
         Command::Metrics { command } => metrics_cmds::run(command),

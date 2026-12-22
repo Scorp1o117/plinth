@@ -10,6 +10,7 @@ import { notesHtml, notesView, releaseUrl } from '../updatenotes.js';
 import { linuxView } from '../linuxupdate.js';
 import { cliPathState } from '../clipath.js';
 import { NET, diagnose, sourcesHtml, summaryLines, suggestionHtml, nextHtml, linkText, suggestion, sourceWord, patchOf, markApplied } from '../netdiag.js';
+import { addExternalService, describeService, removeExternalService } from '../service-discovery.mjs';
 
 import { actions as byokActions } from './byok.js';
 import { projectInfo } from './feedback.js';
@@ -17,7 +18,7 @@ import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../audio-host-options.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -782,6 +783,32 @@ function advancedCard() {
   </section>`;
 }
 
+// Explicit external inference service registrations: addresses only, never local instances, never contacted or given a
+// key. The card reuses the same service description as the rest of the external-service code; the backend persists the
+// canonical protocol/baseUrl pair in settings.json through the existing settings command (no new IPC permission).
+function externalServicesCard() {
+  const services = (Array.isArray(S.settings?.external_services) ? S.settings.external_services : [])
+    .map((svc) => { try { return describeService(svc?.protocol, svc?.baseUrl); } catch { return null; } })
+    .filter(Boolean);
+  const rows = services.map((d) => `<div class="row ext-row" data-protocol="${esc(d.protocol)}" data-url="${esc(d.baseUrl)}">
+    <span class="thumb th-mist">${ico('external')}</span>
+    <span class="grow">
+      <span class="t-item"><span class="badge mist plain">${esc(t('external_services.kind'))}</span> <span class="mono">${esc(d.protocol)}</span></span>
+      <span class="t-meta mono">${esc(d.baseUrl)}</span>
+      <span class="t-meta">${esc(t('external_services.models_url'))} <code class="mono">${esc(d.modelsUrl)}</code></span>
+    </span>
+    <span class="chips"><button class="btn btn-ghost sm" type="button" data-action="ext-remove" data-protocol="${esc(d.protocol)}" data-url="${esc(d.baseUrl)}" ${T.extBusy ? 'aria-disabled="true"' : ''}>${ico('minus', true)}${esc(t('external_services.remove'))}</button></span>
+  </div>`).join('');
+  return `<section class="card" id="sec-external-services" aria-labelledby="h-ext">
+    <header><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
+    <p class="t-meta">${esc(t('external_services.note'))}</p>
+    ${rows ? `<div class="stack-sm ext-list">${rows}</div>` : `<p class="t-meta" id="ext-empty">${esc(t('external_services.empty'))}</p>`}
+    <div class="field"><label for="s-ext-protocol">${esc(t('external_services.protocol'))}</label><select class="input" id="s-ext-protocol" autocomplete="off"><option value="openai">${esc(t('external_services.protocol_openai'))}</option><option value="ollama">${esc(t('external_services.protocol_ollama'))}</option></select></div>
+    <div class="field"><label for="s-ext-url">${esc(t('external_services.base'))}</label><input class="input mono" id="s-ext-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.invalid/v1"></div>
+    <div class="chips"><button class="btn btn-outline sm" type="button" data-action="ext-add" ${T.extBusy ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${esc(t('external_services.add'))}</button></div>
+  </section>`;
+}
+
 // Keep controls mounted while navigating between groups, including unsaved input.
 const groups = [
   ['updates', 'download', () => updateCard() + engUpdCard()],
@@ -790,7 +817,7 @@ const groups = [
       <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
       <p class="t-meta">${t('byok.intro')}</p>
       <button class="btn btn-outline sm" data-action="byok-open">${t('byok.manage')}</button>
-    </section>`],
+    </section>` + externalServicesCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
   ['general', 'tuning', () => startupCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
@@ -966,6 +993,34 @@ export const actions = {
   },
   ...engUpdActions,
   ...byokActions,
+  async 'ext-add'(b) {
+    if (T.extBusy) return;
+    let next;
+    try {
+      next = addExternalService(S.settings?.external_services || [], document.getElementById('s-ext-protocol')?.value || '', (document.getElementById('s-ext-url')?.value || '').trim());
+    } catch {
+      return bad(b, t('external_services.invalid'));
+    }
+    if (!next.added) return toast(t('external_services.exists'), 'info');
+    T.extBusy = true;
+    render();
+    try { await patch({ external_services: next.services }, t('external_services.added')); }
+    finally { T.extBusy = false; render(); }
+  },
+  async 'ext-remove'(b) {
+    if (T.extBusy) return;
+    let next;
+    try {
+      next = removeExternalService(S.settings?.external_services || [], b?.dataset?.protocol || '', b?.dataset?.url || '');
+    } catch {
+      return bad(b, t('external_services.invalid'));
+    }
+    if (!next.removed) return;
+    T.extBusy = true;
+    render();
+    try { await patch({ external_services: next.services }, t('external_services.removed')); }
+    finally { T.extBusy = false; render(); }
+  },
   // ---- the network check (0.1.8): probe every source, show what answered, and apply the suggested order only
   // when the person clicks it. The report itself writes nothing.
   async 'netdiag-run'() {

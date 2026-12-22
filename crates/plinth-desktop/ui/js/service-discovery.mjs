@@ -58,3 +58,32 @@ export function parseModels(protocol, payload) {
   }
   return Array.from(ids, id => ({ id }));
 }
+
+function serviceRows(services) {
+  return (Array.isArray(services) ? services : [])
+    .filter(row => row && typeof row.protocol === 'string' && typeof row.baseUrl === 'string')
+    .map(({ protocol, baseUrl }) => ({ protocol, baseUrl }));
+}
+
+/**
+ * Add one explicit external service registration from the existing description. Metadata only:
+ * no network, probing, routing or key handling happens here. Duplicate protocol/address pairs are
+ * idempotent and the input array is never mutated.
+ */
+export function addExternalService(services, protocol, baseUrl) {
+  const description = describeService(protocol, baseUrl);
+  const rows = serviceRows(services);
+  if (rows.some(row => row.protocol === description.protocol && row.baseUrl === description.baseUrl)) {
+    return { services: rows, added: false, description };
+  }
+  rows.push({ protocol: description.protocol, baseUrl: description.baseUrl });
+  return { services: rows, added: true, description };
+}
+
+/** Remove one registration by the same canonical protocol/address description. */
+export function removeExternalService(services, protocol, baseUrl) {
+  const description = describeService(protocol, baseUrl);
+  const rows = serviceRows(services);
+  const kept = rows.filter(row => !(row.protocol === description.protocol && row.baseUrl === description.baseUrl));
+  return { services: kept, removed: kept.length !== rows.length, description };
+}
