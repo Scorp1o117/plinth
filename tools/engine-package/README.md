@@ -156,6 +156,96 @@ printf '%s' '{"overrides":{"version":"2.0.0","formats":["gguf"]}}' |
 python3 -IBS tools/engine-package/pi_author.py export-preview
 ```
 
+**Save reviewed export bytes on Windows / 在 Windows 保存已核对的导出**
+
+For a Windows user path without encoding-changing text redirection, save the
+Python 3 standard-library helper below as `save_reviewed_export.py` in the
+repository root and run it from that root (use `python` or `py -3` on Windows).
+First obtain and review `export-preview.sha256` from the existing
+`export-preview` action above; pass that reviewed value as `EXPECTED_SHA256`.
+Keep the request JSON (`{"package":..., "local":...}`) in `REQUEST.json`; do
+not embed raw package/private fields in a shell command or interpolate them
+through the shell. The helper reads the file as bytes, passes those bytes on
+stdin to the existing `author.py export`, compares the captured public bytes
+strictly with `EXPECTED_SHA256`, then creates a new output exclusively from
+those exact bytes (`O_CREAT|O_EXCL|O_BINARY`) and refuses to overwrite an
+existing file. It prints no request/private fields and never submits, imports,
+uploads or authorizes anything; continue with the separate submission
+preview/confirmation flow after saving.
+
+```sh
+python save_reviewed_export.py EXPECTED_SHA256 REQUEST.json NEW_OUTPUT.json
+```
+
+在 Windows 保存导出字节时不要使用会改变编码的文本重定向；将下面的 Python 3 标准库示例
+保存为仓库根目录下的 `save_reviewed_export.py`，并从仓库根目录运行（Windows 用
+`python` 或 `py -3`）。先通过上面的 `export-preview` 核对公开字段，并将其
+`sha256` 作为 `EXPECTED_SHA256`。把请求 JSON（`{"package":..., "local":...}`）
+保存在 `REQUEST.json` 中，不要把原始包/私有字段拼进命令行或交给 shell 插值。示例按
+字节读取文件并通过 stdin 交给现有 `author.py export`，将捕获的公开字节摘要与
+`EXPECTED_SHA256` 严格比较后，才以 `O_CREAT|O_EXCL|O_BINARY` 新建并写入该字节，
+拒绝覆盖已有文件；不打印请求/私有字段，也不自动投稿、导入、上传或授权；保存后继续
+使用独立的投稿预览/确认流程。
+
+```python
+"""Save one reviewed public package export exclusively (Python 3 stdlib).
+
+Cross-platform example for Windows/macOS/Linux; run from the repository root:
+    python save_reviewed_export.py EXPECTED_SHA256 REQUEST.json NEW_OUTPUT.json
+
+EXPECTED_SHA256 must be the export-preview.sha256 you already reviewed.
+Reads REQUEST.json as bytes, runs the existing author.py export command with
+those bytes on stdin, checks the captured public bytes against EXPECTED_SHA256,
+and only then creates NEW_OUTPUT.json exclusively. It never overwrites a file,
+prints private fields, touches a catalog, or submits anything.
+"""
+
+from hashlib import sha256
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+AUTHOR = Path("tools/engine-package/author.py")
+
+
+def main(argv):
+    if len(argv) != 4:
+        return "usage: save_reviewed_export.py EXPECTED_SHA256 REQUEST.json NEW_OUTPUT.json"
+    expected, request_path, output_path = argv[1:]
+    if not expected:
+        return "provide the reviewed export-preview.sha256; nothing saved"
+    try:
+        request = Path(request_path).read_bytes()
+    except OSError:
+        return "could not read export request bytes; nothing saved"
+    proc = subprocess.run(
+        [sys.executable, "-IBS", str(AUTHOR), "export"],
+        input=request, capture_output=True, check=False)
+    if proc.returncode != 0:
+        return "author export failed; nothing saved"
+    raw = proc.stdout
+    if sha256(raw).hexdigest() != expected:
+        return "export digest does not match reviewed export-preview.sha256; nothing saved"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(output_path, flags, 0o600)
+    except FileExistsError:
+        return "output already exists; refusing to overwrite; nothing saved"
+    except OSError:
+        return "could not create output exclusively; nothing saved"
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+    return None
+
+
+if __name__ == "__main__":
+    problem = main(sys.argv)
+    if problem:
+        print(problem, file=sys.stderr)
+        sys.exit(1)
+```
+
 `verify` reads one JSON request object `{"package_text":"<received public
 package JSON text>"}` on stdin; the **entire UTF-8 request including the JSON
 envelope and all JSON escaping** must be at most 16 KiB. `package_text` must be
