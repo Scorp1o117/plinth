@@ -94,7 +94,7 @@ fn leaf(value: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-fn plain_path(path: &Path) -> Result<()> {
+pub(crate) fn plain_path(path: &Path) -> Result<()> {
     require(path.is_absolute(), "absolute path required")?;
     for component in path.components() {
         require(
@@ -1459,7 +1459,7 @@ impl Drop for InstallRollback<'_> {
     }
 }
 
-fn install_lock(library: &Path, key: &Key) -> Result<File> {
+pub(crate) fn install_lock(library: &Path, key: &Key) -> Result<File> {
     let dir = library.join(".locks").join(INSTALL_LOCK_DIR);
     plain_path(&dir)?;
     fs::create_dir_all(&dir)?;

@@ -175,7 +175,7 @@ impl<'a> Store<'a> {
     pub fn destination(&self, key: &Key) -> PathBuf {
         self.engines().join(key.directory())
     }
-    fn lock(&self, name: &str) -> Result<File> {
+    pub(crate) fn lock(&self, name: &str) -> Result<File> {
         // Same cross-process key as engine_build::lock_destination.
         let dir = self.library.join(".locks").join("imports");
         make_dir(&dir)?;
@@ -289,7 +289,8 @@ impl<'a> Store<'a> {
         }
         for child in fs::read_dir(dir)? {
             let child = child?;
-            if child.file_type()?.is_file() {
+            // A paired installation is a reference to two packages, never a third package.
+            if child.file_type()?.is_file() || child.file_name().to_string_lossy().starts_with(crate::engine_build::strata_pair::PREFIX) {
                 continue;
             }
             match self.open(&child.path()) {
