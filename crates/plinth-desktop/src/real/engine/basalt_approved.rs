@@ -235,6 +235,11 @@ pub(super) async fn start(
         }
     }
     let locks = plinth_engines::mtp::lock_paths(&lock_paths).map_err(|e| clean_error(&e))?;
+    // The whole locked set must be free of an unfinished MTP recovery (and of a live
+    // upgrade) before preparation or conversion can read or write any of it.
+    if let Some(why) = plinth_engines::mtp::start_refusal_for(&lock_paths) {
+        return Err(clean_error(&plinth_engines::Error::Unsupported(why)));
+    }
     let plan_obj = if prior.is_some() {
         if launch_opts.build.as_ref() != Some(&plan.build.build) {
             return Err(changed("the Basalt restart build changed"));
@@ -830,6 +835,27 @@ mod tests {
             .expect("loopback chat answers");
         let status = r.status().as_u16();
         (status, r.text().await.unwrap_or_default())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approved_start_refuses_pending_mtp_recovery_before_preparing() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (lib, model_path, _) = fixture(&t);
+        let projector = model_path.with_file_name("mmproj-F16.gguf");
+        let layer = Arc::new(Instances::build(&lib, None, Arc::new(NeverLauncher), t.path(), true).unwrap());
+        let host = test_host(&layer).await;
+        // The projector is part of the approved launch's locked input set; a pending
+        // recovery journal there must stop the start before it can prepare or convert.
+        let journal = plinth_engines::mtp::journal_path(&projector);
+        std::fs::write(&journal, b"pending recovery").unwrap();
+        let refused = test_start(&host, &layer, 1024).await
+            .expect_err("a pending MTP recovery journal must refuse the approved start");
+        assert_eq!(refused.coded.code, Code::Unsupported, "{}", refused.plain());
+        assert!(refused.plain().contains("unfinished MTP upgrade"), "{}", refused.plain());
+        assert!(host.adopted_run().is_none(), "no approved route was published");
+        assert!(layer.registry.list().await.is_empty(), "no runner was registered");
+        assert!(journal.is_file(), "the pending recovery input was left in place");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
