@@ -231,7 +231,9 @@ async function cancelTurn() {
 
 async function reviewTurn() {
   const profile = target.state;
-  const text = $('#byok-text')?.value;
+  // Keep the selected/edited text, not the DOM textarea value: browsers normalize CR/CRLF
+  // line endings in a textarea for display, which must not silently rewrite an untouched summary.
+  const text = external.text;
   if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
   const job = external = { text, busy: true, status: 'chat.turn_wait' };
   const same = () => job === external && target.state === profile;

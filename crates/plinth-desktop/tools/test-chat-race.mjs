@@ -1578,3 +1578,69 @@ test('summary BYOK preview cancels on return and ignores a late reply', async ()
     document.querySelector = original;
   }
 });
+
+test('a selected local summary keeps CR/LF bytes through the editable BYOK preview into confirmation', async () => {
+  reset();
+  chat.destroy();
+  S.instance = { state: 'stopped' };
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-summary-bytes', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let html, box, button;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  class BrowserTextarea extends EventTarget {
+    #value = '';
+    get value() { return this.#value; }
+    set value(v) { this.#value = String(v).replace(/\r\n?/g, '\n'); }
+  }
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new BrowserTextarea() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args?.req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') return 'ticket-summary-bytes';
+    if (cmd === 'byok_review_turn') return 'summary-bytes reply';
+    if (cmd === 'byok_cancel_turn') return false;
+    return invoke(cmd, args);
+  };
+  const summary = '  本地摘要：首行\r\n第二行\r结尾😼\t"引用"  \nEND-OF-SUMMARY-BYTES  ';
+  try {
+    S.chat = {
+      messages: [{ role: 'system', content: summary, done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
+    actions['chat-local']();
+    chat.render();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    // Browsers normalize textarea line endings for display; selection itself must not be lost.
+    assert.equal(box.value, summary.replace(/\r\n?/g, '\n'));
+    assert.notEqual(box.value, summary);
+    button.click();
+    await settle();
+    await settle();
+    const prepare = seen.find(([cmd]) => cmd === 'byok_prepare_turn');
+    assert.ok(prepare, 'Review must call byok_prepare_turn');
+    assert.equal(prepare[1].keyRef, profile.keyRef);
+    assert.equal(prepare[1].text, summary, 'untouched local summary must reach confirmation byte-for-byte');
+    assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(summary, 'utf8')), true);
+    assert.deepEqual(seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary }],
+      ['byok_review_turn', { id: 'ticket-summary-bytes' }],
+    ]);
+    assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(chat.draftText(), 'local draft stays');
+  } finally {
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
