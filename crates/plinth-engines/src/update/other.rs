@@ -966,7 +966,7 @@ impl Updater {
             EngineId::Strata => Some(self.strata_preview(current, t)),
             EngineId::Polystrata => {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
-                let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable());
+                let prepared = ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) || ad.has_prepared_tokenizer_for(current);
                 Some(if prepared {
                     polystrata_tokenizer_rebuild()
                 } else {
@@ -2131,7 +2131,7 @@ impl Updater {
             }
             EngineId::Polystrata => {
                 let ad = crate::polystrata::PolyStrataAdapter::new(self.lib.clone());
-                Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) {
+                Some(if ad.tokenizer_status(current).is_ok_and(|(_, s)| s.usable()) || ad.has_prepared_tokenizer_for(current) {
                     polystrata_tokenizer_rebuild()
                 } else {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
@@ -3182,6 +3182,258 @@ mod tests {
         components.insert("control_dir".to_string(), control.to_path_buf());
         components.insert("python".to_string(), python.to_path_buf());
         InstalledBuild { build: BuildRef { engine: EngineId::Polystrata, version: "0.1.65".into(), backend: Backend::HipRdna3 }, root: root.clone(), bin_dir: root.clone(), server_exe: root.join(crate::platform::exe_file("strata-poly")), mode: InstallMode::Downloaded, commit: None, components }
+    }
+
+    use crate::adapter::{EngineAdapter as _, NoProgress};
+
+    struct PolyHintFixture {
+        _t: tempfile::TempDir,
+        u: Updater,
+        current: InstalledBuild,
+        other: InstalledBuild,
+        model: ModelFiles,
+        adapter: crate::polystrata::PolyStrataAdapter,
+        inputs: plinth_core::fingerprint::Inputs,
+        out: PathBuf,
+    }
+
+    fn poly_hint_fixture() -> PolyHintFixture {
+        let (t, u) = strata_updater();
+        let lib = &u.lib;
+        let control = poly_control_folder(&lib.root().join("components").join("polystrata-control-461eeedf"))
+            .join("PolyStrata-461eeedf").join("terminal");
+        let python = lib.root().join("components").join("strata-control-0.1.77").join("python").join("python.exe");
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(&python, b"py").unwrap();
+        let current = poly_current(lib, &control, &python);
+        std::fs::create_dir_all(&current.root).unwrap();
+        std::fs::write(&current.server_exe, b"old fixture exe, never executed").unwrap();
+        // A second build with the same control folder and model, but another version and binary hash.
+        let other_root = lib.build_dir(EngineId::Polystrata, "0.1.66-hip-rdna3");
+        std::fs::create_dir_all(&other_root).unwrap();
+        let exe = crate::platform::exe_file("strata-poly");
+        std::fs::write(other_root.join(&exe), b"new fixture exe, never executed").unwrap();
+        std::fs::write(
+            other_root.join("engine.json"),
+            serde_json::json!({
+                "engine": "polystrata", "version": "0.1.66", "backend": "hip_rdna3", "commit": null,
+                "mode": "downloaded", "server_exe": exe, "bin_dir": "", "imported_from": null,
+                "created_at": "2026-01-01T00:00:00.000Z",
+                "components": {"python": python, "control_dir": control}
+            }).to_string(),
+        ).unwrap();
+        let other = crate::engine_build::installed_from(&other_root).expect("the second fixture build");
+        let model_path = lib.root().join("models").join("local").join("poly").join("imported").join("Model.gguf");
+        std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        std::fs::write(&model_path, crate::gguf::testutil::Builder::new().str("general.architecture", "qwen4exp").build()).unwrap();
+        let model = ModelFiles::from_gguf(&model_path).unwrap();
+        crate::qwen4::resolve_content(lib, &model, &crate::adapter::NoProgress).unwrap();
+        let adapter = crate::polystrata::PolyStrataAdapter::new(lib.clone());
+        let inputs = adapter.tokenizer_inputs_for(&current, Some(&model)).unwrap();
+        let out = crate::derived::derived_dir(lib, EngineId::Polystrata, "tokenizer", &inputs).unwrap();
+        PolyHintFixture { _t: t, u, current, other, model, adapter, inputs, out }
+    }
+
+    fn stamp_tokenizer_at(dir: &Path, inputs: &plinth_core::fingerprint::Inputs, nested: bool) {
+        let rel = if nested {
+            PathBuf::from("tokenizer/tokenizer/tokenizer.json")
+        } else {
+            PathBuf::from("tokenizer/tokenizer.json")
+        };
+        std::fs::create_dir_all(dir.join(rel.parent().unwrap())).unwrap();
+        std::fs::write(dir.join(&rel), b"{}").unwrap();
+        plinth_core::fingerprint::write_stamp(dir, inputs, &[rel]).unwrap();
+    }
+
+    fn snapshot_tree(root: &Path) -> Vec<(String, u64, String)> {
+        fn walk(root: &Path, path: &Path, out: &mut Vec<(String, u64, String)>) {
+            let Ok(rd) = std::fs::read_dir(path) else { return };
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.file_name());
+            for e in entries {
+                let p = e.path();
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace(char::from(92), "/");
+                let Ok(meta) = std::fs::symlink_metadata(&p) else { continue };
+                if meta.file_type().is_dir() {
+                    out.push((format!("{rel}/"), 0, String::new()));
+                    walk(root, &p, out);
+                } else if meta.file_type().is_file() {
+                    let sha = plinth_core::hash::sha256_file(&p).map(|(s, _)| s).unwrap_or_default();
+                    out.push((rel, meta.len(), sha));
+                } else {
+                    out.push((format!("{rel}@link"), 0, String::new()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    #[cfg(windows)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .arg("/C").arg("mklink").arg("/J").arg(link).arg(target)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .creation_flags(0x0800_0000)
+            .status().map(|s| s.success()).unwrap_or(false)
+    }
+    #[cfg(unix)]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    fn make_dir_link(_link: &Path, _target: &Path) -> bool { false }
+
+    /// Issue #523 update hint: detect a prepared tokenizer made for any user model, for the old build only;
+    /// preview and after reports say SmallRebuild without writing, preparing or authorizing anything.
+    #[test]
+    fn polystrata_update_hint_detects_only_a_prepared_old_build_and_stays_read_only() {
+        let fx = poly_hint_fixture();
+        let lib = fx.u.lib.clone();
+        let adapter = &fx.adapter;
+        let target = poly_target();
+        let preflight = |label: &str| {
+            let p = fx.u.derived_preview(&fx.current, &target).expect(label);
+            let a = fx.u.derived_after(&fx.current, &fx.other, &target).expect(label);
+            assert_eq!((a.status, a.what.as_str(), a.conversion_bytes, a.conversion_minutes), (p.status, p.what.as_str(), p.conversion_bytes, p.conversion_minutes), "{label}: after and preview agree");
+            p
+        };
+
+        // 1. Nothing prepared for any model: honest NothingPrepared, no files created.
+        let before = snapshot_tree(lib.root());
+        assert!(!adapter.has_prepared_tokenizer_for(&fx.current));
+        let none = preflight("nothing prepared");
+        assert_eq!(none.status, CompatStatus::NothingPrepared);
+        assert_eq!((none.what.as_str(), none.conversion_bytes), ("tokenizer", None));
+        assert!(none.detail.contains("Nothing was converted"), "{}", none.detail);
+        assert_eq!(snapshot_tree(lib.root()), before, "a hint with nothing prepared writes nothing");
+
+        // 2. A tokenizer for another build (different version and exe hash) is not this build's prepared tokenizer.
+        let other_inputs = adapter.tokenizer_inputs_for(&fx.other, Some(&fx.model)).unwrap();
+        let other_out = crate::derived::derived_dir(&lib, EngineId::Polystrata, "tokenizer", &other_inputs).unwrap();
+        stamp_tokenizer_at(&other_out, &other_inputs, true);
+        assert!(adapter.has_prepared_tokenizer_for(&fx.other));
+        assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "another build's tokenizer must not count");
+        assert_eq!(preflight("only another build prepared").status, CompatStatus::NothingPrepared);
+        std::fs::remove_dir_all(&other_out).unwrap();
+
+        // 3. The old build's tokenizer for the unverified user model: the old build-only status misses it,
+        //    the scanning hint finds it, and both update reports warn SmallRebuild.
+        assert!(!adapter.tokenizer_status(&fx.current).is_ok_and(|(_, s)| s.usable()));
+        stamp_tokenizer_at(&fx.out, &fx.inputs, true);
+        assert!(adapter.has_prepared_tokenizer_for(&fx.current));
+        let before = snapshot_tree(lib.root());
+        let some = preflight("old build prepared");
+        assert_eq!(some.status, CompatStatus::SmallRebuild);
+        assert_eq!(some.what, "tokenizer");
+        assert_eq!(some.conversion_bytes, Some(TOKENIZER_BYTES));
+        assert_eq!(some.conversion_minutes, Some(1));
+        assert!(some.detail.contains("Prepare") && some.detail.contains("running model"), "{}", some.detail);
+        assert_eq!(snapshot_tree(lib.root()), before, "preview/after hint scans are read-only");
+
+        // 4. The hint is not authorization and never prepares the new build: the new build's own tokenizer
+        //    stays Missing, prepared_readonly refuses, and nothing is written by any hint or readonly check.
+        assert!(!adapter.has_prepared_tokenizer_for(&fx.other), "the new build has no tokenizer of its own");
+        let opts = LaunchOptions { build: Some(fx.other.build.clone()), ..Default::default() };
+        let mut plan = adapter.plan_for_hardware(&fx.model, &opts, &HardwareFacts::default()).unwrap();
+        assert_eq!(plan.build.build.version, "0.1.66");
+        plan = adapter.resolve_inputs(plan, &NoProgress).unwrap();
+        assert_eq!(plan.derived.as_ref().map(|d| d.state.as_str()), Some("missing"));
+        let err = adapter.prepared_readonly(&plan).unwrap_err().to_string();
+        assert!(err.contains("has to be made once"), "{err}");
+        let (_, st) = adapter.tokenizer_status_for(&fx.other, &fx.model).unwrap();
+        assert!(!st.usable(), "the hint did not prepare the new build: {st:?}");
+        assert_eq!(snapshot_tree(lib.root()), before, "hints and readonly check change nothing");
+        assert!(fx.out.join("tokenizer/tokenizer/tokenizer.json").is_file(), "old prepared artifact is left as it was");
+    }
+
+    /// Issue #523 update hint scan: only real library-local tokenizer-<16hex> folders with a complete
+    /// tokenizer and a valid stamp for this build count. `.partial`, unrelated names, damaged/oversized
+    /// records, missing outputs, links/reparse points and another build's stamp are ignored; one bad
+    /// record never hides a valid one.
+    #[test]
+    fn polystrata_update_hint_scan_ignores_partial_links_and_bad_records_without_hiding_valid() {
+        let fx = poly_hint_fixture();
+        let lib = fx.u.lib.clone();
+        let adapter = &fx.adapter;
+        let target = poly_target();
+        let derived = lib.root().join("derived").join("polystrata");
+        let out_name = fx.out.file_name().unwrap().to_string_lossy().into_owned();
+
+        // All bad entries share the exact valid stamp inputs for this build/model; only the checks under test differ.
+        let partial = fx.out.with_file_name(format!("{out_name}.partial"));
+        stamp_tokenizer_at(&partial, &fx.inputs, true);
+        for name in ["tokenizer-nothex", "tokenizer-0123456789ABCDEF", "other-0123456789abcdef", "tokenizer-0123456789abcde"] {
+            stamp_tokenizer_at(&derived.join(name), &fx.inputs, false);
+        }
+        // A valid name with malformed JSON, one with a directory where the stamp file belongs, one with only a stamp
+        // and no tokenizer output, and one with a >1 MiB stamp.
+        let malformed = derived.join("tokenizer-0000000000000001");
+        stamp_tokenizer_at(&malformed, &fx.inputs, true);
+        std::fs::write(malformed.join("build_stamp.json"), b"{ not a stamp").unwrap();
+        let stamp_is_dir = derived.join("tokenizer-0000000000000002");
+        stamp_tokenizer_at(&stamp_is_dir, &fx.inputs, true);
+        std::fs::remove_file(stamp_is_dir.join("build_stamp.json")).unwrap();
+        std::fs::create_dir(stamp_is_dir.join("build_stamp.json")).unwrap();
+        let no_output = derived.join("tokenizer-0000000000000003");
+        stamp_tokenizer_at(&no_output, &fx.inputs, true);
+        std::fs::remove_dir_all(no_output.join("tokenizer")).unwrap();
+        let huge = derived.join("tokenizer-0000000000000004");
+        stamp_tokenizer_at(&huge, &fx.inputs, true);
+        std::fs::write(huge.join("build_stamp.json"), vec![b' '; (1 << 20) + 1]).unwrap();
+        // A valid stamp for another build with a valid name is unrelated to this build's identity.
+        let other_inputs = adapter.tokenizer_inputs_for(&fx.other, Some(&fx.model)).unwrap();
+        let other_build_dir = derived.join("tokenizer-0000000000000005");
+        stamp_tokenizer_at(&other_build_dir, &other_inputs, true);
+
+        assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "no bad/unrelated entry may count as prepared");
+        assert_eq!(fx.u.derived_preview(&fx.current, &target).expect("preview").status, CompatStatus::NothingPrepared);
+
+        // Links/reparse points are not followed, whether the entry itself or its tokenizer folder is a link.
+        let target_dir = lib.root().join("linked-tokenizer-target");
+        stamp_tokenizer_at(&target_dir, &fx.inputs, true);
+        let entry_link = derived.join("tokenizer-0000000000000006");
+        let entry_linked = make_dir_link(&entry_link, &target_dir);
+        if entry_linked {
+            assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked tokenizer folder must be ignored");
+            std::fs::remove_dir(&entry_link).unwrap();
+        } else {
+            eprintln!("skipped entry junction assertion: this system could not make a directory link");
+        }
+        let tokenizer_link_dir = derived.join("tokenizer-0000000000000007");
+        std::fs::create_dir_all(&tokenizer_link_dir).unwrap();
+        std::fs::copy(target_dir.join("build_stamp.json"), tokenizer_link_dir.join("build_stamp.json")).unwrap();
+        let inner_linked = make_dir_link(&tokenizer_link_dir.join("tokenizer"), &target_dir.join("tokenizer"));
+        if inner_linked {
+            assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked tokenizer/ directory must be ignored");
+            std::fs::remove_dir(tokenizer_link_dir.join("tokenizer")).unwrap();
+        } else {
+            eprintln!("skipped inner junction assertion: this system could not make a directory link");
+        }
+        // A symlinked build_stamp.json is not a regular stamp either (Unix symlink; Windows may refuse without privilege).
+        #[cfg(unix)]
+        {
+            let stamp_link = derived.join("tokenizer-0000000000000008");
+            stamp_tokenizer_at(&stamp_link, &fx.inputs, true);
+            std::fs::remove_file(stamp_link.join("build_stamp.json")).unwrap();
+            std::os::unix::fs::symlink(target_dir.join("build_stamp.json"), stamp_link.join("build_stamp.json")).unwrap();
+            assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked stamp file must be ignored");
+        }
+
+        assert!(!adapter.has_prepared_tokenizer_for(&fx.current));
+        assert_eq!(fx.u.derived_preview(&fx.current, &target).expect("preview").status, CompatStatus::NothingPrepared);
+
+        // The one valid, real, complete folder is still found after all the bad records, and neither report changes the tree.
+        stamp_tokenizer_at(&fx.out, &fx.inputs, true);
+        let before = snapshot_tree(lib.root());
+        assert!(adapter.has_prepared_tokenizer_for(&fx.current), "the valid folder is found after the bad ones");
+        let preview = fx.u.derived_preview(&fx.current, &target).expect("preview");
+        let after = fx.u.derived_after(&fx.current, &fx.other, &target).expect("after");
+        assert_eq!((preview.status, after.status), (CompatStatus::SmallRebuild, CompatStatus::SmallRebuild));
+        assert_eq!((preview.what.as_str(), preview.conversion_bytes), ("tokenizer", Some(TOKENIZER_BYTES)));
+        assert_eq!(snapshot_tree(lib.root()), before, "scanning and reports leave the library byte-for-byte unchanged");
     }
 
     /// A control folder the person pointed an import at is theirs, even when it sits under the library root: it is not one of

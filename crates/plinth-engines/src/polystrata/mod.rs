@@ -218,14 +218,10 @@ impl PolyStrataAdapter {
         self.tokenizer_inputs_for(build, None)
     }
 
-    /// The same identity for one model: the verified file set keeps its published hashes, any other file
-    /// is named by its own size and modification time so two models never share a converted tokenizer.
-    pub fn tokenizer_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
+    /// The part of a tokenizer identity that names the build and its control tools, without any model.
+    fn tokenizer_build_sources(&self, build: &InstalledBuild) -> Result<(String, Vec<SourceInput>)> {
         let env = PyEnv::from_build(build)?;
-        let mut sources = match model {
-            Some(m) => qwen4::conversion_sources(&self.library, m),
-            None => qwen4::gguf_sources(),
-        };
+        let mut sources = Vec::new();
         for (name, sha) in control::tool_shas(&env.control_dir, &["strata_tokenizer.py"])? {
             sources.push(SourceInput::new(format!("tool:{name}"), sha));
         }
@@ -233,13 +229,114 @@ impl PolyStrataAdapter {
         sources.push(SourceInput::new("engine:strata-poly.exe", exe_sha));
         let (srv, _) = sha256_file(&env.server_py()).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", env.server_py().display())))?;
         sources.push(SourceInput::new("control:server.py", srv));
+        Ok((format!("strata-poly {}", build.build.version), sources))
+    }
+
+    /// The same identity for one model: the verified file set keeps its published hashes, any other file
+    /// is named by its own size and modification time so two models never share a converted tokenizer.
+    pub fn tokenizer_inputs_for(&self, build: &InstalledBuild, model: Option<&ModelFiles>) -> Result<Inputs> {
+        let (engine_version, build_sources) = self.tokenizer_build_sources(build)?;
+        let mut sources = match model {
+            Some(m) => qwen4::conversion_sources(&self.library, m),
+            None => qwen4::gguf_sources(),
+        };
+        sources.extend(build_sources);
         Ok(Inputs {
             engine_id: "polystrata".into(),
-            engine_version: format!("strata-poly {}", build.build.version),
+            engine_version,
             format_version: 1,
             prep_flags: vec!["route=polystrata".into(), "artifact=tokenizer".into()],
             sources,
         })
+    }
+
+    /// Whether the library holds any complete tokenizer folder whose stamp was written for this build,
+    /// for any model. The tokenizer fingerprint includes the model's content identity, so the published
+    /// model's [`Self::tokenizer_status`] alone cannot see a tokenizer made for another model; an update
+    /// compatibility hint has to see those too. This is a read-only hint: nothing is created, changed or
+    /// removed and the result is never used as an authorization or a start condition.
+    ///
+    /// Only real `derived/polystrata/tokenizer-<16 lowercase hex>` folders inside this library are read.
+    /// `.partial` folders, unrelated names, links/reparse points, oversized or unreadable stamps and
+    /// damaged records are ignored; one bad entry never hides another valid one.
+    pub fn has_prepared_tokenizer_for(&self, build: &InstalledBuild) -> bool {
+        /// Stamps are a few KB; a much larger file is a damaged or unrelated record and is ignored
+        /// without reading it into memory.
+        const STAMP_LIMIT: u64 = 1 << 20;
+        fn is_real_dir(path: &Path) -> bool {
+            std::fs::symlink_metadata(path).is_ok_and(|m| !crate::reparse::metadata_is_link(path, &m) && m.file_type().is_dir())
+        }
+        fn is_real_file(path: &Path) -> bool {
+            std::fs::symlink_metadata(path).is_ok_and(|m| !crate::reparse::metadata_is_link(path, &m) && m.file_type().is_file())
+        }
+        fn complete_tokenizer(dir: &Path) -> bool {
+            let tokenizer = dir.join("tokenizer");
+            if !is_real_dir(&tokenizer) {
+                return false;
+            }
+            (is_real_dir(&tokenizer.join("tokenizer")) && is_real_file(&tokenizer.join("tokenizer").join("tokenizer.json")))
+                || is_real_file(&tokenizer.join("tokenizer.json"))
+        }
+        fn read_stamp(path: &Path) -> Option<plinth_core::fingerprint::Stamp> {
+            use std::io::Read;
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if crate::reparse::metadata_is_link(path, &meta) || !meta.file_type().is_file() || meta.len() > STAMP_LIMIT {
+                return None;
+            }
+            let file = std::fs::File::open(path).ok()?;
+            let mut bytes = Vec::new();
+            file.take(STAMP_LIMIT + 1).read_to_end(&mut bytes).ok()?;
+            if bytes.len() as u64 > STAMP_LIMIT {
+                return None;
+            }
+            serde_json::from_slice(&bytes).ok()
+        }
+        fn is_tokenizer_dir_name(name: &str) -> bool {
+            name.strip_prefix("tokenizer-").is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        }
+        let Ok((engine_version, expected)) = self.tokenizer_build_sources(build) else { return false; };
+        let derived = self.library.root().join("derived");
+        let dir = derived.join(EngineId::Polystrata.as_str());
+        if !is_real_dir(&derived) || !is_real_dir(&dir) {
+            return false;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { return false; };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue; };
+            if !is_tokenizer_dir_name(name) {
+                continue;
+            }
+            let path = entry.path();
+            if !is_real_dir(&path) {
+                continue;
+            }
+            let Some(stamp) = read_stamp(&path.join("build_stamp.json")) else { continue; };
+            let Ok(normalized) = stamp.inputs.normalized() else { continue; };
+            if normalized.fingerprint().ok().as_deref() != Some(stamp.fingerprint.as_str())
+                || normalized.engine_id != "polystrata"
+                || normalized.engine_version != engine_version
+                || normalized.format_version != 1
+                || normalized.prep_flags.len() != 2
+                || !normalized.prep_flags.iter().any(|f| f == "route=polystrata")
+                || !normalized.prep_flags.iter().any(|f| f == "artifact=tokenizer")
+            {
+                continue;
+            }
+            if !expected.iter().all(|s| normalized.sources.iter().any(|x| x.role == s.role && x.sha256 == s.sha256)) {
+                continue;
+            }
+            if !normalized.sources.iter().any(|s| !expected.iter().any(|b| b.role == s.role)) {
+                continue;
+            }
+            if !stamp.artifacts.iter().any(|a| a.path.replace(char::from(92), "/").ends_with("tokenizer.json")) {
+                continue;
+            }
+            if complete_tokenizer(&path) {
+                return true;
+            }
+        }
+        false
     }
 
     /// The conversion that extracts the tokenizer from shard 1 with the PolyStrata fork's own
