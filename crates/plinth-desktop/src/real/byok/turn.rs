@@ -83,6 +83,12 @@ impl Session {
 
     fn prepare(&self, selected: &Profile, text: String) -> Result<Turn<'_>> {
         let generation = self.invalidate()?;
+        self.prepare_with_generation(generation, selected, text)
+    }
+
+    // Split from invalidation so a host stage can revoke an earlier confirmation
+    // before its fallible profile read without advancing the generation twice.
+    fn prepare_with_generation(&self, generation: u64, selected: &Profile, text: String) -> Result<Turn<'_>> {
         if text.trim().is_empty() {
             return Err(super::INVALID);
         }
@@ -345,9 +351,12 @@ where
             return Err(super::INVALID);
         }
         let mut state = self.authorize(caller)?;
+        // Revoke any earlier confirmation before the fallible profile read. If the
+        // replacement fails, its old receipt must not stay live after the slot is gone.
+        let generation = self.main.session.invalidate()?;
         state.slot = None;
         let profile = self.main.session.locked(|store| super::preview_profile(store, &req.key_ref))?;
-        let turn = self.main.session.prepare(&profile, req.text)?;
+        let turn = self.main.session.prepare_with_generation(generation, &profile, req.text)?;
         https::destination(&turn.endpoint)?;
         let Turn { generation, expires, target, endpoint, text, handed, .. } = turn;
         if state.closed || self.main.owner.destroyed() {

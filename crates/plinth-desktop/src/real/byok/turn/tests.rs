@@ -3,7 +3,7 @@ use super::super::{remove, save, KeyRef, Save, INVALID};
 use super::*;
 use plinth_runtime::secrets::MemorySecrets;
 use std::io::{Read, Write};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Condvar;
 use std::net::{TcpListener, TcpStream};
 
@@ -634,6 +634,7 @@ fn host_turns_require_verified_owner_token() {
         host.review_with(&main.owner, "owner-only", |_, _, _| Ok(|| Ok((200, answer("ok").into_bytes())))),
         Ok("ok".into())
     );
+    assert_unauthorized_stage_does_not_change_existing_turn();
 }
 
 #[test]
@@ -771,6 +772,7 @@ fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
         })
     });
     assert_eq!(result, Err("byok_after_handoff"));
+    assert_failed_replacement_blocks_old_confirmation();
 }
 
 #[test]
@@ -822,6 +824,7 @@ fn host_turns_and_listing_tickets_are_isolated() {
     listing.cancel("list-3").unwrap();
     assert_eq!(*listing_session.generation.borrow(), listing_before + 1);
     assert!(turn.review_with(&turn_main.owner, "turn-3", never).is_err());
+    assert_failed_replacement_keeps_listing_isolated();
 }
 
 const SUMMARY: &str = "  本地摘要：仅这一段。\n第二行稍长  ";
@@ -1301,4 +1304,134 @@ fn host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it() {
         reopened.review_with("reopened", |_, _, _| Ok(|| Ok((200, answer("after-modal").into_bytes())))),
         Ok("after-modal".into())
     );
+}
+
+fn assert_failed_replacement_blocks_old_confirmation() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let live_slot: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let presenter_entered = entered.clone();
+    let presenter_release = release.clone();
+    let presenter_live = live_slot.clone();
+    let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
+        if confirmations.fetch_add(1, Ordering::SeqCst) == 0 {
+            *presenter_live.lock().unwrap() = Some(live);
+            presenter_entered.wait();
+            presenter_release.wait();
+        } else {
+            assert!(live());
+        }
+        Some(doc.to_vec())
+    }));
+    host.stage(&owner, turn_draft(&profile), "old".into()).unwrap();
+    let old_generation = *session.generation.borrow();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_review = posted.clone();
+    let host_review = host.clone();
+    let owner_review = owner.clone();
+    std::thread::scope(|scope| {
+        let review = scope.spawn(move || {
+            host_review.review_with(&owner_review, "old", move |_, _, _| {
+                let posted = posted_review;
+                Ok(move || {
+                    posted.fetch_add(1, Ordering::SeqCst);
+                    Ok((200, answer("old-must-not-send").into_bytes()))
+                })
+            })
+        });
+        entered.wait();
+        let live = live_slot.lock().unwrap().clone().expect("old confirmation did not expose live");
+        assert!(live());
+        session.store.fail_reads.store(true, Ordering::SeqCst);
+        let failed = host.stage(&owner, turn_draft(&profile), "failed".into());
+        session.store.fail_reads.store(false, Ordering::SeqCst);
+        let live_after_failure = live();
+        let generation_after_failure = *session.generation.borrow();
+        let old_unaddressable = host.cancel(&owner, "old").is_err();
+        release.wait();
+        let review_result = review.join().unwrap();
+        assert_eq!(failed, Err(STORE));
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "invalidated confirmation must not send");
+        assert_eq!(review_result, Err(CANCELLED));
+        assert!(!live_after_failure, "failed replacement must revoke the old confirmation");
+        assert_eq!(generation_after_failure, old_generation + 1);
+        assert!(old_unaddressable, "failed replacement must leave the old ticket unaddressable");
+    });
+    // Recovery: the same host can still prepare and send one new confirmation normally.
+    host.stage(&owner, turn_draft(&profile), "new".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert_eq!(
+        host.review_with(&owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    assert_eq!(*session.generation.borrow(), generation);
+    assert!(host.cancel(&owner, "old").is_err());
+    assert!(host.cancel(&owner, "new").is_err());
+}
+
+fn assert_unauthorized_stage_does_not_change_existing_turn() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    host.stage(&main.owner, turn_draft(&profile), "kept".into()).unwrap();
+    let generation = *session.generation.borrow();
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!main.owner.same(&forged));
+    assert_eq!(host.stage(&forged, turn_draft(&profile), "forged".into()), Err(STALE));
+    assert_eq!(host.close(&forged), Err(STALE));
+    assert_eq!(host.cancel(&forged, "kept"), Err(STALE));
+    assert_eq!(host.review_with(&forged, "kept", never), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation);
+    assert!(!main.owner.destroyed());
+    assert_eq!(
+        host.review_with(&main.owner, "kept", |_, _, _| Ok(|| Ok((200, answer("kept-ok").into_bytes())))),
+        Ok("kept-ok".into())
+    );
+}
+
+fn assert_failed_replacement_keeps_listing_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let mut turn_current = None;
+    let turn_main = Main::attach(&mut turn_current, "main", "main", 42, || turn_session.clone()).unwrap();
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let turn = HostTurns::new(turn_main.clone(), approve_units);
+    listing.stage(&listing_profile.key_ref, "list".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "old".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+    turn_session.store.fail_reads.store(true, Ordering::SeqCst);
+    let failed = turn.stage(&turn_main.owner, turn_draft(&turn_profile), "failed".into());
+    turn_session.store.fail_reads.store(false, Ordering::SeqCst);
+    assert_eq!(failed, Err(STORE));
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+    assert!(turn.cancel(&turn_main.owner, "old").is_err());
+    listing.cancel("list").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    listing.stage(&listing_profile.key_ref, "list-new".into()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 2);
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "new".into()).unwrap();
+    assert_eq!(
+        turn.review_with(&turn_main.owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 2);
+}
+
+#[test]
+fn host_turns_failed_replacement_revokes_old_confirmation_without_send() {
+    assert_failed_replacement_blocks_old_confirmation();
+}
+
+#[test]
+fn host_turns_unauthorized_and_listing_isolation_with_failed_replacement() {
+    assert_unauthorized_stage_does_not_change_existing_turn();
+    assert_failed_replacement_keeps_listing_isolated();
 }
