@@ -176,14 +176,24 @@ Windows 编辑器可能加入 CRLF、末尾换行或 UTF-8 BOM：对这些改动
 匹配也会以 `expected UTF-8 JSON` 拒绝。请将导出原件保存为无 BOM、无额外换行符的
 UTF-8。
 
+The short example is for POSIX Bash/sh using the workflow helpers above; do
+not use encoding-changing Windows PowerShell or cmd.exe text redirection.
+下方短例仅适用于使用上述辅助函数的 POSIX Bash/sh；不要使用会改变编码的 Windows
+PowerShell 或 cmd.exe 文本重定向。
+
 ```sh
-# request.json holds {"package": ..., "local": {}}; export writes compact UTF-8.
-author export < request.json > "$WORK/package.json"
-sha256sum < "$WORK/package.json"   # must equal export-preview.sha256
-DIGEST=$(sha256sum < "$WORK/package.json" | cut -d ' ' -f 1)
+# POSIX Bash/sh only. request.json holds {"package": ..., "local": {}};
+# export writes compact UTF-8 bytes without BOM or trailing newline.
+# mktemp -d gives a new output path; never overwrite an existing export.
+OUT=$(mktemp -d "${WORK:?}/export.XXXXXXXX")/package.json
+author export < request.json > "$OUT"
+sha256sum < "$OUT"   # must equal export-preview.sha256
+DIGEST=$(sha256sum < "$OUT" | cut -d ' ' -f 1)
 # Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
-# On Windows save in binary mode; never normalize line endings or re-encode.
-market submit-preview alice "$DIGEST" < "$WORK/package.json"
+# On Windows write bytes in binary mode; do not use text redirection.
+# Review the preview, then use submit_package and paste its confirmation;
+# never skip digest/preview confirmation.
+submit_package alice "$DIGEST" "$OUT"
 ```
 
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
