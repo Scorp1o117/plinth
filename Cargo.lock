@@ -3089,7 +3089,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plinth-audio-host"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "axum",
  "clap",
@@ -3104,7 +3104,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-cli"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "clap",
  "fs4",
@@ -3122,7 +3122,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-core"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "hex",
@@ -3139,7 +3139,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-desktop"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "fs4",
@@ -3173,7 +3173,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-engines"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-hub"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "plinth-core",
  "reqwest",
@@ -3216,7 +3216,7 @@ dependencies = [
 
 [[package]]
 name = "plinth-runtime"
-version = "0.1.11"
+version = "0.2.0"
 dependencies = [
  "fs4",
  "futures-util",
