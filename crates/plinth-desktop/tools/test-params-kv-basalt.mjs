@@ -195,6 +195,24 @@ test('the notes the backend sends are drawn in the interface language', async ()
   }
 });
 
+test('KV evidence copy distinguishes Plinth-verified v0.7.1 from upstream v0.10.0 and other builds in both languages', () => {
+  for (const [lang, cat] of [['en', EN], ['zh-CN', ZH]]) {
+    const en = lang === 'en';
+    assert.match(cat['params.kv_note.unmeasured'], en ? /verified Basalt v0\.7\.1/ : /验证过的 Basalt v0\.7\.1/);
+    assert.match(cat['params.kv_note.unmeasured_v010'], en ? /Upstream Basalt v0\.10\.0/ : /上游 Basalt v0\.10\.0/);
+    assert.match(cat['params.kv_note.unmeasured_v010'], en ? /Plinth has not tested this imported build/ : /Plinth 自己未对这次导入的构建做实测/);
+    assert.doesNotMatch(cat['params.kv_note.unmeasured_v010'], /was not measured|在该模型上未实测/);
+    assert.match(cat['params.kv_note.no_batch_kernels_v010'], en ? /batch attention kernel formats/ : /批量注意力核格式/);
+    assert.match(cat['params.kv_note.one_card_v010'], /peer\/split/);
+    assert.match(cat['params.kv_note.one_card_v010'], en ? /Plinth has not verified this imported build/ : /Plinth 未验证这次导入的构建/);
+    assert.match(cat['params.kv_note.unmeasured_other'], en ? /cover Basalt v0\.7\.1 only/ : /只覆盖 Basalt v0\.7\.1/);
+    assert.match(cat['params.kv_note.unmeasured_other'], en ? /does not assume another release/ : /不把其他发行版/);
+    assert.doesNotMatch(cat['params.kv_note.unmeasured_other'], /v0\.10\.0|Upstream|上游/);
+    assert.match(cat['params.kv_note.kv_resident_conflict_v010'], en ? /current guard still writes fp16/ : /当前的保护逻辑.*改写 fp16/);
+    assert.match(cat['params.kv_note.kv_resident_conflict_v010'], en ? /not changing that guard/ : /不改变该保护逻辑/);
+  }
+});
+
 test('a value the catalog does not offer survives a save untouched', async () => {
   // a file written by hand asks for int8: the screen has no choice for it, and saving something else must not drop it
   await open(launchFile(ID, { context: 8192, tuning: { cache_type: 'q8_0' } }));
