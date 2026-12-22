@@ -12,6 +12,10 @@ let failure = null;
 const candidate = (id, format = 'gguf') => ({
   id, rel: id.split('/').pop(), file_count: 2, size_gb: 0.001, format,
 });
+const withFiles = (id, entries, format = 'gguf') => ({
+  ...candidate(id, format),
+  files: entries.map(([name, kind = 'model']) => ({ name, kind, size_gb: 0.001, bindable: false })),
+});
 globalThis.window = {
   addEventListener() {},
   matchMedia: () => ({ matches: true }),
@@ -118,10 +122,13 @@ test('lib_import_inside shows the bilingual no-write guidance on preview and con
   }
 });
 
-test('a mixed directory offers bilingual advice before the selection, not an error or a blocked import', async () => {
+test('mixed_weights without file metadata keeps the fixed generic bilingual advice and stays non-blocking', async () => {
   for (const lang of languages) {
     await scan(lang, 'mixed_weights', candidate('local/mixed'));
-    assert.ok(hintLine()?.includes(t('models.import_mixed_weights')));
+    const line = hintLine();
+    assert.ok(line?.includes(t('models.import_mixed_weights')));
+    assert.ok(!line.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!line.includes(t('models.import_mixed_weights_shards')));
     const mixed = t('models.import_mixed_weights');
     if (lang === 'en') {
       assert.match(mixed, /more than one independent model/i);
@@ -141,6 +148,119 @@ test('a mixed directory offers bilingual advice before the selection, not an err
     await actions['imp-add']();
     assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/mixed'], replace: false });
     assert.equal(hintLine(), undefined, 'the receipt is not a second warning');
+  }
+});
+
+test('mixed_weights with standalone GGUF files gives bilingual split-folder advice', async () => {
+  for (const lang of languages) {
+    const candidateWithFiles = withFiles('local/mixed', [
+      ['Alpha-Q4_K_M.gguf', 'model'],
+      ['Beta-Q8_0.gguf', 'model'],
+      ['tokenizer.json', 'model'],
+      ['config.json', 'model'],
+    ]);
+    await scan(lang, 'mixed_weights', candidateWithFiles);
+    const line = hintLine();
+    assert.ok(line?.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!line.includes(t('models.import_mixed_weights_shards')));
+    assert.ok(!line.includes(t('models.import_mixed_weights')));
+    const text = t('models.import_mixed_weights_independent');
+    if (lang === 'en') {
+      assert.match(text, /multiple standalone GGUF files/i);
+      assert.match(text, /each independent model in its own folder/i);
+      assert.match(text, /shards and companion files together/i);
+      assert.match(text, /continue with this preview/i);
+    } else {
+      assert.match(text, /多个独立 GGUF 文件/);
+      assert.match(text, /一个独立模型单独放在一个文件夹/);
+      assert.match(text, /完整分片和配套文件放在一起/);
+      assert.match(text, /按当前预览继续导入/);
+    }
+    assert.ok(view.innerHTML.indexOf('id="import-folder-hint"') < view.innerHTML.indexOf('class="items imp-cands"'));
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/mixed'], replace: false });
+    assert.equal(hintLine(), undefined);
+  }
+});
+
+test('mixed_weights with shards or companions gives bilingual complete-shard advice without guessing', async () => {
+  const cases = [
+    ['mixed shard sets', withFiles('local/mixed', [
+      ['a-00001-of-00002.gguf', 'model'],
+      ['a-00002-of-00002.gguf', 'model'],
+      ['b-00001-of-00002.gguf', 'model'],
+    ])],
+    ['plain GGUF plus mmproj', withFiles('local/mixed', [
+      ['first.gguf', 'model'],
+      ['second.gguf', 'model'],
+      ['mmproj-F16.gguf', 'mmproj'],
+    ])],
+    ['plain GGUF plus MTP draft', withFiles('local/mixed', [
+      ['first.gguf', 'model'],
+      ['second.gguf', 'model'],
+      ['first-MTP.gguf', 'draft'],
+    ])],
+    ['plain GGUF plus PLE', withFiles('local/mixed', [
+      ['first.gguf', 'model'],
+      ['second.gguf', 'model'],
+      ['Qwen4-35B-A3B-PLE-Q4.gguf', 'ple'],
+    ])],
+    ['mixed native packs', withFiles('local/packs', [
+      ['Compact.strata', 'model'],
+      ['Balanced.strata', 'model'],
+    ], 'strata')],
+  ];
+  for (const lang of languages) {
+    for (const [name, candidateWithFiles] of cases) {
+      await scan(lang, 'mixed_weights', candidateWithFiles);
+      const line = hintLine();
+      assert.ok(line?.includes(t('models.import_mixed_weights_shards')), name);
+      assert.ok(!line.includes(t('models.import_mixed_weights_independent')), name);
+      assert.ok(!line.includes(t('models.import_mixed_weights')), name);
+      const text = t('models.import_mixed_weights_shards');
+      if (lang === 'en') {
+        assert.match(text, /cannot be confirmed as separate standalone GGUF models/i);
+        assert.match(text, /complete shards and companion files/i);
+        assert.match(text, /missing shard/i);
+        assert.match(text, /continue with this preview/i);
+      } else {
+        assert.match(text, /无法确认是否为独立 GGUF/);
+        assert.match(text, /完整分片和配套文件放在一起/);
+        assert.match(text, /补齐缺片/);
+        assert.match(text, /按当前预览继续导入/);
+      }
+      assert.ok(view.innerHTML.indexOf('id="import-folder-hint"') < view.innerHTML.indexOf('class="items imp-cands"'));
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+      await actions['imp-add']();
+      assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: [candidateWithFiles.id], replace: false });
+    }
+  }
+});
+
+test('mixed_weights refinement checks the mixed entry and ignores an unrelated complete split entry', async () => {
+  const split = withFiles('local/Split', [
+    ['Split-00001-of-00002.gguf', 'model'],
+    ['Split-00002-of-00002.gguf', 'model'],
+  ]);
+  const flat = withFiles('local/Flat', [
+    ['Alpha.gguf', 'model'],
+    ['Beta.gguf', 'model'],
+  ]);
+  for (const lang of languages) {
+    await scan(lang, 'mixed_weights', split, flat);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!hintLine().includes(t('models.import_mixed_weights_shards')));
+  }
+});
+
+test('mixed_weights with incomplete file metadata falls back to the fixed generic message', async () => {
+  for (const lang of languages) {
+    await scan(lang, 'mixed_weights', { ...candidate('local/mixed'), files: [{ name: 'Alpha.gguf' }] });
+    const line = hintLine();
+    assert.ok(line?.includes(t('models.import_mixed_weights')));
+    assert.ok(!line.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!line.includes(t('models.import_mixed_weights_shards')));
   }
 });
 
@@ -185,6 +305,8 @@ test('ordinary scans and older backends render no guessed hint even for shards a
     await scan(lang, null, companionHeavy);
     assert.equal(hintLine(), undefined, 'no hint is guessed from file count, shards or companions');
     assert.ok(!view.innerHTML.includes(t('models.import_mixed_weights')));
+    assert.ok(!view.innerHTML.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!view.innerHTML.includes(t('models.import_mixed_weights_shards')));
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
     requireGuidance(guidanceLine(), lang);
   }

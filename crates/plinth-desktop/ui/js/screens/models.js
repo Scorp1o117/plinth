@@ -446,6 +446,50 @@ function sharedFailureHtml(i) {
   </div></div>`;
 }
 
+const IMPORT_WEIGHT_EXT = /\.(gguf|strata|basalt|ninfer)$/i;
+const SHARD_CORE = /\d{5}-of-\d{5}/;
+const fileBase = (file) => String(file?.name || '').split('/').pop();
+const importWeightKey = (file) => {
+  const raw = typeof file?.name === 'string' ? file.name : '';
+  const base = raw.split('/').pop();
+  if (!base || !IMPORT_WEIGHT_EXT.test(base)) return null;
+  if (file?.kind === 'mmproj' || file?.kind === 'draft' || file?.kind === 'ple') return null;
+  if (/\.gguf$/i.test(base) && /lora/i.test(base)) return null;
+  const stem = base.replace(IMPORT_WEIGHT_EXT, '');
+  if (!SHARD_CORE.test(stem)) return `file:${raw}`;
+  const part = stem.match(/^(.*?)-(\d{5})-of-(\d{5})(?:[- .(_].*)?$/i);
+  return part ? `split:${part[1].toLowerCase()}:${part[3]}` : `shard:${stem.toLowerCase()}`;
+};
+/**
+ * Refine the existing backend mixed_weights hint using only preview metadata already returned.
+ * Returns null when the data is insufficient, so the caller keeps the fixed generic message.
+ */
+function mixedWeightsHint(candidates) {
+  if (!Array.isArray(candidates) || !candidates.length) return null;
+  const mixed = [];
+  for (const c of candidates) {
+    const files = Array.isArray(c?.files) ? c.files : null;
+    if (!files || !files.length || files.some((f) => !f || typeof f.name !== 'string' || typeof f.kind !== 'string')) return null;
+    const groups = new Set();
+    for (const f of files) {
+      const key = importWeightKey(f);
+      if (key) groups.add(key);
+    }
+    if (groups.size > 1) mixed.push(c);
+  }
+  if (!mixed.length) return null;
+  const clearlyIndependent = (c) => {
+    if (c.files.some((f) => f.kind === 'mmproj' || f.kind === 'draft' || f.kind === 'ple')) return false;
+    const weights = c.files.filter((f) => IMPORT_WEIGHT_EXT.test(fileBase(f)));
+    if (weights.length < 2) return false;
+    return weights.every((f) => {
+      const base = fileBase(f);
+      return f.kind === 'model' && /\.gguf$/i.test(base) && !/lora/i.test(base) && !SHARD_CORE.test(base.replace(/\.gguf$/i, ''));
+    });
+  };
+  return mixed.every(clearlyIndependent) ? 'models.import_mixed_weights_independent' : 'models.import_mixed_weights_shards';
+}
+
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
@@ -453,7 +497,7 @@ function importHtml() {
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
-  const folderHint = hasMixedWeights ? 'models.import_mixed_weights'
+  const folderHint = hasMixedWeights ? (mixedWeightsHint(i?.candidates) || 'models.import_mixed_weights')
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
   const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
