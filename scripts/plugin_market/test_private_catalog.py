@@ -316,6 +316,96 @@ class PrivateCatalogTest(unittest.TestCase):
         self.assertEqual(selected.read_bytes(), b"inert v2")
         self.assertEqual(self.engine.read_bytes(), b"synthetic")
 
+    def test_update_rollback_preview_scope_and_two_profile_isolation(self):
+        root = self.store.parent
+        alice_file = root / "alice-selected"
+        bob_file = root / "bob-selected"
+        alice_file.write_bytes(b"inert alice selection")
+        bob_file.write_bytes(b"inert bob selection")
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        digest2 = sha256(newer).hexdigest()
+        self.call("submit", "alice", SHA, data=RAW)
+        share2 = self.call("submit", "alice", digest2, data=newer)["share"]
+        self.assertEqual(share2, "alice/firefly-demo@2.0.0")
+
+        def bind(profile, selected, share):
+            preview = self.call("preview", profile, selected, share)
+            result = self.call("import", profile, selected, share,
+                               "--confirm", preview["confirmation"])
+            self.assertTrue(result["bound"])
+            return preview
+
+        # Alice holds v2; Bob independently holds v1, then explicitly updates v2.
+        bind(self.a, alice_file, share2)
+        bind(self.b, bob_file, SHARE)
+        update = bind(self.b, bob_file, share2)
+        self.assertTrue(tool.binding.check(self.b, digest2, bob_file)["bound"])
+        # Complete the documented update step before an explicit rollback:
+        # clear Bob's old v1 reference while leaving Alice's v2 binding alone.
+        tool.link.revoke(self.b, SHA, confirmed=True)
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.b, SHA, bob_file)
+        self.assertTrue(tool.binding.check(self.a, digest2, alice_file)["bound"])
+
+        def profile_snapshot(profile):
+            return {path.relative_to(profile):
+                    (path.stat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+                    for path in profile.rglob("*")}
+
+        before = self.snapshot()
+        alice_before = profile_snapshot(self.a)
+        # Bob explicitly previews rollback to v1; target version/digest and
+        # confirmation belong to Bob's profile and selected file, not Alice's.
+        rollback = self.call("preview", self.b, bob_file, SHARE)
+        self.assertEqual((rollback["package"]["author"], rollback["package"]["id"]),
+                         ("alice", "firefly-demo"))
+        self.assertEqual(rollback["package"]["version"], "1.0.0")
+        self.assertEqual(rollback["package"]["sha256"], SHA)
+        self.assertEqual((rollback["package"]["source"],
+                          rollback["package"]["digest_checked"],
+                          rollback["package"]["verified"]),
+                         ("catalog", True, False))
+        self.assertTrue(Path(rollback["profile"]).samefile(self.b))
+        self.assertTrue(Path(rollback["local"]["path"]).samefile(bob_file))
+        self.assertEqual(rollback["local"]["sha256"],
+                         sha256(b"inert bob selection").hexdigest())
+        self.assertNotEqual(rollback["local"]["sha256"],
+                            sha256(alice_file.read_bytes()).hexdigest())
+        self.assertTrue(rollback["confirmation"])
+        self.assertNotEqual(rollback["confirmation"], update["confirmation"])
+        self.assertNotIn("start_confirmation", rollback)
+        self.assertNotIn(str(alice_file), json.dumps(rollback))
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(profile_snapshot(self.a), alice_before)
+
+        stale = self.call("import", self.b, bob_file, SHARE,
+                          "--confirm", update["confirmation"], reject=True)
+        self.assertIn(b"preview changed, review and confirm again", stale)
+        cross = self.call("import", self.a, alice_file, SHARE,
+                          "--confirm", rollback["confirmation"], reject=True)
+        self.assertIn(b"preview and confirm this selection", cross)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(profile_snapshot(self.a), alice_before)
+        self.assertTrue(tool.binding.check(self.a, digest2, alice_file)["bound"])
+        self.assertTrue(tool.binding.check(self.b, digest2, bob_file)["bound"])
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.a, SHA, alice_file)
+
+        imported = self.call("import", self.b, bob_file, SHARE,
+                             "--confirm", rollback["confirmation"])
+        self.assertTrue(imported["bound"])
+        self.assertEqual((imported["sha256"], imported["package"]["version"]),
+                         (SHA, "1.0.0"))
+        self.assertNotIn("start_confirmation", imported)
+        self.assertEqual(tool.binding.check(self.b, SHA, bob_file)["version"], "1.0.0")
+        self.assertTrue(tool.binding.check(self.b, digest2, bob_file)["bound"])
+        self.assertTrue(tool.binding.check(self.a, digest2, alice_file)["bound"])
+        with self.assertRaisesRegex(ValueError, "no active binding"):
+            tool.binding.check(self.a, SHA, alice_file)
+        self.assertEqual(profile_snapshot(self.a), alice_before)
+        self.assertEqual(alice_file.read_bytes(), b"inert alice selection")
+        self.assertEqual(bob_file.read_bytes(), b"inert bob selection")
+
     def test_same_name_from_another_catalog_cannot_replace_a_binding(self):
         self.call("submit", "alice", SHA, data=RAW)
         original = (self.b, self.engine, SHARE)
