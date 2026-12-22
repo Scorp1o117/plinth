@@ -5265,7 +5265,7 @@ mod tests {
         let sibling = temp.join("synthetic library root").join("Lib-sibling").join("outside source").join("Model");
         write(&sibling.join("Model.gguf"), b"outside model");
 
-        *rig.app.settings.lock().unwrap().active_library = Some(root.clone());
+        rig.app.settings.lock().unwrap().active_library = Some(root.clone());
         let root_preview = preview_desktop_import(&rig, &root).await.unwrap();
         assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
         let inside_preview = preview_desktop_import(&rig, &inside).await.unwrap();
@@ -5274,14 +5274,14 @@ mod tests {
         assert!(sibling_preview.get("source_inside_library").is_none(), "same-prefix sibling stays ordinary preview: {sibling_preview}");
 
         let missing = temp.join("missing library root").join("Lib");
-        *rig.app.settings.lock().unwrap().active_library = Some(missing.clone());
+        rig.app.settings.lock().unwrap().active_library = Some(missing.clone());
         let missing_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
         assert!(missing_preview.get("source_inside_library").is_none(), "missing root stays ordinary preview: {missing_preview}");
         assert!(!missing.exists(), "preview must not create a missing library root");
 
         let file_root = temp.join("root-file");
         write(&file_root, b"not a folder");
-        *rig.app.settings.lock().unwrap().active_library = Some(file_root.clone());
+        rig.app.settings.lock().unwrap().active_library = Some(file_root.clone());
         let file_root_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
         assert!(file_root_preview.get("source_inside_library").is_none(), "non-folder root stays ordinary preview: {file_root_preview}");
         assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
@@ -5303,7 +5303,7 @@ mod tests {
         let link = temp.join("library root link");
         let junction = test_junction(&link, &target);
 
-        *rig.app.settings.lock().unwrap().active_library = Some(link.clone());
+        rig.app.settings.lock().unwrap().active_library = Some(link.clone());
         let before = snapshot_tree(&target);
         let root_preview = preview_desktop_import(&rig, &target).await.unwrap();
         assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
