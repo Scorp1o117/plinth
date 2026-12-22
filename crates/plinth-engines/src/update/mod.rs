@@ -501,7 +501,8 @@ impl Updater {
     }
 
     /// The signed engine list of this updater: the document with its signature checked, or the reason there is none.
-    /// Loaded at most once, from every mirror in front of [`crate::engine_manifest::URLS`].
+    /// Loaded at most once, from the official address and then every configured mirror, with each document and its
+    /// signature fetched from the same origin.
     pub fn signed_manifest(&self) -> SignedManifest {
         if let Some(v) = &self.manifest_override {
             return SignedManifest { doc: Some(v.doc.clone()), via: Some(v.via.clone()), notes: v.notes.clone(), problem: None };
