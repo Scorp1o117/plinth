@@ -515,6 +515,129 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
+        # Optional read-only version list for the selected same-author/same-id entry.
+        withdrawn = RAW.replace(b"1.0.0", b"3.0.0")
+        self.catalog("submit", "alice", sha256(withdrawn).hexdigest(), data=withdrawn)
+        self.catalog("withdraw", "alice", "alice/firefly-demo@3.0.0")
+        bob = json.loads(RAW)
+        bob["id"] = "bob-firefly"
+        bob["name"] = "Firefly Demo"
+        bob["engine"] = dict(bob["engine"], engine_id="bob-firefly")
+        bob_raw = browser.author.encode(bob)
+        self.catalog("submit", "bob", sha256(bob_raw).hexdigest(), data=bob_raw)
+        extra = json.loads(RAW)
+        extra["id"] = "firefly-extra"
+        extra["name"] = "Firefly Demo"
+        extra["engine"] = dict(extra["engine"], engine_id="firefly-extra")
+        extra_raw = browser.author.encode(extra)
+        self.catalog("submit", "alice", sha256(extra_raw).hexdigest(), data=extra_raw)
+        versions_before = self.snapshot()
+
+        bob_listed = self.browse_compare_only(
+            "--json", "--versions", "--query", "firefly", "--page-size", "1",
+            "--page", "3", data=b"3\n")
+        self.assertEqual(bob_listed.returncode, 0, bob_listed.stderr)
+        bob_view = json.loads(bob_listed.stdout)
+        self.assertEqual(bob_view["selection"]["share"], "bob/bob-firefly@1.0.0")
+        self.assertEqual([item["share"] for item in bob_view["versions"]],
+                         ["bob/bob-firefly@1.0.0"])
+        self.assertEqual([item["version"] for item in bob_view["versions"]], ["1.0.0"])
+        self.assertNotIn(b"alice/", bob_listed.stdout)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        alice_listed = self.browse_compare_only("--json", "--versions", data=b"2\n")
+        self.assertEqual(alice_listed.returncode, 0, alice_listed.stderr)
+        alice_view = json.loads(alice_listed.stdout)
+        self.assertEqual(set(alice_view),
+                         {"status", "selection", "versions", "binding_written"})
+        self.assertEqual(alice_view["status"], "versions")
+        self.assertEqual(alice_view["selection"], {
+            "share": "alice/firefly-demo@2.0.0", "author": "alice",
+            "id": "firefly-demo", "name": "Firefly Demo", "version": "2.0.0"})
+        self.assertEqual([item["share"] for item in alice_view["versions"]],
+                         ["alice/firefly-demo@1.0.0", "alice/firefly-demo@2.0.0"])
+        self.assertEqual([item["version"] for item in alice_view["versions"]],
+                         ["1.0.0", "2.0.0"])
+        for item in alice_view["versions"]:
+            self.assertEqual((item["author"], item["id"], item["name"],
+                              item["withdrawn"]),
+                             ("alice", "firefly-demo", "Firefly Demo", False))
+        self.assertFalse(alice_view["binding_written"])
+        for absent in ("bob-firefly", "firefly-extra", "3.0.0", "confirmation",
+                       str(self.root), str(self.profile), SECRET.decode()):
+            self.assertNotIn(absent, alice_listed.stdout.decode())
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        plain = self.browse_compare_only("--versions", data=b"2\n")
+        self.assertEqual(plain.returncode, 0, plain.stderr)
+        plain_out = plain.stdout.decode()
+        plain_listing = plain_out.split(
+            "Select a package number or share (blank line cancels): ", 1)[1]
+        for label in ("Selected: alice/firefly-demo@2.0.0 (Firefly Demo)",
+                      "Active versions with the same author and plugin id",
+                      "version 1.0.0: alice/firefly-demo@1.0.0",
+                      "version 2.0.0: alice/firefly-demo@2.0.0",
+                      "Listing only:",
+                      "no binding, comparison or consent token was written"):
+            self.assertIn(label, plain_listing)
+        for absent in ("bob-firefly", "firefly-extra", "3.0.0", "Old:", "New:",
+                       "confirmation"):
+            self.assertNotIn(absent, plain_listing)
+        for absent in (str(self.root), SECRET.decode()):
+            self.assertNotIn(absent, plain_out)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        full = self.browse("--json", "--versions", data=b"2\n")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout), alice_view)
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        cancel_versions = self.browse_compare_only("--json", "--versions", data=b"\n")
+        self.assertEqual(cancel_versions.returncode, 0, cancel_versions.stderr)
+        self.assertEqual(json.loads(cancel_versions.stdout),
+                         {"status": "cancelled", "binding_written": False})
+        self.assertEqual(self.snapshot(), versions_before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        pec_conflict = self.browse_compare_only("--pec", "--versions", data=b"1\n")
+        self.assertEqual(pec_conflict.returncode, 1)
+        self.assertEqual(pec_conflict.stdout, b"")
+        self.assertIn(b"choose --versions or --pec, not both", pec_conflict.stderr)
+        compare_conflict = self.browse_compare_only(
+            "--json", "--versions", "--compare-old", SHARE, data=b"2\n")
+        self.assertEqual(compare_conflict.returncode, 1)
+        self.assertEqual(compare_conflict.stdout, b"")
+        self.assertIn(b"choose --versions or --compare-old, not both", compare_conflict.stderr)
+        self.assertEqual(self.snapshot(), versions_before)
+
+        proc = self.start_browse("--json", "--versions")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", SHARE)
+        after_v1_withdraw = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"2\n")
+        self.assertEqual(rc, 0, stderr)
+        after_withdraw_view = json.loads(stdout)
+        self.assertEqual(after_withdraw_view["selection"]["share"],
+                         "alice/firefly-demo@2.0.0")
+        self.assertEqual([item["share"] for item in after_withdraw_view["versions"]],
+                         ["alice/firefly-demo@2.0.0"])
+        self.assertEqual(self.snapshot(), after_v1_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        proc = self.start_browse("--json", "--versions")
+        self.assertIn(b"Available packages:", proc.stderr.readline())
+        self.catalog("withdraw", "alice", "alice/firefly-demo@2.0.0")
+        after_v2_withdraw = self.snapshot()
+        rc, stdout, stderr = self.finish_browse(proc, b"1\n")
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout, b"")
+        self.assertIn(b"selection was withdrawn since it was listed; refresh and choose again",
+                      stderr)
+        self.assertEqual(self.snapshot(), after_v2_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
     def test_browse_compare_old_withdrawn_cross_package_and_unknown_policy(self):
         package = json.loads(RAW)
         package["version"] = "2.0.0"

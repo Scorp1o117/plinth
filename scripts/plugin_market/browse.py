@@ -13,7 +13,9 @@ from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
 USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--format FORMAT] "
-         "[--page N] [--page-size N] [--compare-old OLD_SHARE] [--json] or "
+         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE] [--json] or "
+         "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] "
+         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE] [--json] or "
          "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] "
          "[--page N] [--page-size N] --pec")
 
@@ -77,6 +79,24 @@ def public_entry(entry, *, withdrawn=False):
     result = {key: entry.get(key) for key in keys}
     result["withdrawn"] = bool(entry.get("withdrawn", withdrawn))
     return result
+
+
+def versions_selection(selected, available):
+    versions = [public_entry(item) for item in available
+                if item.get("author") == selected.get("author")
+                and item.get("id") == selected.get("id")]
+    return {
+        "status": "versions",
+        "selection": {
+            "share": selected["share"],
+            "author": selected["author"],
+            "id": selected["id"],
+            "name": selected["name"],
+            "version": selected["version"],
+        },
+        "versions": versions,
+        "binding_written": False,
+    }
 
 
 def package_bytes(market, record, events):
@@ -202,6 +222,21 @@ def render(result):
         f"  import confirmation: {plan['confirmation']}",
         "No binding was written; a separate explicit confirmation is required before import.",
     ])
+    return "\n".join(lines) + "\n"
+
+
+def render_versions(result):
+    selection = result["selection"]
+    lines = [
+        f"Selected: {selection['share']} ({selection['name']})",
+        "Active versions with the same author and plugin id "
+        f"(use an exact share with --compare-old):",
+    ]
+    for item in result["versions"]:
+        lines.append(f"  version {item['version']}: {item['share']} "
+                     f"(source: {item['source']})")
+    lines.append("Listing only: no version was auto-selected for comparison; "
+                 "no binding, comparison or consent token was written.")
     return "\n".join(lines) + "\n"
 
 
@@ -371,15 +406,20 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     args = list(args)
     as_json = "--json" in args
     as_pec = "--pec" in args
-    args = [arg for arg in args if arg not in ("--json", "--pec")]
+    as_versions = "--versions" in args
+    args = [arg for arg in args if arg not in ("--json", "--pec", "--versions")]
     query, args = split_query(args)
     format_filter, args = split_format(args)
     page, page_size, args = split_page(args)
     compare_old, args = split_compare(args)
     author.require(not (as_json and as_pec), "choose --json or --pec, not both")
+    if as_versions and as_pec:
+        raise Unavailable("choose --versions or --pec, not both")
+    if as_versions and compare_old is not None:
+        raise Unavailable("choose --versions or --compare-old, not both")
     if as_pec and compare_old is not None:
         raise Unavailable("choose --pec or --compare-old, not both")
-    if as_pec or compare_old is not None:
+    if as_versions or as_pec or compare_old is not None:
         author.require(len(args) in (1, 3, 4), USAGE)
     else:
         author.require(len(args) in (3, 4), USAGE)
@@ -457,12 +497,17 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
                 history = {}
                 market, _, events = catalog.restore(root / "catalog", catalog_id, None,
                                                     history=history)
+                current_entries = entries(market)
                 selected = revalidate(listed_catalog_id, catalog_id, listed, history,
-                                      entries(market))
+                                      current_entries)
                 if as_pec:
                     if profile is not None:
                         preview_selection(market, choice, profile, engine, params)
                     pec_bytes = public_pec(market, choice)
+                elif as_versions:
+                    if profile is not None:
+                        preview_selection(market, choice, profile, engine, params)
+                    result = versions_selection(selected, current_entries)
                 elif compare_old is not None:
                     if profile is not None:
                         preview_selection(market, choice, profile, engine, params)
@@ -483,6 +528,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         return pec_bytes
     if as_json:
         out.write(author.encode(result).decode("utf-8") + "\n")
+    elif as_versions and result.get("status") == "versions":
+        out.write(render_versions(result))
     elif compare_old is not None and result.get("status") == "compared":
         out.write(render_compare(result))
     else:
