@@ -188,9 +188,17 @@ function lookup(key) {
   return [null, lang];
 }
 function fmt(key, params, html) {
+  const p = params || {};
+  // A conflict without both parties must not render empty {alias}/{other} slots; keep the
+  // rewrite local to this message so selectKey and every other catalog keep their semantics.
+  const missing = (v) => v === undefined || v === null || v === '';
+  if (key === 'msg.instance_alias_conflict' && (missing(p.alias) || missing(p.other))) {
+    const [fallback, l] = lookup('msg.instance_alias_conflict.incomplete');
+    if (fallback !== null) return render(fallback, p, { english: l.startsWith('en'), html });
+  }
   const [tpl, l] = lookup(key);
   if (tpl === null) return key;
-  return render(tpl, params || {}, { english: l.startsWith('en'), html });
+  return render(tpl, p, { english: l.startsWith('en'), html });
 }
 export const t = (key, params) => fmt(key, params, false);
 export const th = (key, params) => fmt(key, params, true);

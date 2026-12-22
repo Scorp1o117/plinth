@@ -1864,6 +1864,7 @@
   "msg.inst_running": "运行中，统一接口已就绪",
   "msg.inst_stopping": "正在停止…",
   "msg.instance_alias_conflict": "名字 {alias} 已被实例 {other} 使用，请换一个名字",
+  "msg.instance_alias_conflict.incomplete": "请求的名字与已有实例冲突。请到实例列表核对已有实例名和模型别名，再换一个名字",
   "msg.instance_busy": "实例 {alias} 正忙，队列已满；几秒后再试",
   "msg.instance_failed": "实例 {alias} 启动失败：{detail}",
   "msg.instance_invalid": "这个实例定义不对：{detail}",
