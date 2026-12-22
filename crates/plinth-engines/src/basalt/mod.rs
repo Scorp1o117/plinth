@@ -1308,8 +1308,8 @@ impl BasaltAdapter {
     }
 
     /// The build whose pack this model uses. An explicit `opts.build` wins. Otherwise the first installed build (the active one
-    /// first) that can read the prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the pack format version in its header is the one the
-    /// build's `tools/model_file.py` writes. The format version alone is not enough. With none, the active build (the pack would be converted for it).
+    /// first) that can read the prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the pack's single-file header format must be one the
+    /// build's `tools/model_file.py` declares it reads (`VERSION` or `LEGACY_VERSION`). The format version alone is not enough, and a newer multi-part format is not claimed as supported. With none, the active build (the pack would be converted for it).
     pub fn pick_build_for(&self, opts: &LaunchOptions, model: &ModelFiles) -> Result<(InstalledBuild, Option<String>)> {
         if opts.build.is_some() {
             return Ok((self.pick_build(opts)?, None));
@@ -1320,8 +1320,8 @@ impl BasaltAdapter {
         // pack), so the build that has one for this start is the one picked
         let projector = crate::vision::resolve(model.first(), opts.mmproj.as_ref()).file;
         let usable = |b: &InstalledBuild| match self.pack_status_for(b, model, projector.as_deref()) {
-            Ok((dir, st)) if st.usable() => match (find_pack(&dir).and_then(|p| pack_format_version(&p)), build_format_version(b)) {
-                (Some(p), Some(r)) => p == r,
+            Ok((dir, st)) if st.usable() => match (find_pack(&dir).and_then(|p| pack_format_version(&p)), build_format_versions(b)) {
+                (Some(p), Some(r)) => r.reads_single_file(p),
                 _ => false,
             },
             _ => false,
@@ -1935,14 +1935,84 @@ pub fn pack_format_version(pack: &Path) -> Option<u32> {
     (&head[..8] == b"BASALTMF").then(|| u32::from_le_bytes([head[8], head[9], head[10], head[11]]))
 }
 
-/// The `VERSION = N` of a `model_file.py`: the pack format this build reads and writes.
-pub fn format_version_in(model_file_py: &str) -> Option<u32> {
-    model_file_py.lines().find_map(|l| l.trim().strip_prefix("VERSION").and_then(|r| r.trim_start().strip_prefix("=")).and_then(|r| r.split("#").next()).and_then(|r| r.trim().parse().ok()))
+/// The pack format versions declared by a build's `tools/model_file.py`: `VERSION = N` is the build's current
+/// container version (v0.10 writes it for a pack in parts, and its `ModelFile` accepts it), and `LEGACY_VERSION = M`
+/// (when present) is the older single-file version it also reads and writes for a one-file pack. Only these
+/// declarations are used; the build's version string and pack file names are never guessed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FormatVersions {
+    pub writes: u32,
+    pub legacy: Option<u32>,
 }
 
-/// The pack format version a build reads (its `tools/model_file.py`; the imported v0.6.2 build keeps `tools` under `src`).
+impl FormatVersions {
+    /// Whether the build declares it reads format `version` (its current `VERSION` or its `LEGACY_VERSION`).
+    pub fn reads(&self, version: u32) -> bool {
+        version == self.writes || self.legacy == Some(version)
+    }
+
+    /// Whether the build declares it reads `pack` as the single-file container version Plinth's converted-pack path can
+    /// verify and use (`pack_meta::VERSION`, 2). A build that writes and reads a newer container in parts does not make
+    /// those multi-part packs supported here: this stays `false` for them so they are never claimed as usable.
+    pub fn reads_single_file(&self, pack: u32) -> bool {
+        pack == pack_meta::VERSION && self.reads(pack)
+    }
+}
+
+fn format_declarations_in(model_file_py: &str) -> Option<FormatVersions> {
+    let mut writes: Option<u32> = None;
+    let mut legacy: Option<u32> = None;
+    for line in model_file_py.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        let Some((name, value)) = line.split_once('=') else { continue };
+        let name = name.trim();
+        let value = || value.trim().parse::<u32>().ok();
+        match name {
+            "VERSION" => {
+                let v = value()?;
+                if writes.is_some_and(|old| old != v) {
+                    return None;
+                }
+                writes = Some(v);
+            }
+            "LEGACY_VERSION" => {
+                let v = value()?;
+                if legacy.is_some_and(|old| old != v) {
+                    return None;
+                }
+                legacy = Some(v);
+            }
+            _ => {}
+        }
+    }
+    let writes = writes?;
+    if legacy.is_some_and(|legacy| legacy >= writes) {
+        return None;
+    }
+    Some(FormatVersions { writes, legacy })
+}
+
+/// The written `VERSION = N` of a `model_file.py` (kept for callers that only need the build's current format).
+pub fn format_version_in(model_file_py: &str) -> Option<u32> {
+    format_declarations_in(model_file_py).map(|f| f.writes)
+}
+
+/// The `VERSION = N` and optional `LEGACY_VERSION = M` a `model_file.py` declares. `None` when `VERSION` is missing or
+/// unreadable, when declarations conflict (different values for the same name), or when `LEGACY_VERSION` is not older
+/// than `VERSION`.
+pub fn format_versions_in(model_file_py: &str) -> Option<FormatVersions> {
+    format_declarations_in(model_file_py)
+}
+
+/// The format versions a build declares in its `tools/model_file.py`; the imported v0.6.2 build keeps `tools` under `src`.
+pub fn build_format_versions(build: &InstalledBuild) -> Option<FormatVersions> {
+    ["tools", "src/tools"].iter().find_map(|d| std::fs::read_to_string(build.root.join(d).join("model_file.py")).ok()).and_then(|s| format_declarations_in(&s))
+}
+
+/// The written pack format version a build declares (its `tools/model_file.py`; the imported v0.6.2 build keeps `tools`
+/// under `src`).
 pub fn build_format_version(build: &InstalledBuild) -> Option<u32> {
-    ["tools", "src/tools"].iter().find_map(|d| std::fs::read_to_string(build.root.join(d).join("model_file.py")).ok()).and_then(|s| format_version_in(&s))
+    build_format_versions(build).map(|f| f.writes)
 }
 
 /// Builds from v0.7.0 on refuse a config that still has `parallel` (the batch and slot options are gone).
@@ -3906,6 +3976,36 @@ Connection: close
         assert_eq!(format_version_in("MAGIC = b\"BASALTMF\"\nVERSION = 2\nHEADER_BYTES = 64 << 10\n"), Some(2));
         assert_eq!(format_version_in("    VERSION = 3  # next\n"), Some(3));
         assert_eq!(format_version_in("VERSION_NOTE = 1\n"), None);
+        // v0.10 declares VERSION = 3 (written for parts) and LEGACY_VERSION = 2 (the single-file pack it still reads).
+        let v010 = format_versions_in("MAGIC = b\"BASALTMF\"\nVERSION = 3\nLEGACY_VERSION = 2\n").unwrap();
+        assert_eq!(v010, FormatVersions { writes: 3, legacy: Some(2) });
+        assert!(v010.reads(2) && v010.reads(3));
+        assert!(v010.reads_single_file(2) && !v010.reads_single_file(3));
+        assert_eq!(format_versions_in("VERSION = 2\n").unwrap(), FormatVersions { writes: 2, legacy: None });
+        assert!(format_versions_in("VERSION = 2\n").unwrap().reads_single_file(2));
+        assert!(!format_versions_in("VERSION = 3\n").unwrap().reads_single_file(2), "VERSION = 3 alone is not relaxed to read v2");
+        assert!(!format_versions_in("VERSION = 2\n").unwrap().reads_single_file(3), "an old build does not read v3");
+        assert!(format_versions_in("VERSION = 3\nLEGACY_VERSION = 3\n").is_none(), "legacy equal to written is conflicting");
+        assert!(format_versions_in("VERSION = 3\nVERSION = 2\n").is_none(), "two written versions conflict");
+        assert!(format_versions_in("VERSION = 3\nLEGACY_VERSION = 2\nLEGACY_VERSION = 1\n").is_none(), "two legacy versions conflict");
+        assert!(format_versions_in("VERSION = 2\nLEGACY_VERSION = 3\n").is_none(), "legacy newer than written is conflicting");
+        assert!(format_versions_in("VERSION = 3\nLEGACY_VERSION = nope\n").is_none());
+        assert!(format_versions_in("VERSION = 3\nLEGACY_VERSION = 2\n").is_some(), "the real v0.10 declaration shape parses");
+        // v0.10's tools/model_file.py reads v2 through LEGACY_VERSION, while build_format_version still reports the written VERSION.
+        let root = t.path().join("v010");
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(root.join("tools").join("model_file.py"), "VERSION = 3\nLEGACY_VERSION = 2\n").unwrap();
+        let b = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: "v0.10.0".into(), backend: Backend::Cuda13 },
+            root: root.clone(),
+            bin_dir: root.clone(),
+            server_exe: root.join("basalt.exe"),
+            commit: None,
+            components: BTreeMap::new(),
+            mode: InstallMode::Downloaded,
+        };
+        assert_eq!(build_format_version(&b), Some(3));
+        assert_eq!(build_format_versions(&b), Some(FormatVersions { writes: 3, legacy: Some(2) }));
         // v0.7.0 keeps its tools at <build>/tools, the imported v0.6.2 at <build>/src/tools
         for dir in ["tools", "src/tools"] {
             let root = t.path().join(dir.replace('/', "_"));
@@ -4197,6 +4297,154 @@ Connection: close
 
     fn build_of(ad: &BasaltAdapter, version: &str) -> InstalledBuild {
         ad.installed().into_iter().find(|b| b.build.version == version).unwrap()
+    }
+
+    /// A pure synthetic installed Basalt build for the v0.10 format-version paths: a tiny GGUF fixture, dummy
+    /// converter/python files and the build's own `tools/model_file.py` text.
+    fn synthetic_build(library: &Library, t: &Path, version: &str, model_file_py: &str) -> InstalledBuild {
+        let d = library.build_dir(EngineId::Basalt, &format!("{version}-cuda13"));
+        let exe = d.join("bin").join("basalt.exe");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"exe").unwrap();
+        let tools = d.join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("model_file.py"), model_file_py).unwrap();
+        let conv = d.join("converter");
+        for f in CONVERTER_FILES {
+            let p = conv.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# {f}")).unwrap();
+        }
+        let py = t.join(format!("python-{version}.exe"));
+        std::fs::write(&py, b"py").unwrap();
+        std::fs::write(
+            d.join("engine.json"),
+            json!({"engine": "basalt", "version": version, "backend": "cuda13", "commit": null, "mode": "downloaded",
+                "server_exe": "bin/basalt.exe", "bin_dir": "bin",
+                "components": {"converter_dir": "root:converter", "python": py.to_string_lossy()},
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"})
+                .to_string(),
+        )
+        .unwrap();
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+            root: d.clone(),
+            bin_dir: d.join("bin"),
+            server_exe: exe,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: BTreeMap::from([("converter_dir".to_string(), conv), ("python".to_string(), py)]),
+        }
+    }
+
+    /// A tiny synthetic GGUF fixture whose content digest is recorded, so its pack identity is a real content identity
+    /// and derived lookup can find a stamp (no real model or pinned hashes are needed).
+    fn synthetic_model(library: &Library, t: &Path) -> ModelFiles {
+        let model = fake_qwen4exp_gguf(t, 41, Some(4), Some(1), "qwen4exp");
+        for shard in &model.shards {
+            let sha = plinth_core::hash::sha256_file(shard).unwrap().0;
+            crate::model_digest::record(library, shard, &sha, crate::model_digest::Origin::Import).unwrap();
+        }
+        model
+    }
+
+    /// A stamped converted-pack folder for one synthetic build and model. Only the header's magic and version are
+    /// used by `pick_build_for`; the stamp is the real `derived` lookup input for that build.
+    fn synthetic_pack_for(ad: &BasaltAdapter, build: &InstalledBuild, model: &ModelFiles, format: u32) -> PathBuf {
+        let inputs = ad.pack_inputs_for(build, model, None).unwrap();
+        let dir = derived::derived_dir(&ad.library, EngineId::Basalt, KIND, &inputs).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join(PACK_NAME);
+        let mut head = b"BASALTMF".to_vec();
+        head.extend_from_slice(&format.to_le_bytes());
+        head.extend_from_slice(&[0u8; 52]);
+        std::fs::write(&pack, head).unwrap();
+        plinth_core::fingerprint::write_stamp(&dir, &inputs, &[pack.clone()]).unwrap();
+        pack
+    }
+
+    #[test]
+    fn a_v0_10_build_with_legacy_v2_readability_uses_its_single_file_v2_pack() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let model = synthetic_model(&lib, t.path());
+        let old = synthetic_build(&lib, t.path(), "v0.7.2", "MAGIC = b\"BASALTMF\"\nVERSION = 2\n");
+        let new = synthetic_build(&lib, t.path(), "v0.10.0", "MAGIC = b\"BASALTMF\"\nVERSION = 3\nLEGACY_VERSION = 2\n");
+        let _old_pack = synthetic_pack_for(&ad, &old, &model, 2);
+        let _new_pack = synthetic_pack_for(&ad, &new, &model, 2);
+        assert!(ad.pack_status_for(&old, &model, None).unwrap().1.usable(), "fixture pack is usable for the old build");
+        assert!(ad.pack_status_for(&new, &model, None).unwrap().1.usable(), "fixture pack is usable for the new build");
+        let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
+        assert_eq!(chosen.build.version, "v0.10.0", "v0.10.0 reads the legacy v2 single-file pack; why={why:?}");
+        assert!(why.is_none(), "no false 'cannot read' warning for v0.10.0");
+        // Explicit selection still wins, regardless of the format check.
+        let explicit = LaunchOptions { build: Some(old.build.clone()), ..LaunchOptions::default() };
+        assert_eq!(ad.pick_build_for(&explicit, &model).unwrap().0.build.version, "v0.7.2");
+    }
+
+    #[test]
+    fn a_v0_10_build_that_declares_only_v3_does_not_claim_a_v2_pack() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let model = synthetic_model(&lib, t.path());
+        let old = synthetic_build(&lib, t.path(), "v0.7.2", "VERSION = 2\n");
+        let new = synthetic_build(&lib, t.path(), "v0.10.0", "VERSION = 3\n");
+        let _old_pack = synthetic_pack_for(&ad, &old, &model, 2);
+        let _new_pack = synthetic_pack_for(&ad, &new, &model, 2);
+        let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
+        assert_eq!(chosen.build.version, "v0.7.2", "a build declaring only VERSION = 3 must not be relaxed to read v2");
+        assert!(why.as_deref().is_some_and(|w| w.contains("v0.10.0") && w.contains("cannot be shown to read it")), "{why:?}");
+        let explicit = LaunchOptions { build: Some(new.build.clone()), ..LaunchOptions::default() };
+        assert_eq!(ad.pick_build_for(&explicit, &model).unwrap().0.build.version, "v0.10.0");
+    }
+
+    #[test]
+    fn a_v3_parts_pack_is_not_claimed_as_supported_by_pick_build_for() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let model = synthetic_model(&lib, t.path());
+        let old = synthetic_build(&lib, t.path(), "v0.7.2", "VERSION = 2\n");
+        let new = synthetic_build(&lib, t.path(), "v0.10.0", "VERSION = 3\nLEGACY_VERSION = 2\n");
+        let _old_pack = synthetic_pack_for(&ad, &old, &model, 2);
+        let _new_pack = synthetic_pack_for(&ad, &new, &model, 3);
+        let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
+        assert_eq!(chosen.build.version, "v0.7.2", "Plinth does not support v3 packs in parts; do not claim v0.10.0 can use one");
+        assert!(why.is_some(), "the unsupported v3 pack is named in the fallback reason");
+    }
+
+    #[test]
+    fn a_conflicting_model_file_declaration_is_not_guessed_for_a_v2_pack() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let model = synthetic_model(&lib, t.path());
+        let old = synthetic_build(&lib, t.path(), "v0.7.2", "VERSION = 2\n");
+        let conflicting = synthetic_build(&lib, t.path(), "v0.10.0", "VERSION = 3\nLEGACY_VERSION = 3\n");
+        let _old_pack = synthetic_pack_for(&ad, &old, &model, 2);
+        let _new_pack = synthetic_pack_for(&ad, &conflicting, &model, 2);
+        assert!(build_format_versions(&conflicting).is_none(), "conflicting declarations are unknown, not a readable set");
+        let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
+        assert_eq!(chosen.build.version, "v0.7.2", "a conflicting model_file cannot claim the v2 pack");
+        assert!(why.is_some());
+        let explicit = LaunchOptions { build: Some(conflicting.build.clone()), ..LaunchOptions::default() };
+        assert_eq!(ad.pick_build_for(&explicit, &model).unwrap().0.build.version, "v0.10.0");
+    }
+
+    #[test]
+    fn an_unreadable_model_file_does_not_claim_a_pack_format() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let model = synthetic_model(&lib, t.path());
+        let old = synthetic_build(&lib, t.path(), "v0.7.2", "VERSION = 2\n");
+        let unknown = synthetic_build(&lib, t.path(), "v0.10.0", "MAGIC = b\"BASALTMF\"\n# no VERSION here\n");
+        let _old_pack = synthetic_pack_for(&ad, &old, &model, 2);
+        let _unknown_pack = synthetic_pack_for(&ad, &unknown, &model, 2);
+        let (chosen, _) = ad.pick_build_for(&LaunchOptions::default(), &model).unwrap();
+        assert_eq!(chosen.build.version, "v0.7.2", "an unknown format cannot be guessed from the version string or file name");
     }
 
     #[test]
