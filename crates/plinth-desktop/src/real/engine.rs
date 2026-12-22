@@ -27,6 +27,7 @@ use tauri::{AppHandle, Emitter};
 
 pub(super) mod basalt_approved;
 pub(super) mod last_good;
+mod llama_builds;
 pub(super) mod workbench;
 
 /// Folders where an existing llama.cpp build may already live (read-only scan; a build found there is hardlinked, never moved).
@@ -1759,7 +1760,9 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
         let linked = have.iter().any(|b| same_found_executable(b, &f));
         found_json(&f, linked)
     }).collect();
-    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "support": { "level": "works", "reasons": [] } })];
+    // Existing read-only scan result: versions/backends only, no paths or role claims.
+    let llama_builds_json = llama_builds::rows(have.iter().map(|b| (b.build.version.as_str(), b.build.backend.as_str())));
+    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "builds": llama_builds_json, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "support": { "level": "works", "reasons": [] } })];
     for id in qeng::Q4 {
         v.push(qeng::info(app, root, facts, id));
     }
