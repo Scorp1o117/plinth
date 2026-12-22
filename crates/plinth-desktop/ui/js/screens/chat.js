@@ -94,19 +94,26 @@ function attachmentsHtml(m) {
   return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
 }
 
-export function msgHtml(m) {
+export function msgHtml(m, i) {
   // The model's thinking streams before its answer (the event carries it as `thinking`, see store.js); it is shown as
   // plain text before the answer, quiet, and never mixed into what the conversation sends back.
   const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  if (m.role === 'system') return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p></details>`;
+  if (m.role === 'system') {
+    // A summary is local history. Only an explicit click copies its own text into the separate editable BYOK preview;
+    // nothing is sent until the user reviews and confirms the host's native dialog.
+    const pick = Number.isInteger(i)
+      ? `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-byok" data-i="${i}" ${S.chat?.busy ? 'disabled' : ''}>${t('chat.summary_to_byok')}</button></div>`
+      : '';
+    return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p>${pick}</details>`;
+  }
   const refused = m.refused ? `<p class="t-meta">${t('chat.turn_refused')}</p>` : '';
   return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}${refused}</div>`;
 }
 
 // Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
-export function replyHtml(m) {
-  const bubble = msgHtml(m);
+export function replyHtml(m, i) {
+  const bubble = msgHtml(m, i);
   if (m.role !== 'assistant') return bubble;
   const s = m.stats || {};
   const number = (v, digits, unit) => Number.isFinite(v) ? `${v.toFixed(digits)} ${unit}` : '—';
@@ -316,7 +323,7 @@ export function render() {
         ${on ? `<button class="btn btn-pebble sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>` : ''}</div>
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
-      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map(replyHtml).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
+      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -364,7 +371,7 @@ export function update(what) {
   const msgs = [...l.querySelectorAll('.msg')];
   if (msgs.length !== c.messages.length) return render();
   const follow = l.scrollHeight - l.scrollTop - l.clientHeight < 36;
-  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1));
+  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1), c.messages.length - 1);
   if (follow) l.scrollTop = l.scrollHeight;
   if (!c.busy) render();
 }
@@ -599,6 +606,20 @@ export const actions = {
         dropParked();
       }
     }
+    if (!local() && el() && !el().hidden) render();
+  },
+  async 'chat-summary-byok'(b) {
+    if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') return;
+    const m = S.chat.messages[Number(b?.dataset?.i)];
+    if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
+    dropParked();
+    forgetTurn();
+    const cleared = external;
+    const pending = target.preview();
+    render();
+    await pending;
+    if (external !== cleared) return;
+    if (target.state.kind === 'verified') external.text = m.content;
     if (!local() && el() && !el().hidden) render();
   },
   'chat-local'() { destroy(); dropParked(); render(); },

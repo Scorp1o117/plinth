@@ -248,6 +248,7 @@
   "chat.compact_files": "待发附件未计入上下文，已暂停总结。移除附件后可继续。",
   "chat.compact_space": "空间不足，无法安全容纳摘要、最近一轮、草稿和回复。原文已保留，请缩短草稿或新建对话。",
   "chat.summary": "摘要",
+  "chat.summary_to_byok": "用这份摘要预览自带 API",
   "settings.chat_address": "聊天地址",
   "chat.stats_note": "累计为本轮输入和输出的 token 总数。生成量按引擎口径，可能包含思考过程。≈ 表示根据流式片段或本机计时估算，横线表示无数据。",
   "chat.ttft": "首字延迟",

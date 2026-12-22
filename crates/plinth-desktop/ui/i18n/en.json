@@ -248,6 +248,7 @@
   "chat.compact_files": "Pending attachments are excluded from the estimate. Remove them to resume summarizing.",
   "chat.compact_space": "Cannot fit the summary, recent turn, draft and reply safely. Chat unchanged. Shorten the draft or start a new chat.",
   "chat.summary": "Summary",
+  "chat.summary_to_byok": "Preview this summary with BYOK",
   "settings.chat_address": "Chat address",
   "chat.stats_note": "Total counts input and output for this request. Generated tokens may include reasoning, depending on the engine. ≈ marks estimates based on stream chunks or local timing. A dash means no data.",
   "chat.ttft": "First token",
