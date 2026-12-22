@@ -186,16 +186,19 @@ After `plinth instance stop alpha`, requests naming `alpha`/`alpha-chat` returne
 use: these are two engine processes/ports with their own memory/context footprint. This covers official v0.2.0 local
 llama.cpp CPU only — not a GPU or all-engine guarantee.
 
-**Restarting the gateway normally.** Using the same library, stop each instance first (`plinth instance stop alpha`,
-then `plinth instance stop beta`), stop the gateway (`plinth stop --url http://127.0.0.1:<gateway-port>`), start it
-again with `plinth serve --instances --library <dir> --listen 127.0.0.1:<gateway-port>`, then start an instance
-explicitly (`plinth instance start alpha`). In the recorded official v0.2.0 local llama.cpp CPU check, definitions and
-aliases were still listed after that restart; `/v1/models` showed `alpha`, `alpha-chat`, `beta`, `beta-chat` all
-`loaded:false`, and requests naming any of them returned 503 `instance_not_running` with alias `alpha` or `beta` and
-were not routed to the other instance. After starting only `alpha`, `alpha`/`alpha-chat` were `loaded:true` and
-answered, while `beta`/`beta-chat` stayed `loaded:false` and `beta` stayed stopped (503 with alias `beta`). This
-covers only the normal stop-all-instances-then-gateway restart above; it does not describe restarting a gateway while
-instances are running, crash recovery, or other engines' automatic behavior.
+**Restarting the gateway normally.** For a non-default library, pass the same `--library <dir>` (or set
+`PLINTH_LIBRARY`) to every `plinth instance` command; `plinth stop` uses the gateway URL instead. Stop each instance
+normally, then stop the gateway: `plinth instance stop alpha --library <dir>`,
+`plinth instance stop beta --library <dir>`, `plinth stop --url http://127.0.0.1:<gateway-port>`. Start
+`plinth serve --instances --library <dir> --listen 127.0.0.1:<gateway-port>` in the foreground and run the next
+commands in another terminal. Before manually starting any instance, the same library still lists the definitions
+and aliases; `/v1/models` shows `alpha`, `alpha-chat`, `beta`, `beta-chat` all `loaded:false`, and requests naming any
+of them return 503 `instance_not_running` with alias `alpha` or `beta` and are not routed to the other instance. Then
+explicitly start only one: `plinth instance start alpha --library <dir>`. In the recorded official v0.2.0 local
+llama.cpp CPU check, `alpha`/`alpha-chat` became `loaded:true` and answered, while `beta`/`beta-chat` stayed
+`loaded:false` and `beta` stayed stopped (503 with alias `beta`). This covers only the normal
+stop-all-instances-then-gateway restart above; it does not describe restarting a gateway while instances are running,
+crash recovery, or other engines' automatic behavior.
 
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes

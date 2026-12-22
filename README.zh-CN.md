@@ -174,13 +174,15 @@ ID 且都 `loaded:true`——请求时从那里选择对应实例 ID——显式
 自动改投 `beta`；`beta`/`beta-chat` 继续应答。读取同一个文件并不表示它们共用内存或零额外资源：它们是两个独立引擎
 进程/端口，各有自己的内存与上下文开销。这仅覆盖官方 v0.2.0 本地 llama.cpp CPU，不保证 GPU 或其他引擎。
 
-**正常重启网关。** 用同一个库，先正常停止每个实例（`plinth instance stop alpha`、`plinth instance stop beta`），再
-停止网关（`plinth stop --url http://127.0.0.1:<网关端口>`），然后用
-`plinth serve --instances --library <目录> --listen 127.0.0.1:<网关端口>` 重启网关，并显式启动实例
-（`plinth instance start alpha`）。在记录的官方 v0.2.0 本地 llama.cpp CPU 检查中，重启后定义和别名仍然列出；
-`/v1/models` 显示 `alpha`、`alpha-chat`、`beta`、`beta-chat` 全部 `loaded:false`，点名这些 ID 的请求返回 503
-`instance_not_running`，alias 分别对应 `alpha` 或 `beta`，不会被路由到另一个实例。只执行
-`plinth instance start alpha` 后，`alpha`/`alpha-chat` 变为 `loaded:true` 并能应答，而 `beta`/`beta-chat` 仍为
+**正常重启网关。** 用非默认库时，每条 `plinth instance` 命令都要带同一个 `--library <目录>`（或设置
+`PLINTH_LIBRARY`）；`plinth stop` 不读库，而是用 `--url` 指向同一个网关。先正常停止每个实例，再停止网关：
+`plinth instance stop alpha --library <目录>`、`plinth instance stop beta --library <目录>`、
+`plinth stop --url http://127.0.0.1:<网关端口>`。然后在终端前台运行
+`plinth serve --instances --library <目录> --listen 127.0.0.1:<网关端口>`，后续命令另开终端执行。手动启动任何
+实例之前先看 `/v1/models`：同库重启后定义和别名仍然列出，`alpha`、`alpha-chat`、`beta`、`beta-chat` 全部
+`loaded:false`；点名这些 ID 的请求返回 503 `instance_not_running`，alias 分别对应 `alpha` 或 `beta`，不会被
+路由到另一个实例。然后只启动一个实例：`plinth instance start alpha --library <目录>`。在记录的官方 v0.2.0
+本地 llama.cpp CPU 检查中，`alpha`/`alpha-chat` 变为 `loaded:true` 并能应答，而 `beta`/`beta-chat` 仍为
 `loaded:false`、`beta` 仍停止（请求返回 503、alias `beta`）。这仅覆盖上面的“先停全部实例、再停网关、同库重启”
 正常情况，不代表运行中重启网关、崩溃恢复或其他引擎的自动行为。
 
