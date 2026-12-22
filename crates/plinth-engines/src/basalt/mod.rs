@@ -376,6 +376,24 @@ pub fn mtp_converter_can_draft(conv: &Path) -> Result<()> {
     )))
 }
 
+/// The missing-vocabulary failure is raised inside the fingerprinted MTP source ([`mtp::code_digest`] hashes
+/// `mtp.rs` before its tests). Its bytes and message stay exactly as released so existing MTP pack identities do not
+/// change; this outer boundary rewrites only the user-visible guidance for builds other than the pinned v0.7.1 release.
+fn accurate_mtp_step_error(build_version: &str, error: Error) -> Error {
+    match error {
+        Error::Unsupported(text) if build_version != crate::assets::BASALT_RELEASE_VERSION && text.contains("The Basalt converter folder has no draft vocabulary (") => {
+            let old = "Install the converter component again: plinth engine install --engine basalt --only basalt-converter-071.";
+            let accurate = "Put the draft vocabulary file that comes with this build's converter release in the converter folder.";
+            if text.contains(old) {
+                Error::Unsupported(text.replace(old, accurate))
+            } else {
+                Error::Unsupported(text)
+            }
+        }
+        other => other,
+    }
+}
+
 /// What the model's own settings say about the drafter step (`basalt_mtp` in `plinth.model.json`): `auto` (absent), `off`
 /// or `on`. A file whose settings cannot be read uses `auto`: the setting decides whether the pack gets a drafter, never
 /// whether the model can be converted.
@@ -2740,7 +2758,9 @@ impl EngineAdapter for BasaltAdapter {
         // a pack that is not there is converted; a pack that was checked under an older rule is kept and its checks run again. Either
         // way the pack is used only when the checks of the rule in force passed (`prepared_readonly` says so).
         if matches!(st, Status::Missing) || (st.usable() && !pack_verified(&dir)) {
-            convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model, projector.as_deref())?, sink, plan.write_cap)?;
+            if let Err(error) = convert::run_capped(&self.library, &self.pack_job(&plan.build, &plan.model, projector.as_deref())?, sink, plan.write_cap) {
+                return Err(accurate_mtp_step_error(&plan.build.build.version, error));
+            }
         }
         self.prepared_readonly(plan)
     }
@@ -5916,6 +5936,30 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         assert_eq!(checked.build, Some(new.build.clone()), "an explicit build choice is kept");
         let plan = ad.resolve_inputs(ad.plan(&model, &checked).unwrap(), &crate::adapter::NoProgress).unwrap();
         assert_eq!(plan.build.build, new.build);
+    }
+
+    /// The fingerprinted MTP source keeps its baseline bytes and message; the accurate same-release hint is applied at
+    /// the outer conversion boundary so existing pack identities do not change.
+    #[test]
+    fn mtp_missing_vocabulary_keeps_baseline_identity_and_rewrites_hint_only_outside() {
+        let t = tempfile::tempdir().unwrap();
+        let missing = t.path().join("no-such-draft-vocab.txt");
+        let baseline = mtp::draft_vocab(&missing).unwrap_err().to_string();
+        assert!(baseline.contains("The Basalt converter folder has no draft vocabulary") && baseline.contains("Install the converter component again: plinth engine install --engine basalt --only basalt-converter-071."), "{baseline}");
+        assert!(!baseline.contains("this build's converter release"), "{baseline}");
+        let e71 = accurate_mtp_step_error("v0.7.1", mtp::draft_vocab(&missing).unwrap_err()).to_string();
+        assert!(e71.contains("Install the converter component again") && e71.contains("basalt-converter-071"), "{e71}");
+        let e10 = accurate_mtp_step_error("v0.10.0", mtp::draft_vocab(&missing).unwrap_err()).to_string();
+        assert!(e10.contains("Put the draft vocabulary file that comes with this build's converter release in the converter folder."), "{e10}");
+        assert!(!e10.contains("basalt-converter-071") && !e10.contains("Install the converter component again"), "{e10}");
+        let wrapped = Error::Unsupported(format!("The step \"Write the BF16 tensors\" failed (exit status: 1). Last output: plinth-native-step: error: {baseline}"));
+        let wrapped10 = accurate_mtp_step_error("v0.10.0", wrapped).to_string();
+        assert!(wrapped10.contains("The step \"Write the BF16 tensors\" failed") && wrapped10.contains("this build's converter release") && !wrapped10.contains("basalt-converter-071"), "{wrapped10}");
+        let unrelated = accurate_mtp_step_error("v0.10.0", Error::Unsupported("some other failure".into())).to_string();
+        assert_eq!(unrelated, "some other failure");
+        assert_eq!(mtp::code_digest().len(), 64);
+        assert!(mtp::identity_text().contains(mtp::code_digest()));
+        eprintln!("MTP_IDENTITY_BASELINE_CHECK code={} identity={}", mtp::code_digest(), mtp::identity_text());
     }
 }
 
