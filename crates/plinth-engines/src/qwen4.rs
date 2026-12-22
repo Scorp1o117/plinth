@@ -1571,6 +1571,31 @@ pub fn native_tokenizer_missing(pack: &NativePackage, missing: &[&'static str]) 
     )
 }
 
+fn non_qwen4_native_shape(pack: &Path) -> Option<plinth_core::native::StrataPackShape> {
+    plinth_core::native::non_qwen4_pack_shape_hint(&pack.to_string_lossy())
+}
+
+fn native_shape_unsupported(pack: &Path, shape: plinth_core::native::StrataPackShape, missing: String) -> crate::Error {
+    let file = pack
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_else(|| "model.strata")
+        .to_string();
+    let mut params = serde_json::Map::new();
+    params.insert("shape".into(), shape.label().into());
+    params.insert("file".into(), file.clone().into());
+    params.insert("missing".into(), missing.clone().into());
+    crate::Error::refused(
+        plinth_core::msg::Code::StrataShapeUnsupported,
+        format!(
+            "Plinth's Qwen4 companion check did not find {missing}. The path or file name also contains {}, which may indicate a {} Strata native pack; if it is one, this build does not support that shape, and the Qwen4 PLE table and tokenizer files do not apply to it and are not needed. Nothing was converted or started ({file}).",
+            shape.label(),
+            shape.label()
+        ),
+        params,
+    )
+}
+
 /// What the Strata native route cannot do at all: the pack, the PLE table beside it and the four tokenizer files the
 /// control server reads. `Err` is a coded refusal that names the missing file, every place it was looked for and the
 /// fix (issues #75 and #94), never a bare `os error 2`.
@@ -1585,6 +1610,13 @@ pub fn native_requirement(model: &ModelFiles) -> crate::Result<()> {
     // A model built by hand (a test, a caller outside the library) may name the table among its parts: that file counts.
     let ple = pack.ple.clone().or_else(|| model.shards.iter().skip(1).find(|p| p.is_file()).cloned());
     if ple.is_none() {
+        if let Some(shape) = non_qwen4_native_shape(&pack.pack) {
+            return Err(native_shape_unsupported(
+                &pack.pack,
+                shape,
+                format!("{} / {}", NATIVE_PLE.file_name(), NATIVE_PLE_Q8_0_FILE),
+            ));
+        }
         return Err(native_ple_missing(&pack));
     }
     let missing: Vec<&'static str> = pack
@@ -1593,6 +1625,9 @@ pub fn native_requirement(model: &ModelFiles) -> crate::Result<()> {
         .filter(|name| !model.companions.iter().any(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()) == Some(*name)))
         .collect();
     if !missing.is_empty() {
+        if let Some(shape) = non_qwen4_native_shape(&pack.pack) {
+            return Err(native_shape_unsupported(&pack.pack, shape, missing.join(", ")));
+        }
         return Err(native_tokenizer_missing(&pack, &missing));
     }
     Ok(())
@@ -1972,6 +2007,83 @@ mod tests {
         let only = [plinth_core::native::TOKENIZER_FILES[0], plinth_core::native::TOKENIZER_FILES[1], plinth_core::native::TOKENIZER_FILES[3]].join(", ");
         assert_eq!(e.coded().params["files"], serde_json::json!(only), "{e}");
         assert!(e.to_string().starts_with(&only), "the message opens with the files that are really missing: {e}");
+    }
+
+    #[test]
+    fn named_non_qwen_native_pack_reports_its_shape_not_a_missing_qwen4_companion() {
+        use plinth_core::native::StrataPackShape;
+        for (name, shape, label) in [
+            ("Inkling-2-Mini-SQ-10-abliterated.strata", StrataPackShape::Inkling2, "Inkling 2"),
+            ("Hy4-Flash-Q4.strata", StrataPackShape::Hy4, "Hy4"),
+            ("Ling-3.2-Air-Q4.strata", StrataPackShape::Ling32, "Ling 3.2"),
+            ("Nemochonk-Q4.strata", StrataPackShape::NemoChonk, "NemoChonk"),
+            ("DeepSeek-V4.1-Strata.strata", StrataPackShape::Dsv41, "DSV41"),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let pack = t.path().join(name);
+            std::fs::write(&pack, b"pack").unwrap();
+            assert_eq!(plinth_core::native::strata_pack_shape_hint(&pack.to_string_lossy()), Some(shape));
+            let model = native_model(&pack).unwrap();
+            assert_eq!(model.shards, vec![pack.clone()]);
+            let e = native_requirement(&model).unwrap_err();
+            assert_eq!(e.coded().code, plinth_core::msg::Code::StrataShapeUnsupported, "{e}");
+            assert_eq!(e.coded().params["shape"], serde_json::json!(label), "{e}");
+            assert_eq!(e.coded().params["file"], serde_json::json!(name), "{e}");
+            assert!(e.coded().params["missing"].as_str().is_some_and(|m| m.contains(NATIVE_PLE.file_name())), "{e}");
+            assert!(e.to_string().contains(label) && e.to_string().contains("may indicate") && e.to_string().contains("if it is one"), "{e}");
+        }
+        // A Qwen4-named pack and an unrelated renamed pack keep the existing companion requirement.
+        for name in [NATIVE_PACK.file_name(), "renamed.strata"] {
+            let t = tempfile::tempdir().unwrap();
+            let pack = t.path().join(name);
+            std::fs::write(&pack, b"pack").unwrap();
+            let e = native_requirement(&native_model(&pack).unwrap()).unwrap_err();
+            assert_eq!(e.coded().code, plinth_core::msg::Code::StrataPleMissing, "{e}");
+        }
+        assert_eq!(plinth_core::native::strata_pack_shape_hint("SC117/Qwen4-35B-A3B-abliterated-Strata/main/model.strata"), Some(StrataPackShape::Q4Lite));
+        assert_eq!(plinth_core::native::strata_pack_shape_hint("Inkling/Qwen4/renamed.strata"), None, "conflicting names fall back instead of guessing");
+        // A conflicting segment must poison the whole path, not fall through to the parent segment.
+        assert_eq!(plinth_core::native::strata_pack_shape_hint("Inkling/Qwen4-Inkling.strata"), None);
+    }
+
+    #[test]
+    fn complete_qwen4_in_a_misleading_directory_keeps_the_success_path() {
+        use plinth_core::native::StrataPackShape;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("Inkling");
+        std::fs::create_dir_all(dir.join("tokenizer")).unwrap();
+        let pack = dir.join("model.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        std::fs::write(dir.join(NATIVE_PLE.file_name()), b"ple").unwrap();
+        for name in plinth_core::native::TOKENIZER_FILES {
+            std::fs::write(dir.join("tokenizer").join(name), b"tokenizer").unwrap();
+        }
+        assert_eq!(non_qwen4_native_shape(&pack), Some(StrataPackShape::Inkling2), "the name hint still sees the parent");
+        let model = native_model(&pack).unwrap();
+        assert!(native_requirement(&model).is_ok(), "complete Qwen4 companions stay accepted regardless of the parent name");
+    }
+
+    #[test]
+    fn ambiguous_family_name_falls_back_to_the_existing_qwen4_missing_error() {
+        use plinth_core::native::StrataPackShape;
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("Inkling");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pack = dir.join("Qwen4-Inkling.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        assert_eq!(plinth_core::native::strata_pack_shape_hint(&pack.to_string_lossy()), None);
+        assert_eq!(plinth_core::native::strata_pack_shape_hint("Inkling/Qwen4/model.strata"), None);
+        assert_eq!(plinth_core::native::strata_pack_shape_hint("Qwen4-Inkling.strata"), None);
+        let e = native_requirement(&native_model(&pack).unwrap()).unwrap_err();
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataPleMissing, "{e}");
+        // A missing tokenizer on a clear non-Qwen4 name uses the hint only after the existing PLE check passes.
+        std::fs::write(dir.join(NATIVE_PLE.file_name()), b"ple").unwrap();
+        let pack = dir.join("Inkling-2-Mini.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        assert_eq!(plinth_core::native::strata_pack_shape_hint(&pack.to_string_lossy()), Some(StrataPackShape::Inkling2));
+        let e = native_requirement(&native_model(&pack).unwrap()).unwrap_err();
+        assert_eq!(e.coded().code, plinth_core::msg::Code::StrataShapeUnsupported, "{e}");
+        assert!(e.coded().params["missing"].as_str().is_some_and(|m| m.contains(plinth_core::native::TOKENIZER_FILES[0])), "{e}");
     }
 
     /// A package root: the main pack, the PLE table in a `PLE/` folder (the reported layout), the four tokenizer files

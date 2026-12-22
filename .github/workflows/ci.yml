@@ -242,6 +242,7 @@ jobs:
             'desktop_mixed_batch_refreshes_unchanged_retained_model_and_replaces_changed_model',
             'desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model',
             'desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity',
+            'strata_candidate_validates_companions_before_path_hints',
           ]
           execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'
