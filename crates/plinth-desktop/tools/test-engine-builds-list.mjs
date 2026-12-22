@@ -1,0 +1,217 @@
+// Engines page installed builds list: read-only, grouped by engine, from the existing engine_list data.
+// Exercises multiple builds, one build, empty/unavailable lists and ambiguous fields; never marks a role by order.
+// Run: node --test tools/test-engine-builds-list.mjs
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, writeFileSync, cpSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ui = path.join(here, '..', 'ui');
+const js = path.join(ui, 'js');
+
+globalThis.window = globalThis;
+globalThis.matchMedia = () => ({ matches: true });
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+globalThis.HTMLDialogElement = class {};
+const fakeEl = () => ({
+  classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
+  style: { setProperty() {} }, dataset: {}, children: [], offsetWidth: 0,
+  append() {}, remove() {}, animate: () => ({ finished: Promise.resolve() }),
+  addEventListener() {}, setAttribute() {}, getAttribute: () => null, removeAttribute() {},
+  querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
+  focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
+});
+const viewEl = { innerHTML: '', textContent: '', querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null };
+globalThis.document = {
+  documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
+  addEventListener() {},
+  querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
+};
+globalThis.location = { hash: '#/engines' };
+globalThis.window.__TAURI__ = {
+  core: { invoke: async (cmd) => (cmd === 'settings_get' ? { presets: {}, current_model: null } : {}) },
+  event: { listen: async () => {} },
+};
+
+const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-engine-builds-list-'));
+cpSync(js, dir, { recursive: true });
+writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
+const file = (n) => new URL(`file:///${path.join(dir, n).replace(/\\/g, '/')}`);
+const i18n = await import(file('i18n.js'));
+const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+i18n.setCatalogs({ 'zh-CN': zh, en });
+i18n.setLanguage('en');
+const { t } = i18n;
+const store = await import(file('store.js'));
+const hub = await import(file('hub.js'));
+const engines = await import(file(path.join('screens', 'engines.js')));
+const { S } = store;
+const { H } = hub;
+
+const REPO = 'demo/engine-builds';
+const FILE = 'Qwen4-35B-A3B-Q4_K_XL.gguf';
+const engine = (id, name, extra = {}) => ({
+  id, name, note: { code: `engine_note_${id === 'llama_cpp' ? 'llama' : id}` }, installed: true, size_mb: 0,
+  support: { level: 'works', reasons: [] }, install_parts: [], ...extra,
+});
+
+function setup(buildEngines) {
+  S.instance = { state: 'stopped' };
+  S.current = { repo: REPO, file: FILE, engine: 'polystrata' };
+  S.library = [{ id: `${REPO}/${FILE}`, repo: REPO, files: [{ name: FILE, id: `${REPO}/${FILE}` }] }];
+  S.cards.clear();
+  S.cards.set(REPO, {
+    repo: REPO, name: 'Qwen4-35B-A3B', recommended: 0, engines: ['strata', 'polystrata', 'llama_cpp'], engine_default: 'polystrata',
+    engine_order: [{ engine: 'strata', reason: { code: 'engine_choice_strata' } }, { engine: 'polystrata', reason: { code: 'engine_choice_polystrata' } }],
+    files: [{ name: FILE, size_gb: 18, quant: 'Q4_K_XL', verdict: { ctx: 8192, gpu_layers: 99, cpu_moe: false, level: 'smooth', vram_gb: 14, ram_gb: 4, estimate: false } }],
+  });
+  S.engines = buildEngines;
+  S.engineScan = { folders: [], env: [] };
+  S.foundUse = null;
+  S.engineTask = null;
+  S.engUpd = null;
+  S.engUpdRun = { busy: false };
+  S.engineRev = (S.engineRev || 0) + 1;
+  S.enginesRev = (S.enginesRev || 0) + 1;
+  S.hw = { gpus: [{ name: 'GPU', vram_gb: 16 }], ram: { total_gb: 32 } };
+  S.savedGb = 0;
+  H.ready = true; H.loading = true; H.benchAsked = true; H.error = null;
+  viewEl.innerHTML = '';
+}
+
+const installedSection = () => {
+  const m = viewEl.innerHTML.match(/<section class="card span-all" id="sec-enginstalled"[\s\S]*?<\/section>/);
+  assert.ok(m, 'the Engines page has the installed builds section');
+  return m[0];
+};
+const engineRow = (html, id) => {
+  const m = html.match(new RegExp(`<div class="eng-installed-row" data-engine="${id}">[\\s\\S]*?</div>`));
+  return m ? m[0] : '';
+};
+
+test('multiple installed builds: every version and backend is listed, array order alone never marks active or previous', () => {
+  setup([engine('polystrata', 'PolyStrata', { builds: [
+    { version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13' },
+    { version: '0.1.66', backend: 'cuda13', value: '0.1.66-cuda13' },
+    { version: '0.1.60', backend: 'cpu', value: '0.1.60-cpu' },
+  ] })]);
+  engines.render();
+  const section = installedSection();
+  const row = engineRow(section, 'polystrata');
+  assert.equal((row.match(/<li /g) || []).length, 3, 'all three installed builds are listed');
+  for (const text of ['0.2.0 · cuda13', '0.1.66 · cuda13', '0.1.60 · cpu']) assert.ok(row.includes(text), text);
+  assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'list order never labels a build active or previous');
+  assert.doesNotMatch(section, /<button|data-action=/, 'the list is read-only');
+});
+
+test('only an exact unique boolean flag marks a role, and the flag decides it rather than position', () => {
+  setup([engine('polystrata', 'PolyStrata', { builds: [
+    { version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13' },
+    { version: '0.1.66', backend: 'cuda13', value: '0.1.66-cuda13', active: true },
+    { version: '0.1.60', backend: 'cpu', value: '0.1.60-cpu', previous: true },
+  ] })]);
+  engines.render();
+  const row = engineRow(installedSection(), 'polystrata');
+  assert.match(row, /data-build="0\.1\.66-cuda13" data-build-role="active"/);
+  assert.match(row, /data-build="0\.1\.60-cpu" data-build-role="previous"/);
+  assert.doesNotMatch(row, /data-build="0\.2\.0-cuda13" data-build-role=/);
+  assert.equal((row.match(/data-build-role=/g) || []).length, 2, 'only the two reliable flags produce badges');
+  assert.ok(row.includes(t('engines.build_active')) && row.includes(t('engines.build_previous')));
+  assert.ok(row.indexOf('data-build-role="active"') > row.indexOf('data-build="0.2.0-cuda13"'), 'the second item is active because its flag says so');
+});
+
+test('single installed build: one row with its backend and no guessed role', () => {
+  setup([engine('strata', 'Strata', { builds: [{ version: '0.1.84', backend: 'hip_rdna4', value: '0.1.84-hip_rdna4' }] })]);
+  engines.render();
+  const row = engineRow(installedSection(), 'strata');
+  assert.equal((row.match(/<li /g) || []).length, 1, 'a single installed build is shown once');
+  assert.ok(row.includes('0.1.84 · hip_rdna4'));
+  assert.doesNotMatch(row, /data-build-role=/, 'one item does not become active by being first');
+  assert.ok(!row.includes(t('engines.installed_builds_incomplete')), 'a complete single row is not called incomplete');
+});
+
+test('empty and unavailable build lists stay explicit, with no fabricated rows', () => {
+  setup([
+    engine('strata', 'Strata', { builds: [] }),
+    engine('llama_cpp', 'llama.cpp'),
+    engine('basalt', 'Basalt', { installed: false, builds: [] }),
+  ]);
+  engines.render();
+  const section = installedSection();
+  assert.equal((section.match(/<li /g) || []).length, 0, 'empty lists create no version rows');
+  assert.ok(engineRow(section, 'strata').includes(t('engines.installed_builds_none')));
+  assert.ok(engineRow(section, 'llama_cpp').includes(t('engines.installed_builds_unavailable')));
+  assert.equal(engineRow(section, 'basalt'), '', 'an uninstalled engine with no builds is not listed as installed');
+  assert.doesNotMatch(section, /· cuda13|· cpu|· hip_rdna4/, 'no build text is invented');
+});
+
+test('ambiguous build data: malformed entries are skipped and conflicting or non-boolean flags label nothing', () => {
+  setup([engine('polystrata', 'PolyStrata', { builds: [
+    { version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13', active: true },
+    { version: '0.1.66', backend: 'cuda13', value: '0.1.66-cuda13', active: true },
+    { version: '0.1.60', backend: 'cpu', value: '0.1.60-cpu', previous: 'yes' },
+    { version: '', backend: 'cpu' },
+    { version: '0.1.50', backend: 13 },
+  ] })]);
+  engines.render();
+  let row = engineRow(installedSection(), 'polystrata');
+  assert.equal((row.match(/<li /g) || []).length, 3, 'only valid version/backend pairs are listed');
+  assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'duplicate active and non-boolean previous flags label nothing');
+  assert.ok(row.includes(t('engines.installed_builds_incomplete')), 'unreadable entries are disclosed, not silently guessed');
+
+  setup([engine('polystrata', 'PolyStrata', { builds: [
+    { version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13', active: true, previous: true },
+  ] })]);
+  engines.render();
+  row = engineRow(installedSection(), 'polystrata');
+  assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'one build claiming both active and previous is ambiguous');
+
+  setup([engine('polystrata', 'PolyStrata', { builds: [{ version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13', active: 'true' }] })]);
+  engines.render();
+  row = engineRow(installedSection(), 'polystrata');
+  assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'a non-boolean active value is not treated as reliable');
+});
+
+test('both languages give the view and recovery paths and warn that manual removal can strand a pinned instance', () => {
+  for (const [lang, parts] of [
+    ['en', [
+      'Read-only list', 'plinth engine list', 'plinth engine caps', 'Prepare', 'Build selector',
+      'Plinth does not delete engine builds', 'Manually removing a build folder', 'pinned to that version unable to start',
+      'reinstall or import', 'plinth instance engine', '--follow-active', '--build',
+    ]],
+    ['zh-CN', [
+      '只读列表', 'plinth engine list', 'plinth engine caps', '准备页', '构建',
+      'Plinth 不会在这里或缓存清理中删除引擎构建', '在 Plinth 外手动删除构建目录', '固定使用该版本的实例无法启动',
+      '重新安装或导入', 'plinth instance engine', '--follow-active', '--build',
+    ]],
+  ]) {
+    i18n.setLanguage(lang);
+    setup([engine('polystrata', 'PolyStrata', { builds: [{ version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13' }] })]);
+    engines.render();
+    const section = installedSection();
+    for (const part of parts) assert.ok(section.includes(part), `${lang}: ${part}`);
+    assert.doesNotMatch(section, /<button|data-action=/, 'guidance is text only, no delete/switch/install action');
+  }
+});
+
+test('Prepare guidance stops calling the default or first listed build active and points to real view paths', () => {
+  for (const [cat, lang] of [[en, 'en'], [zh, 'zh-CN']]) {
+    assert.notEqual(cat['prepare.build_active_default'], lang === 'en' ? 'Active build (default)' : '当前激活构建（默认）');
+    assert.ok(cat['prepare.build_hint'].includes(lang === 'en' ? 'active build when one is set' : '有激活构建时'), lang);
+    assert.ok(cat['guide.engines.body'].includes('plinth engine list'), lang);
+    assert.ok(cat['guide.engines.body'].includes(lang === 'en' ? 'Specialist engines' : '部分引擎'), lang);
+  }
+});

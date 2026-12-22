@@ -619,7 +619,7 @@ test('a native pack with no usable build blocks Start before downloading but kee
   assert.equal(calls.find(([cmd]) => cmd === 'prepare_run')[1].mode, 'download_only');
 });
 
-test('Prepare uses the existing builds list: active default, explicit non-active build, missing build kept visible', async () => {
+test('Prepare uses the existing builds list: neutral default, explicit build, missing build kept visible', async () => {
   reset('ninfer');
   S.engines = [
     { id: 'ninfer', name: 'NInfer', installed: true, builds: [
@@ -635,10 +635,10 @@ test('Prepare uses the existing builds list: active default, explicit non-active
   planMode = withSelected;
   await prepare.render();
   assert.match(prepareEl.innerHTML, /id="build"/, 'the Prepare page offers the build selector');
-  assert.match(prepareEl.innerHTML, /Active build \(default\)/, 'default is active');
-  assert.match(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'the active build is labelled');
+  assert.match(prepareEl.innerHTML, /Engine default \(follows the active build\)/, 'default is described without guessing a build role');
+  assert.doesNotMatch(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'array order alone does not label the first build active');
   assert.match(prepareEl.innerHTML, /86 · cuda13/, 'other installed builds are listed');
-  assert.equal(planCalls.at(-1).build, undefined, 'no explicit choice leaves the active build default');
+  assert.equal(planCalls.at(-1).build, undefined, 'no explicit choice leaves the engine default');
 
   planCalls.length = 0;
   await prepare.onChange({ target: { id: 'build', value: '86-cuda13', disabled: false } });
@@ -650,7 +650,7 @@ test('Prepare uses the existing builds list: active default, explicit non-active
   assert.equal(prepare.currentPlan().selected_build.version, '86', 'the shown plan belongs to the chosen build');
   assert.match(prepareEl.innerHTML, /86 · cuda13/, 'the chosen build stays selected');
 
-  // A saved build that is gone must stay named and selected, never silently replaced by the active first one.
+  // A saved build that is gone must stay named and selected, never silently replaced by the first listed one.
   S.current = { ...S.current, build: 'gone-cuda13' };
   prepare.invalidatePlan();
   planCalls.length = 0;
@@ -658,6 +658,37 @@ test('Prepare uses the existing builds list: active default, explicit non-active
   await prepare.ensurePlan();
   assert.match(prepareEl.innerHTML, /Selected build gone-cuda13 is not installed/, 'a missing saved build is shown explicitly');
   assert.equal(planCalls.at(-1).build, 'gone-cuda13', 'a missing explicit build is still sent as the choice');
+});
+
+test('Prepare marks a build active only from an explicit unique boolean flag, never from list order', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = (req) => ({ ...planFor(req), selected_build: { version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' } });
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+    { version: '86', backend: 'cuda13', value: '86-cuda13', active: true },
+  ] }];
+  await prepare.render();
+  assert.doesNotMatch(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'the first listed build is not called active without a flag');
+  assert.match(prepareEl.innerHTML, /86 · cuda13 \(active\)/, 'the explicitly flagged build is labelled active regardless of position');
+
+  prepare.invalidatePlan();
+  planCalls.length = 0;
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13', active: true },
+    { version: '86', backend: 'cuda13', value: '86-cuda13', active: true },
+  ] }];
+  await prepare.render();
+  assert.doesNotMatch(prepareEl.innerHTML, / · cuda13 \(active\)/, 'multiple active flags are ambiguous and label nothing');
+
+  prepare.invalidatePlan();
+  planCalls.length = 0;
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13', active: 'yes' },
+  ] }];
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /120a · cuda13/, 'the build stays listed');
+  assert.doesNotMatch(prepareEl.innerHTML, / \(active\)/, 'a non-boolean active value is not treated as reliable');
 });
 
 test('redirecting a Hub selection to its local import preserves the explicit build', async () => {

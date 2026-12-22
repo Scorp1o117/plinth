@@ -183,6 +183,65 @@ function engineFolders() {
   </div>`;
 }
 
+/** Installed build entries from the existing read-only engine list: only complete version/backend pairs are shown. */
+function reportedBuilds(e) {
+  if (!Array.isArray(e?.builds)) return { builds: [], unavailable: !!e?.installed, incomplete: false };
+  const builds = [];
+  let incomplete = false;
+  for (const b of e.builds) {
+    const version = typeof b?.version === 'string' ? b.version.trim() : '';
+    const backend = typeof b?.backend === 'string' ? b.backend.trim() : '';
+    if (!b || typeof b !== 'object' || !version || !backend) { incomplete = true; continue; }
+    builds.push({ version, backend, value: typeof b.value === 'string' ? b.value : '', active: b.active, previous: b.previous });
+  }
+  return { builds, unavailable: false, incomplete };
+}
+
+/** Only an exact, unique boolean true is a reliable role; missing, conflicting or other values never mark a row. */
+function buildRoles(builds) {
+  const one = (key) => {
+    const values = builds.map((b) => b[key]);
+    if (!values.every((v) => v === undefined || typeof v === 'boolean')) return -1;
+    const hits = values.map((v, i) => (v === true ? i : -1)).filter((i) => i >= 0);
+    return hits.length === 1 ? hits[0] : -1;
+  };
+  let active = one('active');
+  let previous = one('previous');
+  if (active >= 0 && active === previous) { active = -1; previous = -1; }
+  return { active, previous };
+}
+
+/** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
+function installedBuildsCard() {
+  if (!(S.engines || []).length) return '';
+  const rows = S.engines.map((e) => ({ e, ...reportedBuilds(e) })).filter(({ e, builds }) => e?.installed || builds.length);
+  const body = rows.map(({ e, builds, unavailable, incomplete }) => {
+    const roles = buildRoles(builds);
+    const list = builds.map((b, i) => {
+      const role = i === roles.active ? 'active' : i === roles.previous ? 'previous' : '';
+      const badge = role ? `<span class="badge ${role === 'active' ? 'sage' : 'mist'} plain">${esc(t(role === 'active' ? 'engines.build_active' : 'engines.build_previous'))}</span>` : '';
+      return `<li data-build="${esc(b.value || `${b.version}-${b.backend}`)}"${role ? ` data-build-role="${role}"` : ''}><span class="t-item mono">${esc(`${b.version} · ${b.backend}`)}</span>${badge}</li>`;
+    }).join('');
+    const notes = [];
+    if (incomplete) notes.push(th('engines.installed_builds_incomplete'));
+    if (!builds.length && !incomplete) notes.push(th(unavailable ? 'engines.installed_builds_unavailable' : 'engines.installed_builds_none'));
+    return `<div class="eng-installed-row" data-engine="${esc(e.id || '')}">
+      <p class="t-item">${esc(e.name || ENGINE_NAME[e.id] || e.id || t('common.unknown'))}</p>
+      ${list ? `<ul class="eng-build-list">${list}</ul>` : ''}
+      ${notes.map((note) => `<p class="t-meta">${note}</p>`).join('')}
+    </div>`;
+  }).join('');
+  return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
+    <header><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
+    <div class="eng-installed">${body || `<p class="t-meta">${t('engines.installed_builds_none')}</p>`}</div>
+    <div class="eng-installed-guidance">
+      <p class="t-meta">${th('engines.installed_builds_help')}</p>
+      <p class="t-meta">${th('engines.installed_builds_manual')}</p>
+      <p class="t-meta">${th('engines.installed_builds_recover')}</p>
+    </div>
+  </section>`;
+}
+
 function currentHero() {
   const i = S.instance, cur = S.current;
   const id = i.state !== 'stopped' ? i.engine : cur?.engine;
@@ -225,6 +284,7 @@ export function render() {
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
       <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
+      ${installedBuildsCard()}
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>

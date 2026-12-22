@@ -381,9 +381,16 @@ export function volumeOptions(sel) {
   }).join('');
 }
 
-/** The installed builds the engine list already carries for an engine, newest/active order as the backend reported them. */
+/** The installed builds the engine list already carries for an engine, in the order the backend reported them. */
 const buildsOf = (engine) => ((S.engines || []).find((e) => e.id === engine)?.builds || []);
 const buildValueOf = (b) => typeof b === 'string' ? b : (b?.version != null && b?.backend != null ? `${b.version}-${b.backend}` : '');
+/** Only an exact, unique boolean true is a reliable active marker; missing or ambiguous values label nothing. */
+const activeBuildIndex = (builds) => {
+  const values = builds.map((b) => (b && typeof b === 'object' ? b.active : undefined));
+  if (!values.every((v) => v === undefined || typeof v === 'boolean')) return -1;
+  const hits = values.map((v, i) => (v === true ? i : -1)).filter((i) => i >= 0);
+  return hits.length === 1 ? hits[0] : -1;
+};
 
 /** What the engine list says about installed builds and the active/default one; a plan depends on it as much as on the selection. */
 const engineInventoryKey = () => (S.engines || []).map((e) => [
@@ -398,10 +405,13 @@ export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cu
 function buildField(engine, cur, busy) {
   // The selector uses the existing engine_list builds; llama.cpp's release-record path has no build selection here.
   if (engine === 'llama_cpp') return '';
-  const builds = buildsOf(engine), chosen = buildKeyOf(cur?.build);
+  const raw = buildsOf(engine);
+  const builds = Array.isArray(raw) ? raw.filter((b) => b && typeof b === 'object' && b.version != null && b.backend != null) : [];
+  const chosen = buildKeyOf(cur?.build);
   if (!builds.length && !chosen) return '';
   const missing = chosen && !builds.some((b) => buildValueOf(b) === chosen);
-  return `<div class="field"><label for="build">${t('prepare.build')} ${hint('engine', t('prepare.build_hint'))}</label><select class="input" id="build" ${busy ? 'disabled' : ''}><option value=""${chosen ? '' : ' selected'}>${t('prepare.build_active_default')}</option>${builds.map((b, i) => { const value = buildValueOf(b); return `<option value="${esc(value)}"${chosen === value ? ' selected' : ''}>${esc(`${b.version} · ${b.backend}${i === 0 ? ` (${t('prepare.build_active')})` : ''}`)}</option>`; }).join('')}${missing ? `<option value="${esc(chosen)}" selected>${esc(t('prepare.build_missing', { build: chosen }))}</option>` : ''}</select></div>`;
+  const active = activeBuildIndex(builds);
+  return `<div class="field"><label for="build">${t('prepare.build')} ${hint('engine', t('prepare.build_hint'))}</label><select class="input" id="build" ${busy ? 'disabled' : ''}><option value=""${chosen ? '' : ' selected'}>${t('prepare.build_active_default')}</option>${builds.map((b, i) => { const value = buildValueOf(b); return `<option value="${esc(value)}"${chosen === value ? ' selected' : ''}>${esc(`${b.version} · ${b.backend}${i === active ? ` (${t('prepare.build_active')})` : ''}`)}</option>`; }).join('')}${missing ? `<option value="${esc(chosen)}" selected>${esc(t('prepare.build_missing', { build: chosen }))}</option>` : ''}</select></div>`;
 }
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
