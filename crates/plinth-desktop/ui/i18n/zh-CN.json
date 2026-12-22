@@ -2786,6 +2786,8 @@
   "prepare.reading_progress": "读取进度",
   "prepare.ready_the_model_has_started": "准备好了，模型已经启动",
   "prepare.ready_to_start": "可以开始",
+  "prepare.role_image_hint": "根据文字提示生成图像，不是对话或看图模型。仍可在这里准备并尝试启动；能否启动由引擎决定",
+  "prepare.role_ocr_hint": "用于从图片中识别文字。图片输入需要视觉投影文件（mmproj）配套；引擎是否支持以启动结果为准",
   "prepare.retry_line": "正在从 {from} 改试 {to}：{reason}",
   "prepare.reuse_as_is": "直接复用",
   "prepare.run_vision_unknown": "本次运行的引擎自己说能读什么：还不知道",

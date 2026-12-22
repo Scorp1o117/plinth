@@ -118,9 +118,14 @@ export function fileRoleKey(file) {
   }
   const arch = typeof file?.gguf_arch === 'string' ? file.gguf_arch.trim().toLowerCase() : '';
   switch (arch) {
-    case 'deepseekocr': case 'deepseek-ocr': case 'dots_ocr': case 'dotsocr': case 'paddleocr_vl': case 'glmocr':
+    // `paddleocr` is the main architecture of PaddleOCR-VL GGUFs (llama.cpp `paddleocr`). The other names are
+    // explicit aliases from the earlier list; a projector type alone does not prove a main architecture.
+    // `deepseek2-ocr`, `glm4` and `qwen2` are shared with other tasks (for example Unlimited-SVG, GLM and Qwen),
+    // so those architecture names do not establish OCR on their own.
+    case 'deepseekocr': case 'deepseek-ocr': case 'dots_ocr': case 'dotsocr': case 'paddleocr_vl': case 'paddleocr': case 'glmocr':
       return 'assets.file_role_ocr';
-    case 'flux': case 'sd1': case 'sd2': case 'sd3': case 'sdxl': case 'stable-diffusion': case 'qwen_image': case 'qwen-image':
+    // `qwen_image21` is the architecture carried by Qwen-Image 2.1 GGUFs; `qwen_image` is used by the earlier family.
+    case 'flux': case 'sd1': case 'sd2': case 'sd3': case 'sdxl': case 'stable-diffusion': case 'qwen_image': case 'qwen-image': case 'qwen_image21':
       return 'assets.file_role_image';
     default:
       return 'assets.file_role_model';

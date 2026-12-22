@@ -10,7 +10,7 @@ import { launchNotice } from '../launchcheck.js';
 import { idOf, dropFits } from '../hub.js';
 import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
-import { libraryIdentity } from '../modelidentity.js';
+import { fileRoleKey, libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
@@ -175,6 +175,31 @@ function planReadBlock(r) {
   <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
 }
 
+/** The selected main file's explicit GGUF architecture, as a display hint. An exact library row wins because the
+ *  backend read that header; otherwise the card's own file or its GGUF architecture is used. Never guessed from a name. */
+function roleFileOf(cur, c, f) {
+  const listed = (librarySelection(cur)?.files || []).find((x) =>
+    (cur?.library_id && x.id === cur.library_id) ||
+    (x.name === (cur?.file || '') && (x.kind || 'model') === 'model'));
+  if (listed) return listed.gguf_arch ? listed : null;
+  if (f?.gguf_arch) return f;
+  if (c?.arch && (!f?.kind || f.kind === 'model') && /\.gguf$/i.test(String(f?.name || cur?.file || ''))) return { kind: 'model', gguf_arch: c.arch };
+  return null;
+}
+
+/** The model's purpose from an explicit GGUF architecture only (OCR / image generation). A display hint: it never
+ *  refuses a model, chooses an engine, or changes a launch. Unknown architectures show nothing here. */
+export function purposeNotice(file) {
+  const role = fileRoleKey(file);
+  if (role === 'assets.file_role_ocr') {
+    return `<div class="notice" id="model-purpose-ocr">${ico('eye')}<div class="grow"><p class="t-item">${esc(t('assets.file_role_ocr'))}</p><p class="t-meta">${esc(t('prepare.role_ocr_hint'))}</p></div></div>`;
+  }
+  if (role === 'assets.file_role_image') {
+    return `<div class="notice" id="model-purpose-image">${ico('assets')}<div class="grow"><p class="t-item">${esc(t('assets.file_role_image'))}</p><p class="t-meta">${esc(t('prepare.role_image_hint'))}</p></div></div>`;
+  }
+  return '';
+}
+
 /** What the engine of this run says it can read, as the plan carries it (issue #282): a plan is made before anything
  *  runs, so the answer is unknown — and unknown is never worded as "on" or as "text only". */
 export function runVisionText(run) {
@@ -297,7 +322,7 @@ function fileSourceLine(plan, d) {
   return th('prepare.file_fallback_line', { source, from_source: sourceName(d.fallback.from), reason: fallbackText(d.fallback.reason) });
 }
 
-export function planHtml(plan) {
+export function planHtml(plan, roleFile = null) {
   if (!plan) return '';
   // The links of the plan's own files (issue #80): model file first, companions after it, on the source
   // the plan chose. Built from what the plan already carries (repo, revision, downloads, source order),
@@ -330,6 +355,7 @@ export function planHtml(plan) {
   <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
+  ${purposeNotice(roleFile)}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
@@ -548,6 +574,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
   const ident = libraryIdentity({ repo: c.repo, name: c.name, files: c.files }, c.name);
   const fileName = f?.name || ident.secondary;
   const quant = quantLabel(f?.quant || ident.quant);
+  const roleFile = roleFileOf(cur, c, f);
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div>
@@ -563,6 +590,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${noticesHtml(plan)}
       ${pleChoiceBlock(cur, plan)}
       ${appControlNotice(S.settings)}
+      ${purposeNotice(roleFile)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       ${busy ? '' : spacePanel(plan)}
@@ -583,7 +611,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${strataPackageBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
       ${!plan && P.loading ? planLoadingBlock() : ''}
-      ${planHtml(plan)}
+      ${planHtml(plan, roleFile)}
     </section>
   </div>
   <section class="card" aria-labelledby="h-steps"><header><h2 class="t-card" id="h-steps">${t('prepare.what_each_step_does')}</h2></header>${stepNotes(run)}</section>`;

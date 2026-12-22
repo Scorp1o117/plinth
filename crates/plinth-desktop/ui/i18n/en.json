@@ -2786,6 +2786,8 @@
   "prepare.reading_progress": "Reading progress",
   "prepare.ready_the_model_has_started": "Ready. The model has started.",
   "prepare.ready_to_start": "Ready to start",
+  "prepare.role_image_hint": "Generates images from a text prompt, not a chat or image-understanding model. You can still prepare and try it here; whether it starts is up to the engine.",
+  "prepare.role_ocr_hint": "Reads text from images. Image input needs the vision projector (mmproj) with the model; whether the engine supports it is decided when it starts.",
   "prepare.retry_line": "Retrying from {from} to {to}: {reason}",
   "prepare.reuse_as_is": "Reuse as is",
   "prepare.run_vision_unknown": "What the engine of this run says it can read: not known yet",
