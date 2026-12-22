@@ -265,6 +265,7 @@ pub enum RunnerFailure {
     /// the one permitted re-allocation. `detail` names the port, the owner pid when the kernel
     /// names one, and the pids this launch claimed.
     PortUnowned {
+        alias: String,
         detail: String,
         port: u16,
         owner_pid: Option<u32>,
@@ -348,10 +349,14 @@ impl RunnerFailure {
         };
         let mut err = ManageError::new(status, code, self.detail().to_string());
         if let RunnerFailure::PortUnowned {
-            port, owner_pid, ..
+            alias,
+            port,
+            owner_pid,
+            ..
         } = self
         {
             err = err
+                .with("alias", alias.clone())
                 .with("port", *port)
                 .with("pid", owner_pid.map(|p| p as i64).unwrap_or(-1));
         }
@@ -609,6 +614,7 @@ impl GateParts {
                     });
                     if !ownership.is_owned() {
                         return GateOutcome::Unowned(RunnerFailure::PortUnowned {
+                            alias: self.alias.clone(),
                             port: spawned.port,
                             owner_pid: ownership.owner_pid(),
                             detail: ownership.describe(spawned.port, &self.claimed_pids(spawned)),
@@ -3279,6 +3285,22 @@ mod tests {
             runner.stuck_refusal().await.is_none(),
             "an empty crash-restart job still blocked a replacement start"
         );
+    }
+
+    #[test]
+    fn port_unowned_refusal_carries_alias_port_and_owner() {
+        let failure = RunnerFailure::PortUnowned {
+            alias: "coder".into(),
+            detail: "port 51234 is owned by pid 9876, which is not part of this launch".into(),
+            port: 51234,
+            owner_pid: Some(9876),
+        };
+        let err = failure.manage_error();
+        let coded = err.coded();
+        assert_eq!(coded.code, Code::InstancePortUnowned);
+        assert_eq!(coded.params.get("alias"), Some(&serde_json::json!("coder")), "{:?}", coded.params);
+        assert_eq!(coded.params.get("port"), Some(&serde_json::json!(51234)), "{:?}", coded.params);
+        assert_eq!(coded.params.get("pid"), Some(&serde_json::json!(9876)), "{:?}", coded.params);
     }
 
     #[test]

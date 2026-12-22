@@ -244,10 +244,11 @@ codes! {
     InstanceAliasConflict = "instance_alias_conflict" ["alias", "other"] Text;
     InstanceMigrationSkipped = "instance_migration_skipped" ["detail"] Text;
     // ---- instance runner (docs/instances-v1.md sections 2.2-2.4, 3): the publish gate's own answer and
-    // the restart policy's give-up line. `instance_port_unowned` names the assigned port and the pid the
-    // kernel says owns it (`-1` when no owner could be read); `instance_restart_exhausted` carries the
-    // crashed engine's own last line verbatim in `detail`, never a Plinth reading of it.
-    InstancePortUnowned = "instance_port_unowned" ["port", "pid"] Text;
+    // the restart policy's give-up line. `instance_port_unowned` names the instance that could not publish,
+    // the assigned port and the pid the kernel says owns it (`-1` when no owner could be read);
+    // `instance_restart_exhausted` carries the crashed engine's own last line verbatim in `detail`, never a
+    // Plinth reading of it.
+    InstancePortUnowned = "instance_port_unowned" ["alias", "port", "pid"] Text;
     InstanceRestartExhausted = "instance_restart_exhausted" ["detail"] Text;
     // ---- one gateway per library (docs/instances-v1.md section 8): the library-level lock's refusal. A
     // process that wanted to be the gateway for a library another process already serves answers this and

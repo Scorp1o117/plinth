@@ -47,6 +47,7 @@ const REFUSAL = {
   instance_model_mismatch: { next: 'instances.next_model_mismatch', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
   instance_invalid: { next: 'instances.next_invalid', action: 'choose-engine', label: 'instances.go_engines', icon: 'cpu' },
   instance_failed: { next: 'instances.next_failed', action: 'ins-logs', label: 'common.logs', icon: 'logs' },
+  instance_port_unowned: { next: 'instances.next_port_unowned', action: 'ins-start', label: 'common.start', icon: 'start' },
   generic: { next: 'instances.next_generic', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
   unavailable: { next: 'instances.next_unavailable', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
 };
@@ -62,13 +63,14 @@ function refusalBlock(e) {
   // "cannot be read here" sentence rather than as an identifier the person cannot act on.
   const said = code ? msgText(e) : '';
   const what = said && said !== code ? said : t('instances.unavailable');
-  const alias = e?.params?.alias || '';
+  const params = e?.params || {};
+  const alias = params.alias || '';
   const button = r.action
     ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''}>${ico(r.icon, true)}${esc(t(r.label))}</button>`
     : '';
   return `<div class="err-block ins-err" role="alert" data-code="${esc(code)}">${ico('error')}<div class="grow">
     <p class="t-item">${esc(what)}</p>
-    <p class="t-meta">${esc(t(r.next))}</p>
+    <p class="t-meta">${esc(t(r.next, params))}</p>
     ${button ? `<div class="chips">${button}</div>` : ''}
   </div></div>`;
 }

@@ -734,7 +734,7 @@ New message codes (the table is `crates/plinth-core/src/msg.rs`, macro at `msg.r
 | `instance_busy` | 429 | The queue is full (a fifth waiter) or the wait timed out on a running instance. `Retry-After: 5`. |
 | `model_not_found` | 404 | An explicit `model` names no ID in the map, with two or more instances (§4.1 rule 5); carries `id` and `known`. Existing code (`msg.rs:195`) that gains the `known` parameter. |
 | `gateway_locked` | 409 | Another process holds this library's gateway lock (§8); carries its `pid` and `gateway_port`. |
-| `instance_port_unowned` | 409 | The listening socket on the assigned port is not this launch's, after one re-allocation (§3); carries `port` and `pid`. |
+| `instance_port_unowned` | 409 | The listening socket on the assigned port is not this launch's, after one re-allocation (§3); carries `alias`, `port` and `pid`. |
 | `instance_unreadable` | 409 | The definition file cannot be used (§1.5); carries `detail`. |
 | `instance_alias_conflict` | 409 | Alias or `model_alias` already taken — at create time, and again by the routing map when two records claim one ID (§4.1). |
 | `instance_invalid` | 400 | The definition cannot be accepted on `POST /plinth/v1/instances` (bad alias syntax, unresolvable model id, unknown field); carries `detail`. |
