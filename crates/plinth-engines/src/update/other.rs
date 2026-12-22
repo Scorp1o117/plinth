@@ -981,7 +981,7 @@ impl Updater {
     /// Is the offered build newer than `current`?
     fn offered_is_newer(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
         match t.engine {
-            EngineId::Strata => issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Greater),
+            EngineId::Strata => crate::strata::packages::component_order(&t.version, &current.build.version) == Some(Ordering::Greater),
             EngineId::Polystrata => match release_of(current) {
                 Some(r) => issues::compare_versions(&t.release_tag, &r) == Some(Ordering::Greater),
                 None => false,
@@ -1152,7 +1152,7 @@ impl Updater {
         t.engine == EngineId::Strata
             && current.mode == InstallMode::Downloaded
             && current.root.starts_with(self.lib.engines_dir(EngineId::Strata))
-            && issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Equal)
+            && crate::strata::packages::component_order(&t.version, &current.build.version) == Some(Ordering::Equal)
             && self.strata_companion_ok(current, t).is_err()
     }
 
@@ -1316,7 +1316,8 @@ impl Updater {
                 return Err(Error::Unsupported(format!("{} is updated to the latest release only ({}).", engine.label(), target.version)));
             }
         }
-        let same_version = target.engine == EngineId::Strata && issues::compare_versions(&target.version, &current.build.version) == Some(Ordering::Equal);
+        let same_version = target.engine == EngineId::Strata
+            && crate::strata::packages::component_order(&target.version, &current.build.version) == Some(Ordering::Equal);
         let needs_repair = same_version && self.strata_needs_companion_repair(&current, &target);
         if !self.offered_is_newer(&current, &target) && !needs_repair {
             return Ok(UpdateReport {

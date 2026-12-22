@@ -2261,3 +2261,114 @@ fn unified_hip_multi_family_update_matches_any_declared_family_in_any_order_and_
     assert_eq!(engine_build::installed_builds(&lib, EngineId::Strata)[0].build.version, "0.1.83");
     assert!(!lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4").exists());
 }
+
+fn minimal_installed_strata(lib: &Library, mode: InstallMode, version: &str) -> PathBuf {
+    let dir_name = format!("{version}-hip_rdna4");
+    let dir = lib.engines_dir(EngineId::Strata).join(&dir_name);
+    let exe = exe_name("strata");
+    write_file(&dir.join(&exe), &fake_engine());
+    let meta = BuildMeta {
+        build: BuildRef { engine: EngineId::Strata, version: version.into(), backend: Backend::HipRdna4 },
+        commit: Some(format!("synthetic-{version}")),
+        server_exe_rel: PathBuf::from(&exe),
+        linked_components: vec![],
+        external_components: vec![],
+        library_components: vec![],
+        imported_from: PathBuf::from("synthetic-place"),
+    };
+    engine_build::write_engine_json(&dir, &meta, mode, mode == InstallMode::Downloaded).unwrap();
+    active::write(lib, EngineId::Strata, &dir_name, None, "synthetic prerelease ordering fixture").unwrap();
+    dir
+}
+
+/// The installed build's package version and the feed candidate must use the same Strata component order.
+/// These fixtures mark the installed build Referenced (so companion repair cannot mask update_available),
+/// or Downloaded with a missing companion only for the same-version repair checks.
+#[test]
+fn strata_installed_prerelease_order_controls_update_available_and_already_latest() {
+    // A. Installed 0.1.89-rc.1, candidate final 0.1.89: the final build is an update.
+    {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root);
+        let rc_dir = minimal_installed_strata(&lib, InstallMode::Referenced, "0.1.89-rc.1");
+        let capture = t.path().join("capture.log");
+        let (engine, _) = unified_q4_package("0.1.89", Backend::HipRdna4, None, &capture, fake_engine(), Some("strata_on_main"));
+        let control = control_archive("0.1.89", "0189-final");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.38", "0.1.89", Backend::HipRdna4, &engine, &control, "0.1.89", None, "0189-final");
+        let (u, _dl) = updater_for(&lib, &fx.base, files);
+        let info = u.check(EngineId::Strata, true);
+        assert_eq!(info.installed_version.as_deref(), Some("0.1.89-rc.1"));
+        assert_eq!(info.latest_version.as_deref(), Some("0.1.89"));
+        assert!(!info.control_repair, "Referenced fixture must not trigger companion repair");
+        assert!(info.problem.is_none() && info.blocked.is_none(), "check fixture is otherwise clean: {:?} {:?}", info.problem, info.blocked);
+        assert!(info.update_available, "final 0.1.89 must be offered over installed 0.1.89-rc.1");
+        let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(report.outcome, UpdateOutcome::Updated, "{}", report.message);
+        assert_eq!(report.active_version.as_deref(), Some("0.1.89"));
+        assert!(rc_dir.exists(), "the previous RC build folder is kept");
+        assert!(lib.build_dir(EngineId::Strata, "0.1.89-hip_rdna4").exists());
+    }
+    // B. Installed final 0.1.89, feed candidate 0.1.89-rc.1: never offered and never a downgrade.
+    {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root);
+        minimal_installed_strata(&lib, InstallMode::Referenced, "0.1.89");
+        let capture = t.path().join("capture.log");
+        let (engine, _) = unified_q4_package("0.1.89-rc.1", Backend::HipRdna4, None, &capture, fake_engine(), Some("strata_on_main"));
+        let control = control_archive("0.1.89-rc.1", "0189-rc");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.38", "0.1.89-rc.1", Backend::HipRdna4, &engine, &control, "0.1.89-rc.1", None, "0189-rc");
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+        let info = u.check(EngineId::Strata, true);
+        assert_eq!(info.installed_version.as_deref(), Some("0.1.89"));
+        assert_eq!(info.latest_version.as_deref(), Some("0.1.89-rc.1"));
+        assert!(!info.control_repair, "Referenced fixture must not trigger companion repair");
+        assert!(!info.update_available, "a same-base RC must not be offered over final 0.1.89");
+        let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(report.outcome, UpdateOutcome::AlreadyLatest, "{}", report.message);
+        assert_eq!(report.active_version.as_deref(), Some("0.1.89"));
+        assert!(dl.requested.lock().unwrap().is_empty(), "AlreadyLatest downloads nothing");
+        assert!(!lib.build_dir(EngineId::Strata, "0.1.89-rc.1-hip_rdna4").exists(), "the RC build was not installed");
+    }
+    // C. Same-version companion repair is still recognised for installed final 0.1.89 + target final 0.1.89.
+    {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root);
+        minimal_installed_strata(&lib, InstallMode::Downloaded, "0.1.89");
+        let capture = t.path().join("capture.log");
+        let (engine, _) = unified_q4_package("0.1.89", Backend::HipRdna4, None, &capture, fake_engine(), Some("strata_on_main"));
+        let control = control_archive("0.1.89", "0189-repair");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.38", "0.1.89", Backend::HipRdna4, &engine, &control, "0.1.89", None, "0189-repair");
+        let (u, _dl) = updater_for(&lib, &fx.base, files);
+        let info = u.check(EngineId::Strata, true);
+        assert_eq!(info.installed_version.as_deref(), Some("0.1.89"));
+        assert_eq!(info.latest_version.as_deref(), Some("0.1.89"));
+        assert!(info.control_repair, "same final version with a missing companion is still a real same-version repair");
+        assert!(info.update_available, "same-version repair path remains available");
+    }
+    // D. Downloaded installed final with missing companion + target RC is not a same-version repair.
+    {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = Library::new(root);
+        minimal_installed_strata(&lib, InstallMode::Downloaded, "0.1.89");
+        let capture = t.path().join("capture.log");
+        let (engine, _) = unified_q4_package("0.1.89-rc.1", Backend::HipRdna4, None, &capture, fake_engine(), Some("strata_on_main"));
+        let control = control_archive("0.1.89-rc.1", "0189-rc-downloaded");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (fx, files) = publish_release(listener, "v0.2.38", "0.1.89-rc.1", Backend::HipRdna4, &engine, &control, "0.1.89-rc.1", None, "0189-rc-downloaded");
+        let (u, dl) = updater_for(&lib, &fx.base, files);
+        let info = u.check(EngineId::Strata, true);
+        assert!(!info.control_repair, "an RC is not the same version as installed final 0.1.89");
+        assert!(!info.update_available, "no downgrade to a same-base RC");
+        let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+        assert_eq!(report.outcome, UpdateOutcome::AlreadyLatest, "{}", report.message);
+        assert_eq!(report.active_version.as_deref(), Some("0.1.89"));
+        assert!(dl.requested.lock().unwrap().is_empty(), "AlreadyLatest downloads nothing");
+    }
+}
