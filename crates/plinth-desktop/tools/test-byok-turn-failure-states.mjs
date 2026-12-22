@@ -215,3 +215,80 @@ test('unknown post-prepare failure is shown as uncertain rather than not sent, p
     }
   }
 });
+
+test('dedicated prepare-stage errors keep their original prompts ahead of not-sent', async () => {
+  for (const lang of ['en', 'zh-CN']) {
+    for (const [raw, key] of [
+      ['byok_caller_unverified', 'chat.turn_unverified'],
+      ['byok_stale', 'chat.turn_stale'],
+    ]) {
+      const run = await runTurn({
+        lang,
+        prepare: () => { throw raw; },
+        review: () => { throw new Error('review must not run after prepare failure'); },
+      });
+      assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_prepare_turn']);
+      assert.equal(run.active.html.includes(run.catalogs[key]), true, `${lang}/${raw}: dedicated prompt kept`);
+      assert.equal(run.active.html.includes(run.catalogs['chat.turn_not_sent']), false, `${lang}/${raw}: not not-sent prompt`);
+      assert.equal(run.active.html.includes(run.catalogs['chat.turn_failed']), false, `${lang}/${raw}: not generic prompt`);
+      assert.equal(run.active.box.value, draft);
+      assert.equal(chat.draftText(), 'local draft stays');
+    }
+  }
+});
+
+test('cancellation after a ticket keeps its dedicated status when a late review rejection arrives', async () => {
+  for (const lang of ['en', 'zh-CN']) {
+    for (const cancelResult of [false, true]) {
+      const catalog = lang === 'en' ? en : zh;
+      const expectedKey = cancelResult ? 'chat.turn_stopped' : 'chat.turn_cancelled';
+      handler = async () => undefined;
+      chat.destroy();
+      chat.clearChat();
+      calls.length = 0;
+      S.chat = {
+        messages: [{ role: 'user', content: 'local history', done: true }],
+        busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+      };
+      S.instance = { state: 'stopped' };
+      S.settings = { chat: {} };
+      chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
+      i18n.setLanguage(lang);
+      const active = installView();
+      let rejectReview;
+      let cancelCalled = null;
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+        if (cmd === 'byok_prepare_turn') return 'ticket-cancel-late';
+        if (cmd === 'byok_review_turn') return new Promise((_, reject) => { rejectReview = reject; });
+        if (cmd === 'byok_cancel_turn') { cancelCalled = req.id; return cancelResult; }
+        throw new Error(`unexpected bridge call ${cmd}`);
+      };
+      await actions['chat-local']();
+      await actions['chat-byok']();
+      const before = calls.length;
+      active.box.value = draft;
+      active.box.dispatchEvent(new Event('input'));
+      active.button.click();
+      await flush();
+      assert.deepEqual(calls.slice(before), [
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_review_turn', { id: 'ticket-cancel-late' }],
+      ], `${lang}/${cancelResult}: one explicit attempt`);
+      active.button.click();
+      await flush();
+      assert.equal(cancelCalled, 'ticket-cancel-late');
+      assert.equal(active.html.includes(catalog[expectedKey]), true, `${lang}/${cancelResult}: cancel status shown`);
+      rejectReview('byok_request_failed');
+      await flush();
+      assert.equal(active.html.includes(catalog[expectedKey]), true, `${lang}/${cancelResult}: late rejection keeps dedicated status`);
+      assert.equal(active.html.includes(catalog['chat.turn_not_sent']), false, `${lang}/${cancelResult}: no false not-sent`);
+      assert.equal(active.html.includes(catalog['chat.turn_failed']), false, `${lang}/${cancelResult}: no false unknown`);
+      assert.equal(active.box.value, draft);
+      assert.equal(chat.draftText(), 'local draft stays');
+      const count = calls.length;
+      await flush();
+      assert.equal(calls.length, count, `${lang}/${cancelResult}: no automatic retry`);
+    }
+  }
+});
