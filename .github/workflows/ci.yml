@@ -169,6 +169,7 @@ jobs:
             'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
             'tickets::tests::ticket_holder_send_sync_contract',
           ].map(name => 'real::byok::turn::https::models::' + name)
+            .concat(['real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero'])
             .concat([
               'host_turns_require_verified_owner_token',
               'host_turns_same_label_replacement_revokes_old_ticket',

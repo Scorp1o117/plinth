@@ -225,4 +225,4 @@ where
 mod tests;
 
 #[cfg(test)]
-mod wire_tls;
+pub(crate) mod wire_tls;
