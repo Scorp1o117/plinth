@@ -46,7 +46,7 @@ function row(e, prefix) {
   const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
     .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
   const trust = e.trust && blocked !== 'conflict' && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
-  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.retry_hint')) : partial ? esc(t('engupd.incomplete')) : '';
+  const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.problem', { detail: e.problem })) : partial ? esc(t('engupd.incomplete')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
   const derived = upd ? derivedLine(e.derived) : '';
   const gpus = e.other_gpus && e.latest_version ? `<span class="t-meta" data-gpus="${esc(e.id)}">${esc(t(`engupd.gpus.${e.id}`))}</span>` : '';

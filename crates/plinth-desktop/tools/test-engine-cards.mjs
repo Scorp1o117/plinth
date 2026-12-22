@@ -380,3 +380,37 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
     bridge.event.listen = listen;
   }
 });
+
+test('a failed engine check shows its own problem detail instead of a blanket network hint (#551)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const feedProblem = 'The Strata feed lists no Qwen4 engine package for the windows-x86_64 AMD Radeon (RDNA 4, HIP) build.';
+  const networkProblem = 'GitHub could not be reached: api.github.com did not answer (network).';
+  const hostile = 'remote said <img src=x onerror=alert(1)> & more';
+  const engineRow = (card, id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: feedProblem, previous: { version: '0.1.83' } },
+      { id: 'basalt', installed: true, installed_version: 'v0.7.1', blocked: 'converter', problem: hostile },
+      { id: 'polystrata', installed: true, installed_version: 'poly.12', problem: hostile },
+    ] };
+    const card = engUpdCard();
+    const strata = engineRow(card, 'strata');
+    assert.ok(strata.includes(t('engupd.badge.unknown')), card);
+    assert.ok(strata.includes(t('engupd.problem', { detail: feedProblem })), card);
+    assert.ok(!strata.includes(t('engupd.retry_hint')), card);
+    assert.ok(strata.includes(t('engupd.action.back', { version: '0.1.83' })), card);
+    const basalt = engineRow(card, 'basalt');
+    assert.ok(basalt.includes(t('engupd.blocked.converter')), card);
+    assert.ok(!basalt.includes('remote said'), card);
+    const polystrata = engineRow(card, 'polystrata');
+    assert.ok(!polystrata.includes('<img'), card);
+    assert.ok(polystrata.includes('remote said &lt;img src=x onerror=alert(1)&gt; &amp; more'), card);
+    S.engUpd.engines = [{ id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: networkProblem }];
+    const net = engineRow(engUpdCard(), 'strata');
+    assert.ok(net.includes(t('engupd.problem', { detail: networkProblem })), net);
+    assert.ok(!net.includes(t('engupd.retry_hint')), net);
+  }
+});
