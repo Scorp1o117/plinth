@@ -23,7 +23,7 @@ export const H = {
 };
 
 export const PRESET_NAME = { balanced: lz('hub.balanced'), long_context: lz('hub.long_context'), low_vram: lz('hub.low_vram') };
-export const ENGINE_LABEL = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
+export const ENGINE_LABEL = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine'), kvmem: 'KVMem' };
 
 /**
  * A refusal of the management API as an Error. The body is { error: { type, code, params, message } }: `code` and `params`

@@ -442,6 +442,7 @@ pub fn control_spec(engine: EngineId, env: &PyEnv, c: &ControlConfig, port: u16,
             }
             env
         },
+        env_clear: false,
         cwd: PathBuf::from(RUN_DIR),
         endpoint: Endpoint { port, health_path: "/health".into(), alias },
         files: vec![SpecFile { name: "strata-run.json".into(), contents: run_config_json(c, port) }],
@@ -949,6 +950,7 @@ mod tests {
             command: PathBuf::from("python"),
             args: vec![],
             env: Default::default(),
+            env_clear: false,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: 1, health_path: "/health".into(), alias: "a".into() },
             files: vec![SpecFile { name: "strata-run.json".into(), contents: run_config_json(&c, 1) }],
@@ -1132,6 +1134,7 @@ mod tests {
             vram_free_mib: free_mib,
             compute_capability: Some((12, 0)),
             driver_version: None,
+            uuid: None,
         };
         HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: Some(ram_free_gib << 30) }
     }

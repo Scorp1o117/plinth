@@ -128,6 +128,7 @@ fn hardware(device_name: &str) -> HardwareFacts {
         vram_free_mib: Some(6000),
         compute_capability: Some((12, 0)),
         driver_version: Some("621.40".into()),
+        uuid: None,
     };
     HardwareFacts {
         gpus: vec![card(), card()],

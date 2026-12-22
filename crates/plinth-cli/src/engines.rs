@@ -17,6 +17,7 @@ use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
 use plinth_engines::modelmeta;
 use plinth_engines::ninfer::NinferAdapter;
+use plinth_engines::kvmem::KvmemAdapter;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
@@ -68,6 +69,7 @@ pub(crate) enum Adapter {
     Poly(Arc<PolyStrataAdapter>),
     Basalt(Arc<BasaltAdapter>),
     Ninfer(Arc<NinferAdapter>),
+    Kvmem(Arc<KvmemAdapter>),
 }
 
 impl Adapter {
@@ -78,6 +80,7 @@ impl Adapter {
             Adapter::Poly(a) => a.clone(),
             Adapter::Basalt(a) => a.clone(),
             Adapter::Ninfer(a) => a.clone(),
+            Adapter::Kvmem(a) => a.clone(),
         }
     }
 
@@ -88,6 +91,7 @@ impl Adapter {
             Adapter::Poly(a) => a.library().clone(),
             Adapter::Basalt(a) => a.library().clone(),
             Adapter::Ninfer(a) => a.library().clone(),
+            Adapter::Kvmem(a) => a.library().clone(),
         }
     }
 }
@@ -175,6 +179,13 @@ impl LibraryArgs {
                     a = a.with_scan_dir(d, origin);
                 }
                 Adapter::Ninfer(Arc::new(a))
+            }
+            EngineId::Kvmem => {
+                let mut a = KvmemAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                Adapter::Kvmem(Arc::new(a))
             }
         })
     }
@@ -623,7 +634,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library().ok();
     let mut builds = Vec::new();
     let mut rejected = Vec::new();
-    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
+    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Kvmem] } else { &[] };
     for &id in engines {
         let a = lib.adapter_for(id)?;
         // one read-only pass: the builds, and the folders that hold something engine-shaped but are not (yet) usable,
@@ -895,7 +906,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
 Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress()),
                 Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify_output_hash, &progress()),
                 Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify_output_hash, &progress()),
-                Adapter::Llama(_) | Adapter::Ninfer(_) => unreachable!(),
+                Adapter::Llama(_) | Adapter::Ninfer(_) | Adapter::Kvmem(_) => unreachable!(),
             };
             match r {
                 Ok(rep) => {
@@ -1018,6 +1029,9 @@ fn mb(n: u64) -> String {
 /// `plinth engine install --engine strata|polystrata|basalt`
 fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
     use plinth_engines::install::{self, Component};
+    if id == EngineId::Kvmem {
+        return Err(out::usage("KVMem v0.20.poly2 is not downloaded by Plinth. Unpack the reviewed kvmem/kvmem Windows x64 package and run `plinth engine import --engine kvmem --scan <folder>`."));
+    }
     let library = lib.library()?;
     let mirrors = engine_mirrors();
     let hw = HardwareFacts::probe_basic();
@@ -1240,6 +1254,8 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     if a.installed().is_empty() {
         let hint = if id == EngineId::Ninfer {
             format!("no {} build in the library. Run `plinth engine import --engine {} --scan <folder>` first; NInfer is not downloaded.", id.label(), id.as_str())
+        } else if id == EngineId::Kvmem {
+            format!("no {} build in the library. Run `plinth engine import --engine {} --scan <folder>` first; KVMem is not downloaded.", id.label(), id.as_str())
         } else {
             format!(
                 "no {} build in the library. Run `plinth engine install --engine {}` (or `plinth engine import --engine {} --scan <folder>`) first.",
@@ -1633,7 +1649,7 @@ fn derived_line(ad: &Adapter) -> Option<String> {
             Ok((dir, st)) => format!(".basalt pack: {} ({})", txt(&st), dir.display()),
             Err(e) => format!(".basalt pack: cannot be checked ({e})"),
         }),
-        Adapter::Llama(_) | Adapter::Ninfer(_) => None,
+        Adapter::Llama(_) | Adapter::Ninfer(_) | Adapter::Kvmem(_) => None,
     }
 }
 
@@ -1891,6 +1907,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
                 adapter.import(&f, &progress())?;
             }
             None if engine == EngineId::Ninfer => return Err(format!("no {} build available: run `plinth engine import --engine ninfer --scan <folder>` first; NInfer is not downloaded", engine.label()).into()),
+            None if engine == EngineId::Kvmem => return Err(format!("no {} build available: run `plinth engine import --engine kvmem --scan <folder>` first; KVMem is not downloaded", engine.label()).into()),
             None => return Err(format!("no {0} build available: run `plinth engine install --engine {1}` or `plinth engine import --engine {1} --scan <folder>` first", engine.label(), engine.as_str()).into()),
         }
     }

@@ -2888,7 +2888,7 @@ mod tests {
     #[test]
     fn one_chosen_card_is_named_by_both_launch_paths() {
         use crate::hardware::{Devices, GpuFacts, GpuVendor};
-        let card = |name: &str, vendor, mib| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: Some(mib), compute_capability: None, driver_version: None };
+        let card = |name: &str, vendor, mib| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: Some(mib), compute_capability: None, driver_version: None, uuid: None };
         let hw = HardwareFacts { gpus: vec![card("small", GpuVendor::Nvidia, 8192), card("big", GpuVendor::Nvidia, 24576)], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         // a person names the second card: both routes are told that number, not "0"
         let mut opts = LaunchOptions::default();
@@ -2925,14 +2925,14 @@ mod tests {
     /// Two NVIDIA cards of two architectures, listed in the probe's order (the smaller, older one first).
     fn two_card_pc() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
     /// Three NVIDIA cards of one architecture, in the probe's order.
     fn three_flat_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         HardwareFacts {
             gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
             ram_total_bytes: 64 << 30,
@@ -2943,7 +2943,7 @@ mod tests {
     /// Three AMD cards of one architecture, in the probe's order: the HIP build's own vendor ordinals are 0,1,2.
     fn three_amd_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((11, 0)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((11, 0)), driver_version: None, uuid: None };
         HardwareFacts {
             gpus: vec![card("RX 7600", 8192, 7000), card("RX 7800 XT", 16384, 15000), card("RX 7900 XTX", 24576, 22000)],
             ram_total_bytes: 64 << 30,
@@ -2954,7 +2954,7 @@ mod tests {
     /// Two Intel Arc cards: the SYCL build's Level Zero ordinals are 0 and 1.
     fn two_intel_cards() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: None, driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: None, driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("Arc A770", 16384, 15000), card("Arc B580", 12288, 11000)], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) }
     }
 
@@ -3230,7 +3230,7 @@ mod tests {
     #[test]
     fn three_cards_with_two_chosen_name_only_the_pair_and_never_the_third() {
         use crate::hardware::{Devices, GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         let hw = HardwareFacts {
             gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
             ram_total_bytes: 64 << 30,
@@ -3670,7 +3670,7 @@ mod tests {
         assert!(!s.reasons.iter().any(|r| r.contains("\"llama\"")), "{:?}", s.reasons);
         assert!(s.warnings[0].contains("Only verified with Qwen4-35B-A3B") && s.warnings[0].contains("llama"), "{:?}", s.warnings);
         // on a PC that passes the gate, the engine is offered for the same file
-        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let s = a.probe_model(&m, &hw);
         assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);

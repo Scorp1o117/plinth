@@ -373,6 +373,7 @@ pub fn probe_display_adapters() -> Vec<GpuFacts> {
                 vram_free_mib: g.vram_free_mib,
                 compute_capability: None,
                 driver_version: None,
+                uuid: None,
             })
         })
         .collect()
@@ -384,7 +385,7 @@ mod tests {
 
     fn hw(vendor: GpuVendor, name: &str, cc: Option<(u32, u32)>) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: cc, driver_version: None }],
+            gpus: vec![GpuFacts { name: name.into(), vendor, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: cc, driver_version: None, uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         }
@@ -498,8 +499,8 @@ mod tests {
         // the NVIDIA card wins over an integrated Radeon, because it is the card a launch would use
         let both = HardwareFacts {
             gpus: vec![
-                GpuFacts { name: "AMD Radeon(TM) Graphics".into(), vendor: GpuVendor::Amd, vram_total_mib: 512, vram_free_mib: None, compute_capability: None, driver_version: None },
-                GpuFacts { name: "NVIDIA GeForce RTX 4090".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: Some((8, 9)), driver_version: None },
+                GpuFacts { name: "AMD Radeon(TM) Graphics".into(), vendor: GpuVendor::Amd, vram_total_mib: 512, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None },
+                GpuFacts { name: "NVIDIA GeForce RTX 4090".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: Some((8, 9)), driver_version: None, uuid: None },
             ],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,

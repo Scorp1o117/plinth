@@ -667,6 +667,7 @@ Content-Length: {}
             command: p.build.server_exe.clone(),
             args,
             env,
+            env_clear: false,
             cwd: self.library.root().to_path_buf(),
             endpoint: Endpoint { port: p.port, health_path: "/health".into(), alias: self.name.clone() },
             files: vec![],

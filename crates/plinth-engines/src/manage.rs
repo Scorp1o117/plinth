@@ -499,6 +499,7 @@ pub fn library_factory(lib: Library) -> AdapterFactory {
             EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Kvmem => Arc::new(crate::kvmem::KvmemAdapter::new(lib.clone())) as Arc<dyn EngineAdapter>,
         })
     })
 }

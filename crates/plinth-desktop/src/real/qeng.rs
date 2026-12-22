@@ -19,6 +19,7 @@ use plinth_engines::{
     download::{Downloader, RuntimeDownloader},
     install,
     ninfer::NinferAdapter,
+    kvmem::KvmemAdapter,
     polystrata::PolyStrataAdapter,
     strata::StrataAdapter,
     EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
@@ -33,10 +34,10 @@ use std::{
 };
 use tauri::AppHandle;
 
-pub const Q4: [EngineId; 4] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer];
+pub const Q4: [EngineId; 5] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer, EngineId::Kvmem];
 
 pub fn is_q4(engine: &str) -> bool {
-    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer")
+    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer" | "kvmem")
 }
 
 /// Whether a launch of `engine` on the file at `path` is the Strata native-pack route (the only route whose engine
@@ -57,6 +58,7 @@ pub fn label(id: EngineId) -> &'static str {
         EngineId::Polystrata => "PolyStrata",
         EngineId::Basalt => "Basalt",
         EngineId::Ninfer => "NInfer",
+        EngineId::Kvmem => "KVMem",
     }
 }
 
@@ -118,6 +120,13 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             }
             Arc::new(a)
         }
+        EngineId::Kvmem => {
+            let mut a = KvmemAdapter::new(lib);
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
         EngineId::LlamaCpp => return Err(ui(Code::InternalError, &[("detail", json!("llama.cpp does not use this path"))], &[])),
     })
 }
@@ -147,7 +156,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let lib = EngLibrary::new(root);
     let builds_json: Vec<Value> = installed.iter().map(selected_build_entry_json).collect();
     // A shared control bundle alone is not a downloadable engine (#307).
-    let plan = if id == EngineId::Ninfer {
+    let plan = if matches!(id, EngineId::Ninfer | EngineId::Kvmem) {
         install_plan_for(&lib, id, facts).ok()
     } else {
         a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok())
@@ -163,13 +172,14 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
         EngineId::Ninfer => m(Code::EngineNoteNinfer),
+        EngineId::Kvmem => m(Code::EngineNoteKvmem),
         _ => m(Code::EngineNoteBasalt),
     };
     json!({
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
         "builds": builds_json,
-        "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
+        "size_mb": missing / 1_000_000, "needs_convert": !matches!(id, EngineId::Polystrata | EngineId::Kvmem), "installed": !installed.is_empty(),
         "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),
         // The plain sentence of the RAM figure when it is below the verified one: a label beside the engine, never a refusal.
@@ -614,6 +624,13 @@ fn install_plan_for(lib: &EngLibrary, id: EngineId, facts: &HardwareFacts) -> Re
             note: Some("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build and import it in place.".into()),
         });
     }
+    if id == EngineId::Kvmem {
+        return Ok(plinth_engines::install::InstallPlan {
+            engine: id,
+            items: Vec::new(),
+            note: Some("KVMem v0.20.poly2 is not downloaded by Plinth. Unpack the reviewed kvmem/kvmem Windows x64 package, add its folder on the Engines page and import it in place.".into()),
+        });
+    }
     install::plan_install_for(lib, id, facts)
 }
 
@@ -724,6 +741,9 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
     if id == EngineId::Ninfer && installed.is_empty() && !linkable {
         return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
     }
+    if id == EngineId::Kvmem && installed.is_empty() && !linkable {
+        return Err(ui(Code::QengKvmemMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
     let mut steps: Vec<Value> = vec![];
     #[allow(unused_assignments)]
@@ -796,6 +816,12 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
             needs_prepare = false;
             exact = true;
             steps.push(json!("Run the native NInfer model in place; nothing is copied or converted."));
+        } else if id == EngineId::Kvmem {
+            // KVMem reads the GGUF in place through the discovered package; no derived files.
+            write_bytes = 0;
+            needs_prepare = false;
+            exact = true;
+            steps.push(json!("Run the GGUF in place through the discovered KVMem package; nothing is copied or converted."));
         } else {
             write_bytes = estimated_write(&lib, id, &model);
             // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
@@ -876,6 +902,12 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
             return a.import(&f, sink);
         }
         return Err(plinth_engines::Error::Unsupported("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build on the Engines page.".into()));
+    }
+    if id == EngineId::Kvmem {
+        if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
+            return a.import(&f, sink);
+        }
+        return Err(plinth_engines::Error::Unsupported("KVMem is not downloaded by Plinth. Add the folder of an unpacked kvmem/kvmem v0.20.poly2 Windows package on the Engines page and import it in place.".into()));
     }
     if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
         app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(id), f.version, f.root.display()));
@@ -1368,6 +1400,9 @@ fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts,
     if id == EngineId::Ninfer && standalone {
         return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
     }
+    if id == EngineId::Kvmem && standalone {
+        return Err(ui(Code::QengKvmemMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     // A found build with nothing missing is imported by execution without any download. Keep the same
     // zero-download link-only plan and do not consult the feed; only resolve verified packages when no
     // build is found or the found build is incomplete and importing it must fall back to them.
@@ -1401,12 +1436,12 @@ fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts,
     // unpinned so the later model-aware plan can pick the build that owns the converted files.
     let selected_build = if strata_unpinned { None } else { installed.first().map(selected_build_entry_json) };
     let launch_ready = !installed.is_empty();
-    let preparable = launch_ready || !found.is_empty() || id != EngineId::Ninfer;
+    let preparable = launch_ready || !found.is_empty() || !matches!(id, EngineId::Ninfer | EngineId::Kvmem);
     Ok(json!({
         "engine": id.as_str(), "engine_name": label(id), "installed": launch_ready,
         "engine_missing": !launch_ready,
         // Download availability is separate from launch readiness: NInfer is imported by hand.
-        "download_available": id != EngineId::Ninfer,
+        "download_available": !matches!(id, EngineId::Ninfer | EngineId::Kvmem),
         "launch_ready": launch_ready, "preparable": preparable,
         "selected_build": selected_build,
         "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
@@ -1427,7 +1462,7 @@ fn native_estimate_without_selection(root: &Path, id: EngineId, facts: &Hardware
     Ok(json!({
         "engine": id.as_str(), "engine_name": label(id),
         "installed": false, "engine_missing": true,
-        "download_available": id != EngineId::Ninfer,
+        "download_available": !matches!(id, EngineId::Ninfer | EngineId::Kvmem),
         "launch_ready": false, "preparable": false,
         "selected_build": null,
         "link_existing": null,
@@ -1530,6 +1565,9 @@ let ModelBuildSelection { chosen, strata_unpinned: strata_default } = selected_i
         if id == EngineId::Ninfer {
             return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
         }
+        if id == EngineId::Kvmem {
+            return Err(ui(Code::QengKvmemMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+        }
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
@@ -1610,6 +1648,7 @@ mod tests {
             gpus: vec![GpuFacts {
                 name: "AMD Radeon(TM) Graphics".into(), vendor: GpuVendor::Amd, vram_total_mib: 8192,
                 vram_free_mib: None, compute_capability: None, driver_version: None,
+                uuid: None,
             }],
             ..Default::default()
         };
@@ -1786,6 +1825,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
                 name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
                 vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
                 driver_version: Some("621.47".into()),
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30, ram_free_bytes: None,
         };
@@ -1867,6 +1907,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
                 name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
                 vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
                 driver_version: Some("621.47".into()),
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30, ram_free_bytes: None,
         };
@@ -2096,6 +2137,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
             vram_free_mib: None,
             compute_capability: Some((12, 0)),
             driver_version: Some("621.40".into()),
+            uuid: None,
         };
         let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let other = ModelFiles {
@@ -2178,7 +2220,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         std::fs::File::create(&entry).unwrap().set_len(plinth_engines::basalt::native_pack::SIZE_BYTES).unwrap();
         plinth_engines::model_digest::record(&lib, &entry, plinth_engines::basalt::native_pack::SHA256, plinth_engines::model_digest::Origin::Download).unwrap();
         let app = App::for_test(&root);
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let q = plan_blocking(&app, &root, EngineId::Basalt, &entry, &facts, Some(1 << 40), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         let np = &q.json["native_pack"];
@@ -2210,7 +2252,7 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         b.extend(vec![1u8; 64]);
         std::fs::write(&f, b).unwrap();
         let app = App::for_test(&root);
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let q = plan_blocking(&app, &root, EngineId::Basalt, &f, &facts, Some(1 << 40), &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         let np = &q.json["native_pack"];
@@ -2364,7 +2406,7 @@ mod native_tokenizer_tests {
         assert!(e.coded.params["size"].as_u64().unwrap() >= 16 << 20, "the plan names the size to approve: {:?}", e.coded.params);
         assert!(!fx.root.join("derived").join("strata").exists() || std::fs::read_dir(fx.root.join("derived").join("strata")).unwrap().next().is_none(), "nothing was converted");
         // the plan the dialog shows has the conversion in it, with a size to approve
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let q = plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(q.json["derived"]["state"], "missing", "{}", q.json);
@@ -2395,7 +2437,7 @@ mod native_tokenizer_tests {
         let fx = fixture(&py, 1_000_000);
         let app = App::for_test(&fx.root);
         resolve_for_approval(&fx);
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let approved = approved_inputs(&json!({ "q4": plan_blocking(&app, &fx.root, EngineId::Strata, &fx.pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain())).json })).unwrap();
         let a = make(&app, &fx.root, EngineId::Strata).unwrap_or_else(|e| panic!("{}", e.plain()));
@@ -2508,7 +2550,7 @@ mod approved_identity_tests {
         let root = t.path().join("lib");
         let pack = native_pack(t.path(), "a");
         let app = App::for_test(&root);
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         // the read the desktop does before it makes a plan: the pack, its PLE table and its tokenizer files, once, by content
         read_model(&root, &pack);
@@ -2539,7 +2581,7 @@ mod approved_identity_tests {
             let root = t.path().join("lib");
             let pack = native_pack(t.path(), "a");
             let app = App::for_test(&root);
-            let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+            let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
             let facts = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
             read_model(&root, &pack);
             let q = plan_blocking(&app, &root, EngineId::Strata, &pack, &facts, None, &plinth_engines::NoProgress).unwrap_or_else(|e| panic!("{}", e.plain()));
@@ -2694,7 +2736,7 @@ mod old_rule_pack_tests {
     }
 
     fn facts() -> HardwareFacts {
-        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = plinth_engines::GpuFacts { name: "RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(16_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None }
     }
 
@@ -2794,6 +2836,7 @@ mod ple_launch_regression_tests {
             vram_free_mib: Some(16_000),
             compute_capability: Some((12, 0)),
             driver_version: Some("621.40".into()),
+            uuid: None,
         };
         HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None }
     }
@@ -3080,6 +3123,7 @@ mod ple_step_b_desktop_tests {
             vram_free_mib: Some(16_000),
             compute_capability: Some((12, 0)),
             driver_version: Some("621.40".into()),
+            uuid: None,
         };
         HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None }
     }
@@ -3380,6 +3424,7 @@ mod ple_step_b_desktop_tests {
             vram_free_mib: Some(8_000),
             compute_capability: None,
             driver_version: None,
+            uuid: None,
         };
         let mut facts = hw();
         facts.gpus.push(intel);

@@ -10,7 +10,7 @@ import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, h
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
-import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
+import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
@@ -70,6 +70,7 @@ const TUNING_OF = {
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
   basalt: { kv: true, devices: true, parallel: true },
   ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
+  kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
 
 // The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
@@ -255,6 +256,7 @@ function defaultsCtx(preset = T.preset) {
   if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
   // NInfer's generated presets carry their own context length (ninfer::preset_values).
   if (T.engine === 'ninfer') return preset === 'long_context' ? 32768 : preset === 'low_vram' ? 8192 : 16384;
+  if (T.engine === 'kvmem') return preset === 'long_context' ? 131072 : preset === 'low_vram' ? 16384 : 65536;
   return recommendedCtx();
 }
 
@@ -286,7 +288,7 @@ function toFile() {
     // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
     // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
     // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
-    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer') ? null : (Number(v.ctx) || null))),
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer' || T.engine === 'kvmem') ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -1015,6 +1017,7 @@ export function argv() {
   // it is the requested value. Basalt takes no rope flags, so the YaRN extension above is not part of it.
   if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
   if (T.engine === 'ninfer') return ninferPreview(v, name, extra, quote);
+  if (T.engine === 'kvmem') return kvmemPreview(name, v, extra, quote);
   const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
   if (!llama) {
     const a = [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', ctx];
@@ -1367,6 +1370,7 @@ export async function render() {
         <p class="t-meta pin-end">${t('params.command_note')}</p>
         ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
+        ${T.engine === 'kvmem' ? `<p class="t-meta" id="params-kvmem-note">${t('params.kvmem_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}

@@ -32,6 +32,7 @@ fn report(ctx: u32) -> RunReport {
         spec: LaunchSpec {
             engine: LLAMA,
             command: "sensitive.exe".into(),
+            env_clear: false,
             cwd: "sensitive".into(),
             env: [("TOKEN".into(), "sensitive".into())].into(),
             args: format!(

@@ -116,6 +116,7 @@ pub fn engine_facts(p: &HardwareProfile) -> HardwareFacts {
                 vram_free_mib: g.vram_free_mib,
                 compute_capability: cc(&g.compute_capability),
                 driver_version: g.driver_version.clone(),
+                uuid: g.uuid.clone(),
             })
             .collect(),
         ram_total_bytes: p.memory.as_ref().map(|m| m.total_bytes).unwrap_or(0),

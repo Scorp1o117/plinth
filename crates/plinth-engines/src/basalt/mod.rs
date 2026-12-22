@@ -3212,6 +3212,7 @@ impl BasaltAdapter {
             command: prepared.build.server_exe.clone(),
             args,
             env,
+            env_clear: false,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: alias.clone() },
             files: vec![SpecFile { name: "basalt_config.json".into(), contents }],
@@ -3503,7 +3504,7 @@ mod tests {
             commit: None,
             components: Default::default(),
         };
-        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None, uuid: None };
         let hw = HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) };
         // one card in the config, the best of the request (the Blackwell one), and the figure is that card's, not the pair's
         let plan = a.gpu_plan(&build, &dummy_model_file(t.path()), &hw, &LaunchOptions::default());

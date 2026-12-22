@@ -365,6 +365,7 @@ codes! {
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
     EngineNoteNinfer = "engine_note_ninfer" [] Text;
+    EngineNoteKvmem = "engine_note_kvmem" [] Text;
     EngineScanNotAFolder = "engine_scan_not_a_folder" ["path"] Text;
     EngineFoundNone = "engine_found_none" ["engine", "path"] Text;
     // A llama.cpp build the person already has that the catalog would not pick for this card (the CUDA 12.4 build on a
@@ -402,6 +403,8 @@ codes! {
     QengNotInstalled = "qeng_not_installed" ["engine"] WhatWhy;
     // NInfer is never downloaded: a start without an imported NInfer build points at the Engines page.
     QengNinferMissing = "qeng_ninfer_missing" ["engine"] WhatWhy;
+    // KVMem is never downloaded: a start without an imported build points at the Engines page.
+    QengKvmemMissing = "qeng_kvmem_missing" ["engine"] WhatWhy;
     // A staging folder could not be moved to its final name while installing an engine. `path` is the destination,
     // `operation` names the step, `os_error` is the OS error number of the last attempt (empty when there is none) and
     // `detail` keeps the OS error and any explanation of what held the folder. It is not `permission_denied`: another

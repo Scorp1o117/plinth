@@ -18,10 +18,12 @@ export const kvWord = (v) => (v ? KV_WORD[v] || v : BASALT_DEFAULT_WORD);
 /** PolyStrata's own word for a precision (`CacheType::poly_word` on the Rust side): its engine keeps `q8_0` apart from
  * the Gemma 4 words `int8`/`int8k`, so the preview must not show Strata's `int8` for the same choice. */
 export const POLY_KV_WORD = { f16: 'fp16', q8_0: 'q8_0', q4_0: 'q4_0', nvfp4: 'nvfp4' };
+/** KVMem's reviewed --kv-type takes f16 and q8_0 only (the package's other words are not offered here). */
+export const KVMEM_KV_WORD = { f16: 'f16', q8_0: 'q8_0' };
 export const polyKvWord = (v) => (v ? POLY_KV_WORD[v] || v : 'fp16');
 
 /** The engine's own `--kv` word for a screen value (`CacheType::engine_word`): PolyStrata has its own spelling. */
-export const engineKvWord = (engine, v) => (engine === 'polystrata' ? polyKvWord(v) : kvWord(v));
+export const engineKvWord = (engine, v) => (engine === 'polystrata' ? polyKvWord(v) : engine === 'kvmem' ? (v ? KVMEM_KV_WORD[v] || v : 'f16') : kvWord(v));
 
 /**
  * The choices when no catalog answered (an older management API): the adapter list of 0.1.9. Basalt reads the precision
@@ -34,6 +36,7 @@ export const KV_OPTIONS = {
   strata: ['f16', 'q8_0', 'q4_0'],
   polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'],
   basalt: ['nvfp4'],
+  kvmem: ['f16', 'q8_0'],
 };
 export const DEFAULT_KV_OPTIONS = ['f16', 'q8_0', 'q4_0'];
 
@@ -48,6 +51,7 @@ export const KV_ACCEPTED = {
   strata: KV_OPTIONS.strata,
   polystrata: KV_OPTIONS.polystrata,
   basalt: ['f16', 'q8_0', 'q4_0', 'nvfp4'],
+  kvmem: ['f16', 'q8_0'],
 };
 export const kvAcceptedOptions = (engine) => KV_ACCEPTED[engine] || DEFAULT_KV_OPTIONS;
 /** An empty word is "Plinth's default", never an incompatibility. */
@@ -116,3 +120,36 @@ export function notesHtml(spec, t, esc) {
 
 /** The `tuning.cache_type` spec of a catalog, or undefined when the backend answered none. */
 export const kvSpec = (catalog) => (catalog || []).find((x) => x && x.key === 'tuning.cache_type');
+
+/**
+ * The reviewed KVMem launcher preview: packaged Python + tools/polystrata/server.py, one GPU,
+ * per-run state under the run folder, and no invented offline CLI switch. Kept beside the KV
+ * word mapping so both parameter screens show the same command shape.
+ */
+export function kvmemPreview(name, v = {}, extra = [], quote = (x) => String(x)) {
+  const ctxRaw = Number(v.ctx);
+  const ctx = Number.isFinite(ctxRaw) && ctxRaw > 0 ? ctxRaw : 65536;
+  const block = 32;
+  const align = (n) => n - (n % block);
+  const reserve = Math.max(block, Math.min(2048, align(Math.floor(ctx / 4))));
+  const budget = Math.max(2 * block, Math.min(32768, align(ctx - reserve)));
+  const preRaw = Number(v.prefill);
+  const prefill = Number.isFinite(preRaw) && preRaw > 0 ? preRaw : Math.min(1024, reserve);
+  const kv = v.kv && ['f16', 'q8_0'].includes(v.kv) ? v.kv : 'f16';
+  const alias = String(v.alias || '').trim() || String(name).replace(/\.gguf$/i, '').replace(/-\d{5}-of-\d{5}$/i, '');
+  const a = [
+    'runtime\\python\\python.exe', 'tools\\polystrata\\server.py',
+    '--source', 'backends\\polystrata', '--worker', 'workers\\polystrata\\strata-poly.exe',
+    '--model', quote(name), '--backend', '<cuda|hip>', '--gpu', '<GPU UUID or HIP ordinal>',
+    '--model-alias', quote(alias), '--host', '127.0.0.1', '--port', 18082,
+    '--log', '<run folder>\\native.log', '--context', String(ctx),
+    '--kvmem-block-tokens', String(block), '--budget', String(budget), '--reserve', String(reserve),
+    '--prefill', String(prefill), '--host-mib', '12288', '--kv-type', kv,
+    '--draft-method', 'none', '--mtp-drafts', '0', '--retained-sessions', '1', '--no-history-reuse',
+  ];
+  if (String(v.vram_reserve_mib ?? '').trim() !== '' && Number.isFinite(Number(v.vram_reserve_mib))) {
+    a.push('--vram-reserve-mib', String(v.vram_reserve_mib));
+  }
+  if (extra.length) { a.push('--'); for (const x of extra) a.push(quote(x)); }
+  return a.join(' ');
+}

@@ -2093,7 +2093,7 @@ mod tests {
 
     fn nv(name: &str, vram: u64, cc: (u32, u32), drv: &str) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: vram, vram_free_mib: None, compute_capability: Some(cc), driver_version: Some(drv.into()) }],
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: vram, vram_free_mib: None, compute_capability: Some(cc), driver_version: Some(drv.into()), uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         }
@@ -2101,7 +2101,7 @@ mod tests {
 
     fn amd(name: &str) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         }
@@ -2159,7 +2159,7 @@ mod tests {
         assert_eq!(STRATA.check(&nv("RTX 5070 Ti", 16_303, (12, 0), "580.00")).0, SupportLevel::Works);
         // a driver nobody could read is not confirmed either
         let no_driver = HardwareFacts {
-            gpus: vec![GpuFacts { name: "RTX 4090".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: Some((8, 9)), driver_version: None }],
+            gpus: vec![GpuFacts { name: "RTX 4090".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: Some((8, 9)), driver_version: None, uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };
@@ -2251,7 +2251,7 @@ mod tests {
     #[test]
     fn an_intel_arc_gets_the_sycl_package_and_nothing_runs_on_the_processor() {
         let mut arc = HardwareFacts {
-            gpus: vec![GpuFacts { name: "Intel(R) Arc(TM) B580 Graphics".into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![GpuFacts { name: "Intel(R) Arc(TM) B580 Graphics".into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };

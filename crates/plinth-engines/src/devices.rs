@@ -327,7 +327,7 @@ mod tests {
     use crate::hardware::{Devices, GpuFacts, GpuVendor};
 
     fn card(name: &str, total: u64) -> GpuFacts {
-        GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: total, vram_free_mib: Some(total / 2), compute_capability: None, driver_version: None }
+        GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: total, vram_free_mib: Some(total / 2), compute_capability: None, driver_version: None, uuid: None }
     }
     fn hw(cards: Vec<GpuFacts>) -> HardwareFacts {
         HardwareFacts { gpus: cards, ram_total_bytes: 32 << 30, ram_free_bytes: Some(16 << 30) }

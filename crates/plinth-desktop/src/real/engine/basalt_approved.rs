@@ -401,6 +401,7 @@ pub(super) async fn start(
         command: spec.executable,
         args: spec.args,
         env: spec.env,
+        env_clear: false,
         cwd: spec.cwd,
         endpoint: spec.endpoint,
         files: spec.files,

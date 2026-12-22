@@ -295,6 +295,7 @@ fn other_gpus_note(engine: EngineId) -> Option<String> {
         EngineId::Basalt => Some("Basalt needs an NVIDIA Blackwell card (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
+        EngineId::Kvmem => None,
     }
 }
 
@@ -314,6 +315,7 @@ impl Updater {
             EngineId::Basalt => self.basalt_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
             EngineId::Ninfer => Err(Error::Unsupported("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into())),
+            EngineId::Kvmem => Err(Error::Unsupported("KVMem v0.20.poly2 is imported in place from the reviewed package and is not downloaded or updated by Plinth.".into())),
         }?;
         // The signed engine list is a source of the checksums too, and the one that works where `api.github.com` does
         // not (see `super::trust`). A file it disagrees about stops the update right here, before anything is
@@ -1080,6 +1082,7 @@ impl Updater {
             EngineId::Basalt => Some(self.basalt_preview(current, t)),
             EngineId::LlamaCpp => None,
             EngineId::Ninfer => None,
+            EngineId::Kvmem => None,
         }
     }
 
@@ -2267,6 +2270,7 @@ impl Updater {
             }
             EngineId::LlamaCpp => None,
             EngineId::Ninfer => None,
+            EngineId::Kvmem => None,
         }
     }
 
@@ -2764,6 +2768,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
         EngineId::LlamaCpp => &[],
         EngineId::Ninfer => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
+        EngineId::Kvmem => &[],
     };
     let missing = crate::engine_build::missing_runtime_dlls(build, known);
     let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
@@ -2772,6 +2777,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Strata | EngineId::Polystrata => "These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
         EngineId::LlamaCpp => "Install the build again, or put the libraries it needs beside the executable.",
         EngineId::Ninfer => "Check that the NInfer engine folder still holds the CUDA DLLs that came with it; Plinth uses that folder in place.",
+        EngineId::Kvmem => "Check that the KVMem package folder still holds the DLLs/ROCm runtime that came with it; Plinth uses that folder in place.",
     };
     Some(if missing.is_empty() {
         format!(
@@ -4120,6 +4126,26 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                 if code == 0 && !out.trim().is_empty() { Ok(()) }
                 else { Err(format!("NInfer could not print its usage (exit {code}): {}", one_line(out))) }
             });
+        }
+        EngineId::Kvmem => {
+            let root = b.components.get("package_root").map(PathBuf::as_path).unwrap_or(b.root.as_path());
+            match crate::kvmem::identity::inspect_package(root) {
+                Ok(info) if info.version == version.trim_start_matches('v') => record_step(
+                    &mut steps,
+                    on_step,
+                    SmokeStep { name: "metadata".into(), ok: true, detail: format!("KVMem {} ({}) package metadata and required files match the reviewed shape; no engine program was run", info.release, info.variant.target()) },
+                ),
+                Ok(info) => {
+                    let detail = format!("the KVMem package identifies itself as {}, not {version}; no engine program was run", info.version);
+                    record_step(&mut steps, on_step, SmokeStep { name: "metadata".into(), ok: false, detail: detail.clone() });
+                    if failure.is_none() { failure = Some(format!("metadata: {detail}")); }
+                }
+                Err(why) => {
+                    let detail = format!("the KVMem package no longer matches the reviewed release: {why}; no engine program was run");
+                    record_step(&mut steps, on_step, SmokeStep { name: "metadata".into(), ok: false, detail: detail.clone() });
+                    if failure.is_none() { failure = Some(format!("metadata: {detail}")); }
+                }
+            }
         }
         EngineId::Basalt => {
             run("flags", &b.server_exe, &["--list-flags"], &|code, out| {

@@ -18,6 +18,7 @@ fn a_pc_with_an_nvidia_card() -> HardwareFacts {
             vram_free_mib: None,
             compute_capability: Some((12, 0)),
             driver_version: Some("621.40".into()),
+            uuid: None,
         }],
         ram_total_bytes: 32 << 30,
         ram_free_bytes: None,

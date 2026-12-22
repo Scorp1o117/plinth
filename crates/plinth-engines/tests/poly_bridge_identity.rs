@@ -364,6 +364,7 @@ fn workbench_replays_an_unanswered_probe_and_refuses_a_replaced_control_record()
     hw.gpus = [10000, 1000].into_iter().map(|free| GpuFacts {
         name: "fixture".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 12000,
         vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None,
+        uuid: None,
     }).collect();
     prepared.options.tuning.devices = Some(Devices::Cards(vec![1]));
     prepared.options.extra_args = vec!["--max-ctx=3072".into()];

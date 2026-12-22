@@ -686,7 +686,8 @@ fn synthetic_export() {
                     vram_total_mib: 8192,
                     vram_free_mib: None,
                     compute_capability: None,
-                    driver_version: None
+                    driver_version: None,
+                    uuid: None,
                 };
                 2
             ],

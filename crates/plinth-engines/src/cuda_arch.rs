@@ -435,6 +435,7 @@ mod tests {
                 vram_free_mib: Some(15_000),
                 compute_capability: cc,
                 driver_version: Some("621.47".into()),
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: Some(16 << 30),

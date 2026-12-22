@@ -424,7 +424,7 @@ pub fn route_of(engine: EngineId) -> VisionRoute {
         EngineId::LlamaCpp => VisionRoute::EngineArgument,
         // NInfer switches on the vision tower built into the .ninfer artifact with its own `--vision` flag.
         EngineId::Ninfer => VisionRoute::Pack,
-        EngineId::Strata | EngineId::Polystrata => VisionRoute::Reader,
+        EngineId::Strata | EngineId::Polystrata | EngineId::Kvmem => VisionRoute::Reader,
         EngineId::Basalt => VisionRoute::Pack,
     }
 }

@@ -609,6 +609,7 @@ fn effective_device_subset_is_shared_by_control_and_estimation_without_a_capacit
             vram_free_mib: Some(1),
             compute_capability: Some((8, 9)),
             driver_version: None,
+            uuid: None,
         })
         .collect();
     r.instance.launch.devices = "0,2".into();

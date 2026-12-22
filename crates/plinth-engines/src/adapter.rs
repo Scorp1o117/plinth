@@ -64,6 +64,8 @@ impl SideInputs {
             EngineId::Ninfer => SideInputs::NONE,
             EngineId::Strata => SideInputs { projector: true, draft: false, ple: true },
             EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false, ple: false },
+            // Minimal KVMem increment: text only; its wrapper's vision flags are not guessed or passed.
+            EngineId::Kvmem => SideInputs::NONE,
         }
     }
 }

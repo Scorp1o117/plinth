@@ -6,7 +6,7 @@ import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, h
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, fileOf, setCurrent, instanceBusy, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { H, ask, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, exactIdOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
-import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, kvSpec, notesHtml, kvAccepted, kvAcceptedOptions, kvBytes, rawKv } from '../kv.js';
+import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, kvSpec, notesHtml, kvAccepted, kvAcceptedOptions, kvBytes, rawKv } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
 
@@ -54,6 +54,7 @@ const TUNING_OF = {
   // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates
   // (issue #279), so it is a control here too — this surface is the one a selection lands on before it has a library id.
   basalt: { kv: true, devices: true },
+  kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
 
 /**
@@ -140,6 +141,7 @@ export function argv() {
   // Basalt is started with a generated config file (`serve --config`), never with an argument line, so the preview shows
   // the model entry Plinth writes — the precision in the engine's own spelling — instead of a command Basalt does not take.
   if (cur.engine === 'basalt') return basaltPreview(v.kv, !!(TUNING_OF.basalt || {}).kv);
+  if (cur.engine === 'kvmem') return kvmemPreview(f.name, { ...v, ctx: v.ctx }, v.extra_args || []);
   const llama = cur.engine === 'llama_cpp', sup = TUNING_OF[cur.engine] || {};
   // A raw option the person wrote is the one that runs; the backend drops Plinth's copy of the same canonical option
   // (`llama_cpp::extra::filter`), so the preview must not print a second answer beside it. `-c` is the one the audit's

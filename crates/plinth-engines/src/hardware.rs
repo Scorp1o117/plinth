@@ -28,6 +28,10 @@ pub struct GpuFacts {
     pub compute_capability: Option<(u32, u32)>,
     /// NVIDIA driver version string as `nvidia-smi` prints it, for example `"621.40"`.
     pub driver_version: Option<String>,
+    /// NVIDIA's immutable GPU UUID (`GPU-...`) when the probe returned it; KVMem's reviewed
+    /// CUDA launcher requires it. Never fabricated from a name or index.
+    #[serde(default)]
+    pub uuid: Option<String>,
 }
 
 impl GpuFacts {
@@ -361,7 +365,7 @@ impl HardwareFacts {
 }
 
 /// The command a real start runs to read the graphics card; the preview names it for the facts it could not read.
-pub const NVIDIA_SMI_QUERY: &str = "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap --format=csv,noheader,nounits";
+pub const NVIDIA_SMI_QUERY: &str = "nvidia-smi --query-gpu=name,memory.total,memory.free,driver_version,compute_cap,uuid --format=csv,noheader,nounits";
 
 /// What [`HardwareFacts::probe_without_processes`] found, and what it could not find because reading it needs a program.
 #[derive(Debug, Clone, PartialEq)]
@@ -402,6 +406,7 @@ fn nvml_gpus() -> Option<(Vec<GpuFacts>, PathBuf)> {
             vram_free_mib: Some(mem.free / MIB),
             compute_capability,
             driver_version: driver.clone(),
+            uuid: d.uuid().ok(),
         });
     }
     Some((out, path))
@@ -461,7 +466,7 @@ fn probe_nvidia_smi() -> Vec<GpuFacts> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let out = std::process::Command::new("nvidia-smi")
         .args([
-            "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
+            "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap,uuid",
             "--format=csv,noheader,nounits",
         ])
         .stdin(std::process::Stdio::null())
@@ -489,6 +494,7 @@ pub fn parse_nvidia_smi(text: &str) -> Vec<GpuFacts> {
                 vram_free_mib: f[2].parse().ok(),
                 compute_capability: cc,
                 driver_version: Some(f[3].to_string()).filter(|s| !s.is_empty()),
+                uuid: f.get(5).map(|s| s.trim()).filter(|s| !s.is_empty() && s.starts_with("GPU-")).map(str::to_string),
             })
         })
         .collect()
@@ -571,7 +577,7 @@ mod tests {
     use crate::types::Tuning;
 
     fn card(name: &str, free: Option<u64>) -> GpuFacts {
-        GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: free, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }
+        GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: free, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None }
     }
 
     /// The library a test's card comes from: a path the driver would use, so that the reported path is a real one.
@@ -685,7 +691,7 @@ mod tests {
     /// The one card a one-card route is given: the best of the set, never the first of the probe.
     #[test]
     fn the_best_card_is_chosen_by_compatibility_class_and_free_memory_not_by_probe_order() {
-        let card = |name: &str, vendor, mib, free, cc| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: free, compute_capability: cc, driver_version: None };
+        let card = |name: &str, vendor, mib, free, cc| GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: free, compute_capability: cc, driver_version: None, uuid: None };
         // the newer architecture wins over the larger card (Blackwell 12 GB over Ada 24 GB)
         let hw = HardwareFacts {
             gpus: vec![card("Ada 24GB", GpuVendor::Nvidia, 24576, Some(22_000), Some((8, 9))), card("Blackwell 12GB", GpuVendor::Nvidia, 12288, Some(11_000), Some((12, 0)))],
@@ -732,6 +738,11 @@ mod tests {
         assert_eq!(g[0].vram_total_mib, 16303);
         assert_eq!(g[0].compute_capability, Some((12, 0)));
         assert_eq!(g[0].driver_major(), Some(621));
+        assert_eq!(g[0].uuid, None, "an older row without uuid stays unknown");
+        let with_uuid = parse_nvidia_smi("NVIDIA GeForce RTX 5070 Ti, 16303, 13733, 621.40, 12.0, GPU-00000000-0000-0000-0000-000000000001\n");
+        assert_eq!(with_uuid[0].uuid.as_deref(), Some("GPU-00000000-0000-0000-0000-000000000001"));
+        let bad_uuid = parse_nvidia_smi("NVIDIA GeForce RTX 5070 Ti, 16303, 13733, 621.40, 12.0, [N/A]\n");
+        assert_eq!(bad_uuid[0].uuid, None);
     }
 
     #[test]

@@ -1600,6 +1600,9 @@ impl InstanceRunner {
         }
         let mut cmd = Command::new(&resolved.executable);
         plinth_runtime::dialogs::no_system_error_dialogs();
+        if resolved.env_clear {
+            cmd.env_clear();
+        }
         cmd.args(&resolved.args)
             .envs(&resolved.env)
             .current_dir(&resolved.cwd)
@@ -1983,6 +1986,9 @@ impl RunnerHandle {
         // relaunch future (on Windows the command builder is not `Send`).
         let mut child = {
             let mut cmd = Command::new(&resolved.executable);
+            if resolved.env_clear {
+                cmd.env_clear();
+            }
             cmd.args(&resolved.args)
                 .envs(&resolved.env)
                 .current_dir(&resolved.cwd)
@@ -2221,6 +2227,7 @@ fn resolve_spec(spec: &ContractLaunchSpec, run_dir: &Path) -> ContractLaunchSpec
         executable: PathBuf::from(sub(&spec.executable.to_string_lossy())),
         args: spec.args.iter().map(|a| sub(a)).collect(),
         env: spec.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+        env_clear: spec.env_clear,
         cwd: PathBuf::from(sub(&spec.cwd.to_string_lossy())),
         endpoint: spec.endpoint.clone(),
         files: spec
@@ -2246,6 +2253,9 @@ fn to_bat(spec: &ContractLaunchSpec) -> String {
         spec.engine_id, spec.endpoint.port
     ));
     out.push_str(&format!("cd /d {}\r\n", quote(&spec.cwd.to_string_lossy())));
+    if spec.env_clear {
+        out.push_str("rem This start clears inherited environment variables; this .bat sets only the values below.\r\n");
+    }
     for (k, v) in &spec.env {
         out.push_str(&format!("set \"{k}={}\"\r\n", v.replace('%', "%%")));
     }
@@ -3068,6 +3078,7 @@ mod tests {
             executable: dir.path().join("engine"),
             args: vec![],
             env: Default::default(),
+            env_clear: false,
             cwd: dir.path().to_path_buf(),
             endpoint: crate::types::Endpoint {
                 port: 1,

@@ -305,6 +305,9 @@ impl Supervisor {
             // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
             // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
             plinth_runtime::dialogs::no_system_error_dialogs();
+            if spec.env_clear {
+                cmd.env_clear();
+            }
             cmd.args(&spec.args)
                 .envs(&spec.env)
                 .current_dir(&spec.cwd)
@@ -913,6 +916,7 @@ mod tests {
             command: PathBuf::from("python.exe"),
             args: vec!["--config".into(), format!("{RUN_DIR}/run.json")],
             env: Default::default(),
+            env_clear: false,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: 1, health_path: "/health".into(), alias: "a".into() },
             files: vec![SpecFile { name: "run.json".into(), contents: format!("{{\"log\":\"{RUN_DIR}/x.log\"}}") }],

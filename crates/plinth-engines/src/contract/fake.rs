@@ -260,6 +260,7 @@ impl Engine for FakeEngine {
             executable: prepared.build.executable.clone(),
             args,
             env: BTreeMap::new(),
+            env_clear: false,
             cwd: prepared.build.build_dir.clone(),
             endpoint: Endpoint {
                 port,
