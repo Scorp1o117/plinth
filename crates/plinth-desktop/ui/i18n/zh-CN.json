@@ -2131,7 +2131,7 @@
   "msg.start_out_of_memory.what": "显存不够，模型没能载入",
   "msg.start_out_of_memory.why": "显卡或内存放不下这个模型。可以换更小的量化版本，或到“工作台”的“参数”标签把上下文调小，再试一次",
   "msg.start_pack_too_old.what": "这个 Basalt 读不了已转换的模型包",
-  "msg.start_pack_too_old.why": "这个包是旧版 Basalt 做的，新版不接受，需要重新转换。Plinth 不会自己开始转换；准备页的转换计划会分别显示最终包体积与转换所需的临时空间峰值。转换之前，这个模型在还装着的旧版 Basalt 上继续运行",
+  "msg.start_pack_too_old.why": "这个包是旧版 Basalt 做的，新版不接受，需要重新转换。Plinth 不会自己开始转换；确认前请在准备页查看转换计划和预计写入量。转换之前，这个模型在还装着的旧版 Basalt 上继续运行",
   "msg.start_port_in_use.what": "端口被别的程序占用了",
   "msg.start_port_in_use.why": "引擎要用的本机端口已被占用。关掉占用它的程序，或重启 Plinth 后再试",
   "msg.start_unknown_arch.what": "引擎不认识这个模型的结构",

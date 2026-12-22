@@ -2131,7 +2131,7 @@
   "msg.start_out_of_memory.what": "Not enough video memory to load the model",
   "msg.start_out_of_memory.why": "The graphics card or memory cannot hold this model. Use a smaller quantization, or lower the context under Studio, Parameters, then try again.",
   "msg.start_pack_too_old.what": "This Basalt cannot read the converted pack",
-  "msg.start_pack_too_old.why": "The pack was made by an older Basalt and this one refuses it, so it has to be converted again. Plinth never starts that by itself; the Prepare plan shows the final pack size and the separate temporary peak that conversion needs. Until then the model keeps running on the older Basalt build if it is installed.",
+  "msg.start_pack_too_old.why": "The pack was made by an older Basalt and this one refuses it, so it has to be converted again. Plinth never starts that by itself; review the conversion plan and the estimated write amount in Prepare before confirming. Until then the model keeps running on the older Basalt build if it is installed.",
   "msg.start_port_in_use.what": "The port is used by another program",
   "msg.start_port_in_use.why": "The local port the engine needs is taken. Close the program using it, or restart Plinth and try again.",
   "msg.start_unknown_arch.what": "The engine does not know this model's architecture",

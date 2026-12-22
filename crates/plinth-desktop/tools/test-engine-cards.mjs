@@ -160,8 +160,16 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.match(en['msg.engine_note_basalt'], /final pack is about 38\.7 GB/);
   assert.match(en['msg.engine_note_basalt'], /writes peak at about 47\.3 GB including about 8\.6 GB of temporary files/);
   assert.doesNotMatch(zh['msg.engine_note_basalt'] + en['msg.engine_note_basalt'], /about 37 GB|37 GB/, 'the old single 37 GB conversion size is gone');
-  assert.match(zh['msg.start_pack_too_old.why'], /最终包体积与转换所需的临时空间峰值/);
-  assert.match(en['msg.start_pack_too_old.why'], /final pack size and the separate temporary peak that conversion needs/);
+  // The stale-pack message points at checking the plan and estimated write amount before confirming; it must not
+  // promise a separate final/temporary breakdown on Prepare, imply automatic conversion or fallback, or call the total
+  // write the free space required.
+  for (const [lang, cat] of [['zh-CN', zh], ['en', en]]) {
+    const text = cat['msg.start_pack_too_old.why'];
+    assert.match(text, lang === 'zh-CN' ? /确认前请在准备页查看转换计划和预计写入量/ : /review the conversion plan and the estimated write amount in Prepare before confirming/, `${lang} stale-pack message points to the conversion plan and write amount before confirming`);
+    assert.match(text, lang === 'zh-CN' ? /Plinth 不会自己开始转换/ : /Plinth never starts that by itself/, `${lang} stale-pack message does not imply an automatic conversion`);
+    assert.match(text, lang === 'zh-CN' ? /还装着的旧版 Basalt 上继续运行/ : /keeps running on the older Basalt build if it is installed/, `${lang} stale-pack message keeps the existing model on the old build`);
+    assert.doesNotMatch(text, lang === 'zh-CN' ? /分别显示|最终包体积|临时空间峰值|所需空闲空间|自动切回|自动恢复/ : /separate temporary peak|final pack size|required free space|free space needed|automatic(?:ally)? (?:switch|restore|fall back)/i, `${lang} stale-pack message no longer misstates the Prepare page or implies fallback/free-space total`);
+  }
   assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
