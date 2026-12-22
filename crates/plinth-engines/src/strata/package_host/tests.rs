@@ -3523,3 +3523,95 @@ fn failed_install_preserves_preexisting_staging_unknown_file_and_charge() {
         .collect();
     assert_eq!(stages, vec![old_stage], "failed install must not clean preexisting staging");
 }
+
+struct CancelAndHardlinkOnRecord {
+    library: PathBuf,
+    record: PathBuf,
+    link_at: PathBuf,
+}
+
+impl Progress for CancelAndHardlinkOnRecord {
+    fn event(&self, _: crate::adapter::ProgressEvent) {}
+
+    fn cancelled(&self) -> bool {
+        if !self.record.exists() {
+            return false;
+        }
+        if !self.link_at.exists() {
+            let stage = fs::read_dir(&self.library)
+                .ok()
+                .and_then(|entries| {
+                    entries
+                        .filter_map(|entry| entry.ok())
+                        .map(|entry| entry.path())
+                        .find(|path| {
+                            path.file_name()
+                                .is_some_and(|name| name.to_string_lossy().starts_with(".strata-package-"))
+                        })
+                });
+            if let Some(stage) = stage {
+                let source = stage.join("unpacked").join("strata.exe");
+                if source.is_file() {
+                    let _ = fs::hard_link(&source, &self.link_at);
+                }
+            }
+        }
+        true
+    }
+}
+
+#[test]
+fn failed_install_does_not_refund_bytes_held_by_a_surviving_hardlink() {
+    let existing = existing_library_with_user_file();
+    let library = existing.synthetic.lib.path().to_path_buf();
+    let payload = "payload bytes held by surviving hardlink";
+    let package = synthetic_archive_package(
+        payload.as_bytes(),
+        "0.1.77",
+        "build-surviving-hardlink",
+        "v0.2.30",
+    );
+    let doc = synthetic_doc(Some("2099-01-01T00:00:00Z"), &[package.entry.clone()]);
+    let record = library
+        .join(".strata-verifications")
+        .join(format!("{}.json", package.asset.key.directory()));
+    let link_at = library.join("surviving-user-hardlink.bin");
+    let sink = CancelAndHardlinkOnRecord {
+        library: library.clone(),
+        record: record.clone(),
+        link_at: link_at.clone(),
+    };
+    let limit = package.asset.source.size + 2 * package.unpacked_bytes + 4096;
+    let (result, _) = install_archive_package(
+        &library,
+        &doc,
+        &package,
+        Some(Budget::new(&library, limit)),
+        &sink,
+        true,
+    );
+    let error = result.unwrap_err();
+    assert!(error.to_string().to_lowercase().contains("cancel"), "{error}");
+    assert!(!record.exists());
+    assert_eq!(fs::read(&link_at).unwrap(), payload.as_bytes());
+    assert_existing_and_user_intact(&existing);
+
+    let after = Budget::new(&library, 2_000_000);
+    assert!(after.claims().unwrap().is_empty());
+    assert_eq!(
+        after.used().unwrap(),
+        payload.len() as u64,
+        "surviving hardlink blocks must stay charged after failed install cleanup"
+    );
+    assert!(!fs::read_dir(&library)
+        .unwrap()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".strata-package-")
+                .then_some(entry.path())
+        })
+        .any(|path| path.exists()));
+}

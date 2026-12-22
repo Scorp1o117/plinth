@@ -840,6 +840,11 @@ fn remove_retained_archive(
     if !retained.created {
         return Ok(());
     }
+    let freed = if plinth_runtime::link_count(&retained.path) == Some(1) {
+        asset.source.size
+    } else {
+        0
+    };
     let removed = match fs::remove_file(&retained.path) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -854,7 +859,7 @@ fn remove_retained_archive(
         refund_deleted(
             budget,
             refund_path,
-            asset.source.size,
+            freed,
             "removed failed installation's retained Strata archive",
         )?;
     }
@@ -934,6 +939,7 @@ fn ensure_archive_charged(
     charge.map_err(|error| crate_error(error.into()))
 }
 
+#[cfg(test)]
 fn tree_file_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut dirs = vec![root.to_path_buf()];
@@ -956,10 +962,36 @@ fn tree_file_bytes(root: &Path) -> u64 {
     total
 }
 
+/// Bytes that deleting this tree actually frees. A file with another hard
+/// link keeps its blocks, so its charge must stay in the ledger.
+fn tree_refundable_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.is_dir() {
+                dirs.push(path);
+            } else if metadata.is_file()
+                && plinth_runtime::link_count(&path) == Some(1)
+            {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    total
+}
+
 fn cleanup_stage(stage: tempfile::TempDir, budget: Option<&Budget>) -> Result<()> {
     let path = stage.path().to_path_buf();
     let display = path.display().to_string();
-    let freed = tree_file_bytes(&path);
+    let freed = tree_refundable_bytes(&path);
     stage
         .close()
         .map_err(|error| invalid(format!("could not remove staging directory {display}: {error}")))?;
@@ -981,6 +1013,11 @@ fn remove_drafter_archive(
     size: u64,
     budget: Option<&Budget>,
 ) -> Result<()> {
+    let freed = if plinth_runtime::link_count(archive) == Some(1) {
+        size
+    } else {
+        0
+    };
     let removed = match fs::remove_file(archive) {
         Ok(()) => true,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -995,7 +1032,7 @@ fn remove_drafter_archive(
         refund_deleted(
             budget,
             archive,
-            size,
+            freed,
             "removed staged Strata drafter archive",
         )?;
     }
@@ -1136,13 +1173,19 @@ fn persist_verified_archive(
             ))
         })?;
         // The staged download is a duplicate of the retained archive. Remove
-        // it now and return its charge so it does not count as retained bytes.
+        // it now and return its charge so it does not count as retained bytes,
+        // unless another hard link still holds its blocks.
         plain_path(archive)?;
+        let freed = if plinth_runtime::link_count(archive) == Some(1) {
+            asset.source.size
+        } else {
+            0
+        };
         fs::remove_file(archive)?;
         refund_deleted(
             budget,
             archive,
-            asset.source.size,
+            freed,
             "removed duplicate staged Strata archive",
         )?;
         return Ok(RetainedArchive {
@@ -1208,6 +1251,11 @@ fn persist_verified_archive(
     }
     if let Err(error) = verify_archive_file(asset, &path) {
         let mut failures = Vec::new();
+        let freed = if plinth_runtime::link_count(&path) == Some(1) {
+            size
+        } else {
+            0
+        };
         let removed = match fs::remove_file(&path) {
             Ok(()) => true,
             Err(remove_error) if remove_error.kind() == io::ErrorKind::NotFound => false,
@@ -1226,7 +1274,7 @@ fn persist_verified_archive(
                         if let Err(refund_error) = refund_deleted(
                             Some(budget),
                             archive,
-                            size,
+                            freed,
                             "removed unverified retained Strata archive",
                         ) {
                             failures.push(format!(
