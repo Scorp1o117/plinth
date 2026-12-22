@@ -337,6 +337,18 @@ no promise is made that internal aliases or downstream response IDs stay unchang
 observations on the verified local llama.cpp CPU instances, not universal status codes or retry guarantees; error text
 and behavior depend on the engine/model. Retrying with the matching model/endpoint pair succeeded on the same gateway.
 
+**Same model file under two instance IDs (local llama.cpp instances, official v0.2.0 check).**
+
+Two definitions can use the same library model id with different aliases/model_alias values. In the recorded check,
+`alpha`/`alpha-chat` and `beta`/`beta-chat` both started from that one file; `/v1/models` listed all four IDs
+`loaded:true` — pick the instance's ID there for each request — explicit chat requests returned response model
+`alpha-chat` or `beta-chat`, and metrics attributed each request to `alpha` or `beta`. After `plinth instance stop alpha`,
+requests naming `alpha` or `alpha-chat` returned 503 `instance_not_running` with alias `alpha` — never automatically
+rerouted to `beta` — while `beta`/`beta-chat` still
+answered 200 with model `beta-chat`. The same file does not mean shared memory or zero extra resource use: these are two
+engine processes/ports with their own memory/context footprint. This was observed on the official v0.2.0 local
+llama.cpp CPU instances above, not a GPU or all-engine guarantee.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until
