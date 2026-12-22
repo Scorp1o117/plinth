@@ -362,6 +362,182 @@ class PiAuthor(unittest.TestCase):
                                  (preview["bytes"], preview["sha256"]))
                 self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_export_preview_export_submit_preview_raw_bytes_encoding(self):
+        root = TOOL.resolve().parents[2]
+        market = root / "scripts/plugin_market/private_catalog.py"
+        non_bmp = "\U0002070e"
+        adapter = dict(ADAPTER, id="unicode-fixture", version="2.5.0",
+                       name="Synthetic 合成-" + non_bmp + ".v1",
+                       executable="bin/合成-" + non_bmp,
+                       formats=["gguf", "sherpa_onnx"])
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            saved = directory / "saved"
+            catalog_dir = directory / "private catalog"
+            cwd.mkdir()
+            saved.mkdir()
+
+            def run(script, *args, data=b"", timeout=30):
+                return subprocess.run(
+                    [sys.executable, "-IBS", str(script), *map(str, args)],
+                    input=data, capture_output=True, timeout=timeout, cwd=cwd)
+
+            def checked(script, *args, data=b""):
+                proc = run(script, *args, data=data)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return proc.stdout
+
+            request = json.dumps({"overrides": adapter}, ensure_ascii=True,
+                                 separators=(",", ":")).encode("ascii")
+            self.assertIn(b"\\ud841\\udf0e", request)
+            self.assertNotIn(non_bmp.encode("utf-8"), request)
+
+            preview = json.loads(checked(TOOL, "export-preview", data=request))
+            self.assertEqual(preview["filename"], "unicode-fixture-2.5.0.json")
+            self.assertEqual((preview["action"], preview["writes_nothing"],
+                              preview["authorized"], preview["executed"]),
+                             ("export-preview", True, False, False))
+            self.assertEqual(preview["package"]["name"], adapter["name"])
+            self.assertEqual(preview["package"]["engine"]["executable"],
+                             adapter["executable"])
+
+            described = json.loads(checked(TOOL, "describe", data=request))
+            self.assertEqual(described["package"], preview["package"])
+            self.assertEqual(described["package_sha256"], preview["sha256"])
+
+            direct_request = json.dumps(
+                {"package": preview["package"],
+                 "local": {"build": "PRIVATE", "secret": "PRIVATE"}},
+                ensure_ascii=True, separators=(",", ":")).encode("ascii")
+            direct = json.loads(checked(AUTHOR, "export-preview",
+                                        data=direct_request))
+            self.assertEqual(direct, {
+                "filename": preview["filename"], "bytes": preview["bytes"],
+                "sha256": preview["sha256"], "package": preview["package"]})
+            self.assertNotIn("PRIVATE", json.dumps(direct))
+
+            exported = json.loads(checked(TOOL, "export", data=request))
+            raw = checked(AUTHOR, "export", data=json.dumps(
+                {"package": preview["package"], "local": {}},
+                ensure_ascii=True, separators=(",", ":")).encode("ascii"))
+            self.assertEqual(exported["text"].encode("utf-8"), raw)
+            self.assertEqual(exported["bytes"], len(raw))
+            self.assertEqual(preview["bytes"], len(raw))
+            self.assertEqual(preview["sha256"], sha256(raw).hexdigest())
+            self.assertGreater(len(raw), len(raw.decode("utf-8")))
+            self.assertIn("合成".encode("utf-8"), raw)
+            self.assertIn(non_bmp.encode("utf-8"), raw)
+            self.assertNotIn(b"\\u", raw)
+            self.assertFalse(raw.endswith(b"\n"))
+            self.assertFalse(raw.endswith(b"\r"))
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            target = saved / preview["filename"]
+            target.write_bytes(raw)
+            self.assertEqual(target.read_bytes(), raw)
+            raw_digest = sha256(raw).hexdigest()
+
+            checked(market, catalog_dir, "init")
+
+            def snapshot():
+                return {p.relative_to(catalog_dir):
+                        (p.stat().st_mtime_ns,
+                         p.read_bytes() if p.is_file() else None)
+                        for p in catalog_dir.rglob("*")}
+
+            before = snapshot()
+
+            def submit_preview(data, digest, reject=False):
+                proc = run(market, catalog_dir, "submit-preview", "alice",
+                           digest, data=data)
+                if reject:
+                    self.assertEqual(proc.returncode, 1, proc.stderr)
+                    self.assertEqual(proc.stdout, b"")
+                    self.assertNotIn(b"Traceback", proc.stderr)
+                    return proc.stderr
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            exact = submit_preview(target.read_bytes(), raw_digest)
+            share = "alice/unicode-fixture@2.5.0"
+            self.assertEqual((exact["status"], exact["author"], exact["share"],
+                              exact["id"], exact["version"], exact["name"]),
+                             ("submission-preview", "alice", share,
+                              "unicode-fixture", "2.5.0", adapter["name"]))
+            self.assertEqual((exact["source"], exact["sha256"],
+                              exact["digest_checked"], exact["verified"],
+                              exact["catalog_written"]),
+                             ("catalog", raw_digest, True, False, False))
+            self.assertEqual(len(exact["confirmation"]), 64)
+            self.assertNotIn(str(directory), json.dumps(exact, ensure_ascii=False))
+            self.assertNotIn("PRIVATE", json.dumps(exact, ensure_ascii=False))
+            self.assertEqual(snapshot(), before)
+
+            canonical_pec = checked(AUTHOR, "pec", data=raw)
+            self.assertFalse(canonical_pec.endswith(b"\n"))
+            self.assertIn(non_bmp.encode("utf-8"), canonical_pec)
+
+            escaped = json.dumps(preview["package"], ensure_ascii=True,
+                                 separators=(",", ":")).encode("ascii")
+            self.assertIn(b"\\ud841\\udf0e", escaped)
+            self.assertNotIn(non_bmp.encode("utf-8"), escaped)
+            variants = {
+                "trailing_lf": raw + b"\n",
+                "trailing_crlf": raw + b"\r\n",
+                "ascii_escaped": escaped,
+                "escaped_crlf": escaped + b"\r\n",
+            }
+            confirmations = {exact["confirmation"]}
+            for variant_name, data in variants.items():
+                with self.subTest(variant=variant_name):
+                    variant_digest = sha256(data).hexdigest()
+                    self.assertNotEqual(variant_digest, raw_digest)
+                    self.assertEqual(json.loads(data), preview["package"])
+                    self.assertEqual(checked(AUTHOR, "pec", data=data),
+                                     canonical_pec)
+                    mismatch = submit_preview(data, raw_digest, reject=True)
+                    self.assertEqual(mismatch.splitlines(),
+                                     [b"package digest mismatch"])
+                    planned = submit_preview(data, variant_digest)
+                    self.assertEqual((planned["status"], planned["author"],
+                                      planned["share"], planned["id"],
+                                      planned["version"], planned["name"]),
+                                     ("submission-preview", "alice", share,
+                                      "unicode-fixture", "2.5.0",
+                                      adapter["name"]))
+                    self.assertEqual((planned["source"], planned["sha256"],
+                                      planned["digest_checked"],
+                                      planned["verified"],
+                                      planned["catalog_written"]),
+                                     ("catalog", variant_digest, True, False,
+                                      False))
+                    self.assertNotEqual(planned["confirmation"],
+                                        exact["confirmation"])
+                    confirmations.add(planned["confirmation"])
+                    self.assertEqual(snapshot(), before)
+            self.assertEqual(len(confirmations), 1 + len(variants))
+
+            with self.subTest(variant="utf8_bom"):
+                bom = b"\xef\xbb\xbf" + raw
+                bom_digest = sha256(bom).hexdigest()
+                self.assertNotEqual(bom_digest, raw_digest)
+                mismatch = submit_preview(bom, raw_digest, reject=True)
+                self.assertEqual(mismatch.splitlines(),
+                                 [b"package digest mismatch"])
+                invalid = submit_preview(bom, bom_digest, reject=True)
+                self.assertEqual(invalid.splitlines(), [b"expected UTF-8 JSON"])
+                pec_proc = run(AUTHOR, "pec", data=bom)
+                self.assertEqual(pec_proc.returncode, 2)
+                self.assertEqual(pec_proc.stdout, b"")
+                self.assertEqual(pec_proc.stderr.splitlines(),
+                                 [b"expected UTF-8 JSON"])
+                self.assertEqual(snapshot(), before)
+
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(target.read_bytes(), raw)
+
     def test_cli_interop_changes_export_market_submit_fetch_browse_pec_verify(self):
         root = TOOL.resolve().parents[2]
         market = root / "scripts/plugin_market/private_catalog.py"

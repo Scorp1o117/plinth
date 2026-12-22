@@ -152,6 +152,73 @@ callers; the preview/confirm step is the recommended user flow.
 匹配当前目录、作者与包时写入；错误或过期的确认值以不写入拒绝。原有直接
 `market submit AUTHOR SHA256 < file` 形式仍保留给既有调用，推荐用户使用预览/确认步骤。
 
+Save exports byte-for-byte. The `export-preview` `bytes`/`sha256`,
+`describe.package_sha256` and `submit-preview` digest all identify the exact
+compact UTF-8 bytes `export` produces, not a whitespace- or escape-normalized
+JSON digest: Chinese and non-BMP characters are multi-byte UTF-8, request JSON
+`\uXXXX` escapes decode to those characters, and no trailing newline is added.
+A CRLF/LF or ASCII-escaped copy has a different raw digest even when its PEC or
+decoded package is identical. Windows editors may add CRLF, a trailing newline
+or a UTF-8 BOM: passing the preview digest for those changed bytes fails with
+`package digest mismatch`; a CRLF/LF or escaped copy is accepted by
+`submit-preview` only with the digest of its actual bytes, showing that
+different raw digest and confirmation, while a UTF-8 BOM is rejected as
+`expected UTF-8 JSON` even with its own digest. Keep the export unchanged as
+UTF-8 without BOM or extra line endings.
+请逐字节保存导出原件。`export-preview` 的 `bytes`/`sha256`、
+`describe.package_sha256` 与 `submit-preview` 摘要都对应 `export` 生成的紧凑
+UTF-8 字节，而不是按空白或转义规范化后的 JSON 摘要：中文和非 BMP 字符按多字节
+UTF-8 保存，请求中的 JSON `\uXXXX` 转义会解码成这些字符，导出末尾不添加换行。
+即使 PEC 或解码后的公开包相同，CRLF/LF 副本或 ASCII 转义 JSON 的原始摘要也不同。
+Windows 编辑器可能加入 CRLF、末尾换行或 UTF-8 BOM：对这些改动字节传入预览摘要会以
+`package digest mismatch` 拒绝；CRLF/LF 或转义副本只有传入其实际字节摘要时才被
+`submit-preview` 接受，并显示不同的原始摘要和确认值；带 UTF-8 BOM 的文件即使摘要
+匹配也会以 `expected UTF-8 JSON` 拒绝。请将导出原件保存为无 BOM、无额外换行符的
+UTF-8。
+
+The short example is for Linux Bash using the workflow helpers above; do not
+use encoding-changing Windows PowerShell or cmd.exe text redirection. Set
+`EXPECTED_SHA` from an `export-preview.sha256` you reviewed first; the example
+computes the saved file's digest only to check equality, then passes that
+expected digest to the original confirmation step. `submit-preview` checks the
+actual saved file bytes, so only an unchanged export matches the export digest.
+下方短例仅适用于使用上述辅助函数的 Linux Bash；不要使用会改变编码的 Windows
+PowerShell 或 cmd.exe 文本重定向。请先将已核对的 `export-preview.sha256` 填入
+`EXPECTED_SHA`；示例只计算保存文件的摘要以核验相等，随后将预期摘要交给原确认步骤。
+`submit-preview` 按实际保存的文件字节校验，因此只有保持原样的导出文件与导出摘要一致。
+
+```bash
+# Linux Bash using the workflow helpers above. request.json holds
+# {"package": ..., "local": {}}; export writes compact UTF-8 bytes without
+# BOM or trailing newline. Do not use Windows PowerShell/cmd.exe text
+# redirection; on Windows write bytes in binary mode.
+# Copy EXPECTED_SHA from the export-preview.sha256 you reviewed; never fill
+# it with the freshly computed saved-file digest.
+EXPECTED_SHA='paste-reviewed-export-preview-sha256'
+(
+  set -euC   # exit on failure, unset variables, and noclobber redirection
+  # Explicit exits keep failures local even without caller errexit.
+  tmpdir=$(mktemp -d "${WORK:?set WORK first}/export.XXXXXXXX") || exit 1
+  [ -n "$tmpdir" ] && [ -d "$tmpdir" ] || exit 1
+  OUT="$tmpdir/package.json"
+  [ ! -e "$OUT" ] || exit 1   # fresh dir + noclobber: refuse overwrite
+  author export < request.json > "$OUT" || exit 1
+  actual=$(sha256sum < "$OUT") || exit 1
+  actual=${actual%% *}
+  [ -n "$actual" ] || exit 1
+  [ "${#EXPECTED_SHA}" -eq 64 ] || exit 1
+  [ "$actual" = "$EXPECTED_SHA" ] || {
+    printf '%s\n' 'saved export digest does not match reviewed export-preview.sha256; stop' >&2
+    exit 1
+  }
+  # Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
+  # submit-preview checks the actual saved file bytes; only this unchanged
+  # export matches export-preview.sha256. Review the preview, then paste its
+  # confirmation through submit_package; never skip preview/digest confirmation.
+  submit_package alice "$EXPECTED_SHA" "$OUT"
+)
+```
+
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
 Check the fetched copy against Alice's digest. For each import below, review
 the source, version, digest, parameters, profile and file. Only if you agree,
