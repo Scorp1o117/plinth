@@ -215,3 +215,12 @@ test('Prepare guidance stops calling the default or first listed build active an
     assert.ok(cat['guide.engines.body'].includes(lang === 'en' ? 'Specialist engines' : '部分引擎'), lang);
   }
 });
+
+test('the previous-build badge stays neutral and never promises a rollback', () => {
+  assert.equal(en['engines.build_previous'], 'Previous');
+  assert.equal(zh['engines.build_previous'], '上一版');
+  for (const cat of [en, zh]) {
+    assert.doesNotMatch(cat['engines.build_previous'], /rollback|回滚/i);
+    assert.doesNotMatch(cat['engines.no_version_lock_note'], /rollback|回滚/i);
+  }
+});
