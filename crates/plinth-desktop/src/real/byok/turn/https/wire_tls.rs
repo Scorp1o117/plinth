@@ -1,11 +1,12 @@
 //! Opt in only in a network-isolated sandbox. PLINTH_BYOK_TEST_TLS_DIR must
 //! contain disposable ca.pem, leaf.pem and leaf.key for IP SAN 127.0.0.1.
 use super::super::super::{gate::Gate, remove, save, Draft, KeyRef, Save, STALE};
-use super::super::{Bridge, Session, CANCELLED};
+use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, CANCELLED};
 use plinth_runtime::secrets::MemorySecrets;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::io::{ErrorKind, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -69,6 +70,11 @@ fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original:
                 "messages": [{"role":"user", "content":original}]
             }),
         "unexpected request body"
+    );
+    let content = request["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        content.as_bytes() == original.as_bytes(),
+        "user content UTF-8 bytes must match the confirmed summary"
     );
     let reply = r#"{"choices":[{"message":{"role":"assistant","content":"received"}}]}"#;
     write!(
@@ -174,4 +180,111 @@ fn confirmed_document_reaches_private_tls_once() {
     assert_eq!(revoked, Err(STALE));
     no_connections(&listener);
     eprintln!("cancel and revocation before handoff: zero connections; ticket replay denied");
+}
+
+#[test]
+fn host_confirmed_summary_reaches_private_tls_once_and_cancel_zero() {
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/host-summary-tls").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    // Synthetic local-summary text: multibyte CJK/non-BMP, blank lines, trailing spaces and a
+    // marker; long enough to exercise the real request body size path.
+    let filler = "多字节😼\n".repeat(5000);
+    let summary = format!(
+        "  本地摘要：首行中文😼\n第二行多字节甲乙😼  \n{filler}末尾空格  END-OF-SUMMARY-2098  "
+    );
+    let mut expected_text = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n  本地摘要：首行中文😼\r\n第二行多字节甲乙😼  "
+    );
+    for _ in 0..5000 {
+        expected_text.push_str("\r\n多字节😼");
+    }
+    expected_text.push_str("\r\n末尾空格  END-OF-SUMMARY-2098  \r\n--- 全文结束 / END ---");
+    let expected_units: Arc<Vec<u16>> = Arc::new(expected_text.encode_utf16().collect());
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let expected_presenter = expected_units.clone();
+    let mode_presenter = mode.clone();
+    let seen_presenter = seen.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected = expected_presenter.clone();
+        let mode = mode_presenter.load(Ordering::SeqCst);
+        let seen = seen_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            assert!(
+                doc.units.as_slice() == expected.as_slice(),
+                "host confirmation snapshot must match the selected local summary exactly"
+            );
+            seen.lock().unwrap().push(String::from_utf16(&doc.units).unwrap());
+            if mode == 0 { None } else { Some(doc.units.clone()) }
+        })
+    });
+    let stage = |id: &str| {
+        host.stage(
+            &owner,
+            Draft { key_ref: profile.key_ref.clone(), text: summary.clone() },
+            id.into(),
+        ).unwrap();
+    };
+
+    // Cancel before confirmation: no ticket left, zero connections.
+    stage("cancel-before");
+    assert_eq!(host.cancel(&owner, "cancel-before"), Ok(false));
+    assert_eq!(host.review(&owner, "cancel-before"), Err(STALE));
+    no_connections(&listener);
+
+    // Cancel in the native confirmation (exact snapshot shown; fake dialog returns None): zero connections.
+    stage("cancel-dialog");
+    mode.store(0, Ordering::SeqCst);
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+    assert_eq!(host.review(&owner, "cancel-dialog"), Err(CANCELLED));
+    no_connections(&listener);
+    assert_eq!(seen.lock().unwrap().len(), 1, "dialog must show the selected summary before cancel");
+    assert_eq!(seen.lock().unwrap()[0], expected_text);
+    assert_eq!(host.cancel(&owner, "cancel-dialog"), Err(STALE));
+
+    // Confirm once: production HostTurns::review + presenter adapter + real HTTPS client reach
+    // the controlled loopback TLS receiver exactly once with the exact selected summary bytes.
+    stage("confirm-once");
+    mode.store(1, Ordering::SeqCst);
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let original = summary.clone();
+        let server = scope.spawn(move || receive_one(server_listener, server_cfg, &original));
+        let reply = host.review(&owner, "confirm-once");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(result, Ok("received".into()));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    assert_eq!(seen.lock().unwrap()[1], expected_text);
+    assert!(host.review(&owner, "confirm-once").is_err());
+    assert!(host.cancel(&owner, "confirm-once").is_err());
+    no_connections(&listener);
+    eprintln!(
+        "host summary confirmation: one exact POST received, {} UTF-8 bytes; cancel paths zero connections",
+        summary.len()
+    );
 }

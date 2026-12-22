@@ -69,7 +69,7 @@ fn serve(listener: &TcpListener, config: Arc<rustls::ServerConfig>, reply: &str)
 
 // Only the test certificate envelope is fixed. rustls generates the seed and
 // signs the certificate. No private key, file or system trust store is shared.
-fn identity() -> (reqwest::Certificate, rustls::ServerConfig) {
+pub(crate) fn identity() -> (reqwest::Certificate, rustls::ServerConfig) {
     fn sequence(bytes: &[u8]) -> Vec<u8> {
         let n = u8::try_from(bytes.len()).unwrap();
         let mut out = vec![0x30];
