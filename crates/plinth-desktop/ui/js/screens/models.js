@@ -616,6 +616,14 @@ function importHtml() {
   const folderHint = hasMixedWeights ? (mixedWeightsHint(i?.candidates) || 'models.import_mixed_weights')
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
   const insideLibraryHint = i?.source_inside_library === true && !i.added && !i.error && !i.conflict;
+  const topLevelSignal = i?.local_model_top_level;
+  const topLevelHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level', { files: raw(topLevelSignal.file_count) })
+    : null;
   const missingShardGroups = hasMixedWeights && folderHint === 'models.import_mixed_weights_shards' && !i?.added && !i?.error && !i?.conflict
     ? mixedWeightsMissingShards(i?.candidates) : null;
   const missingShardHint = missingShardGroups
@@ -631,6 +639,7 @@ function importHtml() {
     <p class="t-meta" id="import-folder-guidance">${t('models.import_folder_guidance')}</p>
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
+    ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
