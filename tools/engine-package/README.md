@@ -496,6 +496,24 @@ python3 -IBS binding.py import "$PROFILE" "$SHA256" "$FILE" --confirm "$TOKEN" <
 python3 -IBS binding.py check "$PROFILE" "$SHA256" "$FILE"
 ```
 
+Before removing a reference, the optional read-only `revoke-preview` action
+reports whether that package has an active binding in this profile without
+reading the selected file, creating a missing store, issuing a confirmation
+token, or changing any file:
+
+```sh
+python3 -IBS binding.py revoke-preview "$PROFILE" "$SHA256"
+```
+
+It returns `bound` (`true` when an active reference exists for this profile
+and package, otherwise `false`), `sha256`, `writes_nothing: true`, and a fixed
+`impact` explanation: revoking clears only the active local reference for this
+package in this profile, keeps the stored public package bytes, other bindings
+and other profiles, and the selected file, and is not start authorization or
+an uninstall. The output contains no path, private field, other-profile
+identity, source or start capability; a missing store reports `false` and is
+not created.
+
 To remove only this reference while keeping the original package, run
 
 ```sh
