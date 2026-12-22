@@ -177,8 +177,24 @@ async fn timeout_keeps_authority_and_no_second_mirror_race() {
     let start = Instant::now();
     let temp = tempfile::tempdir().unwrap();
     let dl = downloader(&pair, &temp);
+    let init = start.elapsed();
     let out = dl.download(pair.req.clone()).await.unwrap();
-    assert!(out.verified && start.elapsed() < Duration::from_secs(3));
+    let total = start.elapsed();
+    let download = total - init;
+    assert!(
+        out.verified,
+        "download must verify the expected digest; init={} ms download={} ms total={} ms",
+        init.as_millis(),
+        download.as_millis(),
+        total.as_millis()
+    );
+    assert!(
+        total < Duration::from_secs(3),
+        "timing: init={} ms download={} ms total={} ms",
+        init.as_millis(),
+        download.as_millis(),
+        total.as_millis()
+    );
     assert_eq!(out.source.as_deref(), Some("huggingface"));
     assert_eq!(extra.requests(), 0);
     assert_eq!(pair.servers[1].range_starts(), [0]);
