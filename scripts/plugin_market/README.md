@@ -152,6 +152,40 @@ callers; the preview/confirm step is the recommended user flow.
 匹配当前目录、作者与包时写入；错误或过期的确认值以不写入拒绝。原有直接
 `market submit AUTHOR SHA256 < file` 形式仍保留给既有调用，推荐用户使用预览/确认步骤。
 
+Save exports byte-for-byte. The `export-preview` `bytes`/`sha256`,
+`describe.package_sha256` and `submit-preview` digest all identify the exact
+compact UTF-8 bytes `export` produces, not a whitespace- or escape-normalized
+JSON digest: Chinese and non-BMP characters are multi-byte UTF-8, request JSON
+`\uXXXX` escapes decode to those characters, and no trailing newline is added.
+A CRLF/LF or ASCII-escaped copy has a different raw digest even when its PEC or
+decoded package is identical. Windows editors may add CRLF, a trailing newline
+or a UTF-8 BOM: passing the preview digest for those changed bytes fails with
+`package digest mismatch`; a CRLF/LF or escaped copy is accepted by
+`submit-preview` only with the digest of its actual bytes, showing that
+different raw digest and confirmation, while a UTF-8 BOM is rejected as
+`expected UTF-8 JSON` even with its own digest. Keep the export unchanged as
+UTF-8 without BOM or extra line endings.
+请逐字节保存导出原件。`export-preview` 的 `bytes`/`sha256`、
+`describe.package_sha256` 与 `submit-preview` 摘要都对应 `export` 生成的紧凑
+UTF-8 字节，而不是按空白或转义规范化后的 JSON 摘要：中文和非 BMP 字符按多字节
+UTF-8 保存，请求中的 JSON `\uXXXX` 转义会解码成这些字符，导出末尾不添加换行。
+即使 PEC 或解码后的公开包相同，CRLF/LF 副本或 ASCII 转义 JSON 的原始摘要也不同。
+Windows 编辑器可能加入 CRLF、末尾换行或 UTF-8 BOM：对这些改动字节传入预览摘要会以
+`package digest mismatch` 拒绝；CRLF/LF 或转义副本只有传入其实际字节摘要时才被
+`submit-preview` 接受，并显示不同的原始摘要和确认值；带 UTF-8 BOM 的文件即使摘要
+匹配也会以 `expected UTF-8 JSON` 拒绝。请将导出原件保存为无 BOM、无额外换行符的
+UTF-8。
+
+```sh
+# request.json holds {"package": ..., "local": {}}; export writes compact UTF-8.
+author export < request.json > "$WORK/package.json"
+sha256sum < "$WORK/package.json"   # must equal export-preview.sha256
+DIGEST=$(sha256sum < "$WORK/package.json" | cut -d ' ' -f 1)
+# Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
+# On Windows save in binary mode; never normalize line endings or re-encode.
+market submit-preview alice "$DIGEST" < "$WORK/package.json"
+```
+
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
 Check the fetched copy against Alice's digest. For each import below, review
 the source, version, digest, parameters, profile and file. Only if you agree,
