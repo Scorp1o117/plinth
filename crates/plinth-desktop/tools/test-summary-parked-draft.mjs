@@ -196,15 +196,40 @@ test('route-parked external draft is replaced by explicit summary preview while 
     assert.equal(chat.draftText(), 'EDITED-LOCAL-DRAFT-DURING-SUMMARY');
     assert.equal(JSON.stringify(S.chat.messages).includes('EXTERNAL-UNSENT-DRAFT-MARKER'), false);
 
-    // Explicit summary-preview click selects the local summary as the external text.
+    // Explicit summary-preview click first asks before replacing the parked non-empty external draft.
     const beforePick = calls.length;
     await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await flush();
+    assert.equal(active.box, null);
+    assert.match(active.html, /id="chat-summary-replace"/);
+    assert.equal(active.html.includes(en['chat.summary_replace_prompt']), true);
+    assert.equal(active.html.includes(en['chat.summary_replace_cancel']), true);
+    assert.equal(active.html.includes(en['chat.summary_replace_confirm']), true);
+    assert.equal(active.html.includes('EXTERNAL-UNSENT-DRAFT-MARKER'), false, 'prompt must not display parked draft text');
+    assert.equal(calls.length, beforePick, 'prompt must not call target/prepare/review');
+    assert.equal(chat.draftText(), 'EDITED-LOCAL-DRAFT-DURING-SUMMARY');
+
+    // Cancel keeps the parked external draft and returns to local without previewing the summary.
+    actions['chat-summary-replace-cancel']();
+    assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+    assert.equal(calls.length, beforePick);
+    assert.equal(active.box, null);
+    await actions['chat-byok']();
+    assert.equal(active.box.value, 'EXTERNAL-UNSENT-DRAFT-MARKER', 'cancel kept parked external draft');
+    chat.destroy();
+    chat.render();
+
+    // Explicit confirm replaces the parked external draft with the selected summary.
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.match(active.html, /id="chat-summary-replace"/);
+    const beforeConfirm = calls.length;
+    await actions['chat-summary-replace-confirm']();
     await flush();
     assert.equal(active.box.value, 'SELECTED-LOCAL-SUMMARY');
     assert.equal(active.box.value.includes('EXTERNAL-UNSENT-DRAFT-MARKER'), false);
     assert.equal(active.html.includes(en['chat.target_verified']), true);
-    assert.deepEqual(calls.slice(beforePick).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
-    assert.equal(calls.slice(beforePick).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.deepEqual(calls.slice(beforeConfirm).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.equal(calls.slice(beforeConfirm).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
     assert.equal(chat.draftText(), 'EDITED-LOCAL-DRAFT-DURING-SUMMARY');
 
     // The old external draft is not retained: route parking/re-entry now carries only the selected summary.

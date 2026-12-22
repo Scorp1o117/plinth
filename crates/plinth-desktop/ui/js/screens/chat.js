@@ -18,7 +18,7 @@ const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
-  dropParked();
+  dropParked(true);
   if (local()) return;
   forgetTurn();
   target.invalidate();
@@ -186,9 +186,15 @@ let external = { text: '' };
 const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
 let parked = null;
 let parkedEpoch = 0;
-function dropParked() {
+// A pending summary-preview choice stays in memory only; it never holds or renders the parked draft text.
+let summaryReplace = null;
+function dropParked(redraw = false) {
   parked = null;
   parkedEpoch++;
+  if (summaryReplace) {
+    summaryReplace = null;
+    if (redraw && local() && el() && !el().hidden) render();
+  }
 }
 function cautionStatus(status) {
   return MAYBE_SENT.has(status) ? status : null;
@@ -204,6 +210,7 @@ function forgetTurn() {
 }
 
 export function destroy() {
+  summaryReplace = null;
   // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
   // or unknown outcome also keeps its warning across navigation.
   if (target.state.kind === 'verified') {
@@ -326,6 +333,7 @@ export function render() {
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
       <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
+      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<span>${t('chat.summary_replace_prompt')}</span><div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div>` : ''}
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -574,9 +582,26 @@ export async function summarize() {
   }
 }
 
+function summaryReplaceNeeded(text) {
+  return !!(parked?.text?.trim() && parked.text !== text);
+}
+
+async function previewSummary(text) {
+  dropParked();
+  forgetTurn();
+  const cleared = external;
+  const pending = target.preview();
+  render();
+  await pending;
+  if (external !== cleared) return;
+  if (target.state.kind === 'verified') external.text = text;
+  if (!local() && el() && !el().hidden) render();
+}
+
 export const actions = {
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
+    summaryReplace = null;
     // A verified recheck or a return from navigation requires the same keyRef, URL and model
     // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
     let draft = null;
@@ -612,17 +637,31 @@ export const actions = {
   },
   async 'chat-summary-byok'(b) {
     if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') return;
-    const m = S.chat.messages[Number(b?.dataset?.i)];
+    const i = Number(b?.dataset?.i);
+    const m = S.chat.messages[i];
     if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
-    dropParked();
-    forgetTurn();
-    const cleared = external;
-    const pending = target.preview();
+    if (summaryReplaceNeeded(m.content)) {
+      summaryReplace = { index: i, content: m.content };
+      render();
+      return;
+    }
+    summaryReplace = null;
+    await previewSummary(m.content);
+  },
+  'chat-summary-replace-cancel'() {
+    if (!summaryReplace) return;
+    summaryReplace = null;
     render();
-    await pending;
-    if (external !== cleared) return;
-    if (target.state.kind === 'verified') external.text = m.content;
-    if (!local() && el() && !el().hidden) render();
+  },
+  async 'chat-summary-replace-confirm'() {
+    const choice = summaryReplace;
+    summaryReplace = null;
+    if (!choice) return;
+    if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') { render(); return; }
+    const m = S.chat.messages[choice.index];
+    if (!m || m.role !== 'system' || m.content !== choice.content) { render(); return; }
+    if (!summaryReplaceNeeded(m.content)) { render(); return; }
+    await previewSummary(m.content);
   },
   'chat-local'() { destroy(); dropParked(); render(); },
   async 'chat-send'(b) {
