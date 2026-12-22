@@ -347,6 +347,37 @@ test('ordinary scans and older backends render no guessed hint even for shards a
   }
 });
 
+const insideHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-inside-library-hint" role="status">.*?<\/p>/)?.[0];
+const scanPayload = async (lang, payload) => {
+  requests.length = 0;
+  setLanguage(lang);
+  preview = payload;
+  input.value = 'C:\\synthetic-fixture';
+  render();
+  await actions['imp-scan']();
+  assert.deepEqual(requests, [{ path: input.value, confirm: false, only: [], replace: false }]);
+};
+test('source_inside_library previews fixed bilingual #559 handling guidance without blocking', async () => {
+  for (const lang of languages) {
+    const candidates = [withFiles('local/M', [['M-00001-of-00002.gguf'], ['M-00002-of-00002.gguf']])];
+    await scanPayload(lang, { candidates, folder_hint: null, source_inside_library: true });
+    const line = insideHintLine();
+    assert.ok(line, 'inside flag shows the preview hint');
+    assert.ok(line.includes(escHtml(t('msg.lib_import_inside'))));
+    requireGuidance(line, lang);
+    assert.ok(guidanceLine()?.includes(t('models.import_folder_guidance')), 'fixed no-write guidance remains');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/M'], replace: false });
+    assert.equal(insideHintLine(), undefined, 'preview hint clears after added');
+    for (const extra of [{ source_inside_library: false }, {}, { source_inside_library: 'true' }]) {
+      await scanPayload(lang, { candidates, folder_hint: null, ...extra });
+      assert.equal(insideHintLine(), undefined, 'ordinary/indeterminate previews keep no inside hint');
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    }
+  }
+});
+
 test('mixed_weights lists unlisted standard shard parts bilingually without claiming disk absence', async () => {
   for (const lang of languages) {
     const c = withFiles('local/MixedFlat', [
@@ -527,5 +558,43 @@ test('mixed_weights pre-review does not display backslash path-like names', asyn
     assert.equal(missingHintLine(), undefined, `${lang}: backslash path-like name must fall back instead of leaking a path`);
     assert.ok(!view.innerHTML.includes('secret') && !view.innerHTML.includes('folder\\secret'), 'backslash path text is not displayed');
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
+
+test('source_inside_library and mixed shard detail coexist bilingually without paths or blocking', async () => {
+  for (const lang of languages) {
+    const candidates = [withFiles('local/MixedFlat', [
+      ['private/secret/Model-00001-of-00003.gguf'],
+      ['private/secret/Model-00003-of-00003.gguf'],
+      ['Other-Q4_K_M.gguf'],
+    ])];
+    await scanPayload(lang, { candidates, folder_hint: 'mixed_weights', source_inside_library: true });
+    const inside = insideHintLine();
+    const missing = missingHintLine();
+    assert.ok(inside, 'inside-library preview hint renders');
+    assert.ok(missing, 'mixed shard missing-part hint renders on the same screen');
+    const group = t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['2'], total: 3 });
+    assert.ok(inside.includes(escHtml(t('msg.lib_import_inside'))));
+    assert.ok(missing.includes(group));
+    assert.ok(missing.includes(t('models.import_mixed_weights_missing_shards', { groups: group })));
+    requireGuidance(inside, lang);
+    if (lang === 'en') {
+      assert.match(missing, /does not prove the files are missing on disk/i);
+      assert.match(missing, /still continue with this preview/i);
+    } else {
+      assert.match(missing, /不表示磁盘上一定缺少文件/);
+      assert.match(missing, /仍可按当前预览导入/);
+    }
+    for (const line of [inside, missing]) {
+      assert.ok(!line.includes('private') && !line.includes('secret'), 'relative path prefix not displayed in hints');
+      const visible = line.replace(/<[^>]+>/g, '');
+      assert.ok(!visible.includes('C:') && !visible.includes('synthetic-fixture'), 'input path not displayed in hints');
+      assert.ok(!visible.includes('/') && !visible.includes('\\'), 'no path separator displayed in hint text');
+    }
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/MixedFlat'], replace: false });
+    assert.equal(insideHintLine(), undefined);
+    assert.equal(missingHintLine(), undefined);
   }
 });
