@@ -88,7 +88,13 @@ impl StrataPackShape {
     }
 }
 
-fn strata_shape_of_segment(segment: &str) -> Option<StrataPackShape> {
+enum ShapeLookup {
+    Unmatched,
+    Found(StrataPackShape),
+    Ambiguous,
+}
+
+fn strata_shape_of_segment(segment: &str) -> ShapeLookup {
     let lower = segment.to_ascii_lowercase();
     let words: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -120,27 +126,37 @@ fn strata_shape_of_segment(segment: &str) -> Option<StrataPackShape> {
     for (shape, matched) in found {
         if matched {
             if hit.is_some_and(|other| other != shape) {
-                return None;
+                return ShapeLookup::Ambiguous;
             }
             hit = Some(shape);
+        }
+    }
+    hit.map_or(ShapeLookup::Unmatched, ShapeLookup::Found)
+}
+
+/// A name/path hint for the Strata native-pack shape used only to word existing missing-companion errors.
+/// It reads path segments and the file name, never file contents; an ambiguous segment or conflicting
+/// segments answer `None` for the whole path so every caller falls back to the conservative Qwen4 check.
+pub fn strata_pack_shape_hint(name: &str) -> Option<StrataPackShape> {
+    let mut hit = None;
+    for segment in name.rsplit(['/', '\\']) {
+        match strata_shape_of_segment(segment) {
+            ShapeLookup::Ambiguous => return None,
+            ShapeLookup::Unmatched => continue,
+            ShapeLookup::Found(shape) => {
+                if hit.is_some_and(|other| other != shape) {
+                    return None;
+                }
+                hit = Some(shape);
+            }
         }
     }
     hit
 }
 
-/// A name/path hint for the Strata native-pack shape used only to word diagnostics.
-/// It reads the path segments and file name, never file contents; conflicting names
-/// answer `None` so every caller falls back to the conservative Qwen4 check.
-pub fn strata_pack_shape_hint(name: &str) -> Option<StrataPackShape> {
-    let mut hit = None;
-    for segment in name.rsplit(['/', '\\']) {
-        let Some(shape) = strata_shape_of_segment(segment) else { continue };
-        if hit.is_some_and(|other| other != shape) {
-            return None;
-        }
-        hit = Some(shape);
-    }
-    hit
+/// A non-Qwen4 shape hint for wording warnings; never a rejection by itself.
+pub fn non_qwen4_pack_shape_hint(name: &str) -> Option<StrataPackShape> {
+    strata_pack_shape_hint(name).filter(|shape| !shape.is_qwen4())
 }
 
 /// The words a companion's name uses. Matched as whole words of the file stem (`-`, `_`, `.` and a space separate

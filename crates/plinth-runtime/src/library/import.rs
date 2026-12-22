@@ -999,13 +999,6 @@ fn native_companion_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Cod
         let files = packs.iter().map(|f| base(f)).collect::<Vec<_>>().join(", ");
         return vec![Coded::new(Code::ImportStrataSidecarOnly).with("folder", dir.to_string_lossy().into_owned()).with("files", files)];
     };
-    if let Some(shape) = native::strata_pack_shape_hint(&format!("{}/{}", candidate.folder, *main))
-        .filter(|shape| !shape.is_qwen4())
-    {
-        return vec![Coded::new(Code::StrataShapeUnsupported)
-            .with("shape", shape.label())
-            .with("file", base(*main))];
-    }
     let mut missing: Vec<String> = Vec::new();
     if !candidate.files.iter().any(|f| native::ple_file(f).is_some()) {
         missing.push(native::PLE_FILES[0].to_string());
@@ -1019,6 +1012,12 @@ fn native_companion_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Cod
     }
     if missing.is_empty() {
         return Vec::new();
+    }
+    if let Some(shape) = native::non_qwen4_pack_shape_hint(&format!("{}/{}", candidate.folder, *main)) {
+        return vec![Coded::new(Code::StrataShapeUnsupported)
+            .with("shape", shape.label())
+            .with("file", base(*main))
+            .with("missing", missing.join(", "))];
     }
     vec![Coded::new(Code::ImportStrataCompanions).with("folder", dir.to_string_lossy().into_owned()).with("files", missing.join(", "))]
 }
@@ -1933,7 +1932,32 @@ mod tests {
         assert_eq!(w.code, Code::StrataShapeUnsupported, "{w:?}");
         assert_eq!(w.params["shape"], serde_json::json!("Inkling 2"));
         assert_eq!(w.params["file"], serde_json::json!("Inkling-2-Mini-SQ-10-abliterated.strata"));
-        assert!(!serde_json::to_string(&w.params).unwrap().contains("PLE-Q4"));
+        assert!(w.params["missing"].as_str().is_some_and(|m| m.contains(plinth_core::native::PLE_FILES[0])), "{w:?}");
+    }
+
+    #[test]
+    fn complete_qwen4_in_a_misleading_import_directory_has_no_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Inkling");
+        write(&src.join("model.strata"), &[0u8; 4000]);
+        write(&src.join(plinth_core::native::PLE_FILES[0]), &[0u8; 300]);
+        for name in plinth_core::native::TOKENIZER_FILES {
+            write(&src.join("tokenizer").join(name), b"{}");
+        }
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1);
+        assert!(scan.candidates[0].warnings.is_empty(), "{:?}", scan.candidates[0].warnings);
+    }
+
+    #[test]
+    fn ambiguous_strata_name_keeps_the_existing_companion_warning() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Inkling");
+        write(&src.join("Qwen4-Inkling.strata"), &[0u8; 4000]);
+        let scan = scan_import(&src).unwrap();
+        let w = &scan.candidates[0].warnings[0];
+        assert_eq!(w.code, Code::ImportStrataCompanions, "{w:?}");
+        assert!(w.params["files"].as_str().is_some_and(|f| f.contains(plinth_core::native::PLE_FILES[0])), "{w:?}");
     }
 
     /// Issues #75 and #94: a Strata package is one model. Its `MTP/` draft layer and its `Vision.strata` picture file
