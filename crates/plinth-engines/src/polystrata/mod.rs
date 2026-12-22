@@ -269,13 +269,40 @@ impl PolyStrataAdapter {
         fn is_real_file(path: &Path) -> bool {
             std::fs::symlink_metadata(path).is_ok_and(|m| !crate::reparse::metadata_is_link(path, &m) && m.file_type().is_file())
         }
-        fn complete_tokenizer(dir: &Path) -> bool {
+        /// The allowed complete tokenizer layout inside `dir`, relative with `/` separators.
+        fn complete_tokenizer_rel(dir: &Path) -> Option<&'static str> {
             let tokenizer = dir.join("tokenizer");
             if !is_real_dir(&tokenizer) {
-                return false;
+                return None;
             }
-            (is_real_dir(&tokenizer.join("tokenizer")) && is_real_file(&tokenizer.join("tokenizer").join("tokenizer.json")))
-                || is_real_file(&tokenizer.join("tokenizer.json"))
+            if is_real_dir(&tokenizer.join("tokenizer")) && is_real_file(&tokenizer.join("tokenizer").join("tokenizer.json")) {
+                return Some("tokenizer/tokenizer/tokenizer.json");
+            }
+            is_real_file(&tokenizer.join("tokenizer.json")).then_some("tokenizer/tokenizer.json")
+        }
+        /// A recorded artifact must stay inside this tokenizer folder, with no link/reparse point in
+        /// any component, and be a regular file. Returns its actual size.
+        fn artifact_file_size(dir: &Path, rel: &str) -> Option<u64> {
+            let components: Vec<_> = Path::new(rel).components().collect();
+            if components.is_empty() {
+                return None;
+            }
+            let mut current = dir.to_path_buf();
+            for (index, component) in components.iter().enumerate() {
+                let std::path::Component::Normal(name) = component else { return None; };
+                current.push(name);
+                let meta = std::fs::symlink_metadata(&current).ok()?;
+                if crate::reparse::metadata_is_link(&current, &meta) {
+                    return None;
+                }
+                if index + 1 == components.len() {
+                    return meta.file_type().is_file().then_some(meta.len());
+                }
+                if !meta.file_type().is_dir() {
+                    return None;
+                }
+            }
+            None
         }
         fn read_stamp(path: &Path) -> Option<plinth_core::fingerprint::Stamp> {
             use std::io::Read;
@@ -329,10 +356,23 @@ impl PolyStrataAdapter {
             if !normalized.sources.iter().any(|s| !expected.iter().any(|b| b.role == s.role)) {
                 continue;
             }
-            if !stamp.artifacts.iter().any(|a| a.path.replace(char::from(92), "/").ends_with("tokenizer.json")) {
+            let Some(tokenizer_rel) = complete_tokenizer_rel(&path) else { continue; };
+            if stamp.artifacts.is_empty() {
                 continue;
             }
-            if complete_tokenizer(&path) {
+            let mut records_tokenizer = false;
+            let mut complete = true;
+            for artifact in &stamp.artifacts {
+                let Some(size) = artifact_file_size(&path, &artifact.path) else { complete = false; break; };
+                if size != artifact.size {
+                    complete = false;
+                    break;
+                }
+                if artifact.path.replace(char::from(92), "/") == tokenizer_rel {
+                    records_tokenizer = true;
+                }
+            }
+            if complete && records_tokenizer {
                 return true;
             }
         }

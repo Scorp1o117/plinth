@@ -3286,6 +3286,25 @@ mod tests {
     #[cfg(not(any(windows, unix)))]
     fn make_dir_link(_link: &Path, _target: &Path) -> bool { false }
 
+    #[cfg(windows)]
+    fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+        std::fs::remove_dir(link)
+    }
+    #[cfg(not(windows))]
+    fn remove_dir_link(link: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(link)
+    }
+
+    fn remove_fixture_link(link: &Path, library_root: &Path, target: &Path) {
+        assert!(link.starts_with(library_root), "only a fixture link inside the test library is removed: {}", link.display());
+        let meta = std::fs::symlink_metadata(link).expect("the fixture link exists");
+        assert!(crate::reparse::metadata_is_link(link, &meta), "{} is the fixture link itself", link.display());
+        let before = snapshot_tree(target);
+        remove_dir_link(link).unwrap_or_else(|e| panic!("remove fixture link {}: {e}", link.display()));
+        assert!(std::fs::symlink_metadata(link).is_err(), "the fixture link {} is gone", link.display());
+        assert_eq!(snapshot_tree(target), before, "removing the fixture link left its target untouched");
+    }
+
     /// Issue #523 update hint: detect a prepared tokenizer made for any user model, for the old build only;
     /// preview and after reports say SmallRebuild without writing, preparing or authorizing anything.
     #[test]
@@ -3313,7 +3332,7 @@ mod tests {
         // 2. A tokenizer for another build (different version and exe hash) is not this build's prepared tokenizer.
         let other_inputs = adapter.tokenizer_inputs_for(&fx.other, Some(&fx.model)).unwrap();
         let other_out = crate::derived::derived_dir(&lib, EngineId::Polystrata, "tokenizer", &other_inputs).unwrap();
-        stamp_tokenizer_at(&other_out, &other_inputs, true);
+        stamp_tokenizer_at(&other_out, &other_inputs, false);
         assert!(adapter.has_prepared_tokenizer_for(&fx.other));
         assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "another build's tokenizer must not count");
         assert_eq!(preflight("only another build prepared").status, CompatStatus::NothingPrepared);
@@ -3349,10 +3368,62 @@ mod tests {
         assert!(fx.out.join("tokenizer/tokenizer/tokenizer.json").is_file(), "old prepared artifact is left as it was");
     }
 
-    /// Issue #523 update hint scan: only real library-local tokenizer-<16hex> folders with a complete
-    /// tokenizer and a valid stamp for this build count. `.partial`, unrelated names, damaged/oversized
-    /// records, missing outputs, links/reparse points and another build's stamp are ignored; one bad
-    /// record never hides a valid one.
+    fn write_tokenizer_with_recorded_extra(dir: &Path, inputs: &plinth_core::fingerprint::Inputs) -> (PathBuf, PathBuf) {
+        let tok = PathBuf::from("tokenizer/tokenizer/tokenizer.json");
+        let extra = PathBuf::from("tokenizer/tokenizer/merges.txt");
+        std::fs::create_dir_all(dir.join(tok.parent().unwrap())).unwrap();
+        std::fs::write(dir.join(&tok), b"{}").unwrap();
+        std::fs::write(dir.join(&extra), b"extra recorded output").unwrap();
+        plinth_core::fingerprint::write_stamp(dir, inputs, &[tok.clone(), extra.clone()]).unwrap();
+        (tok, extra)
+    }
+
+    /// Issue #523 / review r5011733344: a truncated recorded tokenizer must not be counted as a valid
+    /// prepared tokenizer by the update hint (tokenizer_status_for already reports it Stale).
+    #[test]
+    fn polystrata_update_hint_rejects_a_truncated_recorded_tokenizer() {
+        let fx = poly_hint_fixture();
+        let (tok, _extra) = write_tokenizer_with_recorded_extra(&fx.out, &fx.inputs);
+        assert!(fx.adapter.tokenizer_status_for(&fx.current, &fx.model).unwrap().1.usable());
+        assert!(fx.adapter.has_prepared_tokenizer_for(&fx.current));
+        std::fs::write(fx.out.join(&tok), b"x").unwrap();
+        let status = fx.adapter.tokenizer_status_for(&fx.current, &fx.model).unwrap().1;
+        assert!(matches!(status, plinth_core::fingerprint::Status::Stale { .. }), "{status:?}");
+        let target = poly_target();
+        let preview = fx.u.derived_preview(&fx.current, &target).expect("preview");
+        let after = fx.u.derived_after(&fx.current, &fx.other, &target).expect("after");
+        assert_eq!(
+            (fx.adapter.has_prepared_tokenizer_for(&fx.current), preview.status, after.status),
+            (false, CompatStatus::NothingPrepared, CompatStatus::NothingPrepared),
+            "a truncated recorded tokenizer must be ignored by the update hint: preview={preview:?} after={after:?}"
+        );
+    }
+
+    /// Issue #523 / review r5011733344: another output listed by the stamp being deleted must reject the
+    /// cache just as tokenizer_status_for does, not report SmallRebuild.
+    #[test]
+    fn polystrata_update_hint_rejects_a_deleted_recorded_extra_output() {
+        let fx = poly_hint_fixture();
+        let (_tok, extra) = write_tokenizer_with_recorded_extra(&fx.out, &fx.inputs);
+        assert!(fx.adapter.tokenizer_status_for(&fx.current, &fx.model).unwrap().1.usable());
+        std::fs::remove_file(fx.out.join(&extra)).unwrap();
+        let status = fx.adapter.tokenizer_status_for(&fx.current, &fx.model).unwrap().1;
+        assert!(matches!(status, plinth_core::fingerprint::Status::Stale { .. }), "{status:?}");
+        let target = poly_target();
+        let preview = fx.u.derived_preview(&fx.current, &target).expect("preview");
+        let after = fx.u.derived_after(&fx.current, &fx.other, &target).expect("after");
+        assert_eq!(
+            (fx.adapter.has_prepared_tokenizer_for(&fx.current), preview.status, after.status),
+            (false, CompatStatus::NothingPrepared, CompatStatus::NothingPrepared),
+            "a tokenizer missing a recorded output must be ignored by the update hint: preview={preview:?} after={after:?}"
+        );
+    }
+
+    /// Issue #523 update hint scan: only real library-local tokenizer-<16hex> folders with a valid
+    /// stamp for this build and every recorded artifact present with its recorded size count.
+    /// `.partial`, unrelated names, damaged/oversized records, missing/truncated outputs, escaping or
+    /// linked artifacts, links/reparse points and another build's stamp are ignored; one bad record
+    /// never hides a valid one.
     #[test]
     fn polystrata_update_hint_scan_ignores_partial_links_and_bad_records_without_hiding_valid() {
         let fx = poly_hint_fixture();
@@ -3387,18 +3458,32 @@ mod tests {
         let other_inputs = adapter.tokenizer_inputs_for(&fx.other, Some(&fx.model)).unwrap();
         let other_build_dir = derived.join("tokenizer-0000000000000005");
         stamp_tokenizer_at(&other_build_dir, &other_inputs, true);
+        // A truncated tokenizer, a deleted recorded extra output, and an artifact path escaping the tokenizer folder.
+        let truncated = derived.join("tokenizer-0000000000000009");
+        let (truncated_tok, _) = write_tokenizer_with_recorded_extra(&truncated, &fx.inputs);
+        std::fs::write(truncated.join(&truncated_tok), b"x").unwrap();
+        let missing_extra = derived.join("tokenizer-000000000000000a");
+        let (_, missing_extra_file) = write_tokenizer_with_recorded_extra(&missing_extra, &fx.inputs);
+        std::fs::remove_file(missing_extra.join(missing_extra_file)).unwrap();
+        let escaping = derived.join("tokenizer-000000000000000b");
+        let tok_rel = PathBuf::from("tokenizer/tokenizer/tokenizer.json");
+        std::fs::create_dir_all(escaping.join(tok_rel.parent().unwrap())).unwrap();
+        std::fs::write(escaping.join(&tok_rel), b"{}").unwrap();
+        std::fs::write(derived.join("outside.bin"), b"outside").unwrap();
+        plinth_core::fingerprint::write_stamp(&escaping, &fx.inputs, &[tok_rel.clone(), PathBuf::from("../outside.bin")]).unwrap();
 
         assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "no bad/unrelated entry may count as prepared");
         assert_eq!(fx.u.derived_preview(&fx.current, &target).expect("preview").status, CompatStatus::NothingPrepared);
 
         // Links/reparse points are not followed, whether the entry itself or its tokenizer folder is a link.
+        // Only the fixture's own link is removed, after proving the target tree is unchanged.
         let target_dir = lib.root().join("linked-tokenizer-target");
         stamp_tokenizer_at(&target_dir, &fx.inputs, true);
         let entry_link = derived.join("tokenizer-0000000000000006");
         let entry_linked = make_dir_link(&entry_link, &target_dir);
         if entry_linked {
             assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked tokenizer folder must be ignored");
-            std::fs::remove_dir(&entry_link).unwrap();
+            remove_fixture_link(&entry_link, lib.root(), &target_dir);
         } else {
             eprintln!("skipped entry junction assertion: this system could not make a directory link");
         }
@@ -3408,9 +3493,29 @@ mod tests {
         let inner_linked = make_dir_link(&tokenizer_link_dir.join("tokenizer"), &target_dir.join("tokenizer"));
         if inner_linked {
             assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked tokenizer/ directory must be ignored");
-            std::fs::remove_dir(tokenizer_link_dir.join("tokenizer")).unwrap();
+            remove_fixture_link(&tokenizer_link_dir.join("tokenizer"), lib.root(), &target_dir.join("tokenizer"));
         } else {
             eprintln!("skipped inner junction assertion: this system could not make a directory link");
+        }
+        // An artifact path with a linked directory inside the tokenizer folder is ignored too.
+        let artifact_link_dir = derived.join("tokenizer-000000000000000c");
+        std::fs::create_dir_all(artifact_link_dir.join(tok_rel.parent().unwrap())).unwrap();
+        std::fs::write(artifact_link_dir.join(&tok_rel), b"{}").unwrap();
+        let artifact_target = lib.root().join("linked-artifact-target");
+        std::fs::create_dir_all(&artifact_target).unwrap();
+        std::fs::write(artifact_target.join("out.bin"), b"linked artifact").unwrap();
+        let artifact_link = artifact_link_dir.join("tokenizer").join("tokenizer").join("linked");
+        let artifact_linked = make_dir_link(&artifact_link, &artifact_target);
+        if artifact_linked {
+            plinth_core::fingerprint::write_stamp(
+                &artifact_link_dir,
+                &fx.inputs,
+                &[tok_rel.clone(), PathBuf::from("tokenizer/tokenizer/linked/out.bin")],
+            ).unwrap();
+            assert!(!adapter.has_prepared_tokenizer_for(&fx.current), "a linked recorded artifact path must be ignored");
+            remove_fixture_link(&artifact_link, lib.root(), &artifact_target);
+        } else {
+            eprintln!("skipped artifact junction assertion: this system could not make a directory link");
         }
         // A symlinked build_stamp.json is not a regular stamp either (Unix symlink; Windows may refuse without privilege).
         #[cfg(unix)]
