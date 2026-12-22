@@ -1113,6 +1113,37 @@ fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<Str
         return Ok(if ok { exit::OK } else { exit::CHECK_FAILED });
     }
 
+    if id == plinth_engines::EngineId::Strata && only.is_none() {
+        let a = lib.adapter_for(id)?.dynamic();
+        let build = plinth_engines::install::download_build(a.as_ref(), &hw)?;
+        let updater = crate::engine_update::updater(&lib, &None)?;
+        let offer = updater.trusted_strata_pair_offer(build.backend, false)?;
+        let p = progress();
+        let t = Instant::now();
+        let installed = plinth_engines::strata::package_host::install_verified_strata_pair(&updater, &offer, &p)
+            .map_err(|e| -> Box<dyn std::error::Error> { Box::new(e) })?;
+        if out::json() {
+            out::print_json(json!({
+                "engine": id.as_str(),
+                "installed": ["strata-control", "engine"],
+                "folder": installed.build.root,
+                "version": installed.build.build.version,
+                "backend": installed.build.build.backend,
+                "reopened": installed.reopened,
+                "warning": installed.warning,
+                "seconds": t.elapsed().as_secs_f64(),
+            }))?;
+        } else {
+            println!("installed Strata verified packages in {:.1}s: {}", t.elapsed().as_secs_f64(), installed.build.root.display());
+            println!("    control: {} ({})", installed.control.root.display(), offer.control.source.name);
+            println!("    engine: {} ({})", installed.engine.root.display(), offer.engine.source.name);
+            if let Some(warning) = &installed.warning {
+                println!("    pair warning: {warning}");
+            }
+        }
+        return Ok(exit::OK);
+    }
+
     let p = progress();
     let t = Instant::now();
     match (only.as_deref(), id) {

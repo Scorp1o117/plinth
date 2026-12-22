@@ -144,6 +144,18 @@ pub struct EngineTarget {
     repo: &'static str,
 }
 
+/// The explicit Engine + Control package selection from the trusted Strata
+/// feed, with targets verified through the existing release/feed/manifest
+/// trust path. Neither package is installed or activated here.
+#[derive(Debug, Clone)]
+pub struct StrataPairOffer {
+    pub backend: Backend,
+    pub engine: crate::strata::packages::Asset,
+    pub engine_target: TargetFile,
+    pub control: crate::strata::packages::Asset,
+    pub control_target: TargetFile,
+}
+
 impl EngineTarget {
     pub fn download_bytes(&self) -> u64 {
         self.files.iter().filter(|f| f.trust != ChecksumTrust::Pinned || !f.name.ends_with(".py")).map(|f| f.size).sum()
@@ -364,6 +376,96 @@ impl Updater {
             .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
         let feed_text = self.strata_feed(feed_asset)?;
         self.strata_from(&rel, &f, &feed_text, backend)
+    }
+
+    /// Resolve the explicit Engine and Control packages for one host backend
+    /// from the trusted Strata feed. The signed feed and the existing signed
+    /// manifest trust path verify the targets; missing or ambiguous targets
+    /// stop with an error instead of guessing.
+    pub fn trusted_strata_pair_offer(
+        &self,
+        backend: Backend,
+        force: bool,
+    ) -> Result<StrataPairOffer> {
+        let (rel, f) = self.gh.release_latest(STRATA_REPO, force)?;
+        let feed_asset = rel
+            .assets
+            .iter()
+            .find(|a| a.name == "strata-feed.json")
+            .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
+        let feed_text = self.strata_feed(feed_asset)?;
+        let mut target = self.strata_from(&rel, &f, &feed_text, backend)?;
+        if target.files.iter().any(|f| !f.trust.is_trusted()) {
+            let signed = self.signed_manifest();
+            if signed.stops_the_walk() {
+                return Err(Error::Unsupported(signed.summary()));
+            }
+            if let Some(doc) = &signed.doc {
+                super::trust::apply_to_files(&mut target.files, EngineId::Strata, doc)
+                    .map_err(Error::Unsupported)?;
+            }
+        }
+        let catalog = crate::strata::packages::catalog(
+            crate::strata::packages::Feed::Main,
+            &rel.tag_name,
+            feed_text.as_bytes(),
+        )
+        .map_err(|e| Error::Unsupported(format!("The Strata feed was not a valid package catalog: {e}")))?;
+        let pick = |file: &TargetFile, kind: crate::strata::packages::Kind|
+            -> Result<crate::strata::packages::Asset> {
+                if !file.trust.is_trusted() {
+                    return Err(Error::Unsupported(format!(
+                        "The Strata feed target {} has no trusted checksum; nothing was installed.",
+                        file.name
+                    )));
+                }
+                let mut rows = catalog.iter().filter(|asset| {
+                    asset.source.name == file.name && asset.key.track.kind == kind
+                });
+                let asset = rows.next().ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "The Strata feed catalog does not list {} ({kind:?}).",
+                        file.name
+                    ))
+                })?;
+                if rows.next().is_some() {
+                    return Err(Error::Unsupported(format!(
+                        "The Strata feed catalog lists more than one {}; refusing to guess the target.",
+                        file.name
+                    )));
+                }
+                if asset.source.url != file.url
+                    || asset.source.size != file.size
+                    || Some(asset.source.sha256.as_str()) != file.sha256.as_deref()
+                {
+                    return Err(Error::Unsupported(format!(
+                        "The Strata feed target {} disagrees with its catalog asset; nothing was installed.",
+                        file.name
+                    )));
+                }
+                Ok(asset.clone())
+        };
+        let engine_target = target
+            .files
+            .iter()
+            .find(|file| file.name.starts_with("strata-q4-lite-"))
+            .cloned()
+            .ok_or_else(|| Error::Unsupported("The Strata feed returned no engine package.".into()))?;
+        let control_target = target
+            .files
+            .iter()
+            .find(|file| file.name.starts_with("strata-control-"))
+            .cloned()
+            .ok_or_else(|| Error::Unsupported("The Strata feed returned no Control package for this platform.".into()))?;
+        let engine = pick(&engine_target, crate::strata::packages::Kind::Q4Lite)?;
+        let control = pick(&control_target, crate::strata::packages::Kind::Control)?;
+        Ok(StrataPairOffer {
+            backend,
+            engine,
+            engine_target,
+            control,
+            control_target,
+        })
     }
 
     /// Verify a reused archive using the official metadata for the release that actually published it.

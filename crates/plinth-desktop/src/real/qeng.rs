@@ -793,6 +793,28 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
     a.install(&build, sink)
 }
 
+/// The existing engine install page's Strata path: pick the explicit Engine and
+/// Control packages from the trusted Strata feed, install them through the
+/// verified host, then register, reopen and recheck their out-of-package pair.
+fn ensure_verified_strata_installed(app: &Arc<App>, h: &AppHandle, root: &Path, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+    let a = make(app, root, EngineId::Strata).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let build = install::download_build(a.as_ref(), facts)?;
+    let updater = super::engupd::make_updater(app.as_ref(), root).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let offer = updater.trusted_strata_pair_offer(build.backend, false)?;
+    let total = offer.engine_target.size.saturating_add(offer.control_target.size);
+    if total > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
+        return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} verified package download ({} bytes). Reopen the install plan and confirm the current package.", label(EngineId::Strata), build.backend.label(), total)));
+    }
+    app.log(h, "info", "engines", format!("Installing Strata verified packages from the trusted feed: {} + {}", offer.control.source.name, offer.engine.source.name));
+    let installed = plinth_engines::strata::package_host::install_verified_strata_pair(&updater, &offer, sink)
+        .map_err(|e| plinth_engines::Error::Unsupported(e.to_string()))?;
+    if let Some(warning) = installed.warning {
+        app.log(h, "warn", "engines", format!("Strata pair registration warning: {warning}"));
+    }
+    app.log(h, "info", "engines", format!("Strata verified pair registered and reopened at {}", installed.build.root.display()));
+    Ok(installed.build)
+}
+
 /// Watches what the run writes. Past the room the library has left under `PLINTH_MAX_NEW_BYTES` it cancels the task and says
 /// why. `engines/` is not watched: an engine build is usually hardlinked from an existing one (no new bytes, but the file sizes
 /// would be counted); the runtime budget (`.budget.json`) and `downloads/` cover the engine downloads.
@@ -1212,7 +1234,11 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
                     eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+            if id == EngineId::Strata {
+                ensure_verified_strata_installed(&a2, &h2, &r2, &facts, approved_bytes, &sink)
+            } else {
+                ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+            }
         })
         .await
     };

@@ -1694,6 +1694,45 @@ pub fn install_verified_package(
     install_verified_prepared(updater, host, policy, store, asset, target, sink, budget)
 }
 
+/// The installed verified Engine + Control packages and their out-of-package
+/// pair registration, reopened and rechecked before being returned.
+pub struct InstalledStrataPair {
+    pub engine: Installed,
+    pub control: Installed,
+    pub build: crate::types::InstalledBuild,
+    pub warning: Option<String>,
+    pub reopened: bool,
+}
+
+/// Install the explicitly selected verified Engine and Control packages, then
+/// register and reopen their out-of-package pair record. Existing verified
+/// packages and an existing pair record are reused and rechecked, never
+/// overwritten or guessed.
+pub fn install_verified_strata_pair(
+    updater: &Updater,
+    offer: &crate::update::other::StrataPairOffer,
+    sink: &dyn Progress,
+) -> Result<InstalledStrataPair> {
+    let control = install_verified_package(updater, &offer.control, &offer.control_target, sink)?;
+    let engine = install_verified_package(updater, &offer.engine, &offer.engine_target, sink)?;
+    let activation = Activation {
+        package: engine.clone(),
+        control: Some(control.clone()),
+    };
+    let registered = crate::engine_build::strata_pair::register(updater, &activation, offer.backend)?;
+    let locked = crate::engine_build::strata_pair::reopen(updater, &activation, offer.backend)?;
+    locked.recheck()?;
+    let build = locked.build().clone();
+    let warning = locked.warning().map(str::to_owned).or(registered);
+    Ok(InstalledStrataPair {
+        engine,
+        control,
+        build,
+        warning,
+        reopened: true,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn install_verified_prepared(
     updater: &Updater,
