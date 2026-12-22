@@ -153,6 +153,10 @@ function html() {
     <p class="t-eyebrow">${esc(t('engines.custom_preview_eyebrow'))}</p>
     <h2 class="t-section" id="dce-t">${esc(t('engines.custom_preview_title'))}</h2>
     <p class="t-meta">${esc(t('engines.custom_preview_intro'))}</p>
+    <details>
+      <summary class="t-meta">${esc(t('engines.custom_binding_note_title'))}</summary>
+      <p class="t-meta">${esc(t('engines.custom_binding_note_body'))}</p>
+    </details>
     <div class="field">
       <label for="custom-engine-description">${esc(t('engines.custom_preview_description_label'))}</label>
       <textarea class="input mono" id="custom-engine-description" rows="10" spellcheck="false" autocomplete="off" aria-describedby="custom-engine-hint">${esc(state.description)}</textarea>
