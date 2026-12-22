@@ -540,6 +540,8 @@
   "downloads.this_download": "This download",
   "downloads.verifying_note": "100% only means the bytes arrived; the file is usable after it verifies and imports.",
   "engines.current_engine": "Current engine",
+  "engines.custom_binding_note_body": "This preview cannot prove the source of an existing binding, or determine whether this package is bound or verified. Unbinding clears only the local reference for this package in the current profile; it keeps the public package, original files, and other bindings. Starting needs separate authorization; unbinding is not uninstalling.",
+  "engines.custom_binding_note_title": "Binding and unbinding",
   "engines.custom_preview_check": "Preview",
   "engines.custom_preview_checking": "Checking the description...",
   "engines.custom_preview_choose_file": "Choose PEC file...",
