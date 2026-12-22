@@ -48,3 +48,9 @@ The adapter tests in `crates/plinth-desktop/tools/test-mcp-list-models.mjs`
 cover same-name profiles, rebinds and delayed responses. A future host must
 also demonstrate that its real switch, refresh and revocation events reach
 these boundaries before pending work can publish a result.
+
+Explicit confirmation and single execution for the first built-in tool,
+`plinth_list_models`, are specified separately in
+[`mcp-confirmed-tool.md`](mcp-confirmed-tool.md). That execution gate keeps this
+publication consent and adds exact tool and argument binding, cancellation,
+revocation and duplicate-execution refusal.
