@@ -7,6 +7,11 @@ on:
       - 'tools/engine-package/**'
       - '.github/workflows/engine-package.yml'
       - 'crates/plinth-engines/tests/fixtures/preview-slots.json'
+      - 'scripts/plugin_market/browse.py'
+      - 'scripts/plugin_market/catalog.py'
+      - 'scripts/plugin_market/link.py'
+      - 'scripts/plugin_market/preview.py'
+      - 'scripts/plugin_market/private_catalog.py'
 
 permissions:
   contents: read
