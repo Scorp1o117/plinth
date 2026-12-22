@@ -285,6 +285,25 @@ has one such gateway, and starting one instance never stops another.
 
 `GET /v1/models` lists every routed ID (each instance's `alias` and optional `model_alias`) and nothing else; put one
 of those names in `model` on `/v1/...` to route by name, or use `/i/<alias>/v1/...` to fix the instance by path.
+
+**Checking two streaming clients (local llama.cpp instances).**
+
+Use the `id` printed by `/v1/models` as `model` in each client. Run the two calls in separate terminals with the same
+`GATEWAY_URL`; both should print `data:` chunks and finish with `data: [DONE]`:
+
+    curl -N -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
+      -d '{"model":"agent","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Count from 1 to 40, separated by spaces."}]}'
+    curl -N -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
+      -d '{"model":"translate","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"Count from 1 to 40, separated by spaces."}]}'
+
+Interrupt or close one client mid-stream: only that request is cancelled (it gets no final `[DONE]`); the other keeps
+receiving chunks to `[DONE]`. Check recovery with `curl -s "$GATEWAY_URL/v1/models"` (both instances' ids still
+`loaded:true`) and `plinth instance list --json` (both still `running`); the cancelled alias answers a new request.
+To stop a whole instance instead, run `plinth instance stop agent --json` (or `translate`): its ids become
+`loaded:false`, calls naming it return 503 `instance_not_running`, and the other instance keeps running; restart only
+that alias with `plinth instance start agent --json` when needed. Do not use `plinth stop` to cancel one client
+request — it stops the gateway itself. These steps cover the two local llama.cpp instances above, not every engine.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until

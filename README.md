@@ -137,6 +137,16 @@ routes (each instance's alias and optional `model_alias`); put that name in `mod
 base URL printed by `plinth serve --instances`. The desktop app keeps its single-workspace-model flow; the full recipe
 is in [`docs/cli-for-agents.md`](docs/cli-for-agents.md).
 
+**Two clients at once.** Read each instance's routable id from `GET /v1/models` (its `alias`, or optional `model_alias`)
+and put that id in each client's `model` field — for example `agent` for one client and `translate` for the other in
+the recipe in `docs/cli-for-agents.md`. With `"stream":true` both streams can run concurrently. Interrupting or
+closing one client cancels only that request: the other stream still finishes with `data: [DONE]`, both instances stay
+`loaded:true` in `/v1/models` and `running` in `plinth instance list --json`, and the interrupted alias answers again.
+Stopping a whole instance is different: `plinth instance stop <alias>` sets its ids to `loaded:false`, calls naming it
+return 503 `instance_not_running`, and the other instance keeps running; `plinth instance start <alias>` brings it back.
+Do not use `plinth stop` to cancel one request — it stops the gateway. The streaming commands and recovery checks are
+in `docs/cli-for-agents.md`; they describe the local llama.cpp instances above, not every engine.
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
