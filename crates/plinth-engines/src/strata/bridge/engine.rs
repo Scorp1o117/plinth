@@ -176,6 +176,8 @@ pub(super) struct Frozen {
     watched: BTreeMap<PathBuf, FileStamp>,
     import: Option<registered::Import>,
     external: BTreeMap<PathBuf, String>,
+    draft_import: Option<registered::Import>,
+    draft_external: BTreeMap<PathBuf, String>,
     qwen: bool,
     proof: ContentProof,
 }
@@ -191,6 +193,8 @@ impl Frozen {
         watched: BTreeMap<PathBuf, FileStamp>,
         import: Option<registered::Import>,
         external: BTreeMap<PathBuf, String>,
+        draft_import: Option<registered::Import>,
+        draft_external: BTreeMap<PathBuf, String>,
         qwen: bool,
         proof: ContentProof,
     ) -> Result<Self> {
@@ -231,6 +235,8 @@ impl Frozen {
             watched,
             import,
             external,
+            draft_import,
+            draft_external,
             qwen,
             proof,
         })
@@ -242,6 +248,9 @@ impl Frozen {
         let p = &self.prepared;
         if let Some(import) = &self.import {
             import.recheck(&self.external)?;
+        }
+        if let Some(import) = &self.draft_import {
+            import.recheck(&self.draft_external)?;
         }
         for role in ["strata/engine", "strata/gguf-exe", "strata/vision-reader"] {
             if let Some(path) = p.artifacts.get(role) {

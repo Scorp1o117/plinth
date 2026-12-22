@@ -131,6 +131,66 @@ fn referenced_projector_ple_and_drafter_are_registered_inputs() {
     spec(&p, 18088).unwrap();
 }
 
+#[test]
+fn separately_imported_external_drafter_uses_its_own_record_and_locks() {
+    use crate::instances::DraftFileRef;
+
+    let f = Fixture::new();
+    let main_src = tempfile::tempdir().unwrap();
+    let main_file = fx::gguf(main_src.path(), "weights.gguf", true, 1);
+    let m = ModelFiles::from_gguf(&main_file).unwrap();
+    in_place(&f, main_src.path(), std::slice::from_ref(&main_file));
+    fx::stamp_strata_gguf(&f.lib, f._tmp.path(), &m);
+
+    let draft_src = tempfile::tempdir().unwrap();
+    let pack = draft_src.path().join("separate.pack");
+    fs::write(&pack, b"separate draft pack").unwrap();
+    let (draft_sha, draft_size) = sha256_file(&pack).unwrap();
+    let draft_folder = f.lib.root().join("models/local/example/draft-r1");
+    fs::create_dir_all(&draft_folder).unwrap();
+    let side = ImportSidecar {
+        schema: 1,
+        source_folder: draft_src.path().into(),
+        imported_unix: 0,
+        referenced: vec![ReferencedFile {
+            path: "separate.pack".into(),
+            absolute: pack.clone(),
+            sha256: draft_sha.clone(),
+            size: draft_size,
+        }],
+    };
+    fs::write(draft_folder.join(IMPORT_SIDECAR), serde_json::to_vec(&side).unwrap()).unwrap();
+    let draft_id = "local/example/draft-r1/separate.pack";
+    let (draft_path, draft_files) =
+        crate::manage::instance_draft_files(&f.lib, EngineId::Strata, draft_id).unwrap();
+    assert_eq!(draft_path, pack);
+    assert_eq!(draft_files, [pack.clone()]);
+
+    let mut r = f.qwen(&m, None);
+    r.instance.launch.draft_model = Some(draft_id.to_string());
+    r.instance.launch.draft_files = vec![DraftFileRef {
+        path: draft_path.to_str().unwrap().to_owned(),
+        sha256: draft_sha.clone(),
+        size_bytes: draft_size,
+    }];
+    r.options.draft_model = Some(draft_path.clone());
+    let plan = r.plan(&f.lib).unwrap();
+    assert_eq!(plan.identity.draft[0].path, draft_id);
+    assert_eq!(plan.identity.draft[0].sha256, draft_sha);
+    assert_eq!(plan.identity.draft[0].size_bytes, draft_size);
+    let draft_record = draft_folder.join(IMPORT_SIDECAR);
+    assert_eq!(
+        plan.launch.prepared.artifacts.get("strata/draft-import-record"),
+        Some(&draft_record)
+    );
+    assert_eq!(config(&plan, 18180)["draft_model"], serde_json::json!(pack));
+    assert!(crate::mtp::maintenance_lock(&pack).is_err());
+    assert!(crate::mtp::maintenance_lock(&draft_record).is_err());
+
+    fs::write(&draft_record, b"{}").unwrap();
+    assert!(spec(&plan, 18181).is_err());
+}
+
 #[cfg(target_os = "linux")]
 fn referenced_engine(f: &mut Fixture, root: &Path) {
     use crate::engine_build::{import_build, BuildMeta, LinkItem};

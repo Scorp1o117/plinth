@@ -29,6 +29,21 @@ pub(super) struct Import {
 
 impl Import {
     pub(super) fn open(lib: &Library, id: &str, files: &mut Files) -> Result<Option<Self>> {
+        Self::open_as(lib, id, "import-record", files)
+    }
+
+    /// A separately imported drafter carries its own record beside its own
+    /// library entry; keep that record distinct from the main model's record.
+    pub(super) fn open_draft(lib: &Library, id: &str, files: &mut Files) -> Result<Option<Self>> {
+        Self::open_as(lib, id, "draft-import-record", files)
+    }
+
+    fn open_as(
+        lib: &Library,
+        id: &str,
+        role: &str,
+        files: &mut Files,
+    ) -> Result<Option<Self>> {
         let (folder, _) = crate::manage::model_folder(lib, id);
         let record = folder.join(IMPORT_SIDECAR);
         if !record.is_file() {
@@ -44,7 +59,7 @@ impl Import {
             return Err("Invalid model import record".into());
         }
         let prefix = inside(&models, &folder)?;
-        files.insert("import-record".into(), record);
+        files.insert(role.into(), record);
         Ok(Some(Self { folder, prefix, side }))
     }
 
