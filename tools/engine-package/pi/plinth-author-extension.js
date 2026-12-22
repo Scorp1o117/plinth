@@ -162,11 +162,24 @@ function success(output) {
   };
 }
 
+const REFUSAL = "local author tool refused the request";
+
 function failure(text) {
   return {
     isError: true,
     content: [{ type: "text", text }],
     details: { error: text },
+  };
+}
+
+function refusal(action) {
+  const recovery = action === "verify"
+    ? "keep the received package text unchanged; check it is the full six-field public package (not a PEC, path or private field), then retry verify; for saved package text over the request limit use author.py pec."
+    : "keep your draft unchanged, fix the public overrides or profile fields/formats (templates lists allowed fields and formats), then retry preview or export.";
+  return {
+    isError: true,
+    content: [{ type: "text", text: `${REFUSAL}; ${recovery}` }],
+    details: { error: REFUSAL, recovery },
   };
 }
 
@@ -227,7 +240,7 @@ function runAuthor(action, body, signal) {
     child.on("error", () => finish(failure("local author tool unavailable")));
     child.on("close", (code) => {
       if (settled) return;
-      if (code !== 0) return finish(failure("local author tool refused the request"));
+      if (code !== 0) return finish(refusal(action));
       try {
         const output = JSON.parse(Buffer.concat(stdoutChunks).toString("utf8"));
         if (!isRecord(output) || output.action !== action) throw new Error("bad output");

@@ -385,6 +385,13 @@ try {
     assert.equal(result.isError, true, name);
     assert.equal(result.details.error, expected, name);
     assert.ok(!JSON.stringify(result).includes("PRIVATE"), name);
+    if (expected === "local author tool refused the request") {
+      assert.ok(result.content[0].text.includes("local author tool refused the request"), name);
+      assert.ok(result.content[0].text.includes(
+        name.startsWith("verify") ? "keep the received package text unchanged"
+          : "keep your draft unchanged"), name);
+      assert.ok(typeof result.details.recovery === "string" && result.details.recovery.length > 0, name);
+    }
   }
 
   const refused = await tool.execute("refused-1", {
@@ -395,6 +402,42 @@ try {
   assert.ok(!refused.content[0].text.includes("PRIVATE"));
   assert.ok(!refused.content[0].text.includes("Traceback"));
   assert.ok(!refused.content[0].text.includes("true"));
+  assert.ok(refused.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(refused.content[0].text.includes("retry preview or export"));
+  assert.ok(refused.details.recovery.includes("retry preview or export"));
+
+  const recoveryDraft = { ...adapter, name: "Draft Recovery",
+    executable: "bin/draft-recovery" };
+  const recoverySnapshot = JSON.stringify(recoveryDraft);
+  const recoveryGood = await tool.execute(
+    "recovery-good-export", { action: "export", overrides: recoveryDraft });
+  assert.equal(recoveryGood.isError, undefined);
+  const recoveryBadDraft = { ...recoveryDraft, executable: "../PRIVATE/BAD" };
+  const recoveryBadExport = await tool.execute(
+    "recovery-bad-export", { action: "export", overrides: recoveryBadDraft });
+  assert.equal(recoveryBadExport.isError, true);
+  assert.equal(recoveryBadExport.details.error, "local author tool refused the request");
+  assert.ok(recoveryBadExport.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(recoveryBadExport.details.recovery.includes("retry preview or export"));
+  assert.ok(!JSON.stringify(recoveryBadExport).includes("PRIVATE"));
+  assert.equal(JSON.stringify(recoveryDraft), recoverySnapshot);
+  const recoveryBadProfile = await tool.execute(
+    "recovery-bad-preview", { action: "preview", overrides: recoveryDraft,
+      profile: { ...profile, format: "PRIVATE-FORMAT" } });
+  assert.equal(recoveryBadProfile.isError, true);
+  assert.equal(recoveryBadProfile.details.error, "local author tool refused the request");
+  assert.ok(recoveryBadProfile.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(!JSON.stringify(recoveryBadProfile).includes("PRIVATE"));
+  const recoveryRetryPreview = parseSuccess(await tool.execute(
+    "recovery-retry-preview", { action: "preview", overrides: recoveryDraft, profile }));
+  assert.equal(recoveryRetryPreview.action, "preview");
+  assert.equal(recoveryRetryPreview.package.id, recoveryDraft.id);
+  const recoveryRetryExport = await tool.execute(
+    "recovery-retry-export", { action: "export", overrides: recoveryDraft });
+  assert.equal(recoveryRetryExport.isError, undefined);
+  assert.equal(recoveryRetryExport.content[0].text, recoveryGood.content[0].text);
+  console.log("recovery:", JSON.stringify({ draft_preserved: true,
+    retry_preview: true, retry_export: true, guidance: true }));
 
   const aborted = await tool.execute(
     "abort-1", { action: "cancel" }, AbortSignal.abort());

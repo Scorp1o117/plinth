@@ -233,7 +233,14 @@ combined stdout+stderr is capped at 64 KiB, timeout is 15 s, and `cancel` opens
 no stdin pipe. Abort before spawn never starts a process; abort/timeout/output
 overflow kills the child, destroys its pipes, removes listeners and clears its
 timer. Nonzero child exits and malformed outputs produce fixed sanitized
-errors without child stderr, model values, paths or tracebacks. Model
+errors without child stderr, model values, paths or tracebacks. A refused
+author edit keeps the fixed `details.error:"local author tool refused the
+request"` code and adds only fixed recovery guidance in the error content and
+`details.recovery` (keep the draft unchanged, correct public fields/formats
+using `templates`/`describe`, then retry preview or export); `verify` refusals
+give retry guidance for the full public package text and the offline
+`author.py pec` fallback for over-limit saved text, still without echoing input.
+Model
 `profile.build`/`profile.model` are display labels only and are never opened;
 `private_profile` and `selected_file` are neither in the schema nor accepted,
 so model input cannot select a local read path. It has no import, bind, launch,
