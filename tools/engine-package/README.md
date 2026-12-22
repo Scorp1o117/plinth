@@ -137,8 +137,13 @@ python3 -IBS tools/engine-package/pi_author.py export
 `export-preview` takes the same optional `overrides` as `export` and returns
 read-only metadata for the exact public package bytes `export` would emit,
 without writing, uploading, signing or authorizing anything: `filename` (the
-basename `<id>-<version>.json`), `bytes` (UTF-8 byte count), `sha256` (the
-SHA-256 of exactly those bytes) and the validated public `package`. Use it
+suggested basename `<id>-<version>.json`; if its first dot-separated component
+is a Windows reserved device name — `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`
+or `LPT1`–`LPT9`, matched case-insensitively — the basename is prefixed with
+`engine-`, so `con.demo` becomes `engine-con.demo-1.0.0.json`; other names are
+unchanged and package validation/bytes are untouched), `bytes` (UTF-8 byte
+count), `sha256` (the SHA-256 of exactly those bytes) and the validated public
+`package`. Use it
 before export to see the filename, size and digest to share and compare
 `sha256` with `describe.package_sha256`; after export, compare `bytes` and
 `sha256` with the saved package. Existing `describe`, `preview`, `pec` and

@@ -339,6 +339,29 @@ class PiAuthor(unittest.TestCase):
                 invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_export_preview_avoids_windows_reserved_filename_segments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            for name in ("con.demo", "aux.engine"):
+                adapter = dict(ADAPTER, id=name)
+                preview = json.loads(cli(TOOL, "export-preview",
+                                         data={"overrides": adapter}, cwd=cwd))
+                self.assertEqual(preview["filename"], f"engine-{name}-2.3.4.json")
+                self.assertEqual(preview["package"]["id"], name)
+                exported = json.loads(cli(TOOL, "export",
+                                          data={"overrides": adapter}, cwd=cwd))
+                raw = exported["text"].encode("utf-8")
+                self.assertEqual(preview["bytes"], len(raw))
+                self.assertEqual(preview["sha256"], sha256(raw).hexdigest())
+                self.assertEqual(preview["package"], json.loads(exported["text"]))
+                direct = json.loads(cli(AUTHOR, "export-preview", data={
+                    "package": preview["package"],
+                    "local": {"build": "PRIVATE"}}, cwd=cwd))
+                self.assertEqual(direct["filename"], preview["filename"])
+                self.assertEqual((direct["bytes"], direct["sha256"]),
+                                 (preview["bytes"], preview["sha256"]))
+                self.assertEqual(list(cwd.iterdir()), [])
+
     def test_cli_interop_changes_export_market_submit_fetch_browse_pec_verify(self):
         root = TOOL.resolve().parents[2]
         market = root / "scripts/plugin_market/private_catalog.py"

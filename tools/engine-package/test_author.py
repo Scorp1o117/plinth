@@ -64,6 +64,26 @@ class Author(unittest.TestCase):
                            ("model", ""), ("loopback", "0.0.0.0")]:
             call("preview", dict(request, profile=dict(profile, **{key: value})), invalid=True)
 
+    def test_export_filename_avoids_windows_reserved_names(self):
+        root = TOOL.resolve().parents[2]
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            module = import_module("tools.engine-package.author")
+        reserved = (("CON", "PRN", "AUX", "NUL")
+                    + tuple(f"COM{index}" for index in range(1, 10))
+                    + tuple(f"LPT{index}" for index in range(1, 10)))
+        for name in reserved:
+            mixed = "".join(c.upper() if i % 2 == 0 else c.lower()
+                            for i, c in enumerate(name))
+            for variant in {name, name.lower(), name.capitalize(), mixed}:
+                package = {"id": f"{variant}.demo", "version": "1.0.0"}
+                self.assertEqual(module.export_filename(package),
+                                 f"engine-{variant}.demo-1.0.0.json")
+        for name in ("con", "com0.demo", "com10.demo", "lpt0.demo", "lpt10.demo",
+                     "console.demo", "con-worker", "engine-con.demo", "demo.con",
+                     "firefly-demo"):
+            self.assertEqual(module.export_filename({"id": name, "version": "2.3.4"}),
+                             f"{name}-2.3.4.json")
+
     def test_local_preview_success_and_cancel_leave_no_binding(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

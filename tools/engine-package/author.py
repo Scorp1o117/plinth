@@ -140,9 +140,22 @@ def export_package(obj):
     return obj["package"]
 
 
+WINDOWS_RESERVED = frozenset(
+    ("CON", "PRN", "AUX", "NUL")
+    + tuple(f"COM{index}" for index in range(1, 10))
+    + tuple(f"LPT{index}" for index in range(1, 10)))
+
+
+def export_filename(package):
+    name = f"{package['id']}-{package['version']}.json"
+    if name.split(".", 1)[0].upper() in WINDOWS_RESERVED:
+        name = "engine-" + name
+    return name
+
+
 def export_preview(package):
     raw = encode(package)
-    return {"filename": f"{package['id']}-{package['version']}.json",
+    return {"filename": export_filename(package),
             "bytes": len(raw), "sha256": sha256(raw).hexdigest(),
             "package": package}
 

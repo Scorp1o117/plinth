@@ -107,25 +107,34 @@ market search firefly
 Before exporting, the optional read-only `export-preview` action in the author
 entry (`pi_author.py export-preview`, or `author.py export-preview` with the
 package/local export request) reports the recommended export filename (a safe
-basename `<id>-<version>.json`), UTF-8 byte count and SHA-256 of the bytes `export` would
-return, plus the validated public package. It writes no file and leaves the
-existing `describe`/`export` contracts unchanged; compare `sha256` with
+basename `<id>-<version>.json`; if its first dot-separated component is a
+Windows reserved device name — `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or
+`LPT1`–`LPT9`, matched case-insensitively — it is prefixed with `engine-`,
+so `con.demo` becomes `engine-con.demo-1.0.0.json` while other names stay
+unchanged), UTF-8 byte count and SHA-256 of the bytes `export` would return,
+plus the validated public package. It writes no file and leaves the existing
+`describe`/`export` contracts unchanged; compare `sha256` with
 `describe.package_sha256` and with the saved export bytes, save the unchanged
 export text under the returned recommended basename (or another chosen
 filename; bytes and `sha256` are unchanged), and use that same file for
 `submit_package`.
 导出前可选用作者条目的只读 `export-preview`（`pi_author.py export-preview`，或使用
 package/local 导出请求的 `author.py export-preview`），查看 `export` 将返回字节的
-建议文件名（安全基名 `<id>-<version>.json`）、UTF-8 字节数和 SHA-256，以及已校验的
-公开包。它不写文件、不改既有 `describe`/`export` 契约；用 `sha256` 对照
-`describe.package_sha256` 与保存后的导出字节，将未改动的导出文本按返回的建议文件名
-（或自选文件名，字节数与 `sha256` 不变）保存，并用同一文件执行 `submit_package`。
+建议文件名（安全基名 `<id>-<version>.json`；若其首个点分隔段为 Windows 保留设备名
+`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`，按大小写不敏感匹配并加
+`engine-` 前缀，例如 `con.demo` 变为 `engine-con.demo-1.0.0.json`，其他名称不变）、
+UTF-8 字节数和 SHA-256，以及已校验的公开包。它不写文件、不改既有 `describe`/`export`
+契约；用 `sha256` 对照 `describe.package_sha256` 与保存后的导出字节，将未改动的导出
+文本按返回的建议文件名（或自选文件名，字节数与 `sha256` 不变）保存，并用同一文件执行
+`submit_package`。
 
 ```sh
 printf '%s' '{"overrides":{"version":"2.0.0","formats":["gguf"]}}' |
   python3 -IBS tools/engine-package/pi_author.py export-preview
 # stdout: action "export-preview", filename "firefly-demo-2.0.0.json",
 # bytes and sha256 matching the unchanged bytes returned by export.
+# Windows reserved first segments get an engine- prefix
+# (con.demo -> engine-con.demo-1.0.0.json); normal names stay unchanged.
 ```
 
 `submit_package` first runs read-only `submit-preview`, which prints the public
