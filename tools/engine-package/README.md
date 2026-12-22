@@ -39,7 +39,7 @@ profile = {"build": "/opt/demo", "model": "/data/model.gguf", "port": 9300,
 print(author("preview", {"package": package, "profile": profile}))
 ```
 
-## Local Pi entry: adapt the template and preview or cancel
+## Local Pi entry: discover templates, adapt, preview, export, verify or cancel
 
 `pi_author.py` is the local JSON entry for a caller such as Pi. It starts from
 the fixed Firefly template, applies only public overrides (`id`, `version`,
@@ -50,12 +50,44 @@ persists an authorization. Every success response carries
 
 Run `python3 -IBS tools/engine-package/pi_author.py ACTION` from the repository
 root with Python 3.9 or newer; stdout is one JSON object and invalid input
-exits 2 on stderr. `describe` takes an optional `overrides` object (empty
-input describes the unchanged template) and returns the validated `package`
-and its PEC `description`. That description is the same value printed by
-`author.py pec` and the form accepted by `plinth engine preview --stdin FORMAT
---json`. The tool never opens any build, model or executable path while
-describing.
+exits 2 on stderr. For a first look at what is available, `templates` reads
+only the bundled template source and takes an empty request object. It returns
+the template's `id`, `version`, `name`, ready-to-use `overrides`, its own
+declared formats, the formats accepted by `preview`, and the required profile
+fields. Currently only the fixed Firefly template (`firefly-demo`) is listed:
+its `declared_formats` are `gguf` and `strata_pack`, while `formats` are the
+four formats accepted by preview validation (`gguf`, `strata_pack`,
+`basalt_pack`, `sherpa_onnx`). An undeclared format can still be previewed with
+`declared:false`; that is a description check, not an engine test. Future
+template additions with different required fields must update the extension's
+closed `profile` schema in sync (currently only `build`, `format`, `model`,
+`port`, `context`, `gpu_layers` are accepted); `templates` does not widen that
+schema.
+
+```sh
+printf '{}' | python3 -IBS tools/engine-package/pi_author.py templates
+```
+
+A minimal replayable preview of the unchanged Firefly template uses only
+display labels and does not open `build` or `model` or execute anything (the
+paths below are synthetic labels, not files to create):
+
+```sh
+printf '%s' '{"profile":{"build":"/synthetic/build","model":"/synthetic/model.gguf","port":9300,"context":2048,"gpu_layers":0,"format":"gguf"}}' |
+python3 -IBS tools/engine-package/pi_author.py preview
+```
+
+The result is a read-only mapping with `trust:"external"`,
+`support:"unknown"` and `declared:true`. Replacing `format` with
+`basalt_pack` previews the same template with `declared:false`, showing the
+difference between declared and previewable formats without running an engine
+or adding a binding; keep preview output private.
+
+`describe` takes an optional `overrides` object (empty input describes the
+unchanged template) and returns the validated `package` and its PEC
+`description`. That description is the same value printed by `author.py pec`
+and the form accepted by `plinth engine preview --stdin FORMAT --json`. The
+tool never opens any build, model or executable path while describing.
 
 ```sh
 printf '%s' '{"overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
@@ -106,9 +138,23 @@ python3 -IBS -c 'import json,sys; print(json.dumps({"package_text": sys.stdin.re
   python3 -IBS tools/engine-package/pi_author.py verify
 ```
 
-Because JSON escaping and the envelope count against the 16 KiB request limit,
-some valid public packages whose text is close to 16 KiB may not fit in this
-Pi request. Do not raise the limit; for such a package use the existing offline
+To produce a minimal replayable `received-package.json` from the export step
+above (the file holds only the public package text, unchanged):
+
+```sh
+printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py export |
+python3 -IBS -c 'import json,sys; sys.stdout.write(json.load(sys.stdin)["text"])' > received-package.json
+```
+
+Then the wrap/verify command above returns the same six-field PEC as
+`author.py pec < received-package.json`; it only checks, never executes,
+installs, submits or binds.
+
+Because JSON escaping and the envelope count against the 16 KiB **entire
+request** limit, some valid public packages whose text is close to 16 KiB may
+not fit in this Pi request. Do not raise the limit; for such a package use the
+existing offline
 `python3 -IBS tools/engine-package/author.py pec < received-public-package.json`
 entry to validate the package text and print the same PEC description.
 
@@ -154,9 +200,12 @@ for one session with:
 pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
-It registers one `plinth_author` tool with the `describe`, `preview`, `pec`,
-`export`, `verify` and `cancel` actions, mapping them to the existing
-`pi_author.py` entry. It uses
+It registers one `plinth_author` tool with the `describe`, `templates`,
+`preview`, `pec`, `export`, `verify` and `cancel` actions, mapping them to the
+existing `pi_author.py` entry. `templates` accepts only `action:"templates"`
+and returns each listed template's ready-to-use `overrides`, declared and
+previewable formats and required `profile_fields`; it reads only the bundled
+template source, writes nothing and never executes an engine. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
@@ -269,6 +318,13 @@ profile when mapped. The tool supplies loopback. Formats are declarations
 (`gguf`, `strata_pack`, `basalt_pack`, `sherpa_onnx` or an empty list).
 An unlisted format remains previewable. The portable checker covers a strict
 subset of PEC and has no evidence about an actual build.
+
+The native desktop tray-menu "Check local custom engine" entry added in #504
+offers the same four format choices, including `gguf`, and performs a separate
+read-only check of a user-selected PEC and executable with the 16 KiB PEC
+bound, a redacted summary and an explicit recheck/confirm step. It never saves
+a binding, registers, authorizes, starts or executes an engine; a previewable
+or declared format is only a validation result, not runtime evidence.
 
 For the Rust contract check, pipe the output of `pec` to the trusted
 `preview_pec` example with a format argument. It calls
