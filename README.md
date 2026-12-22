@@ -77,7 +77,7 @@ Also: optional LAN sharing with an admin page (off by default; no key needed on 
 2. **Choose a model.** Follow the first-run guide to search for a model or import a local one. Check compatibility before confirming a download.
 3. **Start chatting.** Start the model with the recommended settings. When it is ready, send your first message. To change the context length, open the model’s launch settings.
 
-If you placed a split GGUF by hand inside your library (`models/local/<model>/`), the desktop model list may not show it, and the import dialog refuses a folder already inside the library. [Hand-placed split GGUF: a read-only preview with an explicit path](docs/hand-placed-model-preview.md) explains how to check it with `plinth run <first-shard> --dry-run` without moving, copying or registering the files.
+If you placed a split GGUF by hand inside your library (`models/local/<model>/`), the desktop model list may not show it, and the import dialog refuses a folder already inside the library. [Hand-placed split GGUF: a read-only preview with an explicit path](docs/hand-placed-model-preview.md) explains how to check it with `plinth run <first-shard> --dry-run` without moving, copying or registering the files, or changing the list (quoted paths with spaces and standard split names included).
 
 ### On Linux (x86_64)
 
