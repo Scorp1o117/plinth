@@ -13,9 +13,9 @@ from scripts.plugin_market.preview import DEMO
 
 author = catalog.author
 USAGE = ("usage: browse.py DIR PROFILE FILE [PARAMS_JSON] [--query QUERY] [--format FORMAT] "
-         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE] [--json] or "
+         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE [--format-diff]] [--json] or "
          "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] "
-         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE] [--json] or "
+         "[--page N] [--page-size N] [--versions | --compare-old OLD_SHARE [--format-diff]] [--json] or "
          "browse.py DIR [PROFILE FILE [PARAMS_JSON]] [--query QUERY] [--format FORMAT] "
          "[--page N] [--page-size N] --pec")
 
@@ -145,6 +145,30 @@ def compare_selection(listed_catalog_id, catalog_id, selected, old_listed, old_s
     }
 
 
+def format_diff(result):
+    old_decl = result["declarations"]["old"]
+    new_decl = result["declarations"]["new"]
+    old_formats = list(old_decl.get("formats", []))
+    new_formats = list(new_decl.get("formats", []))
+    added = [value for value in new_formats if value not in old_formats]
+    removed = [value for value in old_formats if value not in new_formats]
+    return {
+        "direction": "old->new",
+        "old_share": result["old"]["share"],
+        "new_share": result["new"]["share"],
+        "old_formats": old_formats,
+        "new_formats": new_formats,
+        "added": added,
+        "removed": removed,
+        "changed": bool(added or removed),
+        "old_unknown": not old_formats,
+        "new_unknown": not new_formats,
+        "declaration_only": True,
+        "runtime_tested": False,
+        "unlisted_unknown": True,
+    }
+
+
 def write_bytes(stream, data):
     buffer = getattr(stream, "buffer", None)
     if buffer is not None:
@@ -240,6 +264,21 @@ def render_versions(result):
     return "\n".join(lines) + "\n"
 
 
+def render_format_diff(diff):
+    return [
+        "Format declarations (old -> new; declaration only, not runtime-tested):",
+        f"  old ({diff['old_share']}): {diff['old_formats']!r} "
+        f"(empty declaration unknown: {'yes' if diff['old_unknown'] else 'no'})",
+        f"  new ({diff['new_share']}): {diff['new_formats']!r} "
+        f"(empty declaration unknown: {'yes' if diff['new_unknown'] else 'no'})",
+        f"  added: {diff['added']!r}",
+        f"  removed: {diff['removed']!r}",
+        f"  changed: {'yes' if diff['changed'] else 'no'}",
+        "  note: unlisted or empty declarations remain unknown; "
+        "declarations do not prove runtime support.",
+    ]
+
+
 def render_compare(result):
     old = result["old"]
     new = result["new"]
@@ -256,6 +295,8 @@ def render_compare(result):
             lines.append(f"  {field}: {values['old']!r} -> {values['new']!r}")
     else:
         lines.append("  (no public declaration changes)")
+    if "format_diff" in result:
+        lines.extend(render_format_diff(result["format_diff"]))
     lines.append("No binding, authorization, installation, rollback, or consent token was issued.")
     return "\n".join(lines) + "\n"
 
@@ -407,7 +448,9 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
     as_json = "--json" in args
     as_pec = "--pec" in args
     as_versions = "--versions" in args
-    args = [arg for arg in args if arg not in ("--json", "--pec", "--versions")]
+    as_format_diff = "--format-diff" in args
+    args = [arg for arg in args
+            if arg not in ("--json", "--pec", "--versions", "--format-diff")]
     query, args = split_query(args)
     format_filter, args = split_format(args)
     page, page_size, args = split_page(args)
@@ -419,6 +462,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
         raise Unavailable("choose --versions or --compare-old, not both")
     if as_pec and compare_old is not None:
         raise Unavailable("choose --pec or --compare-old, not both")
+    if as_format_diff and compare_old is None:
+        raise Unavailable("--format-diff requires --compare-old")
     if as_versions or as_pec or compare_old is not None:
         author.require(len(args) in (1, 3, 4), USAGE)
     else:
@@ -513,6 +558,8 @@ def main(args, *, input_stream=None, output_stream=None, error_stream=None):
                         preview_selection(market, choice, profile, engine, params)
                     result = compare_selection(listed_catalog_id, catalog_id, selected,
                                                old_listed, compare_old, history, events, market)
+                    if as_format_diff:
+                        result["format_diff"] = format_diff(result)
                 else:
                     result = preview_selection(market, choice, profile, engine, params)
     except Unavailable:

@@ -512,6 +512,110 @@ class BrowseTest(unittest.TestCase):
         self.assertNotIn(str(self.profile), output)
         self.assertNotIn(SECRET.decode(), output)
         self.assertNotIn("confirmation", output)
+        self.assertNotIn("Format declarations", output)
+        self.assertNotIn("format_diff", view)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        # Optional explicit format declaration diff; default text/JSON stay unchanged.
+        diffed = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(diffed.returncode, 0, diffed.stderr)
+        diffed_view = json.loads(diffed.stdout)
+        for key, value in view.items():
+            self.assertEqual(diffed_view[key], value)
+        self.assertEqual(diffed_view["format_diff"], {
+            "direction": "old->new",
+            "old_share": SHARE,
+            "new_share": "alice/firefly-demo@2.0.0",
+            "old_formats": ["gguf", "strata_pack"],
+            "new_formats": ["gguf"],
+            "added": [],
+            "removed": ["strata_pack"],
+            "changed": True,
+            "old_unknown": False,
+            "new_unknown": False,
+            "declaration_only": True,
+            "runtime_tested": False,
+            "unlisted_unknown": True,
+        })
+        self.assertNotIn(str(self.root).encode(), diffed.stdout)
+        self.assertNotIn(SECRET, diffed.stdout)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        reverse = self.browse_compare_only(
+            "--json", "--compare-old", "alice/firefly-demo@2.0.0", "--format-diff",
+            data=b"1\n")
+        self.assertEqual(reverse.returncode, 0, reverse.stderr)
+        reverse_view = json.loads(reverse.stdout)
+        self.assertEqual((reverse_view["old"]["share"], reverse_view["new"]["share"]),
+                         ("alice/firefly-demo@2.0.0", SHARE))
+        self.assertEqual(reverse_view["format_diff"], {
+            "direction": "old->new",
+            "old_share": "alice/firefly-demo@2.0.0",
+            "new_share": SHARE,
+            "old_formats": ["gguf"],
+            "new_formats": ["gguf", "strata_pack"],
+            "added": ["strata_pack"],
+            "removed": [],
+            "changed": True,
+            "old_unknown": False,
+            "new_unknown": False,
+            "declaration_only": True,
+            "runtime_tested": False,
+            "unlisted_unknown": True,
+        })
+        self.assertEqual(self.snapshot(), before)
+
+        unchanged = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff", data=b"1\n")
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+        unchanged_view = json.loads(unchanged.stdout)
+        self.assertEqual(unchanged_view["change"], "same-package")
+        unchanged_diff = unchanged_view["format_diff"]
+        self.assertEqual((unchanged_diff["old_share"], unchanged_diff["new_share"]),
+                         (SHARE, SHARE))
+        self.assertEqual(unchanged_diff["old_formats"], ["gguf", "strata_pack"])
+        self.assertEqual(unchanged_diff["new_formats"], ["gguf", "strata_pack"])
+        self.assertEqual((unchanged_diff["added"], unchanged_diff["removed"]), ([], []))
+        self.assertFalse(unchanged_diff["changed"])
+        self.assertFalse(unchanged_diff["old_unknown"])
+        self.assertFalse(unchanged_diff["new_unknown"])
+        self.assertEqual(self.snapshot(), before)
+
+        text_diff = self.browse_compare_only(
+            "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(text_diff.returncode, 0, text_diff.stderr)
+        text_diff_out = text_diff.stdout.decode()
+        for label in (
+                "Format declarations (old -> new; declaration only, not runtime-tested):",
+                f"  old ({SHARE}): ['gguf', 'strata_pack'] "
+                "(empty declaration unknown: no)",
+                "  new (alice/firefly-demo@2.0.0): ['gguf'] "
+                "(empty declaration unknown: no)",
+                "  added: []",
+                "  removed: ['strata_pack']",
+                "  changed: yes",
+                "unlisted or empty declarations remain unknown",
+                "declarations do not prove runtime support"):
+            self.assertIn(label, text_diff_out)
+        self.assertNotIn(str(self.root), text_diff_out)
+        self.assertNotIn(SECRET.decode(), text_diff_out)
+        self.assertNotIn("confirmation", text_diff_out)
+        self.assertEqual(self.snapshot(), before)
+
+        requires = self.browse_compare_only("--json", "--format-diff", data=b"1\n")
+        self.assertEqual(requires.returncode, 1)
+        self.assertEqual(requires.stdout, b"")
+        self.assertIn(b"--format-diff requires --compare-old", requires.stderr)
+        cancel_diff = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff", data=b"\n")
+        self.assertEqual(cancel_diff.returncode, 0, cancel_diff.stderr)
+        self.assertEqual(json.loads(cancel_diff.stdout),
+                         {"status": "cancelled", "binding_written": False})
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
@@ -669,6 +773,19 @@ class BrowseTest(unittest.TestCase):
             "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
             "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
         })
+        cross_diff = self.browse_compare_only(
+            "--json", "--compare-old", "alice/other-demo@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(cross_diff.returncode, 0, cross_diff.stderr)
+        cross_diff_view = json.loads(cross_diff.stdout)
+        cross_format = cross_diff_view["format_diff"]
+        self.assertEqual((cross_format["old_share"], cross_format["new_share"]),
+                         ("alice/other-demo@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual(cross_format["old_formats"], ["gguf", "strata_pack"])
+        self.assertEqual(cross_format["new_formats"], ["gguf"])
+        self.assertEqual((cross_format["added"], cross_format["removed"]),
+                         ([], ["strata_pack"]))
+        self.assertTrue(cross_format["changed"])
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
@@ -686,6 +803,21 @@ class BrowseTest(unittest.TestCase):
             "executable": {"old": "bin/firefly", "new": "bin/firefly-v2"},
             "formats": {"old": ["gguf", "strata_pack"], "new": ["gguf"]},
         })
+        withdrawn_diff = self.browse_compare_only(
+            "--json", "--compare-old", SHARE, "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(withdrawn_diff.returncode, 0, withdrawn_diff.stderr)
+        withdrawn_diff_view = json.loads(withdrawn_diff.stdout)
+        self.assertTrue(withdrawn_diff_view["old"]["withdrawn"])
+        withdrawn_format = withdrawn_diff_view["format_diff"]
+        self.assertEqual((withdrawn_format["old_share"], withdrawn_format["new_share"]),
+                         (SHARE, "alice/firefly-demo@2.0.0"))
+        self.assertEqual((withdrawn_format["old_formats"],
+                          withdrawn_format["new_formats"]),
+                         (["gguf", "strata_pack"], ["gguf"]))
+        self.assertEqual((withdrawn_format["added"], withdrawn_format["removed"]),
+                         ([], ["strata_pack"]))
+        self.assertTrue(withdrawn_format["changed"])
         self.assertEqual(self.snapshot(), after_withdraw)
         self.assertEqual(list(self.profile.iterdir()), [])
 
@@ -700,6 +832,60 @@ class BrowseTest(unittest.TestCase):
         self.assertIn(b"unavailable:", unknown.stderr)
         self.assertIn(b"unknown old share", unknown.stderr)
         self.assertEqual(self.snapshot(), after_withdraw)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+        empty = json.loads(RAW)
+        empty["id"] = "empty-decl"
+        empty["name"] = "Empty Decl"
+        empty["engine"] = dict(empty["engine"], engine_id="empty-decl",
+                               executable="bin/firefly-empty", formats=[])
+        empty_raw = browser.author.encode(empty)
+        self.catalog("submit", "alice", sha256(empty_raw).hexdigest(), data=empty_raw)
+        bob = json.loads(RAW)
+        bob["id"] = "bob-demo"
+        bob["name"] = "Firefly Demo"
+        bob["engine"] = dict(bob["engine"], engine_id="bob-demo",
+                             executable="bin/firefly-bob", formats=["basalt_pack"])
+        bob_raw = browser.author.encode(bob)
+        self.catalog("submit", "bob", sha256(bob_raw).hexdigest(), data=bob_raw)
+        diff_before = self.snapshot()
+
+        empty_diff = self.browse_compare_only(
+            "--json", "--compare-old", "alice/empty-decl@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(empty_diff.returncode, 0, empty_diff.stderr)
+        empty_diff_view = json.loads(empty_diff.stdout)
+        empty_format = empty_diff_view["format_diff"]
+        self.assertEqual((empty_format["old_share"], empty_format["new_share"]),
+                         ("alice/empty-decl@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual((empty_format["old_formats"], empty_format["new_formats"]),
+                         ([], ["gguf"]))
+        self.assertEqual((empty_format["added"], empty_format["removed"]),
+                         (["gguf"], []))
+        self.assertTrue(empty_format["changed"])
+        self.assertTrue(empty_format["old_unknown"])
+        self.assertFalse(empty_format["new_unknown"])
+        self.assertTrue(empty_format["declaration_only"])
+        self.assertFalse(empty_format["runtime_tested"])
+        self.assertEqual(self.snapshot(), diff_before)
+
+        bob_diff = self.browse_compare_only(
+            "--json", "--compare-old", "bob/bob-demo@1.0.0", "--format-diff",
+            data=b"alice/firefly-demo@2.0.0\n")
+        self.assertEqual(bob_diff.returncode, 0, bob_diff.stderr)
+        bob_diff_view = json.loads(bob_diff.stdout)
+        bob_format = bob_diff_view["format_diff"]
+        self.assertEqual(bob_diff_view["change"], "different-id")
+        self.assertEqual((bob_format["old_share"], bob_format["new_share"]),
+                         ("bob/bob-demo@1.0.0", "alice/firefly-demo@2.0.0"))
+        self.assertEqual((bob_format["old_formats"], bob_format["new_formats"]),
+                         (["basalt_pack"], ["gguf"]))
+        self.assertEqual((bob_format["added"], bob_format["removed"]),
+                         (["gguf"], ["basalt_pack"]))
+        self.assertTrue(bob_format["changed"])
+        self.assertFalse(bob_format["old_unknown"])
+        self.assertFalse(bob_format["new_unknown"])
+        self.assertEqual(self.snapshot(), diff_before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_compare_old_rejects_changed_old_and_option_conflicts(self):
