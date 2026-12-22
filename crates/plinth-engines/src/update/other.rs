@@ -2139,11 +2139,12 @@ impl Updater {
                 format!("The downloaded Strata engine folder {message}: {}; it was not installed.", p.reason),
             )
         })?;
-        if info.version != t.version || info.backend != t.backend {
+        if info.version != t.version || !info.declares_backend(t.backend) {
+            let declared = info.backend_list();
             return Err(OFail::new(
                 "unpack",
-                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("expected {} {}, found {} {}", t.version, t.backend.label(), info.version, info.backend.label())),
-                format!("The Strata release lists {} {}, but its archive declares {} {}.", t.version, t.backend.label(), info.version, info.backend.label()),
+                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("expected {} {}, found {} {}", t.version, t.backend.label(), info.version, declared)),
+                format!("The Strata release lists {} {}, but its archive declares {} {}.", t.version, t.backend.label(), info.version, declared),
             ));
         }
         self.check_strata_control(t, &ctl_dir, info.min_runtime.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))?;

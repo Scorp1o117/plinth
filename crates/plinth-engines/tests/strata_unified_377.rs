@@ -150,6 +150,10 @@ fn engine_archive_name(version: &str, backend: Backend) -> String {
 
 fn unified_q4_package(version: &str, backend: Backend, min_runtime: Option<&str>, capture: &Path, engine_bytes: Vec<u8>, feature: Option<&str>) -> (Vec<u8>, Folder) {
     let (arch_backend, variant, archs) = kind_for(backend);
+    unified_q4_package_parts(version, arch_backend, variant, &archs, min_runtime, capture, engine_bytes, feature)
+}
+
+fn unified_q4_package_parts(version: &str, arch_backend: &str, variant: &str, archs: &[&str], min_runtime: Option<&str>, capture: &Path, engine_bytes: Vec<u8>, feature: Option<&str>) -> (Vec<u8>, Folder) {
     let build = format!(r#"{{"version":"{version}","commit":"synthetic-{version}","backend":"{arch_backend}","variant":"{variant}"}}"#);
     let strata = exe_name("strata");
     let vision = exe_name("strata-vision");
@@ -2156,4 +2160,104 @@ async fn failed_host_restart_reports_record_restore_failure_and_keeps_recoverabl
     assert!(lib.engines_dir(EngineId::Strata).join("active.json").is_file(), "the active pointer is still readable");
     host.shutdown().await;
     let _ = t;
+}
+
+/// A multi-family Windows HIP archive must validate the requested backend against every gfx family
+/// its signed manifest declares, not only the first one listed. The archive/feed here is synthetic
+/// metadata and fixture content; no real engine archive is downloaded or run.
+fn run_unified_update_with_manifest(
+    target: Backend,
+    arch_backend: &str,
+    variant: &str,
+    archs: &[&str],
+    feature: Option<&str>,
+    label: &str,
+) -> (tempfile::TempDir, Library, plinth_engines::update::UpdateReport) {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("lib");
+    let lib = Library::new(root.clone());
+    let capture = t.path().join("capture.log");
+    install_old_0183(&lib, &root, target);
+    let (engine, _) = unified_q4_package_parts(
+        "0.1.84",
+        arch_backend,
+        variant,
+        archs,
+        Some("0.1.84"),
+        &capture,
+        fake_engine(),
+        feature,
+    );
+    let control = control_archive("0.1.84", "0184");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (fx, files) = publish_release(
+        listener,
+        "v0.2.34",
+        "0.1.84",
+        target,
+        &engine,
+        &control,
+        "0.1.84",
+        Some("0.1.84"),
+        label,
+    );
+    let (u, _dl) = updater_for(&lib, &fx.base, files);
+    let report = u.update(EngineId::Strata, &UpdateOptions::default(), &NoProgress).unwrap();
+    (t, lib, report)
+}
+
+#[test]
+fn unified_hip_multi_family_update_matches_any_declared_family_in_any_order_and_rejects_bad_manifests() {
+    // RDNA 4 requested, while the archive lists RDNA 2 first: accepted through its declared gfx1201
+    // family, and the installed record keeps the requested RDNA 4 backend.
+    let (_t, lib, report) = run_unified_update_with_manifest(
+        Backend::HipRdna4, "hip", "rx9070", &["gfx1030", "gfx1201"], Some("strata_on_main"), "rdna4-second",
+    );
+    assert_eq!(report.outcome, UpdateOutcome::Updated, "{}", report.message);
+    assert_eq!(report.backend, Some(Backend::HipRdna4));
+    let new_dir = lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4");
+    let installed = engine_build::installed_from(&new_dir).expect("multi-family update installed its record");
+    assert_eq!(installed.build.backend, Backend::HipRdna4);
+    let json: serde_json::Value = serde_json::from_slice(&std::fs::read(new_dir.join("engine.json")).unwrap()).unwrap();
+    assert_eq!(json["backend"], "hip_rdna4", "{json}");
+
+    // Order swapped: RDNA 2 requested, while the archive lists RDNA 4 first. Its declared gfx1030
+    // family matches the requested backend and the persisted record stays RDNA 2.
+    let (_t, lib, report) = run_unified_update_with_manifest(
+        Backend::HipRdna2, "hip", "rdna2", &["gfx1201", "gfx1030"], Some("strata_on_main"), "rdna2-second",
+    );
+    assert_eq!(report.outcome, UpdateOutcome::Updated, "{}", report.message);
+    assert_eq!(report.backend, Some(Backend::HipRdna2));
+    let installed = engine_build::installed_from(&lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna2")).expect("swapped-order update installed its record");
+    assert_eq!(installed.build.backend, Backend::HipRdna2);
+
+    // The old dedicated package shape (one family, rx9070 variant) stays compatible.
+    let (_t, lib, report) = run_unified_update_with_manifest(
+        Backend::HipRdna4, "hip", "rx9070", &["gfx1200", "gfx1201"], Some("strata_on_main"), "old-dedicated",
+    );
+    assert_eq!(report.outcome, UpdateOutcome::Updated, "{}", report.message);
+    assert_eq!(report.backend, Some(Backend::HipRdna4));
+    assert!(lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4").exists());
+
+    // Missing target family: target RDNA 4 but archive declares only RDNA 2 and RDNA 3.
+    let (_t, lib, report) = run_unified_update_with_manifest(
+        Backend::HipRdna4, "hip", "rx9070", &["gfx1030", "gfx1100"], Some("strata_on_main"), "missing-rdna4",
+    );
+    assert_eq!(report.outcome, UpdateOutcome::Failed, "{}", report.message);
+    assert_eq!(report.failed_step.as_deref(), Some("unpack"), "{}", report.message);
+    assert!(report.message.contains("declares") && report.message.contains("RDNA 4"), "{}", report.message);
+    assert_eq!(report.active_version.as_deref(), Some("0.1.83"));
+    assert_eq!(engine_build::installed_builds(&lib, EngineId::Strata)[0].build.version, "0.1.83");
+    assert!(!lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4").exists());
+
+    // Wrong backend: target RDNA 4 but the archive declares CUDA 13 instead of HIP.
+    let (_t, lib, report) = run_unified_update_with_manifest(
+        Backend::HipRdna4, "cuda", "cuda13", &["sm_89"], Some("strata_on_main"), "wrong-cuda",
+    );
+    assert_eq!(report.outcome, UpdateOutcome::Failed, "{}", report.message);
+    assert_eq!(report.failed_step.as_deref(), Some("unpack"), "{}", report.message);
+    assert!(report.message.contains("declares") && report.message.contains("CUDA 13"), "{}", report.message);
+    assert_eq!(report.active_version.as_deref(), Some("0.1.83"));
+    assert_eq!(engine_build::installed_builds(&lib, EngineId::Strata)[0].build.version, "0.1.83");
+    assert!(!lib.build_dir(EngineId::Strata, "0.1.84-hip_rdna4").exists());
 }
