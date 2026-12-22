@@ -1885,3 +1885,241 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     f.restore();
   }
 });
+
+test('changing BYOK provider during a pending summary confirmation cancels the old ticket and isolates the new target', async () => {
+  const f = byokTurnFixture();
+  const oldProfile = { keyRef: 'ref-old-provider', baseUrl: 'https://old.invalid/v1', model: 'Old-M' };
+  const newProfile = { keyRef: 'ref-new-provider', baseUrl: 'https://new.invalid/v1', model: 'New-M' };
+  let releaseOldReview, releaseNewReview;
+  let prepares = 0, reviews = 0;
+  try {
+    f.setSaved(() => oldProfile);
+    f.setCheck(() => oldProfile);
+    f.setPrepare(() => `ticket-${++prepares}`);
+    f.setReview(() => {
+      reviews++;
+      if (reviews === 1) return new Promise(resolve => { releaseOldReview = resolve; });
+      if (reviews === 2) return new Promise(resolve => { releaseNewReview = resolve; });
+      return 'unexpected';
+    });
+    f.setCancel(() => false);
+    S.chat = {
+      messages: [{ role: 'system', content: '  OLD-TARGET-SUMMARY  ', done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
+    actions['chat-local']();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.match(f.html, /old\.invalid\/v1\/chat\/completions/);
+    f.type('  OLD-TARGET-ONLY  ');
+    f.button.click();
+    await f.settle();
+    await f.settle();
+    assert.deepEqual(f.seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: oldProfile.keyRef, text: '  OLD-TARGET-ONLY  ' }],
+      ['byok_review_turn', { id: 'ticket-1' }],
+    ]);
+
+    // Leaving Chat for Settings destroys the screen and retires the old ticket first.
+    chat.destroy();
+    await f.settle();
+    assert.deepEqual(f.seen.at(-1), ['byok_cancel_turn', { id: 'ticket-1' }]);
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    f.setSaved(() => newProfile);
+    f.setCheck(() => newProfile);
+    byokChanges.dispatchEvent(new Event('change'));
+
+    // The new target shows only the selected local summary, never the old target's draft or model.
+    const beforePreview = f.seen.length;
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.deepEqual(f.seen.slice(beforePreview).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.match(f.html, /new\.invalid\/v1\/chat\/completions/);
+    assert.doesNotMatch(f.html, /old\.invalid|Old-M|OLD-TARGET-ONLY/);
+    assert.equal(f.box.value, '  OLD-TARGET-SUMMARY  ');
+    assert.equal(f.html.includes('OLD-TARGET-ONLY'), false);
+
+    f.button.click();
+    await f.settle();
+    await f.settle();
+    assert.deepEqual(f.seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: newProfile.keyRef, text: '  OLD-TARGET-SUMMARY  ' }],
+      ['byok_review_turn', { id: 'ticket-2' }],
+    ]);
+    releaseOldReview('OLD-TARGET-LATE-REPLY');
+    await f.settle();
+    await f.settle();
+    assert.equal(f.html.includes('OLD-TARGET-LATE-REPLY'), false);
+    assert.equal(f.box.value, '  OLD-TARGET-SUMMARY  ');
+    releaseNewReview('NEW-TARGET-REPLY');
+    await f.settle();
+    await f.settle();
+    assert.equal(f.html.includes('NEW-TARGET-REPLY'), true);
+    assert.equal(f.html.includes('OLD-TARGET-LATE-REPLY'), false);
+    assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1);
+    assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_review_turn').map(([, req]) => req.id), ['ticket-1', 'ticket-2']);
+    assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_prepare_turn').map(([, req]) => req.keyRef), [oldProfile.keyRef, newProfile.keyRef]);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(chat.draftText(), 'local draft stays');
+  } finally {
+    actions['chat-local']();
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('changing Chat session during a pending summary confirmation keeps a late reply out of the new ticket', async () => {
+  const f = byokTurnFixture();
+  let releaseOldReview, releaseNewReview;
+  let prepares = 0, reviews = 0;
+  try {
+    f.setPrepare(() => `ticket-${++prepares}`);
+    f.setReview(() => {
+      reviews++;
+      if (reviews === 1) return new Promise(resolve => { releaseOldReview = resolve; });
+      if (reviews === 2) return new Promise(resolve => { releaseNewReview = resolve; });
+      return 'unexpected';
+    });
+    f.setCancel(() => false);
+    S.chat = {
+      messages: [{ role: 'system', content: '  OLD-SESSION-SUMMARY  ', done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
+    actions['chat-local']();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    f.type('  OLD-SESSION-ONLY  ');
+    f.button.click();
+    await f.settle();
+    await f.settle();
+    assert.deepEqual(f.seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SESSION-ONLY  ' }],
+      ['byok_review_turn', { id: 'ticket-1' }],
+    ]);
+
+    actions['chat-local']();
+    await f.settle();
+    assert.deepEqual(f.seen.at(-1), ['byok_cancel_turn', { id: 'ticket-1' }]);
+    clearChat();
+    S.chat = {
+      messages: [{ role: 'system', content: '  NEW-SESSION-SUMMARY  ', done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: 'new local draft' } });
+
+    const beforePreview = f.seen.length;
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.deepEqual(f.seen.slice(beforePreview).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.equal(f.box.value, '  NEW-SESSION-SUMMARY  ');
+    assert.equal(f.html.includes('OLD-SESSION-ONLY'), false);
+    assert.equal(f.html.includes('OLD-SESSION-SUMMARY'), false);
+
+    f.button.click();
+    await f.settle();
+    await f.settle();
+    assert.deepEqual(f.seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  NEW-SESSION-SUMMARY  ' }],
+      ['byok_review_turn', { id: 'ticket-2' }],
+    ]);
+    releaseOldReview('OLD-SESSION-LATE-REPLY');
+    await f.settle();
+    await f.settle();
+    assert.equal(f.html.includes('OLD-SESSION-LATE-REPLY'), false);
+    assert.equal(f.box.value, '  NEW-SESSION-SUMMARY  ');
+    releaseNewReview('NEW-SESSION-REPLY');
+    await f.settle();
+    await f.settle();
+    assert.equal(f.html.includes('NEW-SESSION-REPLY'), true);
+    assert.equal(f.html.includes('OLD-SESSION-LATE-REPLY'), false);
+    assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1);
+    assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_review_turn').map(([, req]) => req.id), ['ticket-1', 'ticket-2']);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(chat.draftText(), 'new local draft');
+  } finally {
+    actions['chat-local']();
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('actively edited summary reaches confirmation as the visible textarea text with normalized CRLF and intact Unicode', async () => {
+  reset();
+  chat.destroy();
+  S.instance = { state: 'stopped' };
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-edit-bytes', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let html, box, button;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  class BrowserTextarea extends EventTarget {
+    #value = '';
+    get value() { return this.#value; }
+    set value(v) { this.#value = String(v).replace(/\r\n?/g, '\n'); }
+  }
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new BrowserTextarea() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args?.req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') return 'ticket-edit-bytes';
+    if (cmd === 'byok_review_turn') return 'edit-bytes reply';
+    if (cmd === 'byok_cancel_turn') return false;
+    return invoke(cmd, args);
+  };
+  const selected = '  \t原始摘要 e\u0301𠮷😼\r\n第二行 a\u0308\r尾空格  ';
+  const visibleInitial = selected.replace(/\r\n?/g, '\n');
+  const appendedRaw = '\r\n追加组合 a\u0308 非BMP𠮷😼\r\n末行  \n  ';
+  const visibleEdited = visibleInitial + appendedRaw.replace(/\r\n?/g, '\n');
+  try {
+    S.chat = {
+      messages: [{ role: 'system', content: selected, done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
+    actions['chat-local']();
+    chat.render();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.equal(box.value, visibleInitial, 'textarea display normalizes selected CRLF/CR to LF');
+    assert.notEqual(box.value, selected);
+    box.value = box.value + appendedRaw;
+    assert.equal(box.value, visibleEdited, 'active edit exposes the normalized visible textarea text');
+    assert.notEqual(box.value, visibleInitial + appendedRaw);
+    box.dispatchEvent(new Event('input'));
+    assert.equal(seen.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    button.click();
+    await settle();
+    await settle();
+    const prepare = seen.find(([cmd]) => cmd === 'byok_prepare_turn');
+    assert.ok(prepare, 'Review must call byok_prepare_turn');
+    assert.equal(prepare[1].keyRef, profile.keyRef);
+    assert.equal(prepare[1].text, visibleEdited, 'confirmation text is the visible textarea text');
+    assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(visibleEdited, 'utf8')), true);
+    assert.equal(prepare[1].text.includes('\r'), false, 'no CR remains in edited text');
+    assert.equal(prepare[1].text.startsWith('  \t'), true, 'leading whitespace preserved');
+    assert.equal(prepare[1].text.endsWith('\n  '), true, 'trailing newline and spaces preserved');
+    assert.equal(prepare[1].text.includes('e\u0301'), true, 'combining acute stays decomposed');
+    assert.equal(prepare[1].text.includes('a\u0308'), true, 'combining diaeresis stays decomposed');
+    assert.equal(prepare[1].text.includes('\u00e9'), false);
+    assert.equal(prepare[1].text.includes('\u00e4'), false);
+    assert.equal(prepare[1].text.includes('𠮷'), true, 'non-BMP CJK preserved');
+    assert.equal(prepare[1].text.includes('😼'), true, 'non-BMP emoji preserved');
+    assert.deepEqual(seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited }],
+      ['byok_review_turn', { id: 'ticket-edit-bytes' }],
+    ]);
+    assert.match(html, /edit-bytes reply/);
+    assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(chat.draftText(), 'local draft stays');
+  } finally {
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
