@@ -192,7 +192,9 @@ mod confirmation;
 mod native;
 mod presenter;
 mod host;
-pub(crate) use host::{NativePresenter, TurnHost, TurnInstance};
+pub(crate) use host::TurnHost;
+#[cfg(not(test))]
+pub(crate) use host::{NativePresenter, TurnInstance};
 
 // One main WebView. A ticket can open the native question once. It is never
 // proof of consent. Keep cancellation addressable while the worker is waiting.

@@ -1421,7 +1421,7 @@ fn assert_rejected_replacement_text_revokes_old_confirmation(text: String) {
         let old_unaddressable = host.cancel(&owner, "old").is_err();
         release.wait();
         let review_result = review.join().unwrap();
-        assert_eq!(rejected, Err(super::INVALID));
+        assert_eq!(rejected, Err(INVALID));
         assert_eq!(posted.load(Ordering::SeqCst), 0, "rejected replacement must not send the old confirmation");
         assert_eq!(review_result, Err(CANCELLED));
         assert!(!live_after, "rejected replacement must revoke the old confirmation");
