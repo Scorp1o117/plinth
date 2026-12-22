@@ -18,7 +18,7 @@ import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../audio-host-options.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -885,6 +885,10 @@ export function render() {
   const draft = document.getElementById(customInputId());
   if (draft) draft.value = T.customDraft;
   else { T.customRole = null; T.customShow = false; T.customDraft = ''; }
+  const extUrl = document.getElementById('s-ext-url');
+  if (extUrl && T.extDraft) extUrl.value = T.extDraft.url;
+  const extProtocol = document.getElementById('s-ext-protocol');
+  if (extProtocol && T.extDraft) extProtocol.value = T.extDraft.protocol;
   if (existing) $('#project-body').replaceWith(existing);
   for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
   const project = $('#settings-project');
@@ -930,10 +934,17 @@ async function patch(p, msg = lz('settings.settings_saved')) {
   // left on screen describing settings that no longer exist.
   // `network_source` means the patch is the check's own suggested order (an explicit click), not a hand edit.
   if (NET.report && !p.network_source && SOURCE_KEYS.some((k) => k in p)) NET.kept = true;
-  try { S.settings = await api.setSettings(p); toast(msg); } catch (e) { toast(e.message, 'error'); S.settings = await api.settings(); }
+  let saved = true;
+  try { S.settings = await api.setSettings(p); toast(msg); }
+  catch (e) {
+    saved = false;
+    toast(e?.message || String(e), 'error');
+    try { S.settings = await api.settings(); } catch { /* keep the previous snapshot; the save error was already shown */ }
+  }
   // The effective source follows the setting, so the address field must not show the old one after a change.
   if (Object.prototype.hasOwnProperty.call(p, 'update_endpoint')) S.update = await api.updateStatus().catch(() => S.update);
   render();
+  return saved;
 }
 
 export const actions = {
@@ -995,17 +1006,21 @@ export const actions = {
   ...byokActions,
   async 'ext-add'(b) {
     if (T.extBusy) return;
+    const protocol = document.getElementById('s-ext-protocol')?.value || '';
+    const url = (document.getElementById('s-ext-url')?.value || '').trim();
     let next;
     try {
-      next = addExternalService(S.settings?.external_services || [], document.getElementById('s-ext-protocol')?.value || '', (document.getElementById('s-ext-url')?.value || '').trim());
+      next = addExternalService(S.settings?.external_services || [], protocol, url);
     } catch {
       return bad(b, t('external_services.invalid'));
     }
     if (!next.added) return toast(t('external_services.exists'), 'info');
     T.extBusy = true;
+    T.extDraft = { protocol, url };
     render();
-    try { await patch({ external_services: next.services }, t('external_services.added')); }
-    finally { T.extBusy = false; render(); }
+    try {
+      if (await patch({ external_services: next.services }, t('external_services.added'))) T.extDraft = null;
+    } finally { T.extBusy = false; render(); }
   },
   async 'ext-remove'(b) {
     if (T.extBusy) return;
@@ -1295,13 +1310,22 @@ export const actions = {
   async 'legacy-dismiss'() { await api.legacyDismiss(); S.legacy = { show: false }; notify('legacy'); },
 };
 
-export function onInput(e) { if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value; if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value; if (e.target?.id === customInputId()) T.customDraft = e.target.value; }
+export function onInput(e) {
+  if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value;
+  if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value;
+  if (e.target?.id === customInputId()) T.customDraft = e.target.value;
+  if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
+}
 export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
 export async function onChange(e) {
   const box = e.target;
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
   if (box.dataset?.cli === 'path') return cliPathChange(box);
+  if (box.id === 's-ext-protocol') {
+    T.extDraft = { ...(T.extDraft || { url: document.getElementById('s-ext-url')?.value || '' }), protocol: box.value };
+    return;
+  }
   // The unified API's own default for reasoning: a request that says nothing gets no thinking (off by default).
   if (box.dataset?.api) return patch({ api: { thinking_off_by_default: box.checked } });
   if (box.dataset?.dl) return downloadChange(box);

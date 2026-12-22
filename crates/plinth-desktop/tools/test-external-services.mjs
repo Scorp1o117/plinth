@@ -78,10 +78,16 @@ test('the Settings card registers through the existing settings command with met
 
   const add = settings.slice(settings.indexOf("async 'ext-add'"), settings.indexOf("async 'ext-remove'"));
   assert.ok(add.length > 0, 'the add action exists');
-  assert.match(add, /addExternalService\(S\.settings\?\.external_services \|\| \[\], document\.getElementById\('s-ext-protocol'\)\?\.value \|\| '', \(document\.getElementById\('s-ext-url'\)\?\.value \|\| ''\)\.trim\(\)\)/);
-  assert.match(add, /await patch\(\{ external_services: next\.services \}, t\('external_services\.added'\)\)/);
+  assert.match(add, /const protocol = document\.getElementById\('s-ext-protocol'\)\?\.value \|\| '';/);
+  assert.match(add, /const url = \(document\.getElementById\('s-ext-url'\)\?\.value \|\| ''\)\.trim\(\);/);
+  assert.match(add, /next = addExternalService\(S\.settings\?\.external_services \|\| \[\], protocol, url\)/);
+  assert.match(add, /T\.extDraft = \{ protocol, url \}/);
+  assert.match(add, /if \(await patch\(\{ external_services: next\.services \}, t\('external_services\.added'\)\)\) T\.extDraft = null;/);
   assert.doesNotMatch(add, /fetch\(|listModels|byok|api\.\w+\(|saveByok|XMLHttpRequest|WebSocket/i,
     'adding only saves settings through the existing patch path');
+  assert.match(settings, /if \(extUrl && T\.extDraft\) extUrl\.value = T\.extDraft\.url;/);
+  assert.match(settings, /if \(extProtocol && T\.extDraft\) extProtocol\.value = T\.extDraft\.protocol;/);
+  assert.match(settings, /try \{ S\.settings = await api\.settings\(\); \} catch \{/);
 
   const remove = settings.slice(settings.indexOf("async 'ext-remove'"), settings.indexOf('// ---- the network check'));
   assert.ok(remove.length > 0, 'the remove action exists');
