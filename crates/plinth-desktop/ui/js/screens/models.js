@@ -505,8 +505,9 @@ const MISSING_SHARD_LIMITS = { candidates: 8, files: 256, total: 64, groups: 2, 
  * already-returned preview candidates. This only says which parts the preview did not list, never
  * that files are absent on disk. Returns null when the metadata is insufficient or ambiguous, a
  * non-canonical shard-like or backslash-path name is present, duplicate part entries or
- * case-sensitive directory prefixes conflict, or output/computation limits would be exceeded; the
- * caller then keeps the existing generic shard advice.
+ * case-sensitive directory prefixes conflict, the same displayed basename occurs in distinct
+ * preview entries, or output/computation limits would be exceeded; the caller then keeps the
+ * existing generic shard advice.
  */
 function mixedWeightsMissingShards(candidates) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > MISSING_SHARD_LIMITS.candidates) return null;
@@ -526,6 +527,28 @@ function mixedWeightsMissingShards(candidates) {
     if (groups.size > 1) mixed.push(c);
   }
   if (!mixed.length) return null;
+  // The single global paragraph has no candidate label: if two preview entries carry the same
+  // displayed canonical shard basename (missing or complete), its detail cannot be attributed to
+  // one entry without guessing. Fall back to the existing generic shard advice instead.
+  const seenBases = new Set();
+  for (const c of candidates) {
+    const basesHere = new Set();
+    for (const f of c.files) {
+      if (f.kind !== 'model' || f.name.includes('\\')) continue;
+      const base = fileBase(f);
+      if (!base || !/\.gguf$/i.test(base) || /lora/i.test(base)) continue;
+      const m = STANDARD_SHARD_NAME.exec(base);
+      if (!m) continue;
+      const baseName = m[1];
+      const part = Number(m[2]);
+      const total = Number(m[3]);
+      if (!baseName || baseName.length > MISSING_SHARD_LIMITS.base || total < 2 || total > MISSING_SHARD_LIMITS.total || part < 1 || part > total) continue;
+      const key = baseName.toLowerCase();
+      if (seenBases.has(key)) return null;
+      basesHere.add(key);
+    }
+    for (const key of basesHere) seenBases.add(key);
+  }
   const found = [];
   for (const c of mixed) {
     const groups = new Map();

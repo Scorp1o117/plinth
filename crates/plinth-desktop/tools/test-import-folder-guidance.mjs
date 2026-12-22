@@ -434,10 +434,8 @@ test('mixed_weights incremental boundaries keep candidate and relative-prefix sh
     const one = withFiles('local/One', [['Model-00001-of-00002.gguf'], ['OtherOne.gguf']]);
     const two = withFiles('local/Two', [['Model-00002-of-00002.gguf'], ['OtherTwo.gguf']]);
     await scan(lang, 'mixed_weights', one, two);
-    const cross = missingHintLine();
-    assert.ok(cross, 'each mixed entry still shows its own missing part');
-    assert.ok(cross.includes(t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['2'], total: 2 })));
-    assert.ok(cross.includes(t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['1'], total: 2 })));
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')));
+    assert.equal(missingHintLine(), undefined, 'same displayed basename in distinct mixed entries falls back to generic shard advice');
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
 
     const splitDirs = withFiles('local/MixedFlat', [
@@ -460,6 +458,32 @@ test('mixed_weights incremental boundaries keep candidate and relative-prefix sh
     assert.ok(nested.includes(t('models.import_mixed_weights_missing_group', { base: 'SecretModel', parts: ['2', '3'], total: 3 })));
     assert.ok(!nested.includes('private') && !nested.includes('secret'), 'relative directories are not displayed');
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
+
+test('mixed_weights cross-candidate same displayed basename falls back bilingually', async () => {
+  const missingPart2 = withFiles('local/One', [['M-00001-of-00002.gguf'], ['OtherOne.gguf']]);
+  const missingPart1 = withFiles('local/Two', [['M-00002-of-00002.gguf'], ['OtherTwo.gguf']]);
+  const complete = withFiles('local/Two', [
+    ['M-00001-of-00002.gguf'],
+    ['M-00002-of-00002.gguf'],
+    ['OtherTwo.gguf'],
+  ]);
+  const completeOnly = withFiles('local/Two', [['M-00001-of-00002.gguf'], ['M-00002-of-00002.gguf']]);
+  const cases = [
+    ['complementary groups', missingPart2, missingPart1],
+    ['complementary groups swapped', missingPart1, missingPart2],
+    ['second group complete', missingPart2, complete],
+    ['second group complete only', missingPart2, completeOnly],
+    ['first group complete (order swapped)', complete, missingPart2],
+  ];
+  for (const lang of languages) {
+    for (const [name, first, second] of cases) {
+      await scan(lang, 'mixed_weights', first, second);
+      assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')), `${lang} ${name}: #564 generic shard advice remains`);
+      assert.equal(missingHintLine(), undefined, `${lang} ${name}: same displayed basename cannot be attributed to one entry`);
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    }
   }
 });
 
