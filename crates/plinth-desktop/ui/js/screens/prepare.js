@@ -10,7 +10,7 @@ import { launchNotice } from '../launchcheck.js';
 import { idOf, dropFits } from '../hub.js';
 import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
-import { libraryIdentity } from '../modelidentity.js';
+import { fileRoleKey, libraryIdentity } from '../modelidentity.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
@@ -173,6 +173,31 @@ function planReadBlock(r) {
   return `<div class="notice">${ico('loader').replace('class="icon', 'class="icon spin')}<span>${th('prepare.reading_model_files', { file: r.file || '', part: raw(r.part || 1), parts: raw(r.parts || 1) })}</span></div>
   <div class="bar" id="prep-read-bar" data-p="${pct.toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(pct * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('prepare.reading_progress')}"><i></i></div>
   <div class="split t-meta"><span id="prep-read-text">${t('prepare.reading_bytes', { done: fmtGb((r.bytes_done || 0) / 1e9), total: fmtGb((r.bytes_total || 0) / 1e9) })}</span><span>${esc(r.file || '')}</span></div>`;
+}
+
+/** The selected main file's explicit GGUF architecture, as a display hint. An exact library row wins because the
+ *  backend read that header; otherwise the card's own file or its GGUF architecture is used. Never guessed from a name. */
+function roleFileOf(cur, c, f) {
+  const listed = (librarySelection(cur)?.files || []).find((x) =>
+    (cur?.library_id && x.id === cur.library_id) ||
+    (x.name === (cur?.file || '') && (x.kind || 'model') === 'model'));
+  if (listed) return listed.gguf_arch ? listed : null;
+  if (f?.gguf_arch) return f;
+  if (c?.arch && (!f?.kind || f.kind === 'model') && /\.gguf$/i.test(String(f?.name || cur?.file || ''))) return { kind: 'model', gguf_arch: c.arch };
+  return null;
+}
+
+/** The model's purpose from an explicit GGUF architecture only (OCR / image generation). A display hint: it never
+ *  refuses a model, chooses an engine, or changes a launch. Unknown architectures show nothing here. */
+export function purposeNotice(file) {
+  const role = fileRoleKey(file);
+  if (role === 'assets.file_role_ocr') {
+    return `<div class="notice" id="model-purpose-ocr">${ico('eye')}<div class="grow"><p class="t-item">${esc(t('assets.file_role_ocr'))}</p><p class="t-meta">${esc(t('prepare.role_ocr_hint'))}</p></div></div>`;
+  }
+  if (role === 'assets.file_role_image') {
+    return `<div class="notice" id="model-purpose-image">${ico('assets')}<div class="grow"><p class="t-item">${esc(t('assets.file_role_image'))}</p><p class="t-meta">${esc(t('prepare.role_image_hint'))}</p></div></div>`;
+  }
+  return '';
 }
 
 /** What the engine of this run says it can read, as the plan carries it (issue #282): a plan is made before anything
@@ -548,6 +573,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
   const ident = libraryIdentity({ repo: c.repo, name: c.name, files: c.files }, c.name);
   const fileName = f?.name || ident.secondary;
   const quant = quantLabel(f?.quant || ident.quant);
+  const roleFile = roleFileOf(cur, c, f);
   el().innerHTML = `
   <div class="page-head">
     <div><p class="t-eyebrow">${t('prepare.eyebrow')}</p><h1 class="t-display" id="h-prepare" tabindex="-1">${t('common.prepare')}</h1></div>
@@ -563,6 +589,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${noticesHtml(plan)}
       ${pleChoiceBlock(cur, plan)}
       ${appControlNotice(S.settings)}
+      ${purposeNotice(roleFile)}
       ${multimodalHtml(plan, true)}
       <div class="field"><label for="loc">${t('common.location')} <span class="hint">${t('prepare.models_and_temporary_download_files')}</span></label><select class="input" id="loc" ${busy ? 'disabled' : ''}>${volumeOptions(root)}</select></div>
       ${busy ? '' : spacePanel(plan)}

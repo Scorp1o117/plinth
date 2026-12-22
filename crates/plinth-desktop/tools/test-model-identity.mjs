@@ -114,14 +114,23 @@ test('a partial entry never throws and still says something', () => {
 });
 
 test('only explicit model architectures identify OCR and image generation', () => {
-  for (const gguf_arch of ['deepseekocr', ' DeepSeek-OCR ', 'dots_ocr', 'dotsocr', 'paddleocr_vl', 'glmocr']) {
+  for (const gguf_arch of ['deepseekocr', ' DeepSeek-OCR ', 'dots_ocr', 'dotsocr', 'paddleocr_vl', 'paddleocr', 'glmocr']) {
     assert.equal(fileRoleKey({ kind: 'model', gguf_arch }), 'assets.file_role_ocr');
   }
-  for (const gguf_arch of ['flux', 'sd1', 'sd2', 'sd3', 'SDXL', 'stable-diffusion', 'qwen_image', 'qwen-image']) {
+  for (const gguf_arch of ['flux', 'sd1', 'sd2', 'sd3', 'SDXL', 'stable-diffusion', 'qwen_image', 'qwen-image', 'qwen_image21']) {
     assert.equal(fileRoleKey({ kind: 'model', gguf_arch }), 'assets.file_role_image');
   }
   for (const gguf_arch of [null, undefined, {}, '', 'future-ocr', 'flux-unknown', 'qwen3vl', 'llada', 'clip']) {
     assert.equal(fileRoleKey({ name: 'OCR-Flux.gguf', gguf_arch }), 'assets.file_role_model');
+  }
+});
+
+test('shared model architectures do not establish OCR or image generation on their own', () => {
+  // Upstream headers: DeepSeek-OCR and Unlimited-SVG (image-to-SVG) both use `deepseek2-ocr`;
+  // dots.ocr uses `qwen2`; GLM-OCR uses `glm4`; an image GGUF can carry `lumina2` (also a text family).
+  // These remain generic model files rather than being claimed as OCR or image generation.
+  for (const gguf_arch of ['deepseek2-ocr', 'qwen2', 'glm4', 'lumina2', 'qwen_image_layered']) {
+    assert.equal(fileRoleKey({ name: 'OCR-Flux.gguf', gguf_arch }), 'assets.file_role_model', gguf_arch);
   }
 });
 
