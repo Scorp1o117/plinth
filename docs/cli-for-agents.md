@@ -255,20 +255,26 @@ flags take a `/`-style folder, for example `--library ~/Plinth`.
 
 **Instances: several models on one gateway (0.1.9).**
 
-Create two definitions, start one instance-mode gateway and keep it running, then start both aliases in another
-terminal. A library has one such gateway, and starting one instance never stops another.
+The models and a build of their engine must already be installed in the library (`plinth models list` and
+`plinth engine list`); `plinth instance create` writes definitions and installs or starts nothing. Create two
+definitions, start one instance-mode gateway and keep it running, then start both aliases in another terminal. All
+commands below use the same library: `--library <dir>` or `PLINTH_LIBRARY` when you set one, else the library the app
+uses — pass the same `--library` to `serve` and every `instance` command if you use a non-default library. A library
+has one such gateway, and starting one instance never stops another.
 
     plinth instance create agent --model Qwen/Qwen3-0.6B-GGUF/main/Qwen3-0.6B-Q8_0.gguf --json       # definition only; starts nothing
     plinth instance create translate --model Qwen/Qwen3-1.7B-GGUF/main/Qwen3-1.7B-Q8_0.gguf --json
-    plinth serve --instances --library D:\Plinth      # keep running; the gateway owns the instance processes
-    # in a second terminal:
+    plinth serve --instances                           # keep running; the gateway owns the instance processes
+    # in a second terminal (the same --library if you pass one):
     plinth instance start agent --json
     plinth instance start translate --json             # both run at once; neither stops the other
     plinth instance list --json                       # state, port, alias and model_alias of each row
-    curl -s http://127.0.0.1:17870/v1/models            # every name /v1 routes: each alias and model_alias
-    curl -s http://127.0.0.1:17870/v1/chat/completions -H 'Content-Type: application/json' \
+    # set GATEWAY_URL to the base URL printed by `plinth serve --instances` (e.g. http://127.0.0.1:17870):
+    GATEWAY_URL='<gateway-url>'
+    curl -s "$GATEWAY_URL/v1/models"                    # every name /v1 routes: each alias and model_alias
+    curl -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
       -d '{"model":"agent","messages":[{"role":"user","content":"hi"}]}'
-    curl -s http://127.0.0.1:17870/v1/chat/completions -H 'Content-Type: application/json' \
+    curl -s "$GATEWAY_URL/v1/chat/completions" -H 'Content-Type: application/json' \
       -d '{"model":"translate","messages":[{"role":"user","content":"hi"}]}'
     plinth instance stop translate --json
     plinth instance stop agent --json

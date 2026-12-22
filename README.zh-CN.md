@@ -126,11 +126,13 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 网关会把它们转成当前引擎读的字段（llama.cpp 的聊天模板）；Strata、PolyStrata 和 Basalt 在启动时决定是否思考，
 请求改不了。`GET /health` 会说明是哪种。详见 [`docs/cli-for-agents.md`](docs/cli-for-agents.md)。
 
-**同时运行多个模型。** 要让两个或多个已登记的本地实例常驻在同一个网关后面，用 `plinth instance create` 写实例定义，
-用 `plinth serve --instances` 启动服务这些定义的网关，再用 `plinth instance start <别名>` 分别启动它们；启动其中一个
-不会停掉另一个。`GET /v1/models` 会列出 `/v1` 实际接受的全部模型名（每个实例的 `alias` 和可选的 `model_alias`），
-把其中的名字填进请求的 `model` 就能按名选择实例，也可以用 `/i/<别名>/v1/...` 按路径固定实例。桌面端仍只运行工作区里的
-一个模型；完整步骤见 [`docs/cli-for-agents.md`](docs/cli-for-agents.md) 的 Instances 一节。
+**同时运行多个模型。** 要让两个或多个已登记的本地实例常驻在同一个网关后面，用 `plinth instance create` 写实例定义
+（模型和对应引擎的构建必须已经装在那个库里），用 `plinth serve --instances` 启动服务这些定义的网关，再用
+`plinth instance start <别名>` 分别启动它们；启动其中一个不会停掉另一个。所有命令都用同一个库（设置了
+`--library <目录>` 或 `PLINTH_LIBRARY` 就用它，否则用应用当前的库）。`GET /v1/models` 会列出 `/v1` 实际接受的全部
+模型名（每个实例的 `alias` 和可选的 `model_alias`），把其中的名字填进请求的 `model` 就能按名选择实例，请求地址用
+`plinth serve --instances` 打印的基地址；也可以用 `/i/<别名>/v1/...` 按路径固定实例。桌面端仍只运行工作区里的一个
+模型；完整步骤见 [`docs/cli-for-agents.md`](docs/cli-for-agents.md) 的 Instances 一节。
 
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
