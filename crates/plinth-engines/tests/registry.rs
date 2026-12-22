@@ -309,6 +309,44 @@ async fn create_refuses_duplicates_and_remove_refuses_a_running_instance() {
     reg.create(definition("scribe", Some("scribe-3b")))
         .await
         .expect("a fresh alias");
+    // The reverse cross-collision: a new instance alias may not take an existing
+    // model_alias (section 4.1: one id, one owner), and the refusal changes neither the
+    // original record nor its route.
+    let scribe = reg.store().get("scribe").expect("scribe's definition");
+    let scribe_path = reg.store().path("scribe").expect("scribe's path");
+    let scribe_bytes = std::fs::read(&scribe_path).expect("scribe's file");
+    let reverse = reg
+        .create(definition("scribe-3b", Some("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(reverse.status, 409);
+    assert_eq!(reverse.code, "instance_alias_conflict");
+    assert_eq!(
+        reverse.params.get("alias").and_then(|v| v.as_str()),
+        Some("scribe-3b")
+    );
+    assert_eq!(
+        reverse.params.get("other").and_then(|v| v.as_str()),
+        Some("scribe")
+    );
+    assert!(
+        reg.runner_handle("scribe-3b").await.is_none(),
+        "a refused create left no runner for the taken model_alias"
+    );
+    assert!(
+        !reg.store().exists("scribe-3b"),
+        "a refused create wrote no definition"
+    );
+    assert_eq!(
+        reg.store().get("scribe").expect("scribe still readable"),
+        scribe,
+        "the refused create did not edit the original record"
+    );
+    assert_eq!(
+        std::fs::read(&scribe_path).expect("scribe's file still readable"),
+        scribe_bytes,
+        "the refused create did not rewrite the original file"
+    );
     let map = reg.snapshot().await;
     assert_eq!(
         map.route_model(Some("scribe-3b")),
