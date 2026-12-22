@@ -2,7 +2,9 @@
 
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -17,6 +19,9 @@ IMPACT = (
     "it keeps the stored public package bytes, other bindings and other profiles, and the "
     "selected file. It is not start authorization and is not an uninstall."
 )
+CONFLICT = ("binding storage conflict or incomplete transaction; preserve the profile "
+            "and inspect it")
+GENERIC = "check the local file and private profile"
 
 
 class RevokePreviewTests(unittest.TestCase):
@@ -91,6 +96,170 @@ class RevokePreviewTests(unittest.TestCase):
             self.assertNotIn(profile_a.name.encode(), raw_b)
             self.assertNotIn(profile_empty.name.encode(), raw_b)
             self.assertEqual(list(profile_empty.iterdir()), [])
+
+    def _run(self, profile, action, *args, raw=b""):
+        return subprocess.run(
+            [sys.executable, "-IBS", str(TOOL), action, str(profile), DIGEST,
+             *map(str, args)], input=raw, capture_output=True, check=False, timeout=15)
+
+    def _bind(self, profile, engine):
+        preview = self._run(profile, "preview", engine, raw=RAW)
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        token = json.loads(preview.stdout)["confirmation"]
+        imported = self._run(profile, "import", engine, "--confirm", token, raw=RAW)
+        self.assertEqual(imported.returncode, 0, imported.stderr)
+
+    def _snapshot(self, root, *, include_bytes=True):
+        result = {}
+        for path in [root, *sorted(root.rglob("*"))]:
+            info = path.lstat()
+            data = path.read_bytes() if include_bytes and path.is_file() else None
+            result[path.relative_to(root)] = (
+                info.st_mode, info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, data)
+        return result
+
+    def _rejected(self, proc, root):
+        self.assertEqual(proc.returncode, 1)
+        self.assertEqual(proc.stdout, b"")
+        self.assertNotIn(b"Traceback", proc.stderr)
+        for value in (str(root), "PRIVATE"):
+            self.assertNotIn(value.encode(), proc.stderr)
+
+    def test_revoke_preview_distinguishes_absent_from_corrupt_and_incomplete_store(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expected = {"bound": False, "sha256": DIGEST, "writes_nothing": True,
+                        "impact": IMPACT}
+            empty = root / "empty"
+            empty.mkdir()
+            before = self._snapshot(root)
+            absent = self._run(empty, "revoke-preview")
+            self.assertEqual(absent.returncode, 0, absent.stderr)
+            self.assertEqual(json.loads(absent.stdout), expected)
+            self.assertEqual(self._snapshot(root), before)
+            self.assertEqual(list(empty.iterdir()), [])
+
+            legacy = root / "legacy"
+            legacy.mkdir()
+            top = legacy / "engine-bindings-v1.sqlite3"
+            top.write_bytes(b"PRIVATE legacy")
+            before = self._snapshot(root)
+            proc = self._run(legacy, "revoke-preview")
+            self._rejected(proc, root)
+            self.assertEqual(proc.stderr.splitlines(), [CONFLICT.encode()])
+            self.assertEqual(self._snapshot(root), before)
+            self.assertFalse((legacy / ".plinth-engine-bindings-v1").exists())
+
+            incomplete = root / "incomplete"
+            incomplete.mkdir()
+            (incomplete / ".plinth-engine-bindings-v1").mkdir(mode=0o700)
+            before = self._snapshot(root)
+            proc = self._run(incomplete, "revoke-preview")
+            self._rejected(proc, root)
+            self.assertEqual(proc.stderr.splitlines(), [GENERIC.encode()])
+            self.assertEqual(self._snapshot(root), before)
+
+            for variant in ("header", "sidecar"):
+                profile = root / ("corrupt-" + variant)
+                profile.mkdir()
+                engine = root / ("engine-" + variant)
+                engine.write_bytes(b"PRIVATE inert")
+                self._bind(profile, engine)
+                db = profile / ".plinth-engine-bindings-v1" / "engine-bindings-v1.sqlite3"
+                if variant == "header":
+                    data = bytearray(db.read_bytes())
+                    data[0] ^= 0xFF
+                    db.write_bytes(data)
+                else:
+                    (db.parent / (db.name + "-journal")).write_bytes(b"extra")
+                before = self._snapshot(root)
+                proc = self._run(profile, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [CONFLICT.encode()])
+                self.assertEqual(self._snapshot(root), before)
+
+    def test_revoke_preview_rejects_occupied_store_and_does_not_replace_confirmed_revoke(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "PRIVATE-profile"
+            profile.mkdir()
+            engine = root / "PRIVATE-engine"
+            engine.write_bytes(b"PRIVATE inert")
+            self._bind(profile, engine)
+            db_path = profile / ".plinth-engine-bindings-v1" / "engine-bindings-v1.sqlite3"
+            before = self._snapshot(root)
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("BEGIN EXCLUSIVE")
+                self.assertEqual(sorted(p.name for p in db_path.parent.iterdir()),
+                                 ["engine-bindings-v1.sqlite3", "owner"])
+                locked = self._snapshot(root, include_bytes=False)
+                proc = self._run(profile, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [GENERIC.encode()])
+                self.assertEqual(self._snapshot(root, include_bytes=False), locked)
+            finally:
+                conn.execute("ROLLBACK")
+                conn.close()
+            after = self._run(profile, "revoke-preview")
+            self.assertEqual(after.returncode, 0, after.stderr)
+            payload = json.loads(after.stdout)
+            self.assertEqual(payload, {"bound": True, "sha256": DIGEST,
+                                       "writes_nothing": True, "impact": IMPACT})
+            self.assertNotIn("confirmation", payload)
+            self.assertEqual(self._snapshot(root), before)
+
+            unconfirmed = self._run(profile, "revoke")
+            self.assertEqual(unconfirmed.returncode, 1)
+            self.assertEqual(unconfirmed.stdout, b"")
+            self.assertNotIn(b"Traceback", unconfirmed.stderr)
+            self.assertTrue(unconfirmed.stderr.startswith(b"usage: binding.py"),
+                            unconfirmed.stderr)
+            for value in (str(root), profile.name, engine.name, "PRIVATE"):
+                self.assertNotIn(value.encode(), unconfirmed.stderr)
+            self.assertEqual(self._snapshot(root), before)
+            still_bound = self._run(profile, "revoke-preview")
+            self.assertEqual(still_bound.returncode, 0, still_bound.stderr)
+            self.assertEqual(json.loads(still_bound.stdout)["bound"], True)
+            self.assertEqual(self._snapshot(root), before)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX ownership and mode checks")
+    def test_revoke_preview_rejects_unreadable_and_wrong_mode_posix(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("POSIX permission check requires a non-root user")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "PRIVATE-profile"
+            profile.mkdir()
+            engine = root / "PRIVATE-engine"
+            engine.write_bytes(b"PRIVATE inert")
+            self._bind(profile, engine)
+            store = profile / ".plinth-engine-bindings-v1"
+            db = store / "engine-bindings-v1.sqlite3"
+            original_mode = store.stat().st_mode & 0o777
+            os.chmod(store, 0o777)
+            try:
+                before = self._snapshot(root)
+                proc = self._run(profile, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [CONFLICT.encode()])
+                self.assertEqual(self._snapshot(root), before)
+            finally:
+                os.chmod(store, original_mode)
+
+            before_full = self._snapshot(root)
+            db_mode = db.stat().st_mode & 0o777
+            os.chmod(db, 0)
+            try:
+                before_stat = self._snapshot(root, include_bytes=False)
+                proc = self._run(profile, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [GENERIC.encode()])
+                self.assertEqual(self._snapshot(root, include_bytes=False), before_stat)
+            finally:
+                os.chmod(db, db_mode)
+            self.assertEqual(self._snapshot(root), before_full)
 
 
 if __name__ == "__main__":
