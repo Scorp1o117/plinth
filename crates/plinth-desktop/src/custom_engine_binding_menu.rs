@@ -1,11 +1,19 @@
-//! Native host-menu entry for a read-only local custom-engine binding check.
+//! Native host-menu entries for read-only local custom-engine binding checks and temporary
+//! this-window session registration.
 //!
-//! The entry lives only in the native tray/host menu; it never asks the frontend for a path,
-//! never emits an event, and never adds an IPC command, permission, persistence, registration,
-//! authorization, execution or launch path. The host opens two native file pickers parented to
-//! the real main window, reads the chosen PEC description with a 16 KiB + 1 strict UTF-8 bound,
-//! uses `HostBindingSession` for the read-only binding check and one explicit recheck, and shows
-//! only a redacted safe summary with a native Cancel/confirm dialog.
+//! The entries live only in the native tray/host menu; they never ask the frontend for a path,
+//! never emit an event, and never add an IPC command, permission, persistence, authorization,
+//! execution or launch path. The existing read-only check path and its default behavior stay
+//! unchanged: it opens two native file pickers parented to the real main window, reads the
+//! chosen PEC description with a 16 KiB + 1 strict UTF-8 bound, uses `HostBindingSession` for
+//! the read-only binding check and one explicit recheck, and shows only a redacted safe summary
+//! with a native Cancel/confirm dialog.
+//!
+//! The separate registration menu items reach the same pickers and summary via a distinct
+//! explicit native consent dialog that states the registration is temporary for this window,
+//! is cleared when the window closes, and does not authorize execution or launch. Only that
+//! explicit consent registers the confirmed binding in memory; decline, cancel, close, errors
+//! and stale callbacks register nothing. An explicit native revoke item clears it again.
 //!
 //! The pure lifecycle/flow core below is compiled by the isolated synthetic-fixture tests.
 //! The `desktop` module (Tauri 2 native menu/dialog hooks) is excluded from `cfg(test)` so unit
@@ -17,7 +25,7 @@
 //! `WindowSession` holds the read-only binding session together with the in-memory session
 //! registration holder for each main-window incarnation; retiring that incarnation clears both
 //! and advances the registration revocation watermark. Read-only confirmation still never stages
-//! or registers anything, and no registration entry is exposed yet.
+//! or registers anything.
 
 use std::io::Read;
 use std::path::Path;
@@ -26,10 +34,13 @@ use std::sync::Arc;
 
 use plinth_engines::contract::custom_binding::BindingSupport;
 use plinth_engines::contract::custom_binding_host::{
-    HostBindingError, HostBindingOffer, HostBindingSession, HostBindingSummary, HostWindow,
-    SelectionTicket,
+    ConfirmedHostBinding, HostBindingError, HostBindingOffer, HostBindingSession,
+    HostBindingSummary, HostWindow, PlanHandle, SelectionTicket,
 };
-use plinth_engines::contract::custom_binding_registration::SessionBindingRegistration;
+use plinth_engines::contract::custom_binding_registration::{
+    RegistrationConsent, SessionBindingRegistration, SessionRegistrationError,
+    SessionRegistrationSummary,
+};
 use plinth_engines::contract::ModelFormat;
 use plinth_runtime::cache_guard::open_local_cache_content;
 
@@ -64,6 +75,56 @@ pub(crate) fn menu_id_for(format: ModelFormat) -> &'static str {
     }
 }
 
+const REGISTRATION_ID_PREFIX: &str = "custom-engine-registration:";
+pub(crate) const REGISTRATION_ID_GGUF: &str = "custom-engine-registration:gguf";
+pub(crate) const REGISTRATION_ID_STRATA_PACK: &str = "custom-engine-registration:strata_pack";
+pub(crate) const REGISTRATION_ID_BASALT_PACK: &str = "custom-engine-registration:basalt_pack";
+pub(crate) const REGISTRATION_ID_SHERPA_ONNX: &str = "custom-engine-registration:sherpa_onnx";
+pub(crate) const REGISTRATION_REVOKE_ID: &str = "custom-engine-registration:revoke";
+
+pub(crate) fn registration_format_from_menu_id(id: &str) -> Option<ModelFormat> {
+    if !id.starts_with(REGISTRATION_ID_PREFIX) {
+        return None;
+    }
+    match id {
+        REGISTRATION_ID_GGUF => Some(ModelFormat::Gguf),
+        REGISTRATION_ID_STRATA_PACK => Some(ModelFormat::StrataPack),
+        REGISTRATION_ID_BASALT_PACK => Some(ModelFormat::BasaltPack),
+        REGISTRATION_ID_SHERPA_ONNX => Some(ModelFormat::SherpaOnnx),
+        _ => None,
+    }
+}
+
+pub(crate) fn registration_menu_id_for(format: ModelFormat) -> &'static str {
+    match format {
+        ModelFormat::Gguf => REGISTRATION_ID_GGUF,
+        ModelFormat::StrataPack => REGISTRATION_ID_STRATA_PACK,
+        ModelFormat::BasaltPack => REGISTRATION_ID_BASALT_PACK,
+        ModelFormat::SherpaOnnx => REGISTRATION_ID_SHERPA_ONNX,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuAction {
+    ReadOnly(ModelFormat),
+    Register(ModelFormat),
+    Revoke,
+}
+
+fn menu_action_from_id(id: &str) -> Option<MenuAction> {
+    if let Some(format) = format_from_menu_id(id) {
+        return Some(MenuAction::ReadOnly(format));
+    }
+    if let Some(format) = registration_format_from_menu_id(id) {
+        return Some(MenuAction::Register(format));
+    }
+    (id == REGISTRATION_REVOKE_ID).then_some(MenuAction::Revoke)
+}
+
+pub(crate) fn handles_menu_id(id: &str) -> bool {
+    menu_action_from_id(id).is_some()
+}
+
 /// Fixed host-flow errors. No variant carries a path, filename, window label, description or
 /// argument, so dialogs/debug output cannot echo them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +135,9 @@ pub(crate) enum HostFlowError {
     PecInvalid,
     UnsupportedFormat,
     Binding,
+    AlreadyRegistered,
+    RegistrationWindowUnavailable,
+    RegistrationFailed,
 }
 
 impl HostFlowError {
@@ -86,6 +150,9 @@ impl HostFlowError {
             Self::PecInvalid => "host_binding.error_pec_invalid",
             Self::UnsupportedFormat => "host_binding.error_unsupported",
             Self::Binding => "host_binding.error_binding",
+            Self::AlreadyRegistered => "host_binding.error_already_registered",
+            Self::RegistrationWindowUnavailable => "host_binding.error_registration_window",
+            Self::RegistrationFailed => "host_binding.error_registration",
         }
     }
 }
@@ -105,6 +172,22 @@ fn map_host_error(error: HostBindingError) -> HostFlowError {
         | HostBindingError::StaleSelection
         | HostBindingError::NoPendingSelection
         | HostBindingError::Cancelled => HostFlowError::Binding,
+    }
+}
+
+fn map_registration_error(error: SessionRegistrationError) -> HostFlowError {
+    match error {
+        SessionRegistrationError::WrongWindow
+        | SessionRegistrationError::StaleWindow
+        | SessionRegistrationError::WindowDestroyed
+        | SessionRegistrationError::ExpiredConfirmation => {
+            HostFlowError::RegistrationWindowUnavailable
+        }
+        SessionRegistrationError::AlreadyRegistered => HostFlowError::AlreadyRegistered,
+        SessionRegistrationError::StaleOffer
+        | SessionRegistrationError::NoPendingRegistration
+        | SessionRegistrationError::ConsentRequired
+        | SessionRegistrationError::WrongSession => HostFlowError::RegistrationFailed,
     }
 }
 
@@ -147,13 +230,13 @@ fn complete_from_executable(
         .map_err(map_host_error)
 }
 
-fn confirm_from_pec(
+fn confirm_binding_from_pec(
     session: &mut HostBindingSession,
     window: &HostWindow,
-    handle: plinth_engines::contract::custom_binding_host::PlanHandle,
+    handle: PlanHandle,
     format: ModelFormat,
     pec_path: &Path,
-) -> Result<HostBindingSummary, HostFlowError> {
+) -> Result<ConfirmedHostBinding, HostFlowError> {
     // Re-read the selected PEC file at the single confirmation so a changed description is
     // detected and requires reselection instead of using the original text. A failed reread is
     // still a confirmation attempt and must consume/release this window generation's pending
@@ -166,8 +249,66 @@ fn confirm_from_pec(
         }
     };
     session
-        .confirm(window, handle, &pec, format)
+        .confirm_binding(window, handle, &pec, format)
         .map_err(map_host_error)
+}
+
+fn confirm_from_pec(
+    session: &mut HostBindingSession,
+    window: &HostWindow,
+    handle: PlanHandle,
+    format: ModelFormat,
+    pec_path: &Path,
+) -> Result<HostBindingSummary, HostFlowError> {
+    confirm_binding_from_pec(session, window, handle, format, pec_path)
+        .map(|confirmed| confirmed.summary().clone())
+}
+
+fn register_confirmed_binding(
+    registration: &mut SessionBindingRegistration,
+    window: &HostWindow,
+    confirmed: ConfirmedHostBinding,
+) -> Result<SessionRegistrationSummary, HostFlowError> {
+    let offer = registration
+        .prepare(confirmed)
+        .map_err(map_registration_error)?;
+    match registration.register(window, offer, RegistrationConsent::Explicit) {
+        Ok(summary) => Ok(summary),
+        Err(error) => {
+            let _ = registration.cancel(window, offer);
+            Err(map_registration_error(error))
+        }
+    }
+}
+
+fn confirm_and_maybe_register(
+    host: &mut HostBindingSession,
+    registration: &mut SessionBindingRegistration,
+    window: &HostWindow,
+    handle: PlanHandle,
+    format: ModelFormat,
+    pec_path: &Path,
+    explicit_consent: bool,
+) -> Result<Option<SessionRegistrationSummary>, HostFlowError> {
+    if !explicit_consent {
+        let _ = host.invalidate(window);
+        return Ok(None);
+    }
+    let confirmed = confirm_binding_from_pec(host, window, handle, format, pec_path)?;
+    match register_confirmed_binding(registration, window, confirmed) {
+        Ok(summary) => Ok(Some(summary)),
+        Err(error) => {
+            let _ = host.invalidate(window);
+            Err(error)
+        }
+    }
+}
+
+fn revoke_window_registration(
+    registration: &mut SessionBindingRegistration,
+    window: &HostWindow,
+) -> Result<(), HostFlowError> {
+    registration.revoke(window).map_err(map_registration_error)
 }
 
 /// A generation/identity token for one window incarnation. Clones share the Arc.
@@ -255,10 +396,10 @@ impl<T> LifecycleCore<T> {
 }
 
 /// Per-window-incarnation host state: the existing read-only binding session and the
-/// in-memory registration holder that future native registration can use directly. Both are
+/// in-memory registration holder used by the separate explicit registration entry. Both are
 /// created for the exact main-window generation and are torn down together when that window
-/// incarnation is destroyed or replaced. No registration entry exists yet and the existing
-/// read-only confirmation flow never stages or registers anything.
+/// incarnation is destroyed or replaced. The existing read-only confirmation flow never stages
+/// or registers anything.
 pub(crate) struct WindowSession {
     generation: u64,
     pub(crate) host: HostBindingSession,
@@ -371,6 +512,14 @@ mod desktop {
         action(&mut state.host)
     }
 
+    fn with_state<R: Runtime, T>(
+        owner: &HostOwner<R>,
+        action: impl FnOnce(&mut WindowSession) -> T,
+    ) -> T {
+        let mut state = lock(&owner.session);
+        action(&mut state)
+    }
+
     fn invalidate_session<R: Runtime>(owner: &HostOwner<R>, host_window: &HostWindow) {
         let mut state = lock(&owner.session);
         let _ = state.host.invalidate(host_window);
@@ -386,13 +535,20 @@ mod desktop {
         crate::i18n::tr(key, &[])
     }
 
-    fn summary_body(summary: &HostBindingSummary) -> String {
-        let declared_key = if summary.declared {
+    fn summary_fields_text(
+        format: ModelFormat,
+        declared: bool,
+        support: BindingSupport,
+        description_sha256: &str,
+        selected_file_sha256: &str,
+        selected_file_size: u64,
+    ) -> String {
+        let declared_key = if declared {
             "engines.custom_preview_declared_yes"
         } else {
             "engines.custom_preview_declared_no"
         };
-        let support_key = match summary.support {
+        let support_key = match support {
             BindingSupport::Yes => "engines.custom_preview_support_other",
             BindingSupport::No => "engines.custom_preview_support_other",
             BindingSupport::Unknown => "engines.custom_preview_support_unknown",
@@ -400,19 +556,19 @@ mod desktop {
         let file_line = crate::i18n::tr(
             "host_binding.summary_file",
             &[
-                ("size", serde_json::json!(summary.selected_file_size)),
-                ("hash", serde_json::json!(summary.selected_file_sha256)),
+                ("size", serde_json::json!(selected_file_size)),
+                ("hash", serde_json::json!(selected_file_sha256)),
             ],
         );
         let description_line = crate::i18n::tr(
             "host_binding.summary_description",
-            &[("hash", serde_json::json!(summary.description_sha256))],
+            &[("hash", serde_json::json!(description_sha256))],
         );
         [
             format!(
                 "{}: {}",
                 crate::i18n::tr("engines.custom_preview_result_format", &[]),
-                format_label(summary.format)
+                format_label(format)
             ),
             format!(
                 "{}: {}",
@@ -426,9 +582,50 @@ mod desktop {
             ),
             file_line,
             description_line,
-            crate::i18n::tr("host_binding.summary_note", &[]),
         ]
         .join("\n")
+    }
+
+    fn summary_fields_body(summary: &HostBindingSummary) -> String {
+        summary_fields_text(
+            summary.format,
+            summary.declared,
+            summary.support,
+            &summary.description_sha256,
+            &summary.selected_file_sha256,
+            summary.selected_file_size,
+        )
+    }
+
+    fn summary_body(summary: &HostBindingSummary) -> String {
+        format!(
+            "{}\n{}",
+            summary_fields_body(summary),
+            crate::i18n::tr("host_binding.summary_note", &[])
+        )
+    }
+
+    fn registration_consent_body(summary: &HostBindingSummary) -> String {
+        format!(
+            "{}\n\n{}",
+            summary_fields_body(summary),
+            crate::i18n::tr("host_binding.register_consent_note", &[])
+        )
+    }
+
+    fn registration_done_body(summary: &SessionRegistrationSummary) -> String {
+        format!(
+            "{}\n\n{}",
+            summary_fields_text(
+                summary.format,
+                summary.declared,
+                summary.support,
+                &summary.description_sha256,
+                &summary.selected_file_sha256,
+                summary.selected_file_size,
+            ),
+            crate::i18n::tr("host_binding.register_done_note", &[])
+        )
     }
 
     fn confirmed_summary_body(summary: &HostBindingSummary) -> String {
@@ -612,6 +809,169 @@ mod desktop {
         );
     }
 
+    fn run_registration_flow<R: Runtime>(
+        registry: Arc<HostRegistry<R>>,
+        token: OwnerToken,
+        owner: Arc<HostOwner<R>>,
+        format: ModelFormat,
+    ) {
+        if !registry.is_current(&token) {
+            return;
+        }
+        let window = owner.window.clone();
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        let host_window = HostWindow::new("main", token.generation());
+
+        let existing = with_state(&owner, |state| {
+            let host_window = state.host_window();
+            state.registration.registered(&host_window)
+        });
+        if !registry.is_current(&token) {
+            return;
+        }
+        match existing {
+            Ok(Some(_)) => {
+                show_error(
+                    &registry,
+                    &token,
+                    &window,
+                    HostFlowError::AlreadyRegistered,
+                );
+                return;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                show_error(&registry, &token, &window, map_registration_error(error));
+                return;
+            }
+        }
+
+        let pec_filter = crate::i18n::tr("engines.custom_preview_description_label", &[]);
+        let Some(pec_path) = pick_file(
+            &window,
+            crate::i18n::tr("host_binding.pick_pec_title", &[]),
+            Some((pec_filter.as_str(), &["json"])),
+        ) else {
+            return;
+        };
+        if !registry.is_current(&token) {
+            return;
+        }
+        let ticket = match with_session(&owner, |session| {
+            begin_from_pec(session, &host_window, format, &pec_path)
+        }) {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                show_error(&registry, &token, &window, error);
+                return;
+            }
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let Some(executable_path) = pick_file(
+            &window,
+            crate::i18n::tr("host_binding.pick_executable_title", &[]),
+            None,
+        ) else {
+            invalidate_session(&owner, &host_window);
+            return;
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let offer = match with_session(&owner, |session| {
+            complete_from_executable(session, &host_window, ticket, &executable_path)
+        }) {
+            Ok(offer) => offer,
+            Err(error) => {
+                show_error(&registry, &token, &window, error);
+                return;
+            }
+        };
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let consent = ask_confirm(
+            &window,
+            &crate::i18n::tr("host_binding.register_consent_title", &[]),
+            &registration_consent_body(&offer.summary),
+            &crate::i18n::tr("host_binding.register_confirm", &[]),
+            &crate::i18n::tr("host_binding.register_decline", &[]),
+        );
+        if !registry.is_current(&token) {
+            invalidate_session(&owner, &host_window);
+            return;
+        }
+        let result = with_state(&owner, |state| {
+            let WindowSession {
+                host, registration, ..
+            } = state;
+            confirm_and_maybe_register(
+                host,
+                registration,
+                &host_window,
+                offer.handle,
+                format,
+                &pec_path,
+                consent,
+            )
+        });
+        if !registry.is_current(&token) {
+            return;
+        }
+        match result {
+            Ok(Some(summary)) => show_info(
+                &window,
+                &crate::i18n::tr("host_binding.register_done_title", &[]),
+                &registration_done_body(&summary),
+                &crate::i18n::tr("host_binding.close", &[]),
+                false,
+            ),
+            Ok(None) => {}
+            Err(error) => show_error(&registry, &token, &window, error),
+        }
+    }
+
+    fn run_revoke_flow<R: Runtime>(
+        registry: Arc<HostRegistry<R>>,
+        token: OwnerToken,
+        owner: Arc<HostOwner<R>>,
+    ) {
+        if !registry.is_current(&token) {
+            return;
+        }
+        let window = owner.window.clone();
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+        if !registry.is_current(&token) {
+            return;
+        }
+        let result = with_state(&owner, |state| {
+            let host_window = state.host_window();
+            revoke_window_registration(&mut state.registration, &host_window)
+        });
+        if !registry.is_current(&token) {
+            return;
+        }
+        match result {
+            Ok(()) => show_info(
+                &window,
+                &crate::i18n::tr("host_binding.revoke_title", &[]),
+                &crate::i18n::tr("host_binding.revoke_note", &[]),
+                &crate::i18n::tr("host_binding.close", &[]),
+                false,
+            ),
+            Err(error) => show_error(&registry, &token, &window, error),
+        }
+    }
+
     pub(crate) fn plugin<R: Runtime>() -> TauriPlugin<R> {
         let registry = Arc::new(HostRegistry::<R>::new());
         let setup_registry = registry.clone();
@@ -653,11 +1013,48 @@ mod desktop {
                 None::<&str>,
             )
         }
+        fn registration_item<R: Runtime, M: Manager<R>>(
+            app: &M,
+            format: ModelFormat,
+        ) -> tauri::Result<MenuItem<R>> {
+            let label = crate::i18n::tr(
+                "host_binding.register_menu_label",
+                &[("format", serde_json::json!(format_label(format)))],
+            );
+            MenuItem::with_id(
+                app,
+                registration_menu_id_for(format),
+                label,
+                true,
+                None::<&str>,
+            )
+        }
         let gguf = item(app, ModelFormat::Gguf)?;
         let strata = item(app, ModelFormat::StrataPack)?;
         let basalt = item(app, ModelFormat::BasaltPack)?;
         let sherpa = item(app, ModelFormat::SherpaOnnx)?;
-        let items: [&dyn IsMenuItem<R>; 4] = [&gguf, &strata, &basalt, &sherpa];
+        let reg_gguf = registration_item(app, ModelFormat::Gguf)?;
+        let reg_strata = registration_item(app, ModelFormat::StrataPack)?;
+        let reg_basalt = registration_item(app, ModelFormat::BasaltPack)?;
+        let reg_sherpa = registration_item(app, ModelFormat::SherpaOnnx)?;
+        let revoke = MenuItem::with_id(
+            app,
+            REGISTRATION_REVOKE_ID,
+            crate::i18n::tr("host_binding.register_revoke_menu", &[]),
+            true,
+            None::<&str>,
+        )?;
+        let items: [&dyn IsMenuItem<R>; 9] = [
+            &gguf,
+            &strata,
+            &basalt,
+            &sherpa,
+            &reg_gguf,
+            &reg_strata,
+            &reg_basalt,
+            &reg_sherpa,
+            &revoke,
+        ];
         Submenu::with_id_and_items(
             app,
             SUBMENU_ID,
@@ -668,7 +1065,7 @@ mod desktop {
     }
 
     pub(crate) fn start_from_menu<R: Runtime>(app: &AppHandle<R>, menu_id: &str) {
-        let Some(format) = format_from_menu_id(menu_id) else {
+        let Some(action) = menu_action_from_id(menu_id) else {
             return;
         };
         let Some(state) = app.try_state::<Arc<HostRegistry<R>>>() else {
@@ -688,7 +1085,13 @@ mod desktop {
         let guard = BusyGuard(owner.clone());
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = guard;
-            run_flow(registry, token, owner, format);
+            match action {
+                MenuAction::ReadOnly(format) => run_flow(registry, token, owner, format),
+                MenuAction::Register(format) => {
+                    run_registration_flow(registry, token, owner, format)
+                }
+                MenuAction::Revoke => run_revoke_flow(registry, token, owner),
+            }
         });
     }
 }
@@ -699,10 +1102,6 @@ pub(crate) use desktop::{plugin, start_from_menu, tray_submenu};
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_engines::contract::custom_binding_host::ConfirmedHostBinding;
-    use plinth_engines::contract::custom_binding_registration::{
-        RegistrationConsent, SessionRegistrationError,
-    };
 
     const PEC: &str = r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"host-menu-fixture","executable":"bin/PRIVATE-REL-EXEC","args":["--model","{model}","--port","{port}"],"formats":["gguf"]}"#;
 
@@ -735,13 +1134,21 @@ mod tests {
         HostWindow::new("main", 1)
     }
 
+    fn pick_offer(
+        host: &mut HostBindingSession,
+        window: &HostWindow,
+        fixture: &Fixture,
+    ) -> HostBindingOffer {
+        let ticket = begin_from_pec(host, window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        complete_from_executable(host, window, ticket, &fixture.exe).unwrap()
+    }
+
     fn confirmation(
         host: &mut HostBindingSession,
         window: &HostWindow,
         fixture: &Fixture,
     ) -> ConfirmedHostBinding {
-        let ticket = begin_from_pec(host, window, ModelFormat::Gguf, &fixture.pec).unwrap();
-        let offer = complete_from_executable(host, window, ticket, &fixture.exe).unwrap();
+        let offer = pick_offer(host, window, fixture);
         host.confirm_binding(window, offer.handle, PEC, ModelFormat::Gguf)
             .unwrap()
     }
@@ -990,6 +1397,291 @@ mod tests {
     }
 
     #[test]
+    fn registration_flow_requires_explicit_consent_and_rejects_cancel_no_error() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        let declined = confirm_and_maybe_register(
+            &mut state.host,
+            &mut state.registration,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+            false,
+        )
+        .unwrap();
+        assert_eq!(declined, None);
+        assert_eq!(state.registration.registered(&window).unwrap(), None);
+        assert!(state.host.offer(&window).is_none());
+
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        std::fs::write(
+            &fixture.pec,
+            PEC.replace("host-menu-fixture", "changed-host-fixture"),
+        )
+        .unwrap();
+        assert_eq!(
+            confirm_and_maybe_register(
+                &mut state.host,
+                &mut state.registration,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap_err(),
+            HostFlowError::Binding
+        );
+        assert_eq!(state.registration.registered(&window).unwrap(), None);
+        assert!(state.host.offer(&window).is_none());
+
+        std::fs::write(&fixture.pec, PEC).unwrap();
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        std::fs::remove_file(&fixture.pec).unwrap();
+        assert_eq!(
+            confirm_and_maybe_register(
+                &mut state.host,
+                &mut state.registration,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap_err(),
+            HostFlowError::PecRead
+        );
+        assert_eq!(state.registration.registered(&window).unwrap(), None);
+        assert!(state.host.offer(&window).is_none());
+        std::fs::write(&fixture.pec, PEC).unwrap();
+    }
+
+    #[test]
+    fn registration_flow_explicit_consent_registers_and_explicit_revoke_clears() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        let first = confirm_and_maybe_register(
+            &mut state.host,
+            &mut state.registration,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+            true,
+        )
+        .unwrap()
+        .expect("explicit consent must register");
+        assert!(first.registered);
+        assert!(first.trust_external);
+        assert!(!first.persistent);
+        assert!(!first.authorized);
+        assert!(!first.executed);
+        assert!(!first.started);
+        assert!(!first.loadable);
+        let debug = format!("{first:?}");
+        for raw in [
+            fixture.pec.to_string_lossy().as_ref(),
+            fixture.exe.to_string_lossy().as_ref(),
+            "PRIVATE",
+            "host-menu-fixture",
+            "--model",
+        ] {
+            assert!(!debug.contains(raw), "registration summary leaked {raw}");
+        }
+        assert_eq!(
+            state.registration.registered(&window).unwrap(),
+            Some(first.clone())
+        );
+        assert!(state.host.offer(&window).is_none());
+
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        assert_eq!(
+            confirm_and_maybe_register(
+                &mut state.host,
+                &mut state.registration,
+                &window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap_err(),
+            HostFlowError::AlreadyRegistered
+        );
+        assert_eq!(
+            state.registration.registered(&window).unwrap(),
+            Some(first)
+        );
+        assert!(state.host.offer(&window).is_none());
+
+        let pre_revoke = confirmation(&mut state.host, &window, &fixture);
+        assert_eq!(
+            revoke_window_registration(&mut state.registration, &window),
+            Ok(())
+        );
+        assert_eq!(state.registration.registered(&window).unwrap(), None);
+        assert_eq!(
+            state.registration.prepare(pre_revoke),
+            Err(SessionRegistrationError::ExpiredConfirmation)
+        );
+
+        let offer = pick_offer(&mut state.host, &window, &fixture);
+        let second = confirm_and_maybe_register(
+            &mut state.host,
+            &mut state.registration,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+            true,
+        )
+        .unwrap()
+        .expect("fresh explicit registration after revoke");
+        assert!(second.registered);
+        assert_eq!(
+            state.registration.registered(&window).unwrap(),
+            Some(second)
+        );
+        assert_eq!(
+            revoke_window_registration(&mut state.registration, &window),
+            Ok(())
+        );
+        assert_eq!(state.registration.registered(&window).unwrap(), None);
+    }
+
+    #[test]
+    fn registration_old_instance_callback_cannot_register_or_disturb_new_instance() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut core: LifecycleCore<std::sync::Mutex<WindowSession>> = LifecycleCore::new();
+        let (old_token, old_owner, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        assert!(replaced.is_none());
+        let old_window;
+        let old_offer;
+        let old_confirmed;
+        {
+            let mut state = old_owner.lock().unwrap();
+            old_window = state.host_window();
+            old_confirmed = confirmation(&mut state.host, &old_window, &fixture);
+            old_offer = pick_offer(&mut state.host, &old_window, &fixture);
+        }
+
+        let (new_token, new_owner, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        let old = replaced.expect("same-label reopen returns old owner");
+        old.lock().unwrap().retire();
+        assert!(!core.is_current(&old_token));
+        assert!(core.close(&old_token).is_none());
+        assert!(core.is_current(&new_token));
+
+        {
+            let mut old_state = old_owner.lock().unwrap();
+            assert_eq!(
+                register_confirmed_binding(
+                    &mut old_state.registration,
+                    &old_window,
+                    old_confirmed
+                ),
+                Err(HostFlowError::RegistrationWindowUnavailable)
+            );
+            assert_eq!(
+                old_state.registration.registered(&old_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            let WindowSession {
+                host,
+                registration,
+                ..
+            } = &mut *old_state;
+            let late_offer = confirm_and_maybe_register(
+                host,
+                registration,
+                &old_window,
+                old_offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            );
+            assert!(matches!(late_offer, Err(HostFlowError::Binding)));
+            assert_eq!(
+                old_state.registration.registered(&old_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            old_state.retire();
+        }
+
+        let new_window;
+        let new_summary;
+        {
+            let mut state = new_owner.lock().unwrap();
+            new_window = state.host_window();
+            assert_eq!(new_window.generation(), 2);
+            assert_eq!(state.registration.registered(&new_window).unwrap(), None);
+            let offer = pick_offer(&mut state.host, &new_window, &fixture);
+            let WindowSession {
+                host,
+                registration,
+                ..
+            } = &mut *state;
+            new_summary = confirm_and_maybe_register(
+                host,
+                registration,
+                &new_window,
+                offer.handle,
+                ModelFormat::Gguf,
+                &fixture.pec,
+                true,
+            )
+            .unwrap()
+            .expect("new instance explicit registration");
+            assert!(new_summary.registered);
+        }
+
+        {
+            let mut old_state = old_owner.lock().unwrap();
+            let _ = old_state.registration.revoke(&old_window);
+            let _ = old_state.registration.destroy(&old_window);
+            assert_eq!(
+                old_state.registration.registered(&old_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+        }
+        let current = new_owner
+            .lock()
+            .unwrap()
+            .registration
+            .registered(&new_window)
+            .unwrap()
+            .expect("new instance keeps its registration");
+        assert_eq!(current, new_summary);
+        assert_eq!(
+            revoke_window_registration(
+                &mut new_owner.lock().unwrap().registration,
+                &new_window
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            new_owner
+                .lock()
+                .unwrap()
+                .registration
+                .registered(&new_window)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn synthetic_host_flow_reads_selected_pec_and_rechecks_once_safely() {
         let fixture = Fixture::new(PEC, b"inert-executable-fixture");
         let before = fixture.exe_bytes();
@@ -1079,6 +1771,9 @@ mod tests {
             HostFlowError::PecInvalid,
             HostFlowError::UnsupportedFormat,
             HostFlowError::Binding,
+            HostFlowError::AlreadyRegistered,
+            HostFlowError::RegistrationWindowUnavailable,
+            HostFlowError::RegistrationFailed,
         ];
         for error in all {
             let text = format!("{error:?} | {}", error.message_key());
@@ -1306,11 +2001,39 @@ mod tests {
         ] {
             assert_eq!(format_from_menu_id(id), Some(format));
             assert_eq!(menu_id_for(format), id);
+            assert_eq!(menu_action_from_id(id), Some(MenuAction::ReadOnly(format)));
+            assert!(handles_menu_id(id));
         }
+        for (format, id) in [
+            (ModelFormat::Gguf, REGISTRATION_ID_GGUF),
+            (ModelFormat::StrataPack, REGISTRATION_ID_STRATA_PACK),
+            (ModelFormat::BasaltPack, REGISTRATION_ID_BASALT_PACK),
+            (ModelFormat::SherpaOnnx, REGISTRATION_ID_SHERPA_ONNX),
+        ] {
+            assert_eq!(registration_format_from_menu_id(id), Some(format));
+            assert_eq!(registration_menu_id_for(format), id);
+            assert_eq!(format_from_menu_id(id), None);
+            assert_eq!(menu_action_from_id(id), Some(MenuAction::Register(format)));
+            assert!(handles_menu_id(id));
+        }
+        assert_eq!(registration_format_from_menu_id(REGISTRATION_REVOKE_ID), None);
+        assert_eq!(
+            registration_format_from_menu_id("custom-engine-registration-unknown"),
+            None
+        );
+        assert_eq!(
+            menu_action_from_id(REGISTRATION_REVOKE_ID),
+            Some(MenuAction::Revoke)
+        );
+        assert!(handles_menu_id(REGISTRATION_REVOKE_ID));
+        assert!(!handles_menu_id("show"));
+        assert!(!handles_menu_id("quit"));
         assert_eq!(format_from_menu_id("custom-engine-binding-unknown"), None);
         assert_eq!(format_from_menu_id("show"), None);
         assert_eq!(format_from_menu_id("quit"), None);
         assert!(MENU_ID_GGUF.starts_with("custom-engine-binding:"));
+        assert!(REGISTRATION_ID_GGUF.starts_with("custom-engine-registration:"));
+        assert!(REGISTRATION_REVOKE_ID.starts_with("custom-engine-registration:"));
         assert_eq!(SUBMENU_ID, "custom-engine-binding-menu");
     }
 }

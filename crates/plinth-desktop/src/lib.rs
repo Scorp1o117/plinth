@@ -63,7 +63,7 @@ pub(crate) fn build_tray<R: tauri::Runtime>(app: &tauri::App<R>, on_quit: impl F
             "show" => show_window_rt(app),
             "quit" => on_quit(app),
             #[cfg(not(test))]
-            id if custom_engine_binding_menu::format_from_menu_id(id).is_some() => {
+            id if custom_engine_binding_menu::handles_menu_id(id) => {
                 custom_engine_binding_menu::start_from_menu(app, id)
             }
             _ => {}
