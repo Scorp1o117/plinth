@@ -249,7 +249,7 @@ function paint() {
   if (st !== lastModelState) { setHtml('m-pill', statePill(st)); swapIn($('#m-pill')?.firstElementChild); lastModelState = st; }
   set('m-name', m?.alias || '');
   $('#m-top .mon-speed').hidden = st === 'idle';
-  const eng = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine') }[m?.engine] || '';
+  const eng = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: t('common.basalt_engine') }[m?.engine] || '';
   const sub = st === 'idle' ? t('monitor.start_a_model_and_its')
     : st === 'loading' ? t('monitor.is_loading_the_model_onto', { eng, state_since_ms: since(m.state_since_ms) })
     : st === 'error' ? t('monitor.the_model_isnt_running')

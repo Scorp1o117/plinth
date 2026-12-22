@@ -356,6 +356,7 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
             Some(BASALT_EXE_NOTE.to_string()),
         ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
+        EngineId::Ninfer => return Err(Error::Unsupported("NInfer is not downloaded by Plinth; import your existing ninfer-serve folder in place.".into())),
     };
     let extra = match engine {
         EngineId::Strata => packages(assets::strata_packages_for(HostPlatform::host())),
@@ -401,6 +402,7 @@ fn package_gate(engine: EngineId) -> Option<crate::qwen4::Gate> {
         EngineId::Polystrata => Some(crate::polystrata::GATE),
         EngineId::Basalt => Some(crate::basalt::GATE),
         EngineId::LlamaCpp => None,
+        EngineId::Ninfer => None,
     }
 }
 
@@ -437,6 +439,7 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
         EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan)
             || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
         EngineId::Basalt => package_backend(engine, hw) == Some(backend),
+        EngineId::Ninfer => backend == Backend::Cuda13,
     }
 }
 

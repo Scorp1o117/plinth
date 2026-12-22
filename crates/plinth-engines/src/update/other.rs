@@ -294,6 +294,7 @@ fn other_gpus_note(engine: EngineId) -> Option<String> {
         EngineId::Polystrata => Some("An update replaces the package this PC runs: CUDA 13 for an NVIDIA card, or the HIP package for this Radeon's family (RDNA 1 to 4, or the integrated one).".into()),
         EngineId::Basalt => Some("Basalt needs an NVIDIA Blackwell card (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
         EngineId::LlamaCpp => None,
+        EngineId::Ninfer => None,
     }
 }
 
@@ -312,6 +313,7 @@ impl Updater {
             EngineId::Polystrata => self.poly_target(force, backend),
             EngineId::Basalt => self.basalt_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
+            EngineId::Ninfer => Err(Error::Unsupported("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into())),
         }?;
         // The signed engine list is a source of the checksums too, and the one that works where `api.github.com` does
         // not (see `super::trust`). A file it disagrees about stops the update right here, before anything is
@@ -1077,6 +1079,7 @@ impl Updater {
             }
             EngineId::Basalt => Some(self.basalt_preview(current, t)),
             EngineId::LlamaCpp => None,
+            EngineId::Ninfer => None,
         }
     }
 
@@ -2263,6 +2266,7 @@ impl Updater {
                 })
             }
             EngineId::LlamaCpp => None,
+            EngineId::Ninfer => None,
         }
     }
 
@@ -2759,6 +2763,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Basalt => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
         EngineId::LlamaCpp => &[],
+        EngineId::Ninfer => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
     };
     let missing = crate::engine_build::missing_runtime_dlls(build, known);
     let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
@@ -2766,6 +2771,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         EngineId::Basalt => "Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, which provides all four, or put the named file beside basalt.exe.",
         EngineId::Strata | EngineId::Polystrata => "These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
         EngineId::LlamaCpp => "Install the build again, or put the libraries it needs beside the executable.",
+        EngineId::Ninfer => "Check that the NInfer engine folder still holds the CUDA DLLs that came with it; Plinth uses that folder in place.",
     };
     Some(if missing.is_empty() {
         format!(
@@ -4090,6 +4096,8 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
         record_step(&mut steps, on_step, SmokeStep { name: name.to_string(), ok, detail });
     };
     match b.build.engine {
+        // llama.cpp has its own update smoke test (a tiny model, version and health); this one is only for the other engines.
+        EngineId::LlamaCpp => {}
         EngineId::Strata => {
             run("version", &b.server_exe, &["--version"], &|code, out| if code == 0 && out.contains(version) { Ok(()) } else { Err(format!("it said {:?} (exit {code}), not version {version}", one_line(out))) });
             if let Some(py) = b.components.get("python") {
@@ -4107,7 +4115,13 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
             run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) });
             run("engine", &b.server_exe, &["--help"], &|_, out| if out.contains("usage: strata-poly") { Ok(()) } else { Err(format!("strata-poly did not print its usage: {:?}", one_line(out))) });
         }
-        _ => {
+        EngineId::Ninfer => {
+            run("flags", &b.server_exe, &["--help"], &|code, out| {
+                if code == 0 && !out.trim().is_empty() { Ok(()) }
+                else { Err(format!("NInfer could not print its usage (exit {code}): {}", one_line(out))) }
+            });
+        }
+        EngineId::Basalt => {
             run("flags", &b.server_exe, &["--list-flags"], &|code, out| {
                 // Unknown flags on an otherwise running build are not a refusal.
                 if code == 0 && !out.trim().is_empty() { Ok(()) }

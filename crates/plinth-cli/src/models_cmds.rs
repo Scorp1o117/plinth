@@ -756,7 +756,9 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
     let mut needs: Vec<EngineId> = Vec::new();
     let mut chosen = asked.unwrap_or(launch.engine);
     let path = &launch.model_path;
-    let model = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
+    let model = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")) {
+        plinth_engines::ninfer::model_files(path)
+    } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
         plinth_engines::basalt::native_pack::model_files(path)
     } else if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) {
         plinth_engines::strata::native_model(path)
@@ -767,7 +769,9 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
         let (o, ready) = order_for(&lib_args, m, &hw, &launch.options);
         if asked.is_none() && launch.profile.is_none() {
             let shape = recommend::ModelShape::of(m);
-            chosen = if shape.basalt_pack {
+            chosen = if shape.ninfer_pack {
+                EngineId::Ninfer
+            } else if shape.basalt_pack {
                 EngineId::Basalt
             } else if shape.native_pack {
                 EngineId::Strata

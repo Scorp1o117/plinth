@@ -112,7 +112,7 @@ globalThis.window.__TAURI__ = {
 };
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-extra-input-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js', 'yarn.js', 'compose.js', 'numinput.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js', 'yarn.js', 'compose.js', 'numinput.js', 'ninfercmd.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });

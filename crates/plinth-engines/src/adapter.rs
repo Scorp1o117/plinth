@@ -61,6 +61,7 @@ impl SideInputs {
     pub fn for_engine(engine: EngineId) -> SideInputs {
         match engine {
             EngineId::LlamaCpp => SideInputs { projector: true, draft: true, ple: false },
+            EngineId::Ninfer => SideInputs::NONE,
             EngineId::Strata => SideInputs { projector: true, draft: false, ple: true },
             EngineId::Polystrata | EngineId::Basalt => SideInputs { projector: true, draft: false, ple: false },
         }
@@ -157,37 +158,77 @@ pub trait EngineAdapter: Send + Sync {
     /// Checks that the model can run and says what preparation will do. Changes nothing.
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan>;
 
+    /// Whether a launch's requested device scope can actually use `backend` on `hw`. The
+    /// host may own a suitable card that the person excluded (CPU-only or another card was
+    /// selected); an installed conversion for that excluded GPU must not be preferred.
+    fn launch_can_use_backend(&self, hw: &HardwareFacts, opts: &LaunchOptions, backend: crate::types::Backend) -> bool {
+        use crate::hardware::Devices;
+        if opts.force_cpu {
+            return backend == crate::types::Backend::Cpu;
+        }
+        let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
+        let effective = match requested {
+            Devices::Cpu => return backend == crate::types::Backend::Cpu,
+            Devices::Auto => hw.clone(),
+            Devices::Cards(_) => {
+                let selected = hw.select_gpus(&requested, None);
+                let gpus = selected.indices.iter().filter_map(|i| hw.gpus.get(*i).cloned()).collect();
+                HardwareFacts { gpus, ..hw.clone() }
+            }
+        };
+        crate::install::usable_build(self.id(), &effective, backend)
+    }
+
     /// Plan against an installed backend for this PC. An explicitly selected build remains the caller's choice.
     fn plan_for_hardware(&self, model: &ModelFiles, opts: &LaunchOptions, hw: &HardwareFacts) -> Result<PrepPlan> {
         let mut plan = if opts.build.is_some() || !matches!(self.id(), EngineId::Strata | EngineId::Polystrata | EngineId::LlamaCpp) {
             self.plan(model, opts)?
-        } else if let Some(wanted) = self.recommend_build(hw) {
-            let installed = self.installed();
-            if installed.is_empty() || installed.iter().all(|b| b.build.backend == wanted.backend) {
-                self.plan(model, opts)?
-            } else {
-                let mut compatible = installed.iter().find(|b| b.build.backend == wanted.backend);
-                if compatible.is_none() && self.id() != EngineId::LlamaCpp {
-                    compatible = installed.iter().find(|b| crate::install::compatible_package(self.id(), hw, b.build.backend));
-                }
-                if self.id() == EngineId::LlamaCpp && compatible.is_none() {
-                    use crate::types::Backend;
-                    compatible = installed.iter().find(|b| match b.build.backend {
-                        Backend::Cpu | Backend::Vulkan => true,
-                        backend => opts.force_cpu || hw.primary_gpu().is_none()
-                            || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
-                    });
-                    // A build the person already has is not refused for the kernels it lacks: the CUDA 12.4 build on a Blackwell
-                    // card runs through the driver's JIT of its PTX. The plan below says so; the catalog still never picks it.
-                    if compatible.is_none() {
-                        compatible = installed.iter().find(|b| crate::llama_cpp::catalog::runs_through_ptx_jit(b.build.backend, hw));
-                    }
-                }
-                let build = compatible.ok_or_else(|| crate::error::Error::NoBuild { engine: format!("{} ({})", self.id().label(), wanted.backend.label()) })?;
-                self.plan(model, &LaunchOptions { build: Some(build.build.clone()), ..opts.clone() })?
-            }
         } else {
-            self.plan(model, opts)?
+            // An unpinned Strata model may already have converted files for an older build on a compatible
+            // backend (for example CUDA 12 next to a recommended CUDA 13 build). Give the adapter's
+            // ready-build selection a chance to reuse that conversion before narrowing to the recommended
+            // backend. A failure while probing one arbitrary build (for example the newest build lacks
+            // its control/Python) must not block the normal hardware-specific plan below; explicit and
+            // active selections never enter this branch, and the final plan still validates the model.
+            let reuse = if self.id() == EngineId::Strata {
+                match self.plan(model, opts) {
+                    Ok(p) if self.launch_can_use_backend(hw, opts, p.build.build.backend)
+                        && p.derived.as_ref().is_none_or(|d| d.state == "ready") => Some(p),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(plan) = reuse {
+                plan
+            } else if let Some(wanted) = self.recommend_build(hw) {
+                let installed = self.installed();
+                if installed.is_empty() || installed.iter().all(|b| b.build.backend == wanted.backend) {
+                    self.plan(model, opts)?
+                } else {
+                    let mut compatible = installed.iter().find(|b| b.build.backend == wanted.backend);
+                    if compatible.is_none() && self.id() != EngineId::LlamaCpp {
+                        compatible = installed.iter().find(|b| crate::install::compatible_package(self.id(), hw, b.build.backend));
+                    }
+                    if self.id() == EngineId::LlamaCpp && compatible.is_none() {
+                        use crate::types::Backend;
+                        compatible = installed.iter().find(|b| match b.build.backend {
+                            Backend::Cpu | Backend::Vulkan => true,
+                            backend => opts.force_cpu || hw.primary_gpu().is_none()
+                                || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
+                        });
+                        // A build the person already has is not refused for the kernels it lacks: the CUDA 12.4 build on a Blackwell
+                        // card runs through the driver's JIT of its PTX. The plan below says so; the catalog still never picks it.
+                        if compatible.is_none() {
+                            compatible = installed.iter().find(|b| crate::llama_cpp::catalog::runs_through_ptx_jit(b.build.backend, hw));
+                        }
+                    }
+                    let build = compatible.ok_or_else(|| crate::error::Error::NoBuild { engine: format!("{} ({})", self.id().label(), wanted.backend.label()) })?;
+                    self.plan(model, &LaunchOptions { build: Some(build.build.clone()), ..opts.clone() })?
+                }
+            } else {
+                self.plan(model, opts)?
+            }
         };
         if self.id() == EngineId::LlamaCpp {
             if let Some(w) = crate::llama_cpp::catalog::ptx_jit_warning(&plan.build.build.version, plan.build.build.backend, hw) {

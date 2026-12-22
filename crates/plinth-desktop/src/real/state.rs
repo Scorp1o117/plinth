@@ -151,6 +151,9 @@ pub struct Instance {
     pub name: String,
     pub file: String,
     pub engine: String,
+    /// The build this instance actually runs, when known (an additive status field; never persisted).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build: Option<plinth_engines::types::BuildRef>,
     pub port: u16,
     pub pid: u32,
     pub vram_mb: u32,
@@ -207,6 +210,7 @@ impl Instance {
             name: String::new(),
             file: String::new(),
             engine: String::new(),
+            build: None,
             port: 0,
             pid: 0,
             vram_mb: 0,

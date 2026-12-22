@@ -799,6 +799,7 @@ pub enum ModelFormat {
     Safetensors,
     Strata,
     Basalt,
+    Ninfer,
 }
 
 impl ModelFormat {
@@ -808,13 +809,20 @@ impl ModelFormat {
             ModelFormat::Safetensors => "safetensors",
             ModelFormat::Strata => "strata",
             ModelFormat::Basalt => "basalt",
+            ModelFormat::Ninfer => "ninfer",
         }
     }
 
     /// The format a file's name gives, when it is a weight file at all.
     pub fn of(name: &str) -> Option<ModelFormat> {
         let n = name.to_ascii_lowercase();
-        if n.ends_with(".basalt") {
+        if n.ends_with(".ninfer") {
+            if plinth_core::native::is_ninfer_override_table(name) {
+                None
+            } else {
+                Some(ModelFormat::Ninfer)
+            }
+        } else if n.ends_with(".basalt") {
             Some(ModelFormat::Basalt)
         } else if n.ends_with(".strata") {
             Some(ModelFormat::Strata)
@@ -1656,6 +1664,28 @@ mod tests {
         write(&native.join("MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"), &[2u8; 32]);
         assert_eq!(ids(&scan_import(&native).unwrap()), ["local/Native"]);
         assert_eq!(pack_companions(&native), ["MTP/Qwen4-35B-A3B-MTP-ptq-Q4_K_M.strata"]);
+    }
+
+    /// A NInfer n-gram table override belongs to its base `.ninfer` pack and is never a standalone model.
+    #[test]
+    fn ninfer_ngram_table_stays_a_companion_of_its_pack() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("NinferPack");
+        write(&src.join("demo.ninfer"), b"NINFER\0\0");
+        write(&src.join("demo.ngram-q8.ninfer"), b"NINFER\0\0");
+        assert!(is_weight_file_at(&src.join("demo.ninfer")));
+        assert!(!is_weight_file_at(&src.join("demo.ngram-q8.ninfer")));
+        assert_eq!(pack_companions(&src), ["demo.ngram-q8.ninfer"]);
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(ids(&scan), ["local/NinferPack"]);
+        assert_eq!(scan.candidates[0].files, ["demo.ngram-q8.ninfer", "demo.ninfer"], "the companion still imports with its pack");
+        assert_eq!(scan.candidates[0].format, ModelFormat::Ninfer, "the pack, not its companion, names the format");
+        assert_eq!(ModelFormat::of("demo.ngram-q8.ninfer"), None);
+
+        let only = d.path().join("OnlyTable");
+        write(&only.join("demo.ngram-q8.ninfer"), b"NINFER\0\0");
+        assert!(scan_import(&only).unwrap().candidates.is_empty(), "a table alone is not a model");
+        assert_eq!(pack_companions(&only), ["demo.ngram-q8.ninfer"], "and the preview can name the companion");
     }
 
     /// A true draft layer beside a base model stays in the same family: the base is the model, the draft is its

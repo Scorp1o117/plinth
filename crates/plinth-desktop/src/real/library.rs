@@ -7,6 +7,7 @@ use super::{
     state::{gb, gib, App},
 };
 use plinth_core::msg::{Code, Coded};
+use plinth_core::native::is_ninfer_override_table;
 use plinth_runtime::{
     library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex, MANIFEST_FILE},
     progress::FnSink,
@@ -52,8 +53,12 @@ pub(super) fn import_file_kind(path: &Path) -> &'static str {
 }
 
 pub(super) fn is_weights(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    n.ends_with(".gguf") || n.ends_with(".safetensors") || n.ends_with(".strata") || n.ends_with(".basalt")
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".gguf")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".strata")
+        || lower.ends_with(".basalt")
+        || lower.ends_with(".ninfer")
 }
 
 /// The engine that reads a native pack, from the pack's own extension: only Strata reads a `.strata` pack, and only Basalt a
@@ -241,6 +246,18 @@ pub fn import_with_file(root: &Path, repo: &str, revision: Option<&str>, file: &
 /// a full model whose name contains `MTP` is the model, not a companion or another model's draft (issue #340).
 fn prepared_file(path: PathBuf, files: &[FolderFile]) -> Option<PathBuf> {
     use plinth_core::native::PackRole;
+    if is_ninfer_override_table(&path.to_string_lossy()) {
+        // An `.ngram-*.ninfer` table is a support file, never a launchable model. Pair it with its
+        // base `.ninfer` pack in the same folder when one exists; a lone table is refused.
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
+        let stem = name.strip_suffix(".ninfer").and_then(|n| n.split_once(".ngram-")).map(|(base, _)| base)?;
+        let base_name = format!("{stem}.ninfer");
+        let dir = files.iter().find(|f| f.absolute == path).map_or("", |f| rel_dir(&f.path));
+        return files
+            .iter()
+            .find(|f| rel_dir(&f.path) == dir && !is_ninfer_override_table(&f.path) && f.path.rsplit('/').next().is_some_and(|n| n.eq_ignore_ascii_case(&base_name)))
+            .map(|f| f.absolute.clone());
+    }
     let role = plinth_runtime::gguf_peek::file_role(&path);
     if role == PackRole::Main {
         return Some(path);
@@ -1186,7 +1203,7 @@ fn resolve_model_file_inner(root: &Path, repo: &str, revision: Option<&str>, fil
             return selected(p);
         }
         if best.is_none() && !exact_pack && !exact_ask {
-            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| selected(f));
+            best = candidates.iter().find(|f| (fl.is_empty() || pack_engine(&f.path).is_none()) && !plinth_runtime::gguf_peek::is_companion(&f.absolute) && !is_ninfer_override_table(&f.path) && (f.path.contains("00001-of-") || !f.path.contains("-of-"))).and_then(|f| selected(f));
         }
     }
     best
@@ -1647,7 +1664,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // A `.strata` or `.basalt` pack is the model itself: nothing else in the folder counts towards its size. A companion
     // of a model family (the Vision picture file or a GGUF projector, an `MTP/` draft layer or a GGUF `*-MTP.gguf`)
     // is not a model, so the card names the model beside it (issues #75, #94 and #163).
-    let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some()).collect();
+    let packs: Vec<&Value> = files.iter().filter(|f| pack_engine(&lower(f)).is_some() && !is_ninfer_override_table(f["name"].as_str().unwrap_or(""))).collect();
     let mains: Vec<&Value> = packs.iter().copied().filter(|f| !companion(f)).collect();
     let packs: Vec<&Value> = if mains.is_empty() { packs } else { mains };
     let native = !packs.is_empty();
@@ -1834,13 +1851,20 @@ pub async fn listed_probe(app: &Arc<App>, repo: &str, revision: Option<&str>, fi
 /// be shown independently of whether all its shards are ready to launch.
 async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
     let p2 = path.clone();
-    // A native pack has no GGUF header: its facts come from `ModelFiles::open`, and what it states about the context
-    // comes from the pack's own `meta` section (`basalt::pack_meta`). A GGUF keeps its own header reading, and its
-    // context and rope keys are read by `gguf_meta` (metadata only: it is not part of the pack identity's digest).
-    let (facts, ctx) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts), String> {
+    // A native pack has no GGUF header: its facts come from `ModelFiles::open`. The context comes from the
+    // pack's own `meta` section for Basalt, and from the NInfer pack header for `.ninfer`; its `mtp` and
+    // `vision` components are reported so the parameters screen previews only what the pack carries. A GGUF
+    // keeps its own header reading, and its context and rope keys are read by `gguf_meta` (metadata only: it
+    // is not part of the pack identity's digest).
+    let (facts, ctx, mtp, vision) = tokio::task::spawn_blocking(move || -> Result<(plinth_engines::gguf::GgufFacts, plinth_engines::context::ContextFacts, Option<bool>, Option<bool>), String> {
         use plinth_engines::context::{ContextFacts, ContextSource, RopeScaling};
-        if plinth_engines::EngineId::for_native_pack(&p2).is_some() {
+        if let Some(id) = plinth_engines::EngineId::for_native_pack(&p2) {
             let m = super::qeng::model_files(&p2).map_err(|e| e.plain())?;
+            if id == plinth_engines::EngineId::Ninfer {
+                let (has_vision, has_mtp) = plinth_engines::ninfer::model_components(&m);
+                let ctx = ContextFacts::new(m.facts.context_length, RopeScaling::default(), ContextSource::NativePackHeader);
+                return Ok((m.facts, ctx, Some(has_mtp), Some(has_vision)));
+            }
             let ctx = match plinth_engines::basalt::pack_meta::facts(&p2) {
                 Some(f) => ContextFacts::new(
                     f.context_length,
@@ -1849,11 +1873,11 @@ async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
                 ),
                 None => ContextFacts::unknown(),
             };
-            Ok((m.facts, ctx))
+            Ok((m.facts, ctx, None, None))
         } else {
             let f = plinth_engines::gguf::read_facts(&p2).map_err(|e| errors::from_engines(&e).plain())?;
             let ctx = plinth_engines::gguf_meta::read_meta(&p2).map_or_else(ContextFacts::unknown, |m| ContextFacts::of_gguf(&m, ContextSource::GgufHeader));
-            Ok((f, ctx))
+            Ok((f, ctx, None, None))
         }
     }).await.map_err(|e| e.to_string())??;
     Ok(json!({
@@ -1867,6 +1891,7 @@ async fn probe_file(repo: &str, path: PathBuf) -> Result<Value, String> {
         "ctx_rope_scaling": if ctx.rope.is_active() { json!({ "kind": ctx.rope.kind, "factor": ctx.rope.factor, "original_context": ctx.rope.original_context }) } else { Value::Null },
         "experts": match (facts.expert_count, facts.expert_used_count) { (Some(a), Some(b)) if a > 1 => json!([a, b]), _ => Value::Null },
         "chat_template": facts.has_chat_template, "header_bytes_read": 0, "weights_downloaded_bytes": 0,
+        "mtp": mtp, "vision": vision,
         "supported": facts.architecture.as_deref().map(|a| plinth_hub::compat::LlamaCppBuild::pinned().supports(a)).unwrap_or(false),
         "support_source": Coded::new(Code::ProbeSupportLocal).with("tag", plinth_hub::compat::LlamaCppBuild::pinned().tag.clone()),
     }))
@@ -4583,7 +4608,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&probe);
     }
 
-    /// Devin new 0002 resolver half: an explicit local filename without a row id must match the
+/// Devin new 0002 resolver half: an explicit local filename without a row id must match the
     /// exact listed file only — a near quantisation, a backup prefix, another path or ambiguous
     /// duplicate basename is refused; case-insensitive exact/path-qualified hits still resolve,
     /// and the unspecified-file recommendation is unchanged.
@@ -4680,6 +4705,64 @@ mod tests {
         let lead_id = format!("{lead_repo}/imported/ Model.gguf");
         assert_eq!(vision_model_path(&root, lead_repo, None, " Model.gguf", Some(&lead_id)), Some(lead_file),
             "a leading space in the filename is preserved by the vision lookup");
+    }
+
+    #[test]
+    fn a_ninfer_file_is_listed_in_the_desktop_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rev = root.join("models/local/NInfer-Demo/imported");
+        write(&rev.join("demo-Q4_K_M.ninfer"), b"NINFER\0\0");
+        write(&rev.join("demo-Q4_K_M.ngram-q8.ninfer"), b"NINFER\0\0");
+        let rows = list(root);
+        let row = rows.iter().find(|r| r["repo"] == "local/NInfer-Demo").unwrap_or_else(|| panic!("NInfer model missing from desktop library listing: {rows:?}"));
+        let files = row["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "the base pack and its n-gram table are both listed: {row:?}");
+        let file = &files[0];
+        assert_eq!(file["name"], "demo-Q4_K_M.ninfer");
+        assert_eq!(file["kind"], "model");
+        assert_eq!(file["id"], "local/NInfer-Demo/imported/demo-Q4_K_M.ninfer");
+        assert_eq!(files[1]["name"], "demo-Q4_K_M.ngram-q8.ninfer");
+        assert_eq!(files[1]["kind"], "draft", "an optional n-gram override table is a companion, never a model: {row:?}");
+        assert_eq!(import_file_kind(&rev.join("demo-Q4_K_M.ngram-q8.ninfer")), "draft");
+    }
+
+    #[tokio::test]
+    async fn a_ninfer_ngram_table_is_a_companion_never_the_default_model() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let app = Arc::new(App::for_test(&d.path().join("profile")));
+        app.settings.lock().unwrap().active_library = Some(root.clone());
+
+        // Same folder: the base .ninfer pack is the model; the .ngram-*.ninfer table is support.
+        let pair = root.join("models/local/NInfer-Pair/imported");
+        write(&pair.join("demo-Q4_K_M.ninfer"), b"placeholder");
+        write(&pair.join("demo-Q4_K_M.ngram-q8.ninfer"), b"placeholder");
+        let base = "local/NInfer-Pair";
+        let base_file = pair.join("demo-Q4_K_M.ninfer");
+        assert_eq!(find_model_path(&root, base, ""), Some(base_file.clone()), "the default resolver chooses the base pack");
+        assert_eq!(find_model_path(&root, base, "demo-Q4_K_M.ngram-q8.ninfer"), Some(base_file.clone()), "selecting the table prepares the base pack");
+        let rows = list(&root);
+        let row = rows.iter().find(|r| r["repo"] == base).unwrap_or_else(|| panic!("base row missing: {rows:?}"));
+        let files = row["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "{row:?}");
+        assert_eq!(files[0]["name"], "demo-Q4_K_M.ninfer");
+        assert_eq!(files[1]["kind"], "draft");
+        let card = local_card(&app, base).await.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(card["files"][0]["name"], "demo-Q4_K_M.ninfer", "the local card names the base pack: {card}");
+        assert_eq!(card["engine_default"], "ninfer", "{card}");
+
+        // Only the table: it stays visible as a companion but is neither the default model nor a card.
+        let only = root.join("models/local/NInfer-OnlyTable/imported");
+        write(&only.join("demo-Q4_K_M.ngram-q8.ninfer"), b"placeholder");
+        let only_repo = "local/NInfer-OnlyTable";
+        assert_eq!(find_model_path(&root, only_repo, ""), None, "a lone table is not the default model");
+        assert_eq!(find_model_path(&root, only_repo, "demo-Q4_K_M.ngram-q8.ninfer"), None, "a lone table cannot be selected as a model");
+        let rows = list(&root);
+        let row = rows.iter().find(|r| r["repo"] == only_repo).expect("the lone companion stays listed");
+        assert_eq!(row["files"][0]["kind"], "draft");
+        assert!(local_card(&app, only_repo).await.is_err(), "the local card refuses a folder with no model file");
     }
 
     #[cfg(windows)]

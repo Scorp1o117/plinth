@@ -10,7 +10,7 @@ const warn = (e) => ({ ...e, severity: 'warn' });
 
 export function beforeLaunch(gateway, engine, verdict) {
   if (gateway?.listening === false && gateway.error?.code) return block(gateway.error);
-  if (engine?.installed === false && !engine.linked) return block({ code: 'qeng_not_installed', params: { engine: engine.name } });
+  if (engine?.installed === false && !engine.linked) return block({ code: engine.id === 'ninfer' ? 'qeng_ninfer_missing' : 'qeng_not_installed', params: { engine: engine.name } });
   if (engine?.launch_missing_runtime?.length) return block({ code: 'launch_runtime', params: { detail: engine.launch_missing_runtime.join(', ') } });
   // A support list and a memory estimate are labels, never a start gate: the person may try, and the engine decides.
   if (engine?.support?.level === 'unsupported' || verdict?.level === 'unsupported') {
@@ -63,6 +63,7 @@ function recovery(code, p, raw) {
     case 'launch_memory': return [t('launchCheck.estimate'), params];
     case 'not_enough_vram': case 'start_out_of_memory': return [t('launchCheck.memory'), params];
     case 'engine_download_needed': case 'qeng_not_installed': case 'no_build': return [t('launchCheck.engine'), prepare];
+    case 'qeng_ninfer_missing': return [what, engines];
     case 'qeng_unsupported': return [t('launchCheck.hardware'), engines];
     case 'start_unknown_arch': case 'engine_unknown': return [t('launchCheck.arch'), engines];
     case 'qeng_needs_convert': {

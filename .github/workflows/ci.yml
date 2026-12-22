@@ -193,6 +193,59 @@ jobs:
             if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
           }
 
+      # NInfer is Windows-only: the library --lib step above does not select the desktop test
+      # harness, and ninfer_review is an integration test that generates temp fixtures without
+      # a real engine or model. Run those focused cases on PRs that touch the NInfer paths.
+      # The #453 desktop shared-companion recovery tests are cfg(windows) and in the same test
+      # binary; include their exact filters in this same cargo test call, without a new job.
+      - name: NInfer focused tests on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync } = require('node:child_process')
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml',
+            'crates/plinth-engines/src/ninfer',
+            'crates/plinth-engines/src/params.rs',
+            'crates/plinth-engines/src/routes.rs',
+            'crates/plinth-desktop/src/real/native_hub.rs',
+            'crates/plinth-desktop/src/real/native_hub',
+            'crates/plinth-desktop/src/real/qeng.rs',
+            'crates/plinth-desktop/src/real/prepare.rs',
+            'crates/plinth-desktop/src/real/engine.rs',
+            'crates/plinth-desktop/src/real/library.rs',
+            'crates/plinth-desktop/ui/js/ninfercmd.js',
+            'crates/plinth-cli/tests/ninfer_review.rs',
+          ], { encoding: 'utf8' })
+          if (!changed) {
+            console.log('No NInfer-related changes')
+            process.exit(0)
+          }
+          execFileSync('cargo', ['test', '-p', 'plinth-cli', '--test', 'ninfer_review'], {
+            stdio: 'inherit'
+          })
+          const desktopFilters = [
+            'ninfer',
+            // Saved-instance build-selection regressions in real::prepare::tests
+            'saved_instance',
+            'strata_default_plan_and_prepare_reuse_the_ready_build_while_pins_stay_exact',
+            'strata_unpinned_plan_reuses_ready_conversion_on_another_compatible_backend',
+            'strata_unpinned_probe_failure_falls_back_to_healthy_recommended_build',
+            'strata_unpinned_reuse_respects_selected_device_scope',
+            // #453 shared-companion import recovery/conflict tests (cfg(windows))
+            'desktop_replace_pending_recovery_refuses_before_library_adoption',
+            'desktop_replace_retained_only_recovery_refuses_before_library_adoption',
+            'desktop_replace_without_recovery_still_imports_and_adopts_library',
+            'desktop_non_replace_controls_still_reach_normal_conflict_and_keep_retained_entries',
+            'desktop_replace_recovery_appearing_after_precheck_is_rejected_without_deleting_or_success',
+            'desktop_mixed_batch_refreshes_unchanged_retained_model_and_replaces_changed_model',
+            'desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model',
+            'desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity',
+          ]
+          execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
+            stdio: 'inherit'
+          })
+
       # Issue #36, point 3: no language string of the installer may still contain a placeholder.
       # Without a rendered installer (nothing is built here) it reads the template's own strings;
       # the full check against the rendered setup runs with the build (see the pull request).

@@ -1,6 +1,6 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
 import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
-import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
 import { H, ensureModels, ensureRunning, ensureBench, rowOf, idOf, visionBadge, autoBadge, benchPanel, patchBench, loadInfo, liveTps, isLiveTps, defaultProfileFor, optionsText, engineName, buildText } from '../hub.js';
@@ -321,7 +321,7 @@ export const actions = {
       // The save can answer while the profile is read: a refusal restores the saved model, and this click must not
       // start either model by itself (the restored page and its message already say what happened).
       if (currentSavePending() || !sameSelection(S.current, cur)) return;
-      await api.start(cur.repo, cur.file, cur.engine, preset, profile, cur.revision, cur.library_id || null);
+      await api.start(cur.repo, cur.file, cur.engine, preset, profile, cur.revision, cur.library_id || null, buildKeyOf(cur.build) || null);
     } catch (e) { bad(btn, e.message); }
   },
   async 'start-fallback'(btn) {
@@ -336,7 +336,7 @@ export const actions = {
     if (!saved.ok) return;
     // A later click can replace this selection while its save is in flight; the offer must not start that other model.
     if (currentSavePending() || !sameSelection(S.current, saved.selection)) return;
-    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision, cur.library_id || null), cur.revision, cur.library_id || null); } catch (e) { bad(btn, e.message); }
+    try { await api.start(cur.repo, cur.file, next, S.settings?.presets?.[cur.repo]?.[cur.file] ?? null, await defaultProfileFor(cur.repo, cur.file, next, cur.revision, cur.library_id || null), cur.revision, cur.library_id || null, buildKeyOf(saved.selection?.build) || null); } catch (e) { bad(btn, e.message); }
   },
 };
 

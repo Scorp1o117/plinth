@@ -85,6 +85,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--help") {
+        // A copy named ninfer-serve*.exe answers NInfer's discovery probe in import tests.
+        let ninfer_name = std::env::current_exe().ok()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .is_some_and(|s| s.starts_with("ninfer-serve"));
+        if ninfer_name {
+            println!("usage: ninfer-serve <model.ninfer> [options]");
+            println!("  --host ADDR                  bind address");
+            println!("  --max-context N              context length");
+            println!("  --device N                   CUDA device ordinal");
+            println!("  --devices LIST               CUDA device ordinals");
+            println!("  --vision                     accept images");
+            return Ok(());
+        }
         println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
         std::process::exit(2);
     }

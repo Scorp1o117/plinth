@@ -182,7 +182,7 @@ globalThis.window.__TAURI__ = {
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-numinput-'));
 // the modules both entries import: the shared cache-precision mapping and the YaRN preview of the combo (#279), and the
 // draft rules of #287
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js', 'yarn.js', 'compose.js', 'numinput.js']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'hub.js', 'visionstate.js', 'ctxlen.js', 'extraargs.js', 'kv.js', 'yarn.js', 'compose.js', 'numinput.js', 'ninfercmd.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });

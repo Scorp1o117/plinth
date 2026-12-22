@@ -133,7 +133,7 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
         // OpenAI-compatible server: the template field is the common denominator, and a template that does not read it
         // ignores it. Its own precedence is unknown (it may be Basalt), so this path writes only that switch and never
         // removes a client-written `reasoning_effort`: an off word there would be the client's off switch on Basalt.
-        None | Some(EngineId::LlamaCpp) => ThinkingRoute::ChatTemplate,
+        None | Some(EngineId::LlamaCpp) | Some(EngineId::Ninfer) => ThinkingRoute::ChatTemplate,
         // The Strata family's control server reads `chat_template_kwargs`/`reasoning_effort` per request, and applies
         // its run config's level only when the request names neither (serve/server.py: `with_shared`).
         Some(EngineId::Strata) | Some(EngineId::Polystrata) => ThinkingRoute::ChatTemplate,
@@ -229,7 +229,7 @@ fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<Engi
                 }
             }
         }
-        Some(EngineId::LlamaCpp) => {
+        Some(EngineId::LlamaCpp) | Some(EngineId::Ninfer) => {
             // llama.cpp's server reads reasoning_effort after chat_template_kwargs, and `none`/`off` there sets
             // thinking off whatever the template switch said. Remove only such a disabling word beside an explicit
             // ask for thinking; another level stays, and an ask for off never rewrites the client's effort word.

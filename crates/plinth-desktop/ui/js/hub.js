@@ -23,7 +23,7 @@ export const H = {
 };
 
 export const PRESET_NAME = { balanced: lz('hub.balanced'), long_context: lz('hub.long_context'), low_vram: lz('hub.low_vram') };
-export const ENGINE_LABEL = { llama_cpp: 'llama.cpp', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
+export const ENGINE_LABEL = { llama_cpp: 'llama.cpp', ninfer: 'NInfer', strata: 'Strata', polystrata: 'PolyStrata', basalt: lz('common.basalt_engine') };
 
 /**
  * A refusal of the management API as an Error. The body is { error: { type, code, params, message } }: `code` and `params`
@@ -74,7 +74,7 @@ export const rowOf = (id) => (id ? H.models.get(id) : null);
 function preparedEntry(row, hit) {
   const files = row?.files || [];
   if ((hit?.kind || 'model') === 'model') return hit;
-  const isPack = (n) => /\.(strata|basalt)$/i.test(String(n || ''));
+  const isPack = (n) => /\.(strata|basalt|ninfer)$/i.test(String(n || ''));
   const dirOf = (n) => { const s = String(n || ''); const at = s.lastIndexOf('/'); return at < 0 ? '' : s.slice(0, at); };
   const dirs = (start) => {
     const out = [start];

@@ -387,7 +387,7 @@ fn is_gguf_model(model: &ModelFiles) -> bool {
         .first()
         .and_then(|p| p.extension())
         .and_then(|e| e.to_str())
-        .is_none_or(|e| !e.eq_ignore_ascii_case("strata") && !e.eq_ignore_ascii_case("basalt"))
+        .is_none_or(|e| !e.eq_ignore_ascii_case("strata") && !e.eq_ignore_ascii_case("basalt") && !e.eq_ignore_ascii_case("ninfer"))
 }
 
 /// Like [`resolve_content`], and for the Strata GGUF route also reads the PLE table that this launch actually selects (the

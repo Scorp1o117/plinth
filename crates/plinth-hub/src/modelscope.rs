@@ -374,7 +374,8 @@ impl MsClient {
         }
     }
 
-    /// `GET /openapi/v1/models` — one page of the catalogue search.
+    /// `GET /openapi/v1/models` — one page of the GGUF catalogue search. ModelScope native packs
+    /// are not a download route here, so only GGUF repositories are surfaced.
     pub async fn search_page(&self, query: &str, limit: usize, sort: &str) -> Result<SearchPage> {
         let limit = limit.clamp(1, 50);
         let what = format!("ModelScope search {query:?}");
@@ -824,6 +825,8 @@ impl RepoApi for MsClient {
     }
 
     fn search<'a>(&'a self, query: &'a str, limit: usize) -> BoxFuture<'a, Result<Vec<ModelHit>>> {
+        // ModelScope is a GGUF file source here: native packs (including NInfer) are prepared from
+        // Hugging Face only, so a ModelScope hit must not surface a pack that preparation refuses.
         Box::pin(async move { Ok(MsClient::search_page(self, query, limit, "downloads").await?.models) })
     }
 
@@ -965,5 +968,46 @@ mod tests {
         let c = MsClient::new(MsConfig::default()).unwrap();
         let u = c.file_url("https://modelscope.cn", "Qwen/Qwen3 0.6B", "main", "sub dir/m.gguf").unwrap();
         assert_eq!(u.as_str(), "https://modelscope.cn/models/Qwen/Qwen3%200.6B/resolve/main/sub%20dir/m.gguf");
+    }
+
+    #[tokio::test]
+    async fn modelscope_search_fixture_only_asks_for_gguf_and_never_surfaces_ninfer_packs() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let ninfer_requests = Arc::new(AtomicUsize::new(0));
+        let counter = ninfer_requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let counter = counter.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let Ok(n) = socket.read(&mut chunk).await else { return };
+                        if n == 0 { return; }
+                        request.extend_from_slice(&chunk[..n]);
+                    }
+                    let text = String::from_utf8_lossy(&request);
+                    let target = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                    let body = if target.contains("filter.library=gguf") {
+                        r#"{"success":true,"data":{"models":[{"id":"demo/gguf-model","tags":["library:gguf"],"downloads":1}],"total_count":1}}"#
+                    } else {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        r#"{"success":true,"data":{"models":[{"id":"demo/ninfer-model","tags":["library:ninfer"],"downloads":1}],"total_count":1}}"#
+                    };
+                    let header = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        let client = MsClient::new(MsConfig { endpoints: vec![base], retries: 0, ..Default::default() }).unwrap();
+        let hits = RepoApi::search(&client, "demo", 5).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "demo/gguf-model");
+        assert_eq!(ninfer_requests.load(Ordering::SeqCst), 0, "ModelScope search must not request a library that preparation refuses");
     }
 }

@@ -13,6 +13,7 @@ use plinth_engines::{
     download::{Downloader, RuntimeDownloader},
     gguf::GgufFacts,
     llama_cpp::LlamaCppAdapter,
+    ninfer::NinferAdapter,
     polystrata::PolyStrataAdapter,
     recommend::{self, EngineChoice, ModelShape},
     strata::StrataAdapter,
@@ -29,6 +30,7 @@ fn choices(hw: &HardwareFacts, model: &ModelFiles) -> Vec<EngineChoice> {
             EngineId::Strata => Some(Arc::new(StrataAdapter::new(lib.clone()))),
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
+            EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
         }
     };
     recommend::engine_order_with(hw, model, &of)
@@ -212,6 +214,7 @@ fn warnings_stay_and_refusals_leave() {
             EngineId::Strata => Some(Arc::new(StrataAdapter::new(lib.clone()))),
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
+            EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
         }
     };
     let order = recommend::engine_order_with(&hw, &m, &of);

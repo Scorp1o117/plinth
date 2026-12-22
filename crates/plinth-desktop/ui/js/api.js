@@ -60,7 +60,7 @@ export const api = {
   setModelSettings: (model, settings) => call('model_settings_set', { model, ...settings }),
   removePlan: (id, delete_source = false) => call('library_remove_plan', { id, delete_source }),
   removeModel: (id, delete_source = false, sources = []) => call('library_remove', { id, delete_source, sources }),
-  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit, download_projector = false, library_id = null) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(download_projector ? { download_projector: true } : {}), ...(library_id ? { library_id } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
+  downloadStart: (repo, file, engine, library_root, confirm = false, source = null, revision = null, smart_source_commit, download_projector = false, library_id = null, build = null) => call('download_start', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(download_projector ? { download_projector: true } : {}), ...(library_id ? { library_id } : {}), ...(build ? { build } : {}), repo, file, engine, library_root, confirm, ...(revision ? { revision } : {}), ...(source ? { source } : {}) }),
   downloadPause: (task_id, paused) => call('download_pause', { task_id, paused }),
   downloadCancel: (task_id) => call('download_cancel', { task_id }),
   // The prepare / download runs still going (issue #130): a reloaded page binds to one again instead of losing it.
@@ -72,7 +72,7 @@ export const api = {
   engineScanAdd: (path) => call('engine_scan_add', { path }),
   engineScanRemove: (path) => call('engine_scan_remove', { path }),
   enginePreviewDescription: (description, format) => call('engine_preview_description', { description, format }),
-  engineUseFound: (engine, root, pick_sample = false, health_only = false) => call('engine_use_found', { engine, root, pick_sample, health_only }),
+  engineUseFound: (engine, root, pick_sample = false, health_only = false, exe = null) => call('engine_use_found', { engine, root, pick_sample, health_only, exe }),
   engineInstall: (engine, confirm = false) => call('engine_install', { engine, confirm }),
   engineInstallPlan: (engine) => call('engine_install_plan', { engine }),
   // The explicit official-folder check of a Basalt release folder (issue #281 follow-up 2). `engineOfficialOffer` fetches
@@ -88,7 +88,7 @@ export const api = {
   engineUpdateRun: (engine, confirmed_generation = null, pick_sample = false) => call('engine_update_run', { engine, confirmed_generation, pick_sample }),
   engineUpdateCancel: () => call('engine_update_cancel'),
   engineRollback: (engine, confirmed_generation = null) => call('engine_rollback', { engine, confirmed_generation }),
-  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit, library_id = null) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}), ...(library_id ? { library_id } : {}) }),
+  plan: (repo, file, engine, library_root, revision, source = null, smart_source_commit, library_id = null, build = null) => call('prepare_plan', { ...(smart_source_commit ? { smart_source_commit } : {}), ...(build ? { build } : {}), repo, file, engine, library_root, revision, ...(source ? { source } : {}), ...(library_id ? { library_id } : {}) }),
   run: (plan_id, mode = 'prepare_and_start', confirm = false) => call('prepare_run', { plan_id, mode, confirm }),
   basaltPack: (plan_id, confirm = false) => call('basalt_pack_run', { plan_id, confirm }),
   // MTP updates of a GGUF shard (item 112): cheap status, the one-time hash job, the plan, the upgrade and "Not now"
@@ -98,10 +98,10 @@ export const api = {
   mtpUpgrade: (path, mode, confirmed) => call('mtp_upgrade', { path, mode, confirmed }),
   mtpCancel: (task_id) => call('mtp_cancel', { task_id }),
   mtpNotNow: (digest, hide = true) => call('mtp_not_now', { digest, hide }),
-  start: (repo, file, engine, preset, profile, revision, library_id = null) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}) }),
+  start: (repo, file, engine, preset, profile, revision, library_id = null, build = null) => call('instance_start', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}), ...(build ? { build } : {}) }),
   // Switch while a model runs (issue #163): the backend stops the engine, loads the chosen file and answers with the
   // start's own coded error; progress arrives as instance://state events.
-  switchTo: (repo, file, engine, preset, profile, revision, library_id = null) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}) }),
+  switchTo: (repo, file, engine, preset, profile, revision, library_id = null, build = null) => call('instance_switch', { repo, file, engine, preset: preset ?? null, profile: profile ?? null, revision, ...(library_id ? { library_id } : {}), ...(build ? { build } : {}) }),
   stop: () => call('instance_stop'),
   retryStop: (retry) => call('instance_retry_stop', retry),
   status: () => call('instance_status'),

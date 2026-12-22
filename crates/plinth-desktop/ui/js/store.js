@@ -7,7 +7,7 @@ import { toast } from './util.js';
 
 export const S = {
   hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
-  library: [], libraryIndexing: true, libraryError: null, engines: [], logs: [], cards: new Map(),
+  library: [], libraryIndexing: true, libraryError: null, engines: [], enginesRev: 0, logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   downloads: new Map(), history: null, ambiguousTasks: [],
   current: null,          // { repo, file, engine, revision? }
@@ -125,9 +125,17 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
     gateway: async () => { S.gateway = await api.gateway(); },
     library: () => readLibrary(),
-    engines: async () => { S.engines = await api.engines(); },
+    engines: async () => { S.enginesRev = (S.enginesRev || 0) + 1; S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
-    settings: async () => { S.settings = await api.settings(); S.current = S.settings.current_model ?? null; },
+    settings: async () => {
+        S.settings = await api.settings();
+        const saved = S.settings.current_model ?? null;
+        S.current = withPackEngine(saved);
+        if (saved && S.current !== saved) {
+          S.settings.current_model = S.current;
+          try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+        }
+      },
     instances: () => loadInstances(),
     hw: async () => { S.hw = await api.hardware(); },
   };
@@ -227,10 +235,24 @@ export const fileOf = (c, name) => pickFile(c, name);
  *  plinth-hub's repo.rs), a single file is `….gguf`. A name that already has its extension is kept. */
 export function realFileName(card, f) {
   const name = f?.name || f?.variant_id || '';
-  if (!name || /\.(gguf|basalt|strata)$/i.test(name)) return name;
+  if (!name || /\.(gguf|basalt|strata|ninfer)$/i.test(name)) return name;
   const shard = (f.split || 1) > 1 ? `-00001-of-${String(f.split).padStart(5, '0')}` : '';
   return `${name}${shard}.gguf`;
 }
+
+/** A native pack names its own engine (`.ninfer`, `.basalt`, `.strata`). A selection remembered by an older build can
+ *  still say llama.cpp for one of them; correct it before the workspace draws or starts that model. */
+const NATIVE_PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
+export const packEngineOfFile = (file) => NATIVE_PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+export const withPackEngine = (sel) => {
+  if (!sel || typeof sel !== 'object') return sel;
+  const pack = packEngineOfFile(sel.file);
+  if (!pack || sel.engine === pack) return sel;
+  // A build chosen for the previous engine does not belong to the native pack's engine.
+  const next = { ...sel, engine: pack };
+  delete next.build;
+  return next;
+};
 
 /** The library row a selection names: only the row that holds the selection's own file id when the selection carries one
  *  (a file id names the folder too), otherwise the old repo/file/revision identity. A row that has gone since the
@@ -275,7 +297,7 @@ export function selectedCard(cur) {
   const matching = c?.files.find((f) => f.name === cur.file && f.revision === cur.revision);
   const row = librarySelection(cur);
   const verdict = { level: 'slow', level_label: 'unverified', engine: cur.engine };
-  const native = /\.(basalt|strata)$/i.test(cur.file);
+  const native = /\.(basalt|strata|ninfer)$/i.test(cur.file);
   const f = matching || { name: cur.file, quant: native ? cur.engine : undefined, size_gb: row?.size_gb, native_engine: native ? cur.engine : undefined, verdict };
   const card = matching && !native ? c : { engines: [cur.engine] };
   return { ...card, repo: cur.repo, name: c?.name || row?.name || cur.repo.split('/').pop(), files: [f], recommended: 0 };
@@ -306,9 +328,16 @@ let currentWrite = 0;
 let currentWrites = Promise.resolve();
 let currentPending = 0;
 
+/** A build selection's comparable identity: a BuildRef object, a stored `version-backend` string, or empty for active. */
+export const buildKeyOf = (b) => {
+  if (!b) return '';
+  if (typeof b === 'string') return b.trim();
+  return b.version != null && b.backend != null ? `${b.version}-${b.backend}` : '';
+};
+
 /** Whether two selections name the same model (the fields a Start request sends). */
 export const sameSelection = (a, b) => !!a && !!b && a.repo === b.repo && a.file === b.file && a.engine === b.engine
-  && sameVersion(a, b) && (a.library_id || null) === (b.library_id || null) && (a.source || null) === (b.source || null);
+  && sameVersion(a, b) && buildKeyOf(a.build) === buildKeyOf(b.build) && (a.library_id || null) === (b.library_id || null) && (a.source || null) === (b.source || null);
 
 /** True while a selection write this page started has not answered: the page paints the choice, but it is not saved. */
 export const currentSavePending = () => currentPending > 0;
@@ -330,7 +359,14 @@ export async function setCurrent(sel, { loadCard = true, report = true } = {}) {
     sel = { ...sel };
     delete sel.source;
   }
-  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && (S.current.library_id || null) === (sel.library_id || null) && (S.current.source || null) === (sel.source || null);
+  sel = withPackEngine(sel);
+  // Changing the selected engine drops an inherited build from the old engine; an explicit new build
+  // for the new engine is kept, and same-engine build changes (including a missing saved build) stay.
+  if (S.current && sel && S.current.engine !== sel.engine && buildKeyOf(S.current.build) && buildKeyOf(S.current.build) === buildKeyOf(sel.build)) {
+    sel = { ...sel };
+    delete sel.build;
+  }
+  const same = S.current && sel && S.current.repo === sel.repo && S.current.file === sel.file && S.current.engine === sel.engine && sameVersion(S.current, sel) && buildKeyOf(S.current.build) === buildKeyOf(sel.build) && (S.current.library_id || null) === (sel.library_id || null) && (S.current.source || null) === (sel.source || null);
   if (!same) await abandonRun();
   const ticket = ++currentWrite;
   S.current = sel;
@@ -737,10 +773,19 @@ export function serverLibraryRow() {
 
 /** Both the library and Prepare must avoid restarting the file already in use (#163). A file id names the folder, so
  *  `main` and `v2` holding the same file are not the same file; an identity-less selection is the old default, whose
- *  unpinned start reads the folder named `main` (so only a `main` instance can be that selection's own). */
-export function isRunningSelection(sel) {
+ *  unpinned start reads the folder named `main` (so only a `main` instance can be that selection's own). The running
+ *  build is part of the identity when the selection or its resolved plan names one: a different or unknown running
+ *  build is never reported as the running selection. */
+export function isRunningSelection(sel, planBuild = null) {
   const i = S.instance;
   if (!sel || !running() || i.repo !== sel.repo || i.file !== sel.file || i.engine !== sel.engine) return false;
+  const selected = buildKeyOf(sel.build), planned = buildKeyOf(planBuild);
+  if (selected && planned && selected !== planned) return false;
+  const wanted = selected || planned;
+  if (wanted) {
+    const actual = buildKeyOf(i.build);
+    if (!actual || actual !== wanted) return false;
+  }
   if ((i.revision || '') !== (sel.revision || '')) return false;
   // A commit is already an exact identity (the revision above compares it).
   if (i.revision || sel.revision) return true;

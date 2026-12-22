@@ -650,7 +650,7 @@ async function useModel(repo, file, then = 'prepare', engine = null) {
   // refused (issue #291). The recommendation remains the answer only when the person named no file (the models page ask).
   const row = file ? S.library.find((l) => l.repo === repo && (l.files || []).some((x) => x.name === chosen)) : null;
   const rowFile = row?.files.find((x) => x.name === chosen);
-  const pack = file && chosen?.match(/\.(strata|basalt)$/i)?.[1].toLowerCase();
+  const pack = file && chosen?.match(/\.(strata|basalt|ninfer)$/i)?.[1].toLowerCase();
   const base = files[c.recommended] || files[0] || {};
   const f = exact || (rowFile ? {
     ...base,

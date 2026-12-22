@@ -552,6 +552,8 @@ async function launchEngineFor(id) {
  *  uses: the card's default, the file's verdict, then the first engine the card lists). Another model's selection is
  *  never borrowed, and a `.gguf` never picks an engine from its extension. */
 async function paramsEngineFor(l, f, revision, id) {
+  const pack = /\.(strata|basalt|ninfer)$/i.exec(String(f?.name || ''))?.[1]?.toLowerCase();
+  if (pack) return pack;
   const bound = await launchEngineFor(id);
   if (bound) return bound;
   if (l.engine) return l.engine;
@@ -580,6 +582,7 @@ async function openParamsFor(l) {
     return;
   }
   const isTarget = () => !!f && (S.current?.revision || null) === revision && selectionMatches(l, f);
+  const pack = /\.(strata|basalt|ninfer)$/i.exec(String(f?.name || ''))?.[1]?.toLowerCase();
   if (!isTarget()) {
     if (S.run && runActive(S.run)) {
       const yes = await confirmDialog({ title: t('assets.params_stops_download'), body: t('assets.params_stops_download_body'), ok: t('assets.params_stops_download_ok') });
@@ -596,6 +599,10 @@ async function openParamsFor(l) {
         if (!saved.ok) return;
       }
     }
+  } else if (pack && S.current?.engine !== pack) {
+    // A native pack names its own engine. A selection remembered by an older build may still say llama.cpp.
+    const saved = await setCurrent({ ...S.current, engine: pack }, { loadCard: false });
+    if (!saved.ok) return;
   }
   // The one launch-parameter page has its own model-level address (issue #219); `#/prepare/config` stays the
   // Prepare entry to the same page for the current model.

@@ -37,6 +37,166 @@ fn fixture_files() -> BTreeMap<String, Vec<u8>> {
     files
 }
 
+#[test]
+fn ninfer_entry_collects_only_its_own_continuation_parts() {
+    let f = |p: &str| RepoFile { path: p.into(), size: 10, sha256: Some("a".repeat(64)) };
+    let text = f("packs/text.ninfer");
+    let engram = f("packs/engram.ninfer");
+    let files = vec![
+        text.clone(), f("packs/text.ninfer.part-0002"), f("packs/text.ninfer.part-0001"),
+        f("packs/text.ninfer.part-"), f("packs/text.ninfer.conversion.json"), f("packs/text.ninfer.v2.part-0001"),
+        engram.clone(), f("packs/engram.ninfer.part-0001"),
+    ];
+    let parts = |entry: &RepoFile| ninfer_parts(&files, entry).into_iter().map(|f| f.path.clone()).collect::<Vec<_>>();
+    assert_eq!(parts(&text), vec!["packs/text.ninfer.part-0001", "packs/text.ninfer.part-0002"]);
+    assert_eq!(parts(&engram), vec!["packs/engram.ninfer.part-0001"]);
+    assert!(parts(&f("packs/single.ninfer")).is_empty());
+}
+
+fn ninfer_directory(part_name: &str, entry_payload: u64, part_payload: u64, optional_metadata: bool) -> Vec<u8> {
+    let mut directory = json!({
+        "components": {"text": {"config": {}}},
+        "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0,
+                     "bytes": entry_payload + part_payload}],
+        "bindings": {}, "uses": [],
+        "files": [{"path": null, "payload_bytes": entry_payload}, {"path": part_name, "payload_bytes": part_payload}]
+    });
+    if optional_metadata {
+        directory["metadata"] = json!({"producer": "future-v9", "note": "unknown optional block"});
+        directory["future_option"] = json!({"anything": [1, 2, 3]});
+    }
+    serde_json::to_vec(&directory).unwrap()
+}
+
+fn ninfer_files(part_name: &str, entry_truncated: bool, optional_metadata: bool) -> (Vec<RepoFile>, BTreeMap<String, Vec<u8>>) {
+    let salt = *b"0123456789abcdef";
+    let json = ninfer_directory(part_name, 64, 32, optional_metadata);
+    let json_len = json.len() as u64;
+    let start = ninfer::directory_payload_start(json_len).unwrap() as usize;
+    let mut entry = vec![0u8; if entry_truncated { start } else { start + 64 }];
+    entry[..8].copy_from_slice(b"NINFER\0\x03");
+    entry[8..16].copy_from_slice(&json_len.to_le_bytes());
+    entry[16..32].copy_from_slice(&salt);
+    entry[32..32 + json.len()].copy_from_slice(&json);
+    if !entry_truncated {
+        entry[start..].fill(7);
+    }
+    let mut part = vec![0u8; 4096 + 32];
+    part[..8].copy_from_slice(b"NINPRT\0\x03");
+    part[8..16].copy_from_slice(&1u64.to_le_bytes());
+    part[16..32].copy_from_slice(&salt);
+    part[4096..].fill(9);
+    let files = BTreeMap::from([
+        ("packs/demo.ninfer".to_string(), entry),
+        (format!("packs/{part_name}"), part),
+    ]);
+    let listed = files.iter().map(|(path, bytes)| RepoFile {
+        path: path.clone(), size: bytes.len() as u64, sha256: Some(sha256_bytes(bytes)),
+    }).collect();
+    (listed, files)
+}
+
+async fn ninfer_server(files: BTreeMap<String, Vec<u8>>) -> String {
+    let files = Arc::new(files);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let files = files.clone();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let Ok(n) = socket.read(&mut chunk).await else { return };
+                    if n == 0 { return; }
+                    request.extend_from_slice(&chunk[..n]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let mut status = "200 OK";
+                let mut range_header = String::new();
+                let data = if let Some((_, file)) = path.split_once(&format!("/resolve/{REV}/"))
+                    .or_else(|| path.split_once("/resolve/main/"))
+                {
+                    let file = percent_encoding::percent_decode_str(file).decode_utf8_lossy();
+                    let bytes = files.get(file.as_ref()).expect("fixture requested an exact path");
+                    if let Some(range) = request.lines().find_map(|l| l.strip_prefix("range: bytes=")) {
+                        let (start, end) = range.trim().split_once('-').unwrap();
+                        let start = start.parse::<usize>().unwrap();
+                        let end = end.parse::<usize>().unwrap_or(bytes.len() - 1).min(bytes.len() - 1);
+                        status = "206 Partial Content";
+                        range_header = format!("Content-Range: bytes {start}-{end}/{}\r\n", bytes.len());
+                        bytes[start..=end].to_vec()
+                    } else { bytes.clone() }
+                } else {
+                    status = "404 Not Found";
+                    Vec::new()
+                };
+                let header = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n", data.len());
+                let _ = socket.write_all(header.as_bytes()).await;
+                let _ = socket.write_all(&data).await;
+            });
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn ninfer_inspection_accepts_declared_sibling_names_and_matches_the_pack_reader() {
+    if !loopback_isolated("ninfer_inspection_accepts_declared_sibling_names_and_matches_the_pack_reader") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (listed, bytes) = ninfer_files("demo.part", false, true);
+    let app = app(dir.path(), &ninfer_server(bytes.clone()).await);
+    let inspected = inspect_ninfer(&app, "test/demo", REV, "packs/demo.ninfer", &listed).await.unwrap();
+    assert_eq!(inspected.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["packs/demo.ninfer", "packs/demo.part"],
+        "a valid pack with unfamiliar optional metadata is accepted and its non-.part-NNNN continuation is found");
+    // The local pack reader must see the exact same file set; publication compares downloads to this.
+    let stage = dir.path().join("stage");
+    std::fs::create_dir_all(stage.join("packs")).unwrap();
+    for (path, data) in &bytes { std::fs::write(stage.join(path), data).unwrap(); }
+    let model = qeng::model_files(&stage.join("packs/demo.ninfer")).unwrap();
+    let local: Vec<String> = model.shards.iter().map(|p| p.strip_prefix(&stage).unwrap().to_string_lossy().replace('\\', "/")).collect();
+    assert_eq!(local, inspected.iter().map(|f| f.path.clone()).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn ninfer_inspection_rejects_a_full_header_with_a_truncated_or_missing_payload() {
+    if !loopback_isolated("ninfer_inspection_rejects_a_full_header_with_a_truncated_or_missing_payload") {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // Header JSON is complete, but neither the aligned entry payload nor the declared continuation is present.
+    let (mut listed, bytes) = ninfer_files("demo.part", true, false);
+    listed[1].size = (4096 + 32) as u64;
+    assert_eq!(listed[0].size as usize, 4096, "the full JSON header is present before the aligned payload boundary");
+    let app1 = app(dir.path(), &ninfer_server(bytes).await);
+    let err = inspect_ninfer(&app1, "test/demo", REV, "packs/demo.ninfer", &listed).await.unwrap_err();
+    assert!(err.contains("truncated"), "{err}");
+    // A declared continuation missing from the repository listing fails during inspection, before any transfer.
+    let (full_list, bytes) = ninfer_files("missing.part", false, false);
+    let only_entry = vec![full_list[0].clone()];
+    let app2 = app(dir.path(), &ninfer_server(bytes).await);
+    let err = inspect_ninfer(&app2, "test/demo", REV, "packs/demo.ninfer", &only_entry).await.unwrap_err();
+    assert!(err.contains("does not contain it"), "{err}");
+}
+
+#[tokio::test]
+async fn ninfer_ngram_tables_are_refused_as_standalone_models() {
+    if !loopback_isolated("ninfer_ngram_tables_are_refused_as_standalone_models") { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), &server().await);
+    let (cached, _) = hubmap::probe_cached(&app, "test/strata").await.unwrap();
+    let mut report = (*cached).clone();
+    report.revision = REV.to_string();
+    let table = RepoFile { path: "packs/demo.ngram-q8.ninfer".into(), size: 10, sha256: Some("a".repeat(64)) };
+    report.repo_files = vec![table.clone()];
+    let err = match candidate(&report, &table) { Err(e) => e, Ok(_) => panic!("an override table is not a standalone model") };
+    let detail = err.params.get("detail").and_then(Value::as_str).unwrap_or("");
+    assert!(detail.contains("optional NInfer table override"), "{detail:?}");
+}
+
 fn device() -> HardwareFacts {
     HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: None, gpus: vec![GpuFacts {
         name: "RTX 5070 Ti fixture".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16 * 1024, vram_free_mib: None,

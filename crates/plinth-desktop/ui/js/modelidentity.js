@@ -7,7 +7,7 @@
 
 // One quantization token: Q4_K_XL, IQ3_XXS, Q8_0, BF16, MXFP4, NVFP4, TQ2_0 ...
 const QUANT = /^(?:BF16|BF32|F16|F32|FP16|FP32|MXFP4[A-Z0-9_]*|NVFP4[A-Z0-9_]*|TQ[0-9][A-Z0-9_]*|(?:IQ|Q)[0-9][A-Z0-9_]*)$/i;
-const MODEL_EXT = /\.(?:gguf|safetensors|basalt|strata)$/i;
+const MODEL_EXT = /\.(?:gguf|safetensors|basalt|strata|ninfer)$/i;
 const SHARD = /-[0-9]{5}-of-[0-9]{5}$/i;
 const SEPARATORS = /^[-.\s]+$/;
 

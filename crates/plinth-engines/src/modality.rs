@@ -58,26 +58,31 @@ impl InputModalities {
         }
     }
 
-    /// One model row of `/v1/models`. Only `architecture.input_modalities` is read: a list of words the engine itself
-    /// named. Anything else — the key missing, not a list, an empty list, a list holding something that is not a
-    /// word — states nothing, and nothing is inferred from it.
+    /// One model row of `/v1/models`. `architecture.input_modalities` is read first: a list of words the engine
+    /// itself named. NInfer states the same fact as `modalities.vision` (whether `--vision` accepts images); a
+    /// boolean there answers when the input-modality list is absent. Anything else — the key missing, not a
+    /// list, an empty list, a list holding something that is not a word — states nothing, and nothing is inferred
+    /// from it.
     pub fn from_row(row: &Value) -> Self {
-        let Some(list) = row.get("architecture").and_then(|a| a.get("input_modalities")).and_then(Value::as_array) else {
-            return InputModalities::Unknown;
-        };
-        if list.is_empty() {
-            return InputModalities::Unknown;
+        if let Some(list) = row.get("architecture").and_then(|a| a.get("input_modalities")).and_then(Value::as_array) {
+            if list.is_empty() {
+                return InputModalities::Unknown;
+            }
+            let mut words = Vec::with_capacity(list.len());
+            for w in list {
+                let Some(w) = w.as_str() else { return InputModalities::Unknown };
+                words.push(w);
+            }
+            return if words.iter().any(|w| w.eq_ignore_ascii_case("image")) {
+                InputModalities::TextAndImages
+            } else {
+                InputModalities::Text
+            };
         }
-        let mut words = Vec::with_capacity(list.len());
-        for w in list {
-            let Some(w) = w.as_str() else { return InputModalities::Unknown };
-            words.push(w);
+        if let Some(vision) = row.get("modalities").and_then(|m| m.get("vision")).and_then(Value::as_bool) {
+            return if vision { InputModalities::TextAndImages } else { InputModalities::Text };
         }
-        if words.iter().any(|w| w.eq_ignore_ascii_case("image")) {
-            InputModalities::TextAndImages
-        } else {
-            InputModalities::Text
-        }
+        InputModalities::Unknown
     }
 
     /// A whole `/v1/models` body, for the row **this run** serves (`alias`).
@@ -247,10 +252,12 @@ mod tests {
     #[tokio::test]
     async fn a_fake_backend_answers_text_image_and_unknown() {
         let http = reqwest::Client::new();
-        let cases: [(&'static str, InputModalities); 3] = [
+        let cases: [(&'static str, InputModalities); 5] = [
             (r#"{"object":"list","data":[{"id":"alias","architecture":{"input_modalities":["text"]}}]}"#, InputModalities::Text),
             (r#"{"object":"list","data":[{"id":"alias","architecture":{"input_modalities":["text","image"]}}]}"#, InputModalities::TextAndImages),
             (r#"{"object":"list","data":[{"id":"alias","object":"model"}]}"#, InputModalities::Unknown),
+            (r#"{"object":"list","data":[{"id":"alias","modalities":{"vision":true}}]}"#, InputModalities::TextAndImages),
+            (r#"{"object":"list","data":[{"id":"alias","modalities":{"vision":false}}]}"#, InputModalities::Text),
         ];
         for (body, want) in cases {
             let (port, handle) = fake_backend(body);

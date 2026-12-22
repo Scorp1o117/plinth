@@ -410,7 +410,7 @@ pub(crate) enum BenchKind {
 }
 
 pub(crate) fn bench_kind(engine: EngineId) -> BenchKind {
-    if matches!(engine, EngineId::Polystrata | EngineId::Strata) { BenchKind::Chat } else { BenchKind::Completions }
+    if matches!(engine, EngineId::Polystrata | EngineId::Strata | EngineId::Ninfer) { BenchKind::Chat } else { BenchKind::Completions }
 }
 
 /// The body of one bench request for `kind`: streamed completions as before, or one non-streamed
@@ -805,6 +805,7 @@ mod tests {
     fn the_chat_engines_use_chat_and_it_turns_thinking_off_the_other_engines_keep_streamed_completions() {
         assert_eq!(bench_kind(EngineId::Polystrata), BenchKind::Chat);
         assert_eq!(bench_kind(EngineId::Strata), BenchKind::Chat, "Strata has no /v1/completions either");
+        assert_eq!(bench_kind(EngineId::Ninfer), BenchKind::Chat, "NInfer serves chat completions, not /v1/completions");
         for e in [EngineId::LlamaCpp, EngineId::Basalt] {
             assert_eq!(bench_kind(e), BenchKind::Completions, "{e}");
         }

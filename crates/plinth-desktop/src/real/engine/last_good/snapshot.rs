@@ -74,6 +74,7 @@ impl Values {
                 return Some(v);
             }
             EngineId::LlamaCpp => (&spec.args, "-c"),
+            EngineId::Ninfer => (&spec.args, "--max-context"),
             EngineId::Strata | EngineId::Polystrata => {
                 control = serde_json::from_value::<Vec<String>>(
                     config("strata-run.json")?["args"].take(),

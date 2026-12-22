@@ -2147,6 +2147,7 @@ fn kv_facts(build: &InstalledBuild, model: &ModelFiles, probe: bool) -> kvsuppor
         native_pack: native_pack::is_basalt_pack(model),
         cards: kvsupport::Evidence::Known(1),
         kv_resident: false,
+        ninfer: None,
     }
 }
 

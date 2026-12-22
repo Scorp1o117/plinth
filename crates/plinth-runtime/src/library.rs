@@ -589,7 +589,9 @@ pub fn guess_role(rel: &str) -> Role {
         Role::Tokenizer
     } else if name.contains("lora") && (name.ends_with(".gguf") || name.ends_with(".safetensors")) {
         Role::Lora
-    } else if name.ends_with(".gguf") || name.ends_with(".safetensors") {
+    } else if plinth_core::native::is_ninfer_override_table(&l) {
+        Role::Other
+    } else if name.ends_with(".gguf") || name.ends_with(".safetensors") || name.ends_with(".ninfer") {
         Role::Weights
     } else {
         Role::Other
@@ -668,6 +670,8 @@ mod tests {
         assert_eq!(guess_role("a/mmproj-F16.gguf"), Role::Mmproj);
         assert_eq!(guess_role("tokenizer.json"), Role::Tokenizer);
         assert_eq!(guess_role("m.gguf"), Role::Weights);
+        assert_eq!(guess_role("demo.ninfer"), Role::Weights);
+        assert_eq!(guess_role("demo.ngram-q8.ninfer"), Role::Other, "an override table is a companion, not weights");
         assert_eq!(guess_role("config.json"), Role::Other);
     }
 

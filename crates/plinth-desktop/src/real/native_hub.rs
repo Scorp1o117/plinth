@@ -13,7 +13,7 @@ use plinth_core::{
     manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SCHEMA},
     msg::{Code, Coded},
 };
-use plinth_engines::{qwen4, EngineId, HardwareFacts, SupportLevel};
+use plinth_engines::{ninfer, qwen4, EngineId, HardwareFacts, SupportLevel};
 use plinth_hub::{probe::{is_commit, ProbeReport}, repo::RepoFile};
 use plinth_runtime::{digests, download::DownloadOutcome, library::{native_hub_manifest, MANIFEST_FILE}, Error, Library};
 use serde_json::{json, Value};
@@ -56,6 +56,97 @@ pub(super) async fn inspect_strata(app: &App, repo: &str, revision: &str, file: 
     Ok(())
 }
 
+pub(super) async fn inspect_ninfer<'a>(
+    app: &App,
+    repo: &str,
+    revision: &str,
+    file: &str,
+    repo_files: &'a [RepoFile],
+) -> Result<Vec<RepoFile>, String> {
+    let refuse = |detail: String| errors::coded_string(&blocked(file, EngineId::Ninfer, detail));
+    let client = app.hub_client()?;
+    let entry = repo_files.iter().find(|f| f.path == file)
+        .ok_or_else(|| refuse("The NInfer entry is missing from the repository listing.".into()))?;
+    let head = client.read_range(repo, revision, file, 0, 32).await.map_err(|e| errors::from_hub(&e))?;
+    if head.bytes.len() < 32 || &head.bytes[..8] != b"NINFER\0\x03" {
+        let detail = if head.bytes.starts_with(b"NINFER\0") { "This NInfer artifact is not the supported v3 format." } else { "The file has no NInfer v3 pack header." };
+        return Err(refuse(detail.into()));
+    }
+    let json_len = u64::from_le_bytes(head.bytes[8..16].try_into().expect("8-byte slice"));
+    let minimum = 32u64.checked_add(1).unwrap_or(u64::MAX);
+    if json_len == 0 || json_len > 64 << 20 || json_len > entry.size.saturating_sub(minimum) {
+        return Err(refuse("The NInfer pack has an invalid or truncated directory length.".into()));
+    }
+    let dir = client.read_range(repo, revision, file, 32, json_len).await.map_err(|e| errors::from_hub(&e))?;
+    if dir.bytes.len() as u64 != json_len {
+        return Err(refuse("The NInfer directory JSON is truncated.".into()));
+    }
+    let json: Value = serde_json::from_slice(&dir.bytes).map_err(|_| refuse("The NInfer pack directory JSON could not be read.".into()))?;
+    let layout = ninfer::validate_directory_json(&json).map_err(|e| refuse(format!("The NInfer pack directory is invalid: {e}")))?;
+    let expected_entry = ninfer::expected_entry_file_bytes(json_len, layout.entry_payload_bytes)
+        .ok_or_else(|| refuse("The NInfer entry length overflows.".into()))?;
+    if entry.size != expected_entry {
+        let detail = if entry.size < expected_entry {
+            format!("The NInfer entry is truncated: the directory requires {expected_entry} bytes, the repository lists {} bytes.", entry.size)
+        } else {
+            format!("The NInfer entry length differs from the directory (expected {expected_entry} bytes, found {} bytes).", entry.size)
+        };
+        return Err(refuse(detail));
+    }
+    if entry.sha256.as_deref().is_none_or(|s| !plinth_core::hash::is_valid_sha256(s)) {
+        return Err(refuse("Hugging Face did not publish a SHA-256 for the NInfer entry.".into()));
+    }
+    let prefix = match file.rsplit_once('/') { Some((d, _)) => format!("{d}/"), None => String::new() };
+    let mut selected = vec![entry.clone()];
+    let mut names = std::collections::BTreeSet::new();
+    for (offset, (name, payload)) in layout.continuations.iter().enumerate() {
+        if !names.insert(name.as_str()) {
+            return Err(refuse("The NInfer pack directory names a duplicate continuation file.".into()));
+        }
+        let path = format!("{prefix}{name}");
+        let part = repo_files.iter().find(|f| f.path == path)
+            .ok_or_else(|| refuse(format!("The NInfer pack directory names {path}, but the repository listing does not contain it.")))?;
+        let expected = ninfer::expected_continuation_file_bytes(*payload)
+            .ok_or_else(|| refuse("The NInfer continuation length overflows.".into()))?;
+        if part.size != expected {
+            let detail = if part.size < expected {
+                format!("The NInfer continuation {path} is truncated: the directory requires {expected} bytes, the repository lists {} bytes.", part.size)
+            } else {
+                format!("The NInfer continuation {path} length differs from the directory (expected {expected} bytes, found {} bytes).", part.size)
+            };
+            return Err(refuse(detail));
+        }
+        if part.sha256.as_deref().is_none_or(|s| !plinth_core::hash::is_valid_sha256(s)) {
+            return Err(refuse(format!("Hugging Face did not publish a SHA-256 for {path}.")));
+        }
+        let part_head = client.read_range(repo, revision, &part.path, 0, 32).await.map_err(|e| errors::from_hub(&e))?;
+        let declared_index = (offset + 1) as u64;
+        if part_head.bytes.len() < 32
+            || &part_head.bytes[..8] != b"NINPRT\0\x03"
+            || u64::from_le_bytes(part_head.bytes[8..16].try_into().expect("8-byte slice")) != declared_index
+            || part_head.bytes[16..32] != head.bytes[16..32]
+        {
+            return Err(refuse(format!("The NInfer continuation {path} header does not belong to this entry.")));
+        }
+        selected.push(part.clone());
+    }
+    Ok(selected)
+}
+
+/// Continuation parts of a `.ninfer` entry: sibling files named `<entry>.part-<digits>`, in part order.
+fn ninfer_parts<'a>(files: &'a [RepoFile], file: &'a RepoFile) -> Vec<&'a RepoFile> {
+    let prefix = format!("{}.part-", file.path.to_ascii_lowercase());
+    let mut parts: Vec<&RepoFile> = files
+        .iter()
+        .filter(|f| {
+            f.path.to_ascii_lowercase().strip_prefix(&prefix)
+                .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    parts.sort_by(|a, b| a.path.cmp(&b.path));
+    parts
+}
+
 pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Result<Pack<'a>, Coded> {
     let id = engine(&file.path).ok_or_else(|| not_a_pack(&file.path))?;
     let refuse = |detail: String| blocked(&file.path, id, detail);
@@ -66,7 +157,21 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
         return Err(refuse("Hugging Face did not publish a size and SHA-256 for this pack.".into()));
     }
     let mut files = vec![file];
-    if id == EngineId::Basalt {
+    if id == EngineId::Ninfer {
+        // A .ninfer entry names its continuation parts as sibling files (`<entry>.part-0001` ...).
+        if !file.name().to_ascii_lowercase().ends_with(".ninfer") {
+            return Err(refuse(format!("{} is not a .ninfer pack.", file.path)));
+        }
+        if plinth_core::native::is_ninfer_override_table(file.name()) {
+            return Err(refuse(format!("{} is an optional NInfer table override, not a standalone model. Choose the base .ninfer pack instead.", file.path)));
+        }
+        for part in ninfer_parts(&report.repo_files, file) {
+            if part.size == 0 || !part.sha256.as_deref().is_some_and(plinth_core::hash::is_valid_sha256) {
+                return Err(refuse(format!("Hugging Face did not publish a size and SHA-256 for {}.", part.path)));
+            }
+            files.push(part);
+        }
+    } else if id == EngineId::Basalt {
         // Any `.basalt` pack is Basalt's file: Plinth does not decide whether its bytes are the published ones, and a pack it
         // did not publish is imported as it is and shown as unverified (the engine decides at load). Only the Hub's own
         // metadata is required — a resolved commit, a size and a SHA-256 — so the download's integrity check has something
@@ -147,6 +252,19 @@ pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revisi
     let fail = |detail: String| UiErr::of(blocked(file, id, detail));
     let path = stage.join(file);
     let model = qeng::model_files(&path)?;
+    if id == EngineId::Ninfer {
+        let inspected: std::collections::BTreeSet<String> = model.shards.iter()
+            .map(|p| p.strip_prefix(stage).map_err(|_| fail("The inspected NInfer pack is outside the test folder.".into()))
+                .map(|p| p.to_string_lossy().replace('\\', "/")))
+            .collect::<Result<_, _>>()?;
+        let downloaded: std::collections::BTreeSet<String> = outcomes.iter()
+            .map(|o| o.materialized.strip_prefix(stage).map_err(|_| fail("A downloaded NInfer file is outside the test folder.".into()))
+                .map(|p| p.to_string_lossy().replace('\\', "/")))
+            .collect::<Result<_, _>>()?;
+        if inspected != downloaded {
+            return Err(fail("The downloaded NInfer files do not match the pack directory inspected before the download.".into()));
+        }
+    }
     if id == EngineId::Strata {
         let mut magic = [0; 8];
         if fs::File::open(&path).and_then(|mut f| f.read_exact(&mut magic)).is_err() || !valid_strata_header(&magic) {
@@ -165,7 +283,15 @@ pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revisi
         let path = o.materialized.strip_prefix(stage)
             .map_err(|_| fail(format!("The downloaded file {} is not inside the test folder {}.", o.materialized.display(), stage.display())))?;
         let path = path.to_string_lossy().replace('\\', "/");
-        let role = if path == file { Role::Weights } else if path.ends_with(".gguf") { Role::Ple } else { Role::Tokenizer };
+        let role = if path == file {
+            Role::Weights
+        } else if id == EngineId::Ninfer {
+            Role::Other
+        } else if path.ends_with(".gguf") {
+            Role::Ple
+        } else {
+            Role::Tokenizer
+        };
         Ok(ManifestFile { path, role, size: o.size, sha256: o.sha256.clone(), shared: role != Role::Weights })
     }).collect::<Result<Vec<_>, UiErr>>()?;
     let variant = Variant {

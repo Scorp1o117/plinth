@@ -13,6 +13,7 @@ import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { t, th, ta, raw } from '../i18n.js';
+import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
 const ID_RE = /^#\/models\/params\/(.+)$/;
@@ -23,19 +24,25 @@ let pendingUpdate = false;
 // field out, so a file that sets nothing starts exactly what Plinth would choose for this PC and engine.
 const T = {
   id: '', repo: '', file: '', entry: null, engine: 'llama_cpp', preset: 'balanced', alias: '', embedding: false,
-  vals: null, saved: '', probe: null, catalog: [], loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
+  vals: null, saved: '', probe: null, catalog: [], ninferCaps: null, selectedBuild: '', selectedBuildEngine: '', loadedFor: '', file_: null, fingerprint: null, conflict: null, revision: null,
   keep: {}, touched: new Set(), busy: false, err: '', extraErr: '', q: '', path: '', fileOpen: false, advOpen: false,
 };
 
 // A `.strata` pack is the Strata *native* route, which reads fewer options than the GGUF route: its catalog and its
 // accepted tuning fields are the native ones (`GET /params/catalog?native=true`).
 const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || '');
+// The copied NInfer command is disabled on Windows (where copies use PowerShell), while the preview stays readable.
+const copyCommandDisabled = () => T.engine === 'ninfer' && onWindows();
+const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
+const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
 // The saved launch file and the engine chosen for this exact model row can disagree (the selection moved on while the
 // file stayed). The page asks which one the person wants instead of silently drawing the old engine's parameters.
 let engineConflict = null;
-// The selection identity this page last loaded from S.current (currentId's exact-row rule), so a changed selection reloads once.
+// The selection cache identity this page last loaded from S.current (currentId's exact-row rule), so a changed
+// selection reloads once. It is `<actual engine>|<build tokens>`, never itself an engine ID.
 let loadedSelection = '';
 // Values deliberately not copied into a new engine's draft after the person chose to switch; shown, never dropped silently.
 let engineSwitchNote = null;
@@ -44,7 +51,13 @@ let stateGeneration = 0;
 // A switch awaiting the selected engine's catalog: keep the conflict prompt up and refuse every write until the draft exists.
 let engineSwitchPending = null;
 
-const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [] };
+const NINFER_INT = ['ninfer_kv_capacity', 'ninfer_host_kv_mib', 'ninfer_host_cache_mib', 'ninfer_kv_headroom_mib', 'ninfer_cuda_graph_allowance_mib', 'ninfer_disk_kv_gib', 'ninfer_kv_ring_window', 'ninfer_kv_ring_retrieve', 'ninfer_default_max_tokens', 'ninfer_thinking_budget', 'ninfer_top_k', 'ninfer_vision_max_merged', 'ninfer_media_cache_mib', 'ninfer_max_shared_prefixes', 'ninfer_long_anchor_spacing', 'ninfer_draft_tokens', 'ninfer_mtp_attention_window'];
+const NINFER_FLOAT = ['ninfer_temperature', 'ninfer_top_p', 'ninfer_presence_penalty', 'ninfer_min_p'];
+const NINFER_BOOL = ['ninfer_cuda_graphs', 'ninfer_disk_kv_restore', 'ninfer_kv_ring', 'ninfer_greedy', 'ninfer_structured_output', 'ninfer_vision', 'ninfer_derive_session_keys', 'ninfer_auto_long_anchors'];
+const NINFER_TEXT = ['ninfer_kv_dtype', 'ninfer_disk_kv_path', 'ninfer_reasoning_effort', 'ninfer_vision_residency', 'ninfer_context_cache_policy'];
+const NINFER_FIELDS = [...NINFER_INT, ...NINFER_FLOAT, ...NINFER_BOOL, ...NINFER_TEXT];
+const NINFER_DEFAULTS = Object.fromEntries(NINFER_FIELDS.map((k) => [k, '']));
+const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [], ...NINFER_DEFAULTS };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
 // adapter list of 0.1.9, so a screen never offers a control the engine does not have.
@@ -56,6 +69,7 @@ const TUNING_OF = {
   // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
   basalt: { kv: true, devices: true, parallel: true },
+  ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
 };
 
 // The choices of the conversation cache precision come from the catalog (`GET /params/catalog`, the one judge the plans
@@ -157,7 +171,13 @@ const catOk = (key) => {
 };
 const catWhy = (key) => {
   const p = specOf(key);
-  return p && !p.supported ? t(p.why_not === 'format_only' ? 'params.why_format_only' : 'params.why_no_option') : '';
+  if (!p) return '';
+  if (p.why_not === 'build_capabilities_unknown') return t('params.why_capabilities_unknown');
+  if (p.supported) return '';
+  const why = p.why_not === 'format_only'
+    ? 'params.why_format_only'
+    : 'params.why_no_option';
+  return t(why);
 };
 const specWhy = (key, fallback) => {
   const p = specOf(key);
@@ -215,6 +235,10 @@ function fromFile(file) {
   v.alias = file.alias || '';
   v.embedding = !!file.embedding;
   v.extra_args = [...(file.extra_args || [])];
+  for (const k of NINFER_FIELDS) {
+    if (NINFER_BOOL.includes(k)) v[k] = tu[k] === true ? 'on' : tu[k] === false ? 'off' : '';
+    else v[k] = tu[k] ?? '';
+  }
   // fields this editor does not draw are carried through a save untouched, never silently dropped
   Object.assign(T.keep, { draft_model: file.draft_model, ple_gguf: file.ple_gguf, mtp: file.mtp });
   // the file's own tuning, for the fields this engine's catalog does not offer: they are written back exactly as they were
@@ -229,6 +253,8 @@ function defaultsCtx(preset = T.preset) {
   // 8192 otherwise) is a *recommendation*, not the number a start writes: showing it as the value made the page and the
   // first start disagree, and a save turned the suggestion into a setting nobody made.
   if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
+  // NInfer's generated presets carry their own context length (ninfer::preset_values).
+  if (T.engine === 'ninfer') return preset === 'long_context' ? 32768 : preset === 'low_vram' ? 8192 : 16384;
   return recommendedCtx();
 }
 
@@ -260,7 +286,7 @@ function toFile() {
     // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
     // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
     // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
-    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : (T.engine === 'basalt' ? null : (Number(v.ctx) || null))),
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer') ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -312,6 +338,30 @@ function tuningOf(v) {
   if (sup.devices) {
     if (Array.isArray(v.devices) && v.devices.length) tu.devices = [...v.devices];
     else if (v.devices === 'cpu') tu.devices = 'cpu';
+  }
+  for (const field of NINFER_INT) {
+    if (!catOk(`tuning.${field}`)) continue;
+    const text = String(v[field] ?? '').trim();
+    if (!text) continue;
+    if (field === 'ninfer_kv_capacity') {
+      if (/^auto$/i.test(text)) tu[field] = 'auto';
+      else if (/^\d+$/.test(text)) tu[field] = Number(text);
+    } else if (/^\d+$/.test(text)) tu[field] = Number(text);
+  }
+  for (const field of NINFER_FLOAT) {
+    if (!catOk(`tuning.${field}`)) continue;
+    const text = String(v[field] ?? '').trim();
+    if (!text) continue;
+    const n = Number(text);
+    if (Number.isFinite(n)) tu[field] = text;
+  }
+  for (const field of NINFER_BOOL) {
+    if (catOk(`tuning.${field}`) && v[field]) tu[field] = v[field] === 'on';
+  }
+  for (const field of NINFER_TEXT) {
+    if (!catOk(`tuning.${field}`)) continue;
+    const text = String(v[field] ?? '').trim();
+    if (text) tu[field] = text;
   }
   // A tuning field this engine's catalog does not offer (or an older API's catalog does not name) is written back exactly
   // as the file had it: a save never drops a value the person cannot see. A control the person moved is theirs: an empty
@@ -423,10 +473,14 @@ async function load() {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
+  const packEngine = packEngineOf(T.file || idParts[idParts.length - 1] || '');
   const active = instOf();
   const inst = active?.state === 'running' ? active.engine : '';
-  const rowEngine = S.cards.get(T.repo)?.engines?.[0] || S.current?.engine || 'llama_cpp';
-  T.engine = fileEngine || (S.current?.repo === T.repo ? S.current.engine : '') || inst || rowEngine;
+  // Only the exact selected library row supplies its engine; another revision of the same
+  // repository and filename must fall back to this row's own card/default engine.
+  const initialSelectedEngine = selectedEngineFor(T.id);
+  const rowEngine = S.cards.get(T.repo)?.engines?.[0] || initialSelectedEngine || 'llama_cpp';
+  T.engine = packEngine || fileEngine || initialSelectedEngine || inst || rowEngine;
   T.preset = T.file_?.preset || 'balanced';
   T.q = '';
   T.extraErr = '';
@@ -434,17 +488,19 @@ async function load() {
   T.vals.alias = T.file_?.alias || '';
   T.vals.embedding = !!T.file_?.embedding;
   T.saved = snapshot();
+  T.selectedBuild = '';
+  T.selectedBuildEngine = '';
   await loadCatalog();
   if (request !== T.reading || model !== T.id || generation !== stateGeneration) return;
-  const savedEngine = T.file_?.engine || '';
+  const savedEngine = T.file_ ? (packEngine || fileEngine || '') : '';
   const selectedEngine = selectedEngineFor(T.id);
-  loadedSelection = selectedEngine;
+  loadedSelection = selectionToken(selectedEngine);
   engineSwitchNote = null;
   engineConflict = savedEngine && selectedEngine && savedEngine !== selectedEngine ? { saved: savedEngine, selected: selectedEngine } : null;
   if (engineConflict) {
     T.engine = savedEngine;
   } else {
-    const chosen = savedEngine || selectedEngine;
+    const chosen = savedEngine || packEngine || selectedEngine;
     if (chosen && chosen !== T.engine) {
       T.engine = chosen;
       await loadCatalog();
@@ -455,15 +511,51 @@ async function load() {
   if (request === T.reading) T.reading = null;
 }
 
+const previewBuildToken = () => `${buildQueryValue(S.current?.build)}|${buildQueryValue(S.instance?.build)}`;
+const selectionToken = (engine) => `${engine}|${previewBuildToken()}`;
+const previewBuild = () => (T.selectedBuildEngine === T.engine ? T.selectedBuild : '');
+
+/** The selection's build only when that selection is for the engine and model being edited/started.
+ *  A build chosen for another engine is never forwarded; a same-engine missing build stays named. */
+function currentSelectionBuild() {
+  const cur = S.current;
+  if (!cur || cur.engine !== T.engine) return '';
+  // Same repository and filename can exist at another revision; only the exact row's selection may supply a build.
+  if (currentId() !== T.id) return '';
+  return buildQueryValue(cur.build);
+}
+
+async function selectedBuildQuery() {
+  // Pass the explicit build selected for this launch through to catalog and fit so both describe the
+  // same build. A running instance owns the live preview; otherwise the Prepare selection for this
+  // same engine/model (or active) applies, and an explicit missing build stays named so the backend
+  // reports unknown/no build.
+  const inst = instOf();
+  if (inst?.state === 'running' && inst.repo === T.repo && inst.file === T.file) {
+    const running = H.running?.engine === T.engine ? H.running : (await ask('GET', '/running').catch(() => null))?.running;
+    if (running?.engine === T.engine) return buildQueryValue(running.build);
+  }
+  return currentSelectionBuild();
+}
+
 async function loadCatalog() {
   T.catalog = [];
+  T.ninferCaps = null;
   T.owned = [];
-  const model = T.id, generation = stateGeneration;
+  T.selectedBuild = '';
+  T.selectedBuildEngine = '';
+  const model = T.id, generation = stateGeneration, engine = T.engine;
   try {
-    const r = await ask('GET', '/params/catalog', null, `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}`);
-    if (model !== T.id || generation !== stateGeneration) return;
+    const build = await selectedBuildQuery();
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
+    T.selectedBuild = build;
+    T.selectedBuildEngine = engine;
+    const q = `engine=${encodeURIComponent(T.engine)}&native=${nativeStrata() ? 'true' : 'false'}&model=${encodeURIComponent(T.id)}${build ? `&build=${encodeURIComponent(build)}` : ''}`;
+    const r = await ask('GET', '/params/catalog', null, q);
+    if (model !== T.id || generation !== stateGeneration || engine !== T.engine) return;
     T.owned = r?.owned_flags || [];
     T.catalog = r?.params || [];
+    T.ninferCaps = T.engine === 'ninfer' ? (r?.ninfer_caps || null) : null;
   } catch { /* the local catalog remains available */ }
 }
 
@@ -476,7 +568,7 @@ function applyLoaded(r) {
   T.conflict = null;
   engineConflict = null;
   engineSwitchNote = null;
-  loadedSelection = selectedEngineFor(T.id);
+  loadedSelection = selectionToken(selectedEngineFor(T.id));
   if (r?.file) {
     T.preset = r.file.preset || T.preset;
     T.vals = fromFile(r.file);
@@ -625,8 +717,12 @@ function param(key, label, why, control, term, forId, extra = '') {
   const p = specOf(key);
   const unsupported = !!p && !p.supported;
   // A control the engine has no option for says that and nothing else: the long description of an option that does not
-  // exist is noise on a first screen full of real ones.
-  const whyText = unsupported ? catWhy(key) : why || specWhy(key, '');
+  // exist is noise on a first screen full of real ones. When evidence is merely unread, keep the control editable and
+  // append the distinct unknown-capabilities explanation instead of treating it as absent or disabled.
+  const unknown = !!p && p.supported && p.why_not === 'build_capabilities_unknown';
+  const whyText = unsupported ? catWhy(key)
+    : unknown ? [why || specWhy(key, ''), catWhy(key)].filter(Boolean).join(' · ')
+    : why || specWhy(key, '');
   const unit = unitOf(key);
   // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
   // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
@@ -674,6 +770,29 @@ function devicesControl(v, d) {
   </select>${mode === 'chosen' ? boxes : ''}`;
 }
 
+function ninferControl(p, v, dis) {
+  const key = p.key, ui = UI_KEY[key], id = `p-${ui}`, val = v[ui] ?? '';
+  const label = t(p.label), why = t(p.description);
+  if (p.kind === 'bool') {
+    return param(key, label, why, `<select class="input" id="${id}" data-p="${ui}" ${dis}><option value=""${val === '' ? ' selected' : ''}>${t('params.default')}</option><option value="on"${val === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${val === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`, '', id);
+  }
+  if (p.kind === 'enum') {
+    const opts = p.options || [];
+    const own = val && !opts.includes(String(val)) ? `<option value="${esc(String(val))}" selected>${esc(String(val))} (${esc(t('params.file_own_value'))})</option>` : '';
+    return param(key, label, why, `<select class="input" id="${id}" data-p="${ui}" ${dis}><option value=""${val === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${opts.map((o) => `<option value="${esc(o)}"${String(val) === o ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`, '', id);
+  }
+  if (p.kind === 'path' || p.kind === 'text') {
+    return param(key, label, why, `<input class="input" id="${id}" type="text" value="${esc(String(val))}" data-p="${ui}" autocomplete="off" spellcheck="false" ${dis}>`, '', id);
+  }
+  if (ui === 'ninfer_kv_capacity') {
+    return param(key, label, why, `<input class="input" id="${id}" type="text" value="${esc(String(val))}" placeholder="${ta('params.ninfer_kv_capacity_placeholder')}" data-p="${ui}" autocomplete="off" spellcheck="false" ${dis}>`, '', id);
+  }
+  if (NINFER_FLOAT.includes(ui)) {
+    return param(key, label, why, `<input class="input" id="${id}" type="text" inputmode="decimal" value="${esc(String(val))}" placeholder="${ta('params.default')}" data-p="${ui}" autocomplete="off" spellcheck="false" ${dis}>`, '', id);
+  }
+  return param(key, label, why, `<input class="input" id="${id}" type="number" step="1" value="${esc(String(val))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`, '', id);
+}
+
 /** One catalog spec as a control. The catalog orders and scopes it; the screen only knows the value shapes. */
 function controlFor(p, v, c, d) {
   const key = p.key, ui = UI_KEY[key];
@@ -718,7 +837,8 @@ function controlFor(p, v, c, d) {
   if (key === 'tuning.parallel') return param(key, label, why, `<input class="input" id="p-parallel" type="number" min="1" max="64" value="${esc(v.parallel)}" placeholder="${ta('params.default')}" data-p="parallel" ${dis}>`);
   if (key === 'tuning.drafting') {
     const llama = T.engine === 'llama_cpp';
-    return param(key, label, why, `<select class="input" id="p-drafting" data-p="drafting" ${dis}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('params.drafting_auto')}</option>${llama ? '' : `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>`}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`);
+    const supportsMtp = !llama && (T.engine !== 'ninfer' || T.probe?.mtp === true);
+    return param(key, label, why, `<select class="input" id="p-drafting" data-p="drafting" ${dis}><option value=""${v.drafting === '' ? ' selected' : ''}>${t('params.drafting_auto')}</option>${supportsMtp ? `<option value="mtp"${v.drafting === 'mtp' ? ' selected' : ''}>${t('tuning.drafting_mtp')}</option>` : ''}<option value="off"${v.drafting === 'off' ? ' selected' : ''}>${t('tuning.drafting_off')}</option></select>`);
   }
   if (key === 'tuning.projector_on_cpu') return param(key, label, why, boolControl('projector_on_cpu', v.projector_on_cpu, dis, t('tuning.on'), t('tuning.off')));
   // Issue #377: `--mmap-experts` has always been passed, so its empty choice is "Plinth's default (on)"; off leaves the flag out
@@ -751,6 +871,7 @@ function controlFor(p, v, c, d) {
     const ui = key.replace('tuning.', '');
     return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="0" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
   }
+  if (key.startsWith('tuning.ninfer_')) return ninferControl(p, v, dis);
   if (key === 'extra_args') {
     return `<div class="param" data-pkey="extra_args"><div class="lbl"><label for="p-extra_args">${label}</label></div><input class="input" id="p-extra_args" data-p="extra_args" value="${esc(formatExtraArgs(v.extra_args))}" placeholder="${ta('tuning.extra_args_placeholder')}" autocomplete="off" spellcheck="false" ${d}><p class="why">${esc(why)}</p><p class="why" id="extra-err" role="alert"${T.extraErr ? '' : ' hidden'}>${esc(T.extraErr)}</p></div>`;
   }
@@ -766,6 +887,7 @@ const UI_KEY = {
   'tuning.mmap_experts': 'mmap_experts', 'tuning.vision_gpu': 'vision_gpu', 'tuning.vision_max_tokens': 'vision_max_tokens',
   extra_args: 'extra_args',
 };
+for (const k of NINFER_FIELDS) UI_KEY[`tuning.${k}`] = k;
 
 const GROUP_KEY = { basics: 'params.group_basics', memory: 'params.group_memory', speed: 'params.group_speed', advanced: 'params.group_advanced' };
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
@@ -781,6 +903,87 @@ const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/
 // verbatim. The start still probes the build for its device numbers, so the preview shows the host, port and alias it
 // knows and the card set the plan can prove; `-ot` for a model's own PLE tensor and an auto-sized context are facts of
 // the model, not of this file, and are reported as remaining preview limits (see the evidence report).
+function ninferPreview(v, name, extra, quote) {
+  const preset = T.preset || 'balanced';
+  const table = {
+    balanced: { ctx: 16384, kv: 16384, host: 3072, max: 12288 },
+    long_context: { ctx: 32768, kv: 16384, host: 4096, max: 16384 },
+    low_vram: { ctx: 8192, kv: 8192, host: 2048, max: 8192 },
+  }[preset] || { ctx: 16384, kv: 16384, host: 3072, max: 12288 };
+  const num = (x, fallback) => (x === '' || x == null || !Number.isFinite(Number(x)) ? fallback : Number(x));
+  const word = (x, fallback) => String(x ?? '').trim() || String(fallback);
+  const on = (x, fallback) => (x === 'on' ? true : x === 'off' ? false : fallback);
+  const ctx = Math.min(262144, Math.max(1024, num(v.ctx, table.ctx)));
+  const presetKv = Math.min(ctx, Math.max(1024, table.kv));
+  const cap = String(v.ninfer_kv_capacity ?? '').trim();
+  const kvText = cap ? (/^auto$/i.test(cap) ? 'auto' : String(Math.max(1024, num(cap, presetKv)))) : String(presetKv);
+  const numericKv = /^auto$/i.test(kvText) ? null : Number(kvText);
+  const parallel = Math.max(1, num(v.parallel, 1));
+  const caps = T.ninferCaps;
+  const ringKnown = caps ? caps.kvmem_ring === true : catOk('tuning.ninfer_kv_ring');
+  const ringUnknown = !!caps && caps.probed === false;
+  const ringExplicit = v.ninfer_kv_ring === 'on' || String(v.ninfer_kv_ring_window ?? '').trim() !== '' || String(v.ninfer_kv_ring_retrieve ?? '').trim() !== '';
+  const ringAuto = ringKnown && numericKv != null && numericKv < ctx && parallel === 1;
+  const ringActive = (ringKnown || (ringUnknown && ringExplicit)) && v.ninfer_kv_ring !== 'off' && (ringExplicit || ringAuto);
+  const a = ['ninfer-serve.exe', quote(name), '--host', '127.0.0.1', '--port', 1221, '--model-id', quote(v.alias || name.replace(/\.ninfer$/i, '')), '--max-context', ctx];
+  const binding = ninferDeviceBinding(v.devices, S.hw?.gpus || [], caps);
+  a.push(...binding.args);
+  if (catOk('tuning.ninfer_kv_capacity')) a.push('--kv-capacity', kvText);
+  if (catOk('tuning.ninfer_kv_dtype')) a.push('--kv-dtype', word(v.ninfer_kv_dtype, 'k8v4'));
+  const kvCap = num(v.ninfer_kv_capacity, presetKv);
+  if (catOk('tuning.ninfer_host_cache_mib') && String(v.ninfer_host_cache_mib ?? '').trim() !== '') a.push('--host-cache-mib', num(v.ninfer_host_cache_mib, 0));
+  else if (catOk('tuning.ninfer_host_kv_mib')) a.push('--host-kv-mib', num(v.ninfer_host_kv_mib, table.host));
+  if (catOk('tuning.ninfer_kv_headroom_mib') && String(v.ninfer_kv_headroom_mib ?? '').trim() !== '') a.push('--kv-headroom-mib', num(v.ninfer_kv_headroom_mib, 0));
+  if (on(v.ninfer_cuda_graphs, true)) {
+    if (catOk('tuning.ninfer_cuda_graph_allowance_mib')) a.push('--cuda-graph-allowance-mib', num(v.ninfer_cuda_graph_allowance_mib, 0));
+  } else if (catOk('tuning.ninfer_cuda_graphs')) a.push('--no-cuda-graph');
+  if (catOk('tuning.prefill')) a.push('--prefill-chunk', num(v.prefill, 1024));
+  const draftOn = T.probe?.mtp === true && v.drafting !== 'off';
+  if (draftOn && catOk('tuning.drafting')) {
+    a.push('--spec', 'mtp');
+    if (catOk('tuning.ninfer_draft_tokens')) a.push('--draft-tokens', num(v.ninfer_draft_tokens, 1));
+    if (catOk('tuning.ninfer_mtp_attention_window')) a.push('--mtp-attention-window', num(v.ninfer_mtp_attention_window, 8));
+  }
+  if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, table.max));
+  if (catOk('tuning.ninfer_reasoning_effort')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, 'none'));
+  if (catOk('tuning.parallel')) a.push('--max-concurrency', ringActive ? 1 : parallel);
+  if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', ringActive ? 0 : num(v.ninfer_max_shared_prefixes, 7));
+  if (catOk('tuning.ninfer_presence_penalty')) a.push('--presence-penalty', word(v.ninfer_presence_penalty, '0'));
+  if (catOk('tuning.ninfer_temperature')) a.push('--temperature', word(v.ninfer_temperature, '0.8'));
+  if (catOk('tuning.ninfer_top_p')) a.push('--top-p', word(v.ninfer_top_p, '0.9'));
+  if (catOk('tuning.ninfer_top_k')) a.push('--top-k', num(v.ninfer_top_k, 20));
+  if (catOk('tuning.ninfer_min_p') && String(v.ninfer_min_p ?? '').trim() !== '') a.push('--min-p', word(v.ninfer_min_p, '0'));
+  if (v.ninfer_greedy === 'on' && catOk('tuning.ninfer_greedy')) a.push('--greedy');
+  if (v.ninfer_structured_output === 'on' && catOk('tuning.ninfer_structured_output')) a.push('--structured-output');
+  if (on(v.ninfer_derive_session_keys, true) && catOk('tuning.ninfer_derive_session_keys')) a.push('--derive-session-keys');
+  if (catOk('tuning.ninfer_context_cache_policy')) a.push('--context-cache-policy', word(v.ninfer_context_cache_policy, 'rolling'));
+  const anchors = on(v.ninfer_auto_long_anchors, true);
+  if (anchors && catOk('tuning.ninfer_auto_long_anchors')) {
+    a.push('--auto-long-anchors');
+    if (catOk('tuning.ninfer_long_anchor_spacing')) a.push('--long-anchor-spacing', num(v.ninfer_long_anchor_spacing, 0));
+  }
+  if (catOk('tuning.ninfer_thinking_budget')) a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, 600));
+  const visionOn = v.ninfer_vision !== 'off' && (v.ninfer_vision === 'on' || T.probe?.vision === true);
+  if (visionOn && catOk('tuning.ninfer_vision')) {
+    a.push('--vision');
+    const residency = word(v.ninfer_vision_residency, preset === 'low_vram' ? 'overlay' : '');
+    if (residency && catOk('tuning.ninfer_vision_residency')) a.push('--vision-residency', residency);
+    if (String(v.ninfer_vision_max_merged ?? '').trim() && catOk('tuning.ninfer_vision_max_merged')) a.push('--vision-max-merged', num(v.ninfer_vision_max_merged, 1));
+  }
+  if (catOk('tuning.ninfer_media_cache_mib') && String(v.ninfer_media_cache_mib ?? '').trim() !== '') a.push('--media-cache-mib', num(v.ninfer_media_cache_mib, 0));
+  if (String(v.ninfer_disk_kv_path ?? '').trim() && catOk('tuning.ninfer_disk_kv_path')) {
+    a.push('--disk-kv-path', quote(v.ninfer_disk_kv_path));
+    if (catOk('tuning.ninfer_disk_kv_gib') && String(v.ninfer_disk_kv_gib ?? '').trim() !== '') a.push('--disk-kv-gib', num(v.ninfer_disk_kv_gib, 1));
+    if (v.ninfer_disk_kv_restore === 'on' && catOk('tuning.ninfer_disk_kv_restore')) a.push('--disk-kv-restore');
+  }
+  for (const x of extra) a.push(quote(x));
+  const window = Math.max(1024, num(v.ninfer_kv_ring_window, numericKv != null ? numericKv : Math.min(ctx, 16384)));
+  const retrieve = String(v.ninfer_kv_ring_retrieve ?? '').trim() === '' ? null : num(v.ninfer_kv_ring_retrieve, 0);
+  const env = [...binding.env, ...ninferRingEnv(caps, ringActive, window, retrieve)];
+  const windows = onWindows();
+  return shellEnvPrefix(env, windows) + a.join(' ');
+}
+
 export function argv() {
   const v = T.vals, llama = T.engine === 'llama_cpp', f = T.entry;
   const name = f?.name || T.file || T.id.split('/').pop() || '';
@@ -811,6 +1014,7 @@ export function argv() {
   // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
   // it is the requested value. Basalt takes no rope flags, so the YaRN extension above is not part of it.
   if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
+  if (T.engine === 'ninfer') return ninferPreview(v, name, extra, quote);
   const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
   if (!llama) {
     const a = [`${T.engine}.exe`, '--model', `"${name}"`, '--max-context', ctx];
@@ -1028,7 +1232,8 @@ export async function render() {
     return;
   }
   const selectedNow = selectedEngineFor(id);
-  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectedNow) { T.id = id; await load(); }
+  const selectionNow = selectionToken(selectedNow);
+  if (T.id !== id || T.loadedFor !== id || loadedSelection !== selectionNow) { T.id = id; await load(); }
   if (T.reading || T.id !== id) return;
   if (engineConflict) {
     const k = engineConflict;
@@ -1055,7 +1260,8 @@ export async function render() {
   const busy = otherLive();
   const port = Number(inst?.port) || 0;
   const busyPort = Number(busy?.port) || 0;
-  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])] });
+  const fitBuild = previewBuild();
+  const rep = fitNow(T.id, { engine: T.engine, context: v.ctx, tuning: tuningOf(v), extra_args: [...(v.extra_args || [])], ...(fitBuild ? { build: fitBuild } : {}) });
   const fv = fitText(rep), exr = extraRows(rep);
   const rc = rawBlocking(), conflicted = !!(T.problem || T.conflict), blocked = conflicted || rc.length > 0 || !!engineSwitchPending;
   const exists = !!T.file_ && !T.problem;
@@ -1156,9 +1362,10 @@ export async function render() {
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
-        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2><button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button></header>
+        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
         <p class="t-meta pin-end">${t('params.command_note')}</p>
+        ${copyCommandDisabled() ? `<p class="t-meta" id="params-cmd-shell">${t('params.ninfer_command_shell')}</p>` : ''}
         ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
         ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
@@ -1349,8 +1556,8 @@ export const actions = {
     commitNumbers(); stopRefresh();
     const model = T.id, oldFile = T.file_, generation = stateGeneration;
     const pending = engineSwitchPending = { model, generation };
-    const selected = loadedSelection;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    const selectedEngine = selectedEngineFor(T.id);
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     engineSwitchNote = null;
     T.engine = n.from;
     T.vals = fromFile(T.file_);
@@ -1364,7 +1571,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    engineConflict = selected && selected !== n.from ? { saved: n.from, selected } : null;
+    engineConflict = selectedEngine && selectedEngine !== n.from ? { saved: n.from, selected: selectedEngine } : null;
     await render();
   },
   async 'params-save'(b) {
@@ -1385,7 +1592,8 @@ export const actions = {
     const busy = otherLive();
     if (busy) { T.err = t('params.start_over_other', { model: otherName(busy), port: Number(busy.port) || 0 }); bad(b); return render(); }
     if (!(await save())) { bad(b); return render(); }
-    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
+    const selectedBuild = previewBuild() || currentSelectionBuild() || null;
+    try { await api.start(T.repo, T.file, T.engine, null, null, rowFor(T.id)?.revision, T.id, selectedBuild); go('workspace'); } catch (e) { T.err = e.message; bad(b, e.message); render(); }
   },
   async 'params-save-profile'(b) {
     commitNumbers(); stopRefresh();
@@ -1440,7 +1648,7 @@ export const actions = {
       return;
     }
     engineSwitchPending = null;
-    loadedSelection = selected;
+    loadedSelection = selectionToken(selected);
     engineConflict = nextConflict;
     await render();
   },
@@ -1511,7 +1719,7 @@ export const actions = {
   },
   'params-raw-drop'(b) { commitNumbers(); stopRefresh(); dropRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
   'params-raw-use'(b) { commitNumbers(); stopRefresh(); useRaw(b.dataset.k); T.err = ''; showExtraErr(''); render(); },
-  'params-copy'(b) { if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
+  'params-copy'(b) { if (copyCommandDisabled()) return; if (commitNumbers().changed) refresh(); copyButton(b, argv()); },
 };
 
 /* ---------- input and change ---------- */
@@ -1525,7 +1733,7 @@ export function onInput(e) {
     T.preset = box.value;
     // With no length of its own, a Basalt page shows (and its config would use) the default of the preset it just picked:
     // its own default follows the preset, so the field follows it here; a length the person set stays theirs.
-    if (T.engine === 'basalt' && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
+    if ((T.engine === 'basalt' || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
     return render();
   }
   if (box.id === 'p-devices-mode') {

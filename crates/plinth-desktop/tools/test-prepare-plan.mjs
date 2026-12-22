@@ -66,6 +66,7 @@ const bridge = async (cmd, args) => {
   }
   if (cmd === 'settings_set') return { ...req.patch };
   if (cmd === 'hub_search') return [card];
+  if (cmd === 'engine_list') return S.engines;
   return {};
 };
 globalThis.window = {
@@ -114,6 +115,8 @@ function reset(engine = 'polystrata') {
   S.current = { repo, file: 'm.gguf', engine };
   S.settings = { library_root: 'D:\\Plinth' };
   S.library = [];
+  S.engines = [];
+  S.enginesRev = 0;
   S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
   S.downloads.clear(); S.history = null;
@@ -290,6 +293,59 @@ test('Prepare follows live instance changes and a stale launch action cannot res
     await sleep(0);
     assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
   }
+});
+
+test('Prepare matches the running build and never reports an unknown build as already switched', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  const builds = [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+    { version: '86', backend: 'cuda13', value: '86-cuda13' },
+  ];
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds }];
+  const selectedPlan = (req) => ({
+    ...planFor(req),
+    selected_build: { engine: 'ninfer', version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' },
+  });
+  planMode = selectedPlan;
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer', build: '120a-cuda13' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer', build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } };
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '120a', backend: 'cuda13' }), true, 'the matching running build is the selection');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'the matching running build offers Chat Now');
+
+  // Selecting another build is not the running selection; rendering never stops or switches the instance.
+  calls.length = 0;
+  S.current = { ...S.current, build: '86-cuda13' };
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current), false, 'a different selected build is not the running selection');
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '86', backend: 'cuda13' }), false, 'the running 120a build is not the selected 86 build');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'Chat Now is not offered for another build');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/, 'another build can be prepared and started explicitly');
+  assert.equal(calls.filter(([c]) => c === 'instance_stop' || c === 'instance_switch').length, 0, 'showing another build never stops or switches the running instance');
+
+  // A resolved plan build that differs from the running build is also not a match (no explicit selection needed).
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer', build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } };
+  planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '86', backend: 'cuda13' } });
+  prepare.invalidatePlan();
+  calls.length = 0;
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '86', backend: 'cuda13' }), false, 'a different resolved plan build is not the running selection');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'Chat Now is not offered when the resolved build differs');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+
+  // Unknown running build identity must not be reported as the selected build already running.
+  S.current = { repo, file: 'm.gguf', engine: 'ninfer', build: '120a-cuda13' };
+  S.instance = { state: 'running', repo, file: 'm.gguf', engine: 'ninfer' };
+  planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } });
+  prepare.invalidatePlan();
+  calls.length = 0;
+  await prepare.render();
+  assert.equal(store.isRunningSelection(S.current, { engine: 'ninfer', version: '120a', backend: 'cuda13' }), false, 'an unknown running build cannot prove a match');
+  assert.doesNotMatch(prepareEl.innerHTML, /id="btn-run"[^>]*data-to="chat"/, 'an unknown running build does not get the Chat Now shortcut');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+  assert.equal(calls.filter(([c]) => c === 'instance_stop' || c === 'instance_switch').length, 0, 'unknown identity never stops or evicts the instance');
 });
 
 test('an instance becoming ready during planning prevents a second launch', async () => {
@@ -539,6 +595,191 @@ test('a Windows default is one row for one folder, and a folder chosen earlier s
   assert.match(html, /<option value="D:\\Plinth">/, 'and the proposals are still offered beside it');
   assert.match(html, /Free on E:<\/span><b>80\.0 GB<\/b>/);
   assert.deepEqual(planCalls.map((r) => r.library_root), ['E:\\Models'], 'the plan is for the folder that was chosen');
+});
+
+test('a native pack with no usable build blocks Start before downloading but keeps Download Only', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = (req) => ({
+    ...planFor(req),
+    native_download: {
+      start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+      start_confirm: { required: false },
+    },
+    engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+  });
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the missing-build notice is shown');
+  assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'Start is blocked visibly for a missing NInfer build');
+  assert.doesNotMatch(prepareEl.innerHTML, /data-mode="download_only"[^>]*aria-disabled/, 'Download Only stays enabled');
+  await assert.rejects(prepare.start('prepare_and_start'), /NInfer has no usable build yet/);
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 0, 'no download task was created for a refused Start');
+  await prepare.start('download_only');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run').length, 1, 'Download Only still creates its task');
+  assert.equal(calls.find(([cmd]) => cmd === 'prepare_run')[1].mode, 'download_only');
+});
+
+test('Prepare uses the existing builds list: active default, explicit non-active build, missing build kept visible', async () => {
+  reset('ninfer');
+  S.engines = [
+    { id: 'ninfer', name: 'NInfer', installed: true, builds: [
+      { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+      { version: '86', backend: 'cuda13', value: '86-cuda13' },
+    ] },
+  ];
+  const withSelected = (req) => ({
+    ...planFor(req),
+    selected_build: { version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' },
+  });
+  planDelay = 0;
+  planMode = withSelected;
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /id="build"/, 'the Prepare page offers the build selector');
+  assert.match(prepareEl.innerHTML, /Active build \(default\)/, 'default is active');
+  assert.match(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'the active build is labelled');
+  assert.match(prepareEl.innerHTML, /86 · cuda13/, 'other installed builds are listed');
+  assert.equal(planCalls.at(-1).build, undefined, 'no explicit choice leaves the active build default');
+
+  planCalls.length = 0;
+  await prepare.onChange({ target: { id: 'build', value: '86-cuda13', disabled: false } });
+  await sleep(0);
+  await prepare.ensurePlan();
+  assert.equal(S.current.build, '86-cuda13', 'the explicit build is stored on the selection');
+  assert.equal(planCalls.length, 1, 'switching build clears the old plan and requests one new plan');
+  assert.equal(planCalls[0].build, '86-cuda13', 'the explicit non-active build reaches prepare_plan');
+  assert.equal(prepare.currentPlan().selected_build.version, '86', 'the shown plan belongs to the chosen build');
+  assert.match(prepareEl.innerHTML, /86 · cuda13/, 'the chosen build stays selected');
+
+  // A saved build that is gone must stay named and selected, never silently replaced by the active first one.
+  S.current = { ...S.current, build: 'gone-cuda13' };
+  prepare.invalidatePlan();
+  planCalls.length = 0;
+  await prepare.render();
+  await prepare.ensurePlan();
+  assert.match(prepareEl.innerHTML, /Selected build gone-cuda13 is not installed/, 'a missing saved build is shown explicitly');
+  assert.equal(planCalls.at(-1).build, 'gone-cuda13', 'a missing explicit build is still sent as the choice');
+});
+
+test('redirecting a Hub selection to its local import preserves the explicit build', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  S.engines = [
+    { id: 'ninfer', name: 'NInfer', installed: true, builds: [
+      { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+      { version: '86', backend: 'cuda13', value: '86-cuda13' },
+    ] },
+  ];
+  S.current = { ...S.current, build: '86-cuda13' };
+  planMode = (req) => req.repo === repo
+    ? { ...planFor(req), preferred_local: 'local/Matched' }
+    : planFor(req);
+  S.cards.set('local/Matched', { ...card, repo: 'local/Matched' });
+  await prepare.render();
+  await sleep(10);
+  assert.equal(S.current.repo, 'local/Matched', 'the plan redirects to the local import');
+  assert.equal(S.current.build, '86-cuda13', 'the explicit build survives the preferred_local redirect');
+  assert.deepEqual(planCalls.map((r) => [r.repo, r.build]), [
+    [repo, '86-cuda13'],
+    ['local/Matched', '86-cuda13'],
+  ], 'both the Hub plan and the redirected local plan use the selected build');
+});
+
+test('an engine import refreshes a cached missing-build Prepare plan', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  const missing = (req) => ({
+    ...planFor(req),
+    native_download: {
+      start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+      start_confirm: { required: false },
+    },
+    engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+  });
+  planMode = missing;
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the missing-build refusal is shown');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*aria-disabled="true"/, 'Start is blocked before the import');
+    assert.equal(planCalls.length, 1);
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    planMode = (req) => ({ ...planFor(req), selected_build: { engine: 'ninfer', version: '120a', backend: 'cuda13' } });
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the settled plan is refreshed after the import');
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the old refusal is gone');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/, 'Prepare and Start is offered again');
+    assert.ok(prepare.currentPlan(), 'the fresh plan is settled');
+  } finally {
+    off();
+  }
+});
+
+test('an engine import refreshes a cached Prepare planning error', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = 'needs';
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    await prepare.render();
+    assert.match(prepareEl.innerHTML, /needs the model files/, 'the planning error is shown');
+    assert.equal(prepare.currentPlan(), null);
+    assert.equal(planCalls.length, 1);
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    planMode = (req) => planFor(req);
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the cached error does not suppress the fresh plan');
+    assert.doesNotMatch(prepareEl.innerHTML, /needs the model files/, 'the old error is gone');
+    assert.match(prepareEl.innerHTML, /Ready to start/, 'the fresh plan is drawn');
+    assert.ok(prepare.currentPlan());
+  } finally {
+    off();
+  }
+});
+
+test('a plan answer from before an engine import cannot overwrite the refreshed plan', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  let release;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) {
+      return new Promise((resolve) => {
+        release = () => resolve({
+          ...planFor(req),
+          native_download: {
+            start_problems: [{ code: 'qeng_ninfer_missing', params: { engine: 'NInfer' } }],
+            start_confirm: { required: false },
+          },
+          engine_install: { needed: true, label: 'NInfer', size_mb: 0, download_available: false, launch_ready: false, preparable: false },
+        });
+      });
+    }
+    return planFor(req);
+  };
+  const off = store.subscribe((what) => prepare.update(what));
+  try {
+    const firstRender = prepare.render();
+    await sleep(0);
+    assert.equal(planCalls.length, 1, 'the pre-import request is in flight');
+    S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [{ version: '120a', backend: 'cuda13', value: '120a-cuda13' }] }];
+    await store.refresh(['engines']);
+    await sleep(30);
+    assert.equal(planCalls.length, 2, 'the import refreshes the plan instead of reusing the old flight');
+    assert.ok(prepare.currentPlan(), 'the fresh plan is settled');
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/);
+    release();
+    await firstRender.catch(() => {});
+    await sleep(10);
+    assert.equal(planCalls.length, 2, 'the late answer starts no extra request');
+    assert.ok(prepare.currentPlan(), 'the late answer does not clear the fresh plan');
+    assert.match(prepareEl.innerHTML, /id="btn-run"[^>]*data-mode="prepare_and_start"/);
+    assert.doesNotMatch(prepareEl.innerHTML, /NInfer has no usable build yet/, 'the stale refusal is discarded');
+  } finally {
+    off();
+  }
 });
 
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.

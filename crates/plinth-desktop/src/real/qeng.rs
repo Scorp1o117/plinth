@@ -18,6 +18,7 @@ use plinth_engines::{
     basalt::{self, BasaltAdapter},
     download::{Downloader, RuntimeDownloader},
     install,
+    ninfer::NinferAdapter,
     polystrata::PolyStrataAdapter,
     strata::StrataAdapter,
     EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
@@ -32,10 +33,10 @@ use std::{
 };
 use tauri::AppHandle;
 
-pub const Q4: [EngineId; 3] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+pub const Q4: [EngineId; 4] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer];
 
 pub fn is_q4(engine: &str) -> bool {
-    matches!(engine, "strata" | "polystrata" | "basalt")
+    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer")
 }
 
 /// Whether a launch of `engine` on the file at `path` is the Strata native-pack route (the only route whose engine
@@ -55,6 +56,7 @@ pub fn label(id: EngineId) -> &'static str {
         EngineId::Strata => "Strata",
         EngineId::Polystrata => "PolyStrata",
         EngineId::Basalt => "Basalt",
+        EngineId::Ninfer => "NInfer",
     }
 }
 
@@ -109,6 +111,13 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             }
             Arc::new(a)
         }
+        EngineId::Ninfer => {
+            let mut a = NinferAdapter::new(lib);
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
         EngineId::LlamaCpp => return Err(ui(Code::InternalError, &[("detail", json!("llama.cpp does not use this path"))], &[])),
     })
 }
@@ -136,8 +145,13 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     }).collect();
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
+    let builds_json: Vec<Value> = installed.iter().map(selected_build_entry_json).collect();
     // A shared control bundle alone is not a downloadable engine (#307).
-    let plan = a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok());
+    let plan = if id == EngineId::Ninfer {
+        install_plan_for(&lib, id, facts).ok()
+    } else {
+        a.recommend_build(facts).and_then(|_| install::plan_install_for(&lib, id, facts).ok())
+    };
     let missing: u64 = plan.as_ref().map(|p| p.download_bytes()).unwrap_or(0);
     // PolyStrata's MTP draft vocabulary is the one in its installed control folder (`terminal/data/draft_vocab.bin`); the
     // Parameters screen shows the exact flag the start will pass, and nothing when the file is not there (issue #135).
@@ -148,11 +162,13 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     let note = match id {
         EngineId::Strata => m(Code::EngineNoteStrata),
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
+        EngineId::Ninfer => m(Code::EngineNoteNinfer),
         _ => m(Code::EngineNoteBasalt),
     };
     json!({
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
+        "builds": builds_json,
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
         "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),
@@ -504,6 +520,43 @@ fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledB
     a.installed().into_iter().filter(|b| wanted.is_none() || install::usable_build(a.id(), facts, b.build.backend)).collect()
 }
 
+fn selected_build_entry_json(b: &InstalledBuild) -> Value {
+    json!({
+        "engine": b.build.engine.as_str(), "version": b.build.version, "backend": b.build.backend.as_str(),
+        "value": b.build.dir_name(), "root": b.root.to_string_lossy(), "server_exe": b.server_exe.to_string_lossy(),
+    })
+}
+
+/// A prepare run reads the selected build from the top-level plan; Q4 plans also wrap the
+/// engine plan under `q4` (older/history plans may only carry it there).
+fn plan_selected_build(plan: &Value) -> Option<plinth_engines::BuildRef> {
+    let value = if plan["selected_build"].is_null() { &plan["q4"]["selected_build"] } else { &plan["selected_build"] };
+    if value.is_null() {
+        None
+    } else {
+        serde_json::from_value::<plinth_engines::BuildRef>(value.clone()).ok()
+    }
+}
+
+/// One selection rule for plan, conversion, start and engine_list: explicit choices and active.json
+/// are followed exactly; a missing explicit build or a broken active pointer never falls back to
+/// another installed build. A library with no active pointer keeps the first-installed default,
+/// except that Strata's model-aware paths leave it unpinned so the adapter can reuse the build whose
+/// converted files are ready. The selected build and pointer state come from one active.json read.
+struct ModelBuildSelection {
+    chosen: Option<InstalledBuild>,
+    strata_unpinned: bool,
+}
+
+fn selected_installed_state(lib: &EngLibrary, id: EngineId, selected: Option<&plinth_engines::BuildRef>) -> Result<ModelBuildSelection, UiErr> {
+    let selection = plinth_engines::engine_build::selected_build_state(lib, id, selected);
+    if selection.build.is_none() && (selected.is_some() || !selection.active_absent) {
+        return Err(ui(Code::NoBuild, &[("engine", json!(label(id)))], &[]));
+    }
+    let strata_unpinned = id == EngineId::Strata && selected.is_none() && selection.active_absent;
+    Ok(ModelBuildSelection { chosen: selection.build, strata_unpinned })
+}
+
 /// Whether this folder is the source of a build that is installed right now and has not changed since the import. Such a
 /// folder is not "found, not yet usable" any more: it was checked and imported, and the explicit check of issue #281 must
 /// not be offered for it a second time.
@@ -551,6 +604,19 @@ pub fn ram_label(id: EngineId, free: Option<u64>) -> Option<Coded> {
     (free < need).then(|| Coded::new(Code::QengRamShortfall).with("engine", label(id)).with("needed", need).with("free", free))
 }
 
+/// Install plan for an engine. NInfer is never downloaded: its "plan" is empty and says it uses an
+/// existing NInfer build folder in place.
+fn install_plan_for(lib: &EngLibrary, id: EngineId, facts: &HardwareFacts) -> Result<plinth_engines::install::InstallPlan, plinth_engines::Error> {
+    if id == EngineId::Ninfer {
+        return Ok(plinth_engines::install::InstallPlan {
+            engine: id,
+            items: Vec::new(),
+            note: Some("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build and import it in place.".into()),
+        });
+    }
+    install::plan_install_for(lib, id, facts)
+}
+
 pub struct QPlan {
     pub json: Value,
     pub big: Big,
@@ -567,11 +633,18 @@ pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, fa
 
 /// [`plan_blocking`] with the logical library row id, so the selected PLE table is resolved for a source alias too.
 pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
+    plan_blocking_for_model_with_build(app, root, id, model_path, model_id, None, facts, free, sink)
+}
+
+/// [`plan_blocking_for_model`] with the explicit build selected in Prepare, or the active pointer when none.
+pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, build: Option<&plinth_engines::BuildRef>, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
+    let ModelBuildSelection { chosen, strata_unpinned: strata_default } = selected_installed_state(&lib, id, build)?;
     // Resolve the explicit PLE choice before opening the model: for a Strata GGUF with a proven missing last PLE
     // piece the model opens through that choice, and the choice is part of the approval identity below.
     let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
+ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
     if id == EngineId::Basalt && basalt_conversion(&model) {
         ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
@@ -636,10 +709,21 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
         }
         (None, false) => Value::Null,
     };
-    let ip = install::plan_install_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
-    let installed = installed_for(a.as_ref(), facts);
+    let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
+    let installed: Vec<InstalledBuild> = if strata_default {
+        installed_for(a.as_ref(), facts)
+    } else {
+        match &chosen {
+            Some(b) => vec![b.clone()],
+            None => installed_for(a.as_ref(), facts),
+        }
+    };
+    let mut planned_chosen = if strata_default { None } else { chosen.clone() };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let linkable = !found.is_empty();
+    if id == EngineId::Ninfer && installed.is_empty() && !linkable {
+        return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     let install_bytes = if installed.is_empty() && !linkable { ip.download_bytes() } else { 0 };
     let mut steps: Vec<Value> = vec![];
     #[allow(unused_assignments)]
@@ -673,6 +757,13 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
     };
     if !installed.is_empty() {
         let plan: PrepPlan = a.plan_for_hardware(&model, &ple_opts, facts).map_err(|e| errors::from_engines(&e))?;
+        if strata_default {
+            // Carry forward the exact build the plan chose; never substitute another installed build.
+            planned_chosen = a.installed().into_iter().find(|b| b.build == plan.build.build);
+            if planned_chosen.is_none() {
+                return Err(ui(Code::NoBuild, &[("engine", json!(label(id)))], &[]));
+            }
+        }
         steps = plan.steps.iter().map(|s| json!(s)).collect();
         warnings.extend(plan.warnings.iter().filter(|w| !sup.warnings.contains(w)).map(|w| json!(w)));
         exact = plan.derived.as_ref().is_none_or(|d| d.state == "ready" || d.write_exact);
@@ -698,6 +789,13 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
             } else {
                 "Run this Basalt pack as it is; Plinth did not publish these bytes, so it starts what is there and Basalt decides at load."
             }));
+        } else if id == EngineId::Ninfer {
+            // NInfer runs the native pack in place with the existing build: importing the
+            // discovered build writes no derived files, so do not show the GGUF estimate.
+            write_bytes = 0;
+            needs_prepare = false;
+            exact = true;
+            steps.push(json!("Run the native NInfer model in place; nothing is copied or converted."));
         } else {
             write_bytes = estimated_write(&lib, id, &model);
             // no build yet, so nothing can be planned: the estimate is the only sign of work, and the run plans again after the install
@@ -726,6 +824,7 @@ pub fn plan_blocking_for_model(app: &App, root: &Path, id: EngineId, model_path:
             "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
             "note": ip.note,
         },
+        "selected_build": planned_chosen.as_ref().map(selected_build_entry_json),
         "derived": derived_json, "write_gb": gb(write_bytes), "write_exact": exact, "model_gb": gb(model.total_bytes), "native": strata_native,
         // The native Basalt pack as a model of its own, offered next to this plan (never used in its place): the route to get it, the
         // exact bytes and the confirm block, the library entry it becomes, and whether the selected GGUF is proven to be the same
@@ -762,10 +861,21 @@ fn pct_of(e: &ProgressEvent) -> f64 {
 }
 
 /// Make sure a build is in the library: already there, hardlinked from an existing one, or downloaded (pinned and hash-checked).
-fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, facts: &HardwareFacts, approved_bytes: u64, selected: Option<&plinth_engines::BuildRef>, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
-    if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
+    let lib = EngLibrary::new(root);
+    let selection = plinth_engines::engine_build::selected_build_state(&lib, id, selected);
+    if let Some(b) = selection.build {
         return Ok(b);
+    }
+    if selected.is_some() || !selection.active_absent {
+        return Err(plinth_engines::Error::NoBuild { engine: label(id).into() });
+    }
+    if id == EngineId::Ninfer {
+        if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
+            return a.import(&f, sink);
+        }
+        return Err(plinth_engines::Error::Unsupported("NInfer is not downloaded by Plinth. Add a folder holding an existing NInfer build on the Engines page.".into()));
     }
     if let Some(f) = existing_builds(a.as_ref(), root, facts).into_iter().next() {
         app.log(h, "info", "engines", format!("Found {} {} on this PC ({}); linking it instead of downloading", label(id), f.version, f.root.display()));
@@ -776,7 +886,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
             Err(e) => {
                 // The folder cannot be linked as it is (for example the engine part without its Python part). Fall back to the
                 // pinned download, but only when that is small enough not to need the user's confirmation.
-                let dl = install::plan_install_for(&EngLibrary::new(root), id, facts).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
+                let dl = install_plan_for(&EngLibrary::new(root), id, facts).map(|p| p.download_bytes()).unwrap_or(u64::MAX);
                 if dl > guard::CONFIRM_DOWNLOAD_BYTES {
                     return Err(e);
                 }
@@ -785,7 +895,7 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
         }
     }
     let build = install::download_build(a.as_ref(), facts)?;
-    let bytes = install::plan_install_for(&EngLibrary::new(root), id, facts)?.download_bytes();
+    let bytes = install_plan_for(&EngLibrary::new(root), id, facts)?.download_bytes();
     if bytes > approved_bytes.max(guard::CONFIRM_DOWNLOAD_BYTES) {
         return Err(plinth_engines::Error::Unsupported(format!("{} now needs a {} download ({bytes} bytes). Reopen the install plan and confirm the current package.", id.label(), build.backend.label())));
     }
@@ -796,8 +906,16 @@ fn ensure_installed(app: &Arc<App>, h: &AppHandle, root: &Path, id: EngineId, fa
 /// The existing engine install page's Strata path: pick the explicit Engine and
 /// Control packages from the trusted Strata feed, install them through the
 /// verified host, then register, reopen and recheck their out-of-package pair.
-fn ensure_verified_strata_installed(app: &Arc<App>, h: &AppHandle, root: &Path, facts: &HardwareFacts, approved_bytes: u64, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
+fn ensure_verified_strata_installed(app: &Arc<App>, h: &AppHandle, root: &Path, facts: &HardwareFacts, approved_bytes: u64, selected: Option<&plinth_engines::BuildRef>, sink: &dyn Progress) -> Result<InstalledBuild, plinth_engines::Error> {
     let a = make(app, root, EngineId::Strata).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    let lib = EngLibrary::new(root);
+    let selection = plinth_engines::engine_build::selected_build_state(&lib, EngineId::Strata, selected);
+    if let Some(b) = selection.build {
+        return Ok(b);
+    }
+    if selected.is_some() || !selection.active_absent {
+        return Err(plinth_engines::Error::NoBuild { engine: label(EngineId::Strata).into() });
+    }
     if let Some(b) = installed_for(a.as_ref(), facts).into_iter().next() {
         return Ok(b);
     }
@@ -881,6 +999,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "check", "running", json!({ "message": m(Code::PrepChecking) }));
     let hw = app.refresh_hardware().await;
     let facts = engine_facts(&hw);
+    let selected_build: Option<plinth_engines::BuildRef> = plan_selected_build(&plan.json);
     let confirmed_download = plan.json["confirm"]["download_bytes"].as_u64().unwrap_or(0);
     let confirmed_write = plan.json["confirm"]["write_bytes"].as_u64().unwrap_or(0);
     let write_cap = approved_write_cap(&plan.json);
@@ -957,6 +1076,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     let ins = {
         let (a2, h2, r2, t2, c2) = (app.clone(), h.clone(), root.clone(), task.clone(), ctl.clone());
         let facts = facts.clone();
+        let selected = selected_build.clone();
         tokio::task::spawn_blocking(move || {
             let (h3, t3) = (h2.clone(), t2.clone());
             let sink = Sink {
@@ -965,7 +1085,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                     ev(&h3, &t3, "download", "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            ensure_installed(&a2, &h2, &r2, id, &facts, confirmed_download, &sink)
+            ensure_installed(&a2, &h2, &r2, id, &facts, confirmed_download, selected.as_ref(), &sink)
         })
         .await
     };
@@ -999,7 +1119,8 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
     ev(&h, &task, "convert", "running", json!({ "message": m(Code::QengConvertPreparing), "pct": 0.0 }));
     let planned = {
         let (a2, r2, m2, f2, free, mid) = (app.clone(), root.clone(), model_path.clone(), facts.clone(), super::hw::free_bytes_for(&hw, &root), model_id.clone());
-        tokio::task::spawn_blocking(move || plan_blocking_for_model(&a2, &r2, id, &m2, mid.as_deref(), &f2, free, &plinth_engines::NoProgress)).await
+        let selected = selected_build.clone();
+        tokio::task::spawn_blocking(move || plan_blocking_for_model_with_build(&a2, &r2, id, &m2, mid.as_deref(), selected.as_ref(), &f2, free, &plinth_engines::NoProgress)).await
     };
     let qp = match planned {
         Ok(Ok(q)) => q,
@@ -1037,6 +1158,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
         );
     }
     let (a2, r2, m2, c2, h2, t2, approved2, mid) = (app.clone(), root.clone(), model_path.clone(), ctl.clone(), h.clone(), task.clone(), approved.clone(), model_id.clone());
+    let selected = selected_build.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<bool, plinth_engines::Error> {
         let sink = Sink {
             ctl: c2,
@@ -1044,7 +1166,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
                 ev(&h2, &t2, "convert", "running", json!({ "message": e.message.clone().unwrap_or_else(|| e.task.clone()), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
             },
         };
-        prepare_step_for_model(&a2, &r2, id, &m2, mid.as_deref(), &facts, &approved2, write_cap, &sink)
+        prepare_step_for_model_with_build(&a2, &r2, id, &m2, mid.as_deref(), selected.as_ref(), &facts, &approved2, write_cap, &sink)
     })
     .await;
     match res {
@@ -1084,7 +1206,7 @@ pub async fn run(app: Arc<App>, h: AppHandle, task: String, plan: PlanRec, mode:
             None => (plan.file_label.as_str(), legacy_library_id.as_deref()),
         };
         let preset = super::settings::saved_preset(&app, &plan.repo, file);
-        match super::engine::start_instance_approved(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id).await {
+        match super::engine::start_instance_approved_with_build(&app, &h, &plan.repo, file, id.as_str(), preset, None, Some(approved.clone()), revision, library_id, selected_build.as_ref()).await {
             Ok(()) => ev(&h, &task, "launch", "done", json!({ "message": m(Code::PrepReady), "finished": true })),
             Err(u) => ev_err(&h, &task, "launch", &u),
         }
@@ -1154,10 +1276,32 @@ pub(crate) fn prepare_step_for_model(
     write_cap: u64,
     sink: &dyn Progress,
 ) -> Result<bool, plinth_engines::Error> {
+    prepare_step_for_model_with_build(app, root, id, model_path, model_id, None, facts, approved, write_cap, sink)
+}
+
+pub(crate) fn prepare_step_for_model_with_build(
+    app: &Arc<App>,
+    root: &Path,
+    id: EngineId,
+    model_path: &Path,
+    model_id: Option<&str>,
+    build: Option<&plinth_engines::BuildRef>,
+    facts: &HardwareFacts,
+    approved: &plinth_engines::types::InputIdentity,
+    write_cap: u64,
+    sink: &dyn Progress,
+) -> Result<bool, plinth_engines::Error> {
     let a = make(app, root, id).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     let lib = EngLibrary::new(root);
+let selection = plinth_engines::engine_build::selected_build_state(&lib, id, build);
+    if selection.build.is_none() && (build.is_some() || !selection.active_absent) {
+        return Err(plinth_engines::Error::NoBuild { engine: label(id).into() });
+    }
+    let strata_default = id == EngineId::Strata && build.is_none() && selection.active_absent;
+    let chosen = selection.build;
     let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
+    ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref()).map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
     ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)
         .map_err(|u| plinth_engines::Error::Unsupported(u.english()))?;
@@ -1190,23 +1334,40 @@ fn end_cancelled(app: &Arc<App>, h: &AppHandle, root: &Path, task: &str, step: &
 
 /// The plan for installing only the engine (the "install engine" button). Blocking.
 pub fn install_plan_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
-    engine_plan(app, root, id, facts, free, true)
+    engine_plan(app, root, id, facts, free, true, None)
 }
 
-/// Downloading a native pack without starting it must not require an installable engine.
-pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>) -> Result<Value, UiErr> {
-    engine_plan(app, root, id, facts, free, false)
+/// Downloading a native pack without starting it must not require an installable engine or a
+/// resolvable selected build: an unresolved selection is carried as a start-only refusal instead.
+pub(super) fn native_install_estimate_blocking(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, selected: Option<&plinth_engines::BuildRef>) -> Result<Value, UiErr> {
+    match engine_plan(app, root, id, facts, free, false, selected) {
+        Ok(estimate) => Ok(estimate),
+        Err(refusal) if refusal.coded.code == Code::NoBuild => native_estimate_without_selection(root, id, facts, free, refusal),
+        Err(refusal) => Err(refusal),
+    }
 }
 
-fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool) -> Result<Value, UiErr> {
+fn engine_plan(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, selected: Option<&plinth_engines::BuildRef>) -> Result<Value, UiErr> {
     let a = make(app, root, id)?;
-    engine_plan_with(app, root, id, facts, free, standalone, a)
+    engine_plan_with(app, root, id, facts, free, standalone, selected, a)
 }
 
-fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, a: Arc<dyn EngineAdapter>) -> Result<Value, UiErr> {
-    let installed = installed_for(a.as_ref(), facts);
+fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, standalone: bool, selected: Option<&plinth_engines::BuildRef>, a: Arc<dyn EngineAdapter>) -> Result<Value, UiErr> {
+    let lib = EngLibrary::new(root);
+    let ModelBuildSelection { chosen, strata_unpinned } = selected_installed_state(&lib, id, selected)?;
+    let installed: Vec<InstalledBuild> = if strata_unpinned {
+        installed_for(a.as_ref(), facts)
+    } else {
+        match &chosen {
+            Some(b) => vec![b.clone()],
+            None => installed_for(a.as_ref(), facts),
+        }
+    };
     let found = if installed.is_empty() { existing_builds(a.as_ref(), root, facts) } else { vec![] };
     let needs_download = installed.is_empty() && found.is_empty();
+    if id == EngineId::Ninfer && standalone {
+        return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+    }
     // A found build with nothing missing is imported by execution without any download. Keep the same
     // zero-download link-only plan and do not consult the feed; only resolve verified packages when no
     // build is found or the found build is incomplete and importing it must fall back to them.
@@ -1233,14 +1394,48 @@ fn engine_plan_with(app: &App, root: &Path, id: EngineId, facts: &HardwareFacts,
     if standalone && needs_download {
         install::download_build(a.as_ref(), facts).map_err(|e| errors::from_engines(&e))?;
     }
-    let ip = install::plan_install_for(&EngLibrary::new(root), id, facts).map_err(|e| errors::from_engines(&e))?;
+    let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
     let dl = if needs_download { ip.download_bytes() } else { 0 };
     let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+    // A default Strata plan has no model yet to choose a ready conversion for; leave the build
+    // unpinned so the later model-aware plan can pick the build that owns the converted files.
+    let selected_build = if strata_unpinned { None } else { installed.first().map(selected_build_entry_json) };
+    let launch_ready = !installed.is_empty();
+    let preparable = launch_ready || !found.is_empty() || id != EngineId::Ninfer;
     Ok(json!({
-        "engine": id.as_str(), "engine_name": label(id), "installed": !installed.is_empty(),
+        "engine": id.as_str(), "engine_name": label(id), "installed": launch_ready,
+        "engine_missing": !launch_ready,
+        // Download availability is separate from launch readiness: NInfer is imported by hand.
+        "download_available": id != EngineId::Ninfer,
+        "launch_ready": launch_ready, "preparable": preparable,
+        "selected_build": selected_build,
         "link_existing": found.first().map(|f| f.root.to_string_lossy().into_owned()),
         "download_bytes": dl, "confirm": big.json(), "note": ip.note,
         "parts": ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>(),
+    }))
+}
+
+/// A native pack can still be downloaded when an explicit build or active pointer no longer
+/// resolves. Keep the estimate download-capable, do not substitute another installed build, and
+/// carry the refusal for Prepare+Start only (`finish_native_plan` puts it in `start_problems`).
+fn native_estimate_without_selection(root: &Path, id: EngineId, facts: &HardwareFacts, free: Option<u64>, refusal: UiErr) -> Result<Value, UiErr> {
+    let lib = EngLibrary::new(root);
+    let ip = install_plan_for(&lib, id, facts).map_err(|e| errors::from_engines(&e))?;
+    let dl = ip.download_bytes();
+    let big = Big { download_bytes: dl, write_bytes: 0, target: root.to_path_buf(), ledger_root: root.to_path_buf(), free_bytes: free };
+    let parts: Vec<Value> = ip.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|x| x.size).sum::<u64>(), "present": i.present })).collect();
+    Ok(json!({
+        "engine": id.as_str(), "engine_name": label(id),
+        "installed": false, "engine_missing": true,
+        "download_available": id != EngineId::Ninfer,
+        "launch_ready": false, "preparable": false,
+        "selected_build": null,
+        "link_existing": null,
+        "download_bytes": dl,
+        "confirm": big.json(),
+        "note": ip.note,
+        "parts": parts,
+        "selection_problem": refusal.coded.to_json(),
     }))
 }
 
@@ -1275,10 +1470,10 @@ pub async fn install_run(app: Arc<App>, h: AppHandle, task: String, root: PathBu
                     eev(&h3, &t3, "running", json!({ "message": mp(Code::QengInstalling, &[("name", json!(name)), ("detail", json!(e.message.clone().unwrap_or_else(|| e.task.clone())))]), "file": e.task, "bytes_done": e.done_bytes, "bytes_total": e.total_bytes, "pct": pct_of(e) }));
                 },
             };
-            if id == EngineId::Strata {
-                ensure_verified_strata_installed(&a2, &h2, &r2, &facts, approved_bytes, &sink)
+if id == EngineId::Strata {
+                ensure_verified_strata_installed(&a2, &h2, &r2, &facts, approved_bytes, None, &sink)
             } else {
-                ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, &sink)
+                ensure_installed(&a2, &h2, &r2, id, &facts, approved_bytes, None, &sink)
             }
         })
         .await
@@ -1321,11 +1516,20 @@ pub fn ready_or_explain_for_profile(app: &App, root: &Path, id: EngineId, model_
 /// Readiness for a start whose logical library row id is already resolved, so the selected row's PLE table is
 /// resolved even when the physical first shard is a verified source alias that no sidecar row names directly.
 pub fn ready_or_explain_for_model(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
+    ready_or_explain_for_model_with_build(app, root, id, model_path, model_id, None, facts, profile)
+}
+
+pub fn ready_or_explain_for_model_with_build(app: &App, root: &Path, id: EngineId, model_path: &Path, model_id: Option<&str>, build: Option<&plinth_engines::BuildRef>, facts: &HardwareFacts, profile: Option<&str>) -> Result<Vec<String>, UiErr> {
     let a = make(app, root, id)?;
     let lib = EngLibrary::new(root);
+let ModelBuildSelection { chosen, strata_unpinned: strata_default } = selected_installed_state(&lib, id, build)?;
     let mut ple_opts = ple_options_for_profile_with_model(&lib, root, model_path, model_id, a.side_inputs(), profile)?;
+    ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
-    if a.installed().is_empty() {
+    if chosen.is_none() {
+        if id == EngineId::Ninfer {
+            return Err(ui(Code::QengNinferMissing, &[("engine", json!(label(id)))], &[errors::GO_ENGINES]));
+        }
         return Err(ui(Code::QengNotInstalled, &[("engine", json!(label(id)))], &[errors::GO_PREPARE]));
     }
     super::launch_check::specialist(a.as_ref(), facts)?;
@@ -1416,7 +1620,17 @@ mod tests {
         let refusal = errors::from_engines(&install::download_build(a.as_ref(), &hw).unwrap_err());
         let preflight = install_plan_blocking(&app, d.path(), id, &hw, Some(0)).unwrap_err();
         assert_eq!(preflight.json(), refusal.json(), "even before disk checks, never offer only the control bundle");
-        assert!(native_install_estimate_blocking(&app, d.path(), id, &hw, None).is_ok(), "download-only native packs don't require an engine");
+        assert!(native_install_estimate_blocking(&app, d.path(), id, &hw, None, None).is_ok(), "download-only native packs don't require an engine");
+        let missing = plinth_engines::BuildRef { engine: id, version: "missing".into(), backend: plinth_engines::Backend::Cuda13 };
+        let unresolved = native_install_estimate_blocking(&app, d.path(), id, &hw, None, Some(&missing))
+            .unwrap_or_else(|e| panic!("download-only native packs don't require the selected build: {}", e.plain()));
+        assert_eq!(unresolved["installed"], json!(false), "{unresolved}");
+        assert_eq!(unresolved["engine_missing"], json!(true), "{unresolved}");
+        assert_eq!(unresolved["launch_ready"], json!(false), "{unresolved}");
+        assert_eq!(unresolved["preparable"], json!(false), "{unresolved}");
+        assert!(unresolved["selected_build"].is_null(), "never replaced by another installed build: {unresolved}");
+        assert_eq!(unresolved["selection_problem"]["code"], json!("no_build"), "{unresolved}");
+        assert_eq!(unresolved["selection_problem"]["params"]["engine"], json!("Strata"), "{unresolved}");
         assert_eq!(refusal.coded.params["engine"], "Strata");
         assert!(!refusal.english().contains("Qwen4"));
         assert_eq!(refusal.next, [errors::OPEN_LOGS]);
@@ -1487,7 +1701,7 @@ mod tests {
         let app = App::for_test(&app_dir);
         app.settings.lock().unwrap().proxy = Some("http://127.0.0.1:1".into());
         let facts = HardwareFacts::default();
-        let plan = engine_plan_with(&app, &lib, EngineId::Strata, &facts, None, true, adapter.clone()).unwrap_or_else(|e| panic!("{}", e.plain()));
+        let plan = engine_plan_with(&app, &lib, EngineId::Strata, &facts, None, true, None, adapter.clone()).unwrap_or_else(|e| panic!("{}", e.plain()));
         assert_eq!(plan["download_bytes"], json!(0), "{plan}");
         assert_eq!(plan["link_existing"], json!(folder.to_string_lossy().into_owned()), "{plan}");
         let found = existing_builds(adapter.as_ref(), &lib, &facts);
@@ -1500,7 +1714,7 @@ mod tests {
     }
 
     #[test]
-    fn an_installed_build_needs_no_downloadable_package_307() {
+fn an_installed_build_needs_no_downloadable_package_307() {
         let s = source();
         let app = App::for_test(&s.app_dir);
         let hw = HardwareFacts::default();
@@ -1509,6 +1723,186 @@ mod tests {
         let plan = install_plan_blocking(&app, &s.lib, id, &hw, None).unwrap();
         assert_eq!(plan["installed"], true);
         assert_eq!(plan["download_bytes"], 0);
+    }
+
+    fn ninfer_test_build(root: &Path, version: &str, backend: plinth_engines::Backend) -> String {
+        let name = format!("{version}-{}", backend.as_str());
+        let dir = root.join("engines").join("ninfer").join(&name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ninfer-serve.exe"), format!("fixture {version} {backend:?}")).unwrap();
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: plinth_engines::BuildRef { engine: EngineId::Ninfer, version: version.into(), backend },
+            commit: None,
+            server_exe_rel: PathBuf::from("ninfer-serve.exe"),
+            linked_components: vec![], external_components: vec![], library_components: vec![],
+            imported_from: root.join("scan").join(&name),
+        };
+        plinth_engines::engine_build::write_engine_json(&dir, &meta, plinth_engines::InstallMode::Referenced, false).unwrap();
+        name
+    }
+
+    static NINFER_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn write_ninfer_model(path: &Path) {
+        let directory = json!({
+            "components": {"text": {"config": {"model_type": "qwen3_5", "max_position_embeddings": 32768}}},
+            "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 32}],
+            "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 32}],
+            "metadata": {"name": "Discoverable NInfer model"}
+        });
+        let json = serde_json::to_vec(&directory).unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"NINFER\0\x03");
+        bytes.extend_from_slice(&(json.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&[3u8; 16]);
+        bytes.extend_from_slice(&json);
+        bytes.resize(bytes.len().div_ceil(4096) * 4096, 0);
+        bytes.resize(bytes.len() + 32, 7);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    struct ScanEnv(Option<std::ffi::OsString>);
+
+    impl Drop for ScanEnv {
+        fn drop(&mut self) {
+            // SAFETY: every test that reads or sets PLINTH_ENGINE_SCAN or builds a NInfer adapter holds NINFER_SCAN_LOCK.
+            unsafe {
+                match &self.0 {
+                    Some(v) => std::env::set_var("PLINTH_ENGINE_SCAN", v),
+                    None => std::env::remove_var("PLINTH_ENGINE_SCAN"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ninfer_native_engine_plan_reports_a_missing_build_and_keeps_the_selected_one() {
+        let _scan = NINFER_SCAN_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let app = App::for_test(&root);
+        let hw = HardwareFacts {
+            gpus: vec![plinth_engines::GpuFacts {
+                name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
+                vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
+                driver_version: Some("621.47".into()),
+            }],
+            ram_total_bytes: 32 << 30, ram_free_bytes: None,
+        };
+        let empty = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
+        assert_eq!(empty["installed"], json!(false), "{empty}");
+        assert_eq!(empty["engine_missing"], json!(true), "{empty}");
+        assert_eq!(empty["launch_ready"], json!(false), "{empty}");
+        assert_eq!(empty["preparable"], json!(false), "there is no installer route for NInfer: {empty}");
+        assert_eq!(empty["download_available"], json!(false), "{empty}");
+        assert_eq!(empty["download_bytes"], json!(0), "{empty}");
+        assert!(empty["selected_build"].is_null(), "{empty}");
+
+        let backend = plinth_engines::Backend::Cuda13;
+        let older = ninfer_test_build(&root, "2025.1", backend);
+        ninfer_test_build(&root, "2025.2", backend);
+        let lib = EngLibrary::new(&root);
+        plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "test selection").unwrap();
+        let selected = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
+        assert_eq!(selected["installed"], json!(true), "{selected}");
+        assert_eq!(selected["launch_ready"], json!(true), "{selected}");
+        assert_eq!(selected["preparable"], json!(true), "{selected}");
+        assert_eq!(selected["selected_build"]["version"], json!("2025.1"),
+            "the active older build is the first installed build and stays selected through preparation: {selected}");
+        let explicit = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "2025.2".into(), backend };
+        let picked = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, Some(&explicit)).unwrap();
+        assert_eq!(picked["selected_build"]["version"], json!("2025.2"), "an explicit non-active build is kept through preparation: {picked}");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older, "an explicit selection does not rewrite active.json");
+        let row = info(&app, &root, &hw, EngineId::Ninfer);
+        let listed: Vec<&str> = row["builds"].as_array().unwrap().iter().map(|b| b["version"].as_str().unwrap()).collect();
+        assert_eq!(listed, vec!["2025.1", "2025.2"], "the Prepare build list uses the installed builds with active first: {row}");
+        let missing = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "missing".into(), backend };
+        let missing_plan = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, Some(&missing))
+            .unwrap_or_else(|e| panic!("a missing explicit build must stay downloadable for Download Only: {}", e.plain()));
+        assert_eq!(missing_plan["installed"], json!(false), "{missing_plan}");
+        assert_eq!(missing_plan["launch_ready"], json!(false), "{missing_plan}");
+        assert_eq!(missing_plan["preparable"], json!(false), "{missing_plan}");
+        assert_eq!(missing_plan["download_available"], json!(false), "{missing_plan}");
+        assert_eq!(missing_plan["download_bytes"], json!(0), "{missing_plan}");
+        assert!(missing_plan["selected_build"].is_null(), "never replaced by the active/first build: {missing_plan}");
+        assert_eq!(missing_plan["selection_problem"]["code"], json!("no_build"), "{missing_plan}");
+        assert_eq!(missing_plan["selection_problem"]["params"]["engine"], json!("NInfer"), "{missing_plan}");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, older, "a missing explicit selection does not rewrite active.json");
+        plinth_engines::active::write(&lib, EngineId::Ninfer, "missing-active", None, "test broken pointer").unwrap();
+        let broken = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None)
+            .unwrap_or_else(|e| panic!("a broken active pointer must stay downloadable for Download Only: {}", e.plain()));
+        assert_eq!(broken["installed"], json!(false), "{broken}");
+        assert_eq!(broken["launch_ready"], json!(false), "{broken}");
+        assert_eq!(broken["preparable"], json!(false), "{broken}");
+        assert!(broken["selected_build"].is_null(), "a broken active pointer never falls back to the first build: {broken}");
+        assert_eq!(broken["selection_problem"]["code"], json!("no_build"), "{broken}");
+        assert_eq!(broken["selection_problem"]["params"]["engine"], json!("NInfer"), "{broken}");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Ninfer).unwrap().active, "missing-active", "a broken pointer is not treated as absent or rewritten");
+        plinth_engines::active::write(&lib, EngineId::Ninfer, &older, None, "restore").unwrap();
+        let adapter = make(&app, &root, EngineId::Ninfer).unwrap();
+        assert_eq!(installed_for(adapter.as_ref(), &hw).first().unwrap().build.version, "2025.1");
+    }
+
+    #[test]
+    fn a_discoverable_ninfer_build_plans_before_it_is_imported() {
+        let _scan = NINFER_SCAN_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let scan = t.path().join("scan");
+        let models = t.path().join("models");
+        std::fs::create_dir_all(&scan).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(scan.join("ninfer-serve.exe"), b"fixture NInfer build").unwrap();
+        let model_path = models.join("demo.ninfer");
+        write_ninfer_model(&model_path);
+        let _env = {
+            let old = std::env::var_os("PLINTH_ENGINE_SCAN");
+            // SAFETY: this test and the other NInfer plan test hold NINFER_SCAN_LOCK while the variable is set.
+            unsafe { std::env::set_var("PLINTH_ENGINE_SCAN", &scan) };
+            ScanEnv(old)
+        };
+        let app = App::for_test(&root);
+        let hw = HardwareFacts {
+            gpus: vec![plinth_engines::GpuFacts {
+                name: "RTX 5070 Ti fixture".into(), vendor: plinth_engines::GpuVendor::Nvidia,
+                vram_total_mib: 16 * 1024, vram_free_mib: None, compute_capability: Some((12, 0)),
+                driver_version: Some("621.47".into()),
+            }],
+            ram_total_bytes: 32 << 30, ram_free_bytes: None,
+        };
+        let estimate = native_install_estimate_blocking(&app, &root, EngineId::Ninfer, &hw, None, None).unwrap();
+        assert_eq!(estimate["installed"], json!(false), "{estimate}");
+        assert_eq!(estimate["preparable"], json!(true), "the discoverable build can be imported by the run: {estimate}");
+        assert_eq!(estimate["download_bytes"], json!(0), "{estimate}");
+        assert_eq!(Path::new(estimate["link_existing"].as_str().unwrap()), scan.as_path(), "{estimate}");
+        let plan = plan_blocking_for_model_with_build(&app, &root, EngineId::Ninfer, &model_path, None, None, &hw, None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|e| panic!("a discoverable build is preparable before import: {}", e.plain()));
+        assert_eq!(plan.json["engine_install"]["needed"], json!(true), "{}", plan.json);
+        assert_eq!(Path::new(plan.json["engine_install"]["link_existing"].as_str().unwrap()), scan.as_path(), "{}", plan.json);
+        assert_eq!(plan.big.download_bytes, 0, "linking a discovered build downloads nothing");
+        assert_eq!(plan.big.write_bytes, 0, "NInfer runs the pack in place and writes nothing");
+        assert!(!plan.needs_prepare, "no conversion or preparation is needed before linking the build");
+        assert!(plan.json["problems"].as_array().unwrap().is_empty(), "{}", plan.json);
+        let bare = t.path().join("bare");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::write(bare.join("unrelated.txt"), b"not an engine").unwrap();
+        // SAFETY: still under NINFER_SCAN_LOCK, an empty scan has no NInfer build and keeps the coded refusal.
+        unsafe { std::env::set_var("PLINTH_ENGINE_SCAN", &bare) };
+        let refusal = match plan_blocking_for_model_with_build(&app, &root, EngineId::Ninfer, &model_path, None, None, &hw, None, &plinth_engines::NoProgress) {
+            Ok(_) => panic!("without any installed or discoverable build the plan must refuse"),
+            Err(e) => e,
+        };
+        assert_eq!(refusal.coded.code, Code::QengNinferMissing);
+    }
+
+    #[test]
+    fn local_plan_selected_build_reads_ninfer_build_from_top_level_or_nested_q4() {
+        let build = plinth_engines::BuildRef { engine: EngineId::Ninfer, version: "2025.2".into(), backend: plinth_engines::Backend::Cuda13 };
+        let obj = json!({"engine": "ninfer", "version": "2025.2", "backend": "cuda13"});
+        assert_eq!(plan_selected_build(&json!({ "selected_build": obj })), Some(build.clone()));
+        assert_eq!(plan_selected_build(&json!({ "selected_build": null, "q4": { "selected_build": obj } })), Some(build.clone()));
+        assert_eq!(plan_selected_build(&json!({ "selected_build": null, "q4": { "selected_build": null } })), None);
+        assert_eq!(plan_selected_build(&json!({})), None, "an unspecified build keeps the active default");
     }
 
     // ---- a folder that is the source of an installed build is not offered for a second check ----
@@ -2766,6 +3160,251 @@ mod ple_step_b_desktop_tests {
             ple_b,
             ple_b_id: "o/shared/main/Other-PLE.gguf".into(),
         }
+    }
+
+    /// A default Strata plan/prepare with no active pointer leaves the build to the adapter so a model converted for an
+    /// older installed build keeps using it; an explicit build or a valid active pointer still pins exactly, and a
+    /// broken pointer is refused rather than treated as absent.
+    #[test]
+    fn strata_default_plan_and_prepare_reuse_the_ready_build_while_pins_stay_exact() {
+        let fx = fixture("ready");
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        stamp_derived(&fx.root, &fx.main);
+        // A newer installed build exists, but its control identity has no converted files for this model.
+        let old_dir = fx.root.join("engines/strata/0.1.74-cuda13");
+        let new_dir = fx.root.join("engines/strata/0.1.75-cuda13");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old_dir.join("engine.json")).unwrap()).unwrap();
+        record["version"] = json!("0.1.75");
+        std::fs::write(new_dir.join("engine.json"), record.to_string()).unwrap();
+        std::fs::write(new_dir.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.75" }).to_string()).unwrap();
+        assert_eq!(
+            plinth_engines::engine_build::installed_builds(&fx.lib, EngineId::Strata).iter().map(|b| b.build.version.as_str()).collect::<Vec<_>>(),
+            vec!["0.1.75", "0.1.74"],
+            "the newer build is first in the installed list"
+        );
+        let app = Arc::new(App::for_test(&fx.root));
+
+        // The engine estimate also leaves a default Strata build unpinned: it has no model yet to
+        // pick the ready conversion, so it must not pin the newer build into the plan.
+        let estimate = native_install_estimate_blocking(&app, &fx.root, EngineId::Strata, &hw(), None, None)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(estimate["launch_ready"], true, "{estimate}");
+        assert!(estimate["selected_build"].is_null(), "a default Strata estimate stays unpinned for the model-aware plan: {estimate}");
+
+        // No explicit build and no active pointer: plan and readiness use the ready old build.
+        let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(q.json["selected_build"]["version"], "0.1.74", "{}", q.json);
+        assert!(!q.needs_prepare && q.big.write_bytes == 0, "the ready conversion needs no preparation: {}", q.json);
+        let warnings = q.json["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warnings.contains("0.1.75") && warnings.contains("0.1.74"), "the fallback is explained: {warnings}");
+        ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None)
+            .unwrap_or_else(|u| panic!("the ready old build is usable without conversion: {}", u.plain()));
+
+        // The default conversion path plans the same ready build and has no conversion to run.
+        let model = present_model(&fx.main);
+        resolve_model_for_approval_with_ple(&fx.root, &model, Some(&fx.ple), &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        let approved = approved_inputs(&json!({ "q4": q.json.clone() })).expect("the plan carries its approval identity");
+        let cap = approved_write_cap(&json!({ "confirm": { "write_bytes": q.big.write_bytes }, "q4": { "derived": { "written_bytes": 0 } } }));
+        assert!(!prepare_step_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), &approved, cap, &plinth_engines::NoProgress)
+            .unwrap_or_else(|e| panic!("the default prepare uses the ready build: {e}")));
+
+        // An explicit choice still pins the newer build and plans its missing conversion.
+        let newer = plinth_engines::BuildRef { engine: EngineId::Strata, version: "0.1.75".into(), backend: plinth_engines::Backend::Cuda13 };
+        let explicit = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(explicit.json["selected_build"]["version"], "0.1.75", "{}", explicit.json);
+        assert!(explicit.needs_prepare, "an explicit new build plans its missing conversion: {}", explicit.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None) {
+            Ok(_) => panic!("an explicit new build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+
+        // A valid active pointer is still an exact pin, even while the older build has ready files.
+        plinth_engines::active::write(&fx.lib, EngineId::Strata, "0.1.75-cuda13", Some("0.1.74-cuda13"), "strata ready fallback test").unwrap();
+        let active = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(active.json["selected_build"]["version"], "0.1.75", "{}", active.json);
+        assert!(active.needs_prepare, "the active build's conversion is not silently skipped: {}", active.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None) {
+            Ok(_) => panic!("the active new build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+
+        // A broken active pointer is refused, never treated as an absent pointer that falls back to the old build.
+        plinth_engines::active::write(&fx.lib, EngineId::Strata, "0.1.99-cuda13", None, "broken pointer").unwrap();
+        let err = match plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress) {
+            Ok(_) => panic!("a broken active pointer must be refused"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::NoBuild, "{}", err.plain());
+    }
+
+    #[test]
+    fn strata_unpinned_plan_reuses_ready_conversion_on_another_compatible_backend() {
+        let fx = fixture("mixed");
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        // Move the build that owns the ready conversion to CUDA 12.
+        let old = fx.root.join("engines/strata/0.1.74-cuda13");
+        let old12 = fx.root.join("engines/strata/0.1.74-cuda12");
+        std::fs::rename(&old, &old12).unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["backend"] = json!("cuda12");
+        std::fs::write(old12.join("engine.json"), record.to_string()).unwrap();
+        stamp_derived(&fx.root, &fx.main);
+
+        // A newer CUDA 13 build is installed but has no conversion for this model.
+        let new_dir = fx.root.join("engines/strata/0.1.75-cuda13");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["version"] = json!("0.1.75");
+        record["backend"] = json!("cuda13");
+        std::fs::write(new_dir.join("engine.json"), record.to_string()).unwrap();
+        std::fs::write(new_dir.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.75" }).to_string()).unwrap();
+        assert_eq!(
+            plinth_engines::engine_build::installed_builds(&fx.lib, EngineId::Strata).iter().map(|b| (b.build.version.as_str(), b.build.backend)).collect::<Vec<_>>(),
+            vec![("0.1.75", plinth_engines::Backend::Cuda13), ("0.1.74", plinth_engines::Backend::Cuda12)],
+            "CUDA 13 is recommended and newest, while only CUDA 12 has a ready conversion"
+        );
+        let app = Arc::new(App::for_test(&fx.root));
+
+        // No pin and no active pointer: the compatible CUDA 12 conversion is reused instead of planning a new CUDA 13 conversion.
+        let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(q.json["selected_build"]["version"], "0.1.74", "{}", q.json);
+        assert_eq!(q.json["selected_build"]["backend"], "cuda12", "{}", q.json);
+        assert!(!q.needs_prepare && q.big.write_bytes == 0, "the ready CUDA 12 conversion needs no preparation: {}", q.json);
+        let warnings = q.json["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" ");
+        assert!(warnings.contains("0.1.75") && warnings.contains("0.1.74"), "the cross-backend reuse is explained: {warnings}");
+        ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None)
+            .unwrap_or_else(|u| panic!("the ready CUDA 12 build is usable without conversion: {}", u.plain()));
+
+        // An explicit newer CUDA 13 build still pins exactly and asks for its missing conversion.
+        let newer = plinth_engines::BuildRef { engine: EngineId::Strata, version: "0.1.75".into(), backend: plinth_engines::Backend::Cuda13 };
+        let explicit = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(explicit.json["selected_build"]["backend"], "cuda13", "{}", explicit.json);
+        assert!(explicit.needs_prepare, "an explicit CUDA 13 build plans its missing conversion: {}", explicit.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), Some(&newer), &hw(), None) {
+            Ok(_) => panic!("an explicit CUDA 13 build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+
+        // An active pointer to the newer CUDA 13 build is also an exact pin and never falls back to the ready CUDA 12 files.
+        plinth_engines::active::write(&fx.lib, EngineId::Strata, "0.1.75-cuda13", Some("0.1.74-cuda12"), "mixed backend active pin").unwrap();
+        let active = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("{}", u.plain()));
+        assert_eq!(active.json["selected_build"]["backend"], "cuda13", "{}", active.json);
+        assert!(active.needs_prepare, "the active CUDA 13 build's conversion is not silently skipped: {}", active.json);
+        let err = match ready_or_explain_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None) {
+            Ok(_) => panic!("the active CUDA 13 build must require conversion"),
+            Err(err) => err,
+        };
+        assert_eq!(err.coded.code, Code::QengNeedsConvert, "{}", err.plain());
+    }
+
+    fn mixed_backend_fixture(tag: &str) -> Fx {
+        let fx = fixture(tag);
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        // Move the build that owns the ready conversion to CUDA 12.
+        let old = fx.root.join("engines/strata/0.1.74-cuda13");
+        let old12 = fx.root.join("engines/strata/0.1.74-cuda12");
+        std::fs::rename(&old, &old12).unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["backend"] = json!("cuda12");
+        std::fs::write(old12.join("engine.json"), record.to_string()).unwrap();
+        stamp_derived(&fx.root, &fx.main);
+        // A newer CUDA 13 build is installed but has no conversion for this model.
+        let new_dir = fx.root.join("engines/strata/0.1.75-cuda13");
+        std::fs::create_dir_all(&new_dir).unwrap();
+        std::fs::write(new_dir.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(old12.join("engine.json")).unwrap()).unwrap();
+        record["version"] = json!("0.1.75");
+        record["backend"] = json!("cuda13");
+        std::fs::write(new_dir.join("engine.json"), record.to_string()).unwrap();
+        std::fs::write(new_dir.join("derived-identity.json"), json!({ "control_version": "strata-control 0.1.75" }).to_string()).unwrap();
+        fx
+    }
+
+    #[test]
+    fn strata_unpinned_probe_failure_falls_back_to_healthy_recommended_build() {
+        let fx = fixture("probe");
+        ModelStore::new(&fx.lib).set_ple_gguf(&fx.model_id, Some(&fx.ple_id)).unwrap();
+        // A newer build whose control/Python is missing fails any probe. The healthy CUDA 13 build is
+        // still the recommended backend and must remain reachable through the normal hardware plan.
+        let broken_dir = fx.root.join("engines/strata/0.1.75-cuda12");
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(broken_dir.join("strata-q4-lite.exe"), b"exe").unwrap();
+        let mut record: Value = serde_json::from_slice(&std::fs::read(fx.root.join("engines/strata/0.1.74-cuda13/engine.json")).unwrap()).unwrap();
+        record["version"] = json!("0.1.75");
+        record["backend"] = json!("cuda12");
+        record["components"]["python"] = json!(fx.root.join("missing-python.exe").to_string_lossy());
+        record["components"]["control_dir"] = json!(fx.root.join("missing-control").to_string_lossy());
+        std::fs::write(broken_dir.join("engine.json"), record.to_string()).unwrap();
+        assert_eq!(
+            plinth_engines::engine_build::installed_builds(&fx.lib, EngineId::Strata).iter().map(|b| (b.build.version.as_str(), b.build.backend)).collect::<Vec<_>>(),
+            vec![("0.1.75", plinth_engines::Backend::Cuda12), ("0.1.74", plinth_engines::Backend::Cuda13)],
+            "the broken newer build is first in the probe order"
+        );
+        let app = Arc::new(App::for_test(&fx.root));
+        let q = plan_blocking_for_model_with_build(&app, &fx.root, EngineId::Strata, &fx.main, Some(&fx.model_id), None, &hw(), None, &plinth_engines::NoProgress)
+            .unwrap_or_else(|u| panic!("a broken first build must not block the healthy recommended build: {}", u.plain()));
+        assert_eq!(q.json["selected_build"]["version"], "0.1.74", "{}", q.json);
+        assert_eq!(q.json["selected_build"]["backend"], "cuda13", "{}", q.json);
+    }
+
+    #[test]
+    fn strata_unpinned_reuse_respects_selected_device_scope() {
+        let fx = mixed_backend_fixture("scope");
+        let adapter = StrataAdapter::new(fx.lib.clone());
+        let model = present_model(&fx.main);
+        let opts = LaunchOptions { ple_gguf: Some(fx.ple.clone()), ..Default::default() };
+        // Auto on the NVIDIA host still reuses the ready CUDA 12 conversion.
+        let auto = adapter.plan_for_hardware(&model, &opts, &hw()).unwrap_or_else(|e| panic!("auto plan: {e}"));
+        assert_eq!((auto.build.build.version.as_str(), auto.build.build.backend), ("0.1.74", plinth_engines::Backend::Cuda12), "{auto:?}");
+        assert!(auto.derived.as_ref().is_none_or(|d| d.state == "ready"), "the ready conversion is reused: {auto:?}");
+
+        let intel = plinth_engines::GpuFacts {
+            name: "Intel Arc integrated".into(),
+            vendor: plinth_engines::GpuVendor::Intel,
+            vram_total_mib: 8_192,
+            vram_free_mib: Some(8_000),
+            compute_capability: None,
+            driver_version: None,
+        };
+        let mut facts = hw();
+        facts.gpus.push(intel);
+        // Selecting only the Intel card excludes the NVIDIA GPU that owns the ready conversion.
+        let mut selected_intel = opts.clone();
+        selected_intel.tuning.devices = Some(plinth_engines::hardware::Devices::Cards(vec![1]));
+        let excluded = adapter.plan_for_hardware(&model, &selected_intel, &facts).unwrap_or_else(|e| panic!("selected Intel plan: {e}"));
+        assert_eq!((excluded.build.build.version.as_str(), excluded.build.build.backend), ("0.1.75", plinth_engines::Backend::Cuda13), "an excluded GPU's conversion must not win: {excluded:?}");
+        assert!(!excluded.derived.as_ref().is_some_and(|d| d.state == "ready"), "the excluded CUDA 12 conversion is not marked ready: {excluded:?}");
+
+        // CPU-only requests likewise do not pick a GPU conversion just because the GPU exists.
+        for cpu_only in [
+            LaunchOptions { force_cpu: true, ..opts.clone() },
+            LaunchOptions { tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() }, ..opts.clone() },
+        ] {
+            let cpu = adapter.plan_for_hardware(&model, &cpu_only, &facts).unwrap_or_else(|e| panic!("CPU-only plan: {e}"));
+            assert_eq!(cpu.build.build.backend, plinth_engines::Backend::Cuda13, "a CPU-only request must not reuse an excluded GPU conversion: {cpu:?}");
+        }
+
+        // Naming the NVIDIA card explicitly keeps the ready CUDA 12 reuse.
+        let mut selected_nvidia = opts;
+        selected_nvidia.tuning.devices = Some(plinth_engines::hardware::Devices::Cards(vec![0]));
+        let nvidia = adapter.plan_for_hardware(&model, &selected_nvidia, &facts).unwrap_or_else(|e| panic!("selected NVIDIA plan: {e}"));
+        assert_eq!((nvidia.build.build.version.as_str(), nvidia.build.build.backend), ("0.1.74", plinth_engines::Backend::Cuda12), "{nvidia:?}");
+        assert!(nvidia.derived.as_ref().is_none_or(|d| d.state == "ready"), "the selected GPU's ready conversion is reused: {nvidia:?}");
     }
 
     #[test]

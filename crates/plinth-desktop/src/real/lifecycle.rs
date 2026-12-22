@@ -97,6 +97,14 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     // The exact row the last selection named, when it has one. A row that is gone is skipped: no other folder (and no
     // download) is started in its place.
     let library_id = cur["library_id"].as_str();
+    let (eng, build) = match saved_start_build(&cur, &file) {
+        Ok(Some((engine, build))) => (engine.as_str().to_string(), Some(build)),
+        Ok(None) => (eng, None),
+        Err(error) => {
+            app.log(h, "error", "startup", format!("Auto-load of the last model: the saved build is invalid ({error}). Skipped"));
+            return;
+        }
+    };
     let (root2, repo2, file2, rev2, id2, eng2) = (root.clone(), repo.clone(), file.clone(), revision.map(str::to_string), library_id.map(str::to_string), eng.clone());
     let have = tokio::task::spawn_blocking(move || {
         auto_load_choice_present(&root2, &repo2, rev2.as_deref(), &file2, id2.as_deref(), &eng2)
@@ -113,7 +121,65 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     }
     app.log(h, "info", "startup", format!("Auto-loading the last model: {repo}"));
     let preset = cur.get("preset").cloned().unwrap_or(Value::Null);
-    let _ = engine::start_instance_approved(app, h, &repo, &file, &eng, preset, None, None, revision, library_id).await;
+    let _ = match &build {
+        Some(build) => engine::start_instance_approved_with_build(app, h, &repo, &file, &eng, preset, None, None, revision, library_id, Some(build)).await,
+        None => engine::start_instance_approved(app, h, &repo, &file, &eng, preset, None, None, revision, library_id).await,
+    };
+}
+
+/// The effective engine of a saved last-model selection: an explicit engine must parse; with none
+/// (or a blank one) the native pack file supplies it, as manual Start does, then llama.cpp.
+fn saved_selection_engine(cur: &Value, file: &str) -> Result<plinth_engines::EngineId, String> {
+    match cur.get("engine") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            if !text.is_empty() {
+                return text.parse::<plinth_engines::EngineId>()
+                    .map_err(|_| super::errors::err(Code::EngineUnknown, &[("engine", json!(text))]));
+            }
+        }
+        Some(other) => return Err(super::errors::err(Code::EngineUnknown, &[("engine", json!(other))])),
+    }
+    Ok(super::native_hub::engine(file).unwrap_or(plinth_engines::EngineId::LlamaCpp))
+}
+
+fn invalid_saved_build(engine: plinth_engines::EngineId) -> String {
+    super::errors::err(Code::NoBuild, &[("engine", json!(engine.label()))])
+}
+
+/// The saved build of the last model selection, read with the same parser and effective engine
+/// as a manual Start. A present but malformed/foreign saved build is an error rather than a
+/// silent fallback to the active build; no saved choice returns `None` so the caller keeps the
+/// original active/default start path unchanged.
+fn saved_start_build(cur: &Value, file: &str) -> Result<Option<(plinth_engines::EngineId, plinth_engines::types::BuildRef)>, String> {
+    let build_value = cur.get("build");
+    let present = match build_value {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    };
+    if !present { return Ok(None); }
+    let engine = saved_selection_engine(cur, file)?;
+    let text = match build_value {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Object(build)) => {
+            let version = build.get("version").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+            let backend = build.get("backend").and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
+            let saved_engine = build.get("engine").and_then(Value::as_str).map(str::trim).filter(|e| !e.is_empty());
+            if !saved_engine.is_some_and(|e| e.eq_ignore_ascii_case(engine.as_str())) {
+                return Err(invalid_saved_build(engine));
+            }
+            match (version, backend) {
+                (Some(version), Some(backend)) => format!("{version}-{backend}"),
+                _ => return Err(invalid_saved_build(engine)),
+            }
+        }
+        _ => return Err(invalid_saved_build(engine)),
+    };
+    let build = super::cmds::parse_start_build(engine.as_str(), file, Some(text.as_str()))?
+        .ok_or_else(|| invalid_saved_build(engine))?;
+    Ok(Some((engine, build)))
 }
 
 /// Everything that runs once the window is up. Returns early (the process exits) when an update starts installing.
@@ -144,5 +210,57 @@ pub async fn after_start(app: Arc<App>, h: AppHandle) {
             let _ = hfupd::check(&app, Some(&h)).await;
         }
         tokio::time::sleep(Duration::from_secs(3600)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_load_keeps_the_saved_build_choice_like_manual_start_for_ninfer() {
+        let base = json!({"repo":"acme/model","file":"m.ninfer","engine":"ninfer"});
+        assert!(saved_start_build(&base, "m.ninfer").unwrap().is_none(), "no saved build keeps the original active/default path");
+        for value in [Value::Null, json!("  ")] {
+            let cur = json!({"repo":"acme/model","file":"m.ninfer","engine":"ninfer","build": value});
+            assert!(saved_start_build(&cur, "m.ninfer").unwrap().is_none(), "an empty saved build is no explicit choice: {cur}");
+        }
+        let saved = json!({"repo":"acme/model","file":"m.ninfer","engine":"ninfer","build":"2025.2-cuda13"});
+        let (engine, build) = saved_start_build(&saved, "m.ninfer").unwrap().unwrap();
+        assert_eq!(engine, plinth_engines::EngineId::Ninfer);
+        assert_eq!((build.engine, build.version.as_str(), build.backend), (plinth_engines::EngineId::Ninfer, "2025.2", plinth_engines::Backend::Cuda13));
+        // Missing engine with a native pack file: the effective engine is Ninfer, not the llama_cpp default.
+        let from_pack = json!({"repo":"acme/model","file":"m.ninfer","build":"2025.2-cuda13"});
+        let (engine, build) = saved_start_build(&from_pack, "m.ninfer").unwrap().unwrap();
+        assert_eq!(engine, plinth_engines::EngineId::Ninfer);
+        assert_eq!((build.engine, build.version.as_str(), build.backend), (plinth_engines::EngineId::Ninfer, "2025.2", plinth_engines::Backend::Cuda13));
+        // A serialized BuildRef must carry the same effective engine; malformed/missing/foreign engine fields are refused.
+        let object = json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":"ninfer","version":"2025.2","backend":"cuda13"}});
+        let (engine, build) = saved_start_build(&object, "m.ninfer").unwrap().unwrap();
+        assert_eq!(engine, plinth_engines::EngineId::Ninfer);
+        assert_eq!((build.engine, build.version.as_str(), build.backend), (plinth_engines::EngineId::Ninfer, "2025.2", plinth_engines::Backend::Cuda13));
+        for bad in [
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"version":"2025.2","backend":"cuda13"}}),
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":null,"version":"2025.2","backend":"cuda13"}}),
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":7,"version":"2025.2","backend":"cuda13"}}),
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":"","version":"2025.2","backend":"cuda13"}}),
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":"llama_cpp","version":"2025.2","backend":"cuda13"}}),
+            json!({"repo":"acme/model","file":"m.ninfer","build":{"engine":"ninfer","version":"2025.2"}}),
+        ] {
+            assert!(saved_start_build(&bad, "m.ninfer").is_err(), "a malformed/foreign saved build object is refused: {bad}");
+        }
+        for value in [json!("not-a-build"), json!(7)] {
+            let cur = json!({"repo":"acme/model","file":"m.ninfer","engine":"ninfer","build": value});
+            assert!(saved_start_build(&cur, "m.ninfer").is_err(), "an invalid saved build is refused, never silently replaced by the active build: {cur}");
+        }
+        let invalid_engine = json!({"repo":"acme/model","file":"m.ninfer","engine":"bogus","build":"2025.2-cuda13"});
+        assert!(saved_start_build(&invalid_engine, "m.ninfer").is_err(), "an invalid saved engine is refused instead of being reinterpreted");
+        // Missing engine on a GGUF selects llama.cpp consistently; llama.cpp without a saved build keeps its original path.
+        let llama = json!({"repo":"acme/model","file":"m.gguf","build":"b100-cpu"});
+        let (engine, build) = saved_start_build(&llama, "m.gguf").unwrap().unwrap();
+        assert_eq!(engine, plinth_engines::EngineId::LlamaCpp);
+        assert_eq!((build.engine, build.version.as_str(), build.backend), (plinth_engines::EngineId::LlamaCpp, "b100", plinth_engines::Backend::Cpu));
+        let no_llama = json!({"repo":"acme/model","file":"m.gguf","engine":"llama_cpp"});
+        assert!(saved_start_build(&no_llama, "m.gguf").unwrap().is_none());
     }
 }

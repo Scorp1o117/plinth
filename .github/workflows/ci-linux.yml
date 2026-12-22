@@ -77,6 +77,9 @@ jobs:
           cargo test -p plinth-cli --test engine_preview
           cargo test -p plinth-cli --test agent_cli only_the_removal_confirmation_and_bounded_preview_read_stdin
 
+      - name: GGUF-only hub search contract test (no network, loopback fake)
+        run: cargo test -p plinth-hub --test http cli_search_filters_non_gguf_hits_before_applying_the_requested_limit -- --exact
+
       # The same file the Windows job runs, for the same reason and with the same "no engine, no model
       # bytes, no port, no GPU" shape: the adapters are built in-process over a temp library. `--lib`
       # above skips it because it lives in `tests/`, not because it needs a runner feature.

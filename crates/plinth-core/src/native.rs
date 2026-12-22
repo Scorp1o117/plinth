@@ -44,7 +44,8 @@ pub enum PackRole {
     Main,
     /// The picture file of a native pack. Strata reads it as `--vision <file>`; it is never the model.
     Vision,
-    /// A draft layer (the MTP sidecars): a speculative-decoding companion, never the model.
+    /// A draft layer (the MTP sidecars) or an optional NInfer n-gram table override:
+    /// a companion of the model, never the model.
     Draft,
     /// A per-layer token table (a Strata package's PLE GGUF): data the engine reads beside the model, never the model.
     Ple,
@@ -87,6 +88,13 @@ pub fn is_pack(name: &str) -> bool {
     n.ends_with(".strata") || n.ends_with(".basalt")
 }
 
+/// An optional NInfer n-gram table override (`<model>.ngram-<quant>.ninfer`) is a companion of the base
+/// `.ninfer` pack. One shared name rule keeps every library and import consumer from offering it as a model.
+pub fn is_ninfer_override_table(name: &str) -> bool {
+    let file = last_segment(name).to_ascii_lowercase();
+    file.ends_with(".ninfer") && file.contains(".ngram-")
+}
+
 /// Whether a file is a companion of a native package rather than the model ([`pack_role`] is not
 /// [`PackRole::Main`]). A file that is not a pack at all is not a sidecar either.
 pub fn is_sidecar(name: &str) -> bool {
@@ -105,6 +113,9 @@ pub fn is_sidecar(name: &str) -> bool {
 /// GGUF against its header through `plinth_runtime::gguf_peek::file_role`, which keeps a complete model with embedded
 /// MTP/next-token layers as the model while a pure draft (or an unreadable header) stays the companion (issues #163/#170).
 pub fn file_role(name: &str) -> PackRole {
+    if is_ninfer_override_table(name) {
+        return PackRole::Draft;
+    }
     if is_pack(name) {
         return pack_role(name);
     }
@@ -125,7 +136,8 @@ pub fn file_role(name: &str) -> PackRole {
 /// GGUF projector, a GGUF draft layer or a PLE table (see [`file_role`]).
 pub fn is_companion(name: &str) -> bool {
     let n = last_segment(name).to_ascii_lowercase();
-    (is_pack(name) || n.ends_with(".gguf")) && file_role(name).is_sidecar()
+    is_ninfer_override_table(name)
+        || ((is_pack(name) || n.ends_with(".gguf")) && file_role(name).is_sidecar())
 }
 
 /// Whether a `.gguf` name says draft (MTP) layer: the word in its name, as [`file_role`] reads it. Callers with the
@@ -209,6 +221,18 @@ mod tests {
         assert!(!is_companion("Qwen3-8B-Q4_K_M.gguf"));
         assert!(!is_companion("model.safetensors"), "only packs and GGUFs carry these companion names");
         assert!(is_gguf_draft("model-draft.gguf") && !is_gguf_draft("model.gguf"));
+    }
+
+    #[test]
+    fn ninfer_ngram_override_tables_are_companions_not_models() {
+        assert!(is_ninfer_override_table("demo.ngram-q8.ninfer"));
+        assert!(is_ninfer_override_table(r"D:\models\demo.NGRAM-Q8.NINFER"));
+        assert!(!is_ninfer_override_table("demo.ninfer"), "the base pack is the model");
+        assert!(!is_ninfer_override_table(r"D:\models\demo.ngram-test\demo.ninfer"), "directory names do not make the base pack a table");
+        assert_eq!(file_role("demo.ngram-q8.ninfer"), PackRole::Draft);
+        assert!(is_companion("demo.ngram-q8.ninfer"));
+        assert_eq!(file_role("demo.ninfer"), PackRole::Main);
+        assert!(!is_companion("demo.ninfer"));
     }
 
     /// The four tokenizer files and the PLE tables are named once, and matched the way a Hub path is (case-insensitive).

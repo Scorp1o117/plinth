@@ -3,11 +3,11 @@ import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, 
 import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
-import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection, buildKeyOf } from '../store.js';
 import { liveDownloads } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { launchNotice } from '../launchcheck.js';
-import { idOf } from '../hub.js';
+import { idOf, dropFits } from '../hub.js';
 import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
 import { libraryIdentity } from '../modelidentity.js';
@@ -309,6 +309,9 @@ export function planHtml(plan) {
   const msChosen = planSource(plan) === 'modelscope';
   const hfLinks = msChosen && !plan.source_locked && !plan.smart_source_commit ? huggingFaceLinks(plan) : [];
   const fbName = hfLinks.length ? t('prepare.source_huggingface') : '';
+  // A native pack can have a start-only prerequisite (missing NInfer build) while Download Only
+  // stays available; show the refusal notice without turning plan.ok false.
+  const shownProblems = plan.problems?.length ? plan.problems : (plan.native_download?.start_problems || []);
   return `<dl class="stat-grid">
     ${plan.space ? `<div class="stat"><span class="t-meta">${t('prepare_space.remaining')}</span><b>${plan.space.unknown_size ? t('common.unknown') : fmtBytes(plan.space.remaining)}</b></div>
     <div class="stat"><span class="t-meta">${t('prepare_space.resumed')}</span><b>${fmtBytes(plan.space.resumed)}</b></div>` : `
@@ -322,7 +325,7 @@ export function planHtml(plan) {
   </dl>
   ${plan.space?.resumed ? `<p class="t-meta">${t('prepare_space.upper')}</p>` : ''}
   <ul class="items">${plan.downloads.map((d) => `<li>${ico(d.reuse ? 'link' : 'download', true)}<span class="grow"><span class="t-item mono">${esc(d.name)}</span><span class="t-meta">${d.reuse ? t('prepare.already_here_fingerprint_matches_reused') : t('prepare.needs_download')}${fileSourceLine(plan, d) ? ` · ${esc(fileSourceLine(plan, d))}` : ''}</span></span><span class="badge ${d.reuse ? 'sage' : 'mist'}">${d.reuse ? t('common.reuse') : t('prepare.download')} · ${fmtGb(d.size_gb)}</span></li>`).join('')}
-  ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
+  ${plan.engine_install.needed ? `<li>${ico('engine-llama', true)}<span class="grow"><span class="t-item">${esc(plan.engine_install.label)}</span><span class="t-meta">${t('prepare.the_engine_that_runs_this')}${hint('engine', t('prepare.what_is_an_engine'))}</span></span><span class="badge mist">${plan.engine_install.download_available === false ? t('prepare.engine_missing') : t('prepare.download_mb', { size_mb: plan.engine_install.size_mb })}</span></li>` : ''}</ul>
   ${links.length ? `<div class="chips"><button class="btn btn-outline sm" data-action="prep-copy-links">${ico('copy', true)}${t('prepare.copy_download_links')}</button>${hfLinks.length ? `<button class="btn btn-ghost sm" data-action="prep-copy-hf-links">${ico('copy', true)}${t('prepare.copy_huggingface_links')}</button>` : ''}</div>
   <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
@@ -331,7 +334,7 @@ export function planHtml(plan) {
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${plan.problems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(plan.problems[0]))}</p><div class="chips"><button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button></div></div></div>` : ''}`;
+  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(shownProblems[0]))}</p><div class="chips">${shownProblems[0]?.code === 'qeng_ninfer_missing' ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {
@@ -353,7 +356,28 @@ export function volumeOptions(sel) {
   }).join('');
 }
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}` : '');
+/** The installed builds the engine list already carries for an engine, newest/active order as the backend reported them. */
+const buildsOf = (engine) => ((S.engines || []).find((e) => e.id === engine)?.builds || []);
+const buildValueOf = (b) => typeof b === 'string' ? b : (b?.version != null && b?.backend != null ? `${b.version}-${b.backend}` : '');
+
+/** What the engine list says about installed builds and the active/default one; a plan depends on it as much as on the selection. */
+const engineInventoryKey = () => (S.engines || []).map((e) => [
+  e?.id || '', e?.installed ? 1 : 0, e?.build || '', ...(e?.builds || []).map(buildValueOf),
+].join('~')).join(';');
+const enginePlanKey = () => `${S.enginesRev ?? 0}:${engineInventoryKey()}`;
+const planBuildOf = (plan) => buildKeyOf(plan?.selected_build || plan?.q4?.selected_build);
+let knownEngines = '';
+
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}|${enginePlanKey()}` : '');
+
+function buildField(engine, cur, busy) {
+  // The selector uses the existing engine_list builds; llama.cpp's release-record path has no build selection here.
+  if (engine === 'llama_cpp') return '';
+  const builds = buildsOf(engine), chosen = buildKeyOf(cur?.build);
+  if (!builds.length && !chosen) return '';
+  const missing = chosen && !builds.some((b) => buildValueOf(b) === chosen);
+  return `<div class="field"><label for="build">${t('prepare.build')} ${hint('engine', t('prepare.build_hint'))}</label><select class="input" id="build" ${busy ? 'disabled' : ''}><option value=""${chosen ? '' : ' selected'}>${t('prepare.build_active_default')}</option>${builds.map((b, i) => { const value = buildValueOf(b); return `<option value="${esc(value)}"${chosen === value ? ' selected' : ''}>${esc(`${b.version} · ${b.backend}${i === 0 ? ` (${t('prepare.build_active')})` : ''}`)}</option>`; }).join('')}${missing ? `<option value="${esc(chosen)}" selected>${esc(t('prepare.build_missing', { build: chosen }))}</option>` : ''}</select></div>`;
+}
 
 /** The loading note of the plan preview: no plan yet (or a different engine's), while the request runs. */
 function planLoadingBlock() {
@@ -369,6 +393,7 @@ export async function ensurePlan(force = false) {
   const cur = S.current;
   if (!cur) { invalidatePlan(); return null; }
   const root = P.root || S.settings?.library_root;
+  knownEngines = enginePlanKey();
   const key = planKeyOf(cur, root);
   if (!force && key === P.key) return P.plan;
   if (!force && P.err && key === P.errKey) return null;
@@ -382,13 +407,17 @@ export async function ensurePlan(force = false) {
   P.loading = true; P.err = null; P.errObj = null; P.errKey = '';
   const promise = (async () => {
     let plan, error;
-    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit, cur.library_id || null); } catch (e) { error = e; }
-    // A newer request (another engine, another location) has taken over: its answer is the page's, ours is dropped.
-    if (token !== P.token) {
-      if (planKeyOf(S.current) === key) return P.plan;
+    try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit, cur.library_id || null, cur.build || null); } catch (e) { error = e; }
+    // A newer request (another engine, another location, a changed engine inventory) has taken over, or the
+    // selection changed while this request was away: its answer is the page's, ours is dropped without
+    // touching the current plan or error cache.
+    const currentKey = planKeyOf(S.current, root);
+    if (token !== P.token || currentKey !== key) {
+      if (P.flight?.token === token) { P.flight = null; P.loading = false; }
+      if (currentKey === key) return P.plan;
       // The caller asked about a choice the page has moved away from: hand it the current plan instead
       // of the stale answer it no longer needs.
-      return P.flight && P.flight.key === planKeyOf(S.current) ? P.flight.promise : P.plan;
+      return P.flight && P.flight.key === currentKey ? P.flight.promise : P.plan;
     }
     if (P.flight?.token === token) P.flight = null;
     if (error) {
@@ -404,7 +433,11 @@ export async function ensurePlan(force = false) {
     const pl = plan?.preferred_local;
     if (pl && cur.repo !== pl) {
       P.loading = false;
-      const saved = await setCurrent({ repo: pl, file: plan.file, engine: cur.engine });
+      // Keep an explicit build choice when redirecting to the local import: dropping it here
+      // would let the second plan fall back to the active build and adopt a differently pinned instance.
+      const redirected = { repo: pl, file: plan.file, engine: cur.engine };
+      if (cur.build) redirected.build = cur.build;
+      const saved = await setCurrent(redirected);
       // A refused save keeps the page on the selection it has; the plan that is already here stays the page's plan.
       if (!saved.ok) return P.plan;
       toast(t('prepare.youve_already_imported_this_exact'), 'link');
@@ -444,7 +477,7 @@ export async function start(mode = 'prepare_and_start') {
     confirmed = true;
   }
   // An instance can finish starting while the plan or confirmation is open.
-  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) return 'running';
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current, planBuildOf(plan))) return 'running';
   const task = await api.run(plan.id, mode, confirmed);
   newRun(task, plan, mode);
   return task;
@@ -502,7 +535,9 @@ export async function render() {
 
 function drawPlanPage(c, f, cur, run, busy, plan) {
   const focused = document.activeElement?.id === 'btn-run';
-  const ready = isRunningSelection(cur);
+  const ready = isRunningSelection(cur, planBuildOf(plan));
+  const startProblems = plan?.native_download?.start_problems || [];
+  const nativeStartBlocked = startProblems.length > 0;
   const root = (plan?.library_root) || S.settings?.library_root;
   // The order the choices are listed in ([`plinth_engines::recommend`]): the plan's (made by the backend) or the card's. The last entry is
   // llama.cpp, labelled as the fallback, and each choice says why it is there.
@@ -524,6 +559,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       <header><h2 class="t-card" id="h-plan">${t('prepare.what_to_prepare')}</h2>${f ? verdictBadge(f.verdict) : ''}</header>
       <div class="hl-row"><span class="thumb th-sand">${ico('engine-llama')}</span><div class="grow"><p class="t-item model-name" title="${esc(ident.name)}">${esc(ident.name)}</p><p class="t-meta mono model-sub" title="${esc(fileName)}">${esc(fileName)}</p><div class="file-tags"><span class="badge mist plain" title="${ta('glossary.quant.name')}">${esc(quant)}</span><span class="t-meta">${esc(c.repo)}</span></div></div><button class="btn btn-ghost sm" data-action="choose-file">${ico('discover', true)}${t('prepare.change')}</button></div>
       <div class="field"><label for="eng">${t('common.engine')} ${hint('engine', '?')}</label><select class="input" id="eng" ${busy ? 'disabled' : ''}>${c.engines.map((id) => { const o = order.find((x) => x.engine === id); return `<option value="${id}"${cur.engine === id ? ' selected' : ''}>${esc(ENGINE_NAME[id] || id)}${o?.fallback ? ` (${t('studio.engine_fallback')})` : ''}</option>`; }).join('')}</select>${engReason ? `<p class="t-meta">${esc(msgText(engReason.reason))}</p>` : ''}</div>
+      ${buildField(cur.engine, cur, busy)}
       ${noticesHtml(plan)}
       ${pleChoiceBlock(cur, plan)}
       ${appControlNotice(S.settings)}
@@ -532,7 +568,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${busy ? '' : spacePanel(plan)}
       <div class="chips">
         ${ready ? `<button class="btn btn-primary" id="btn-run" data-action="goto" data-to="chat">${ico('chat', true)}${t('studio.chat_now')}</button>`
-          : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
+          : `<button class="btn btn-primary" id="btn-run" data-action="prep-run" data-mode="prepare_and_start" ${busy || !plan || !plan.ok || nativeStartBlocked ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('start', true)}${t('common.prepare_and_start')}</button>`}
         <button class="btn btn-outline" data-action="prep-run" data-mode="download_only" ${busy || !plan || !plan.ok ? 'aria-disabled="true"' : ''} ${P.loading && !plan ? 'disabled' : ''}>${ico('download', true)}${t('prepare.download_only')}</button>
         <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
@@ -540,7 +576,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
-      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok ? 'sage' : 'sand'}">${plan.ok ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t('prepare.not_enough_space')}</span>` : ''}</header>
+      <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(['qeng_ninfer_missing', 'no_build'].includes((plan.problems?.[0] || startProblems[0])?.code) ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
       ${run ? `<div class="run-block">${runBlock(run)}</div>` : ''}
       ${partialsBlock()}
       ${nativePackBlock(plan)}
@@ -609,13 +645,23 @@ export function update(what) {
   }
   // The library arrived after this page was drawn (issue #137): a selection whose row was not known yet is known now, and
   // the plan key carries the library's size, so the page (and its plan) is made again. `partials` is the leftover
-  // `.part.json` list the backend answered with (issue #130).
-  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials' || what === 'instance') render();
+  // `.part.json` list the backend answered with (issue #130). An engine import/refresh changes installed builds:
+  // drop the settled plan, errors and any flight before redrawing so a late pre-import answer cannot land either.
+  else if (what === 'current' || what === 'refresh' || what === 'library' || what === 'partials' || what === 'instance' || what === 'engine-discovery' || what === 'engines' || what === 'engine') {
+    if (what === 'engines' || what === 'engine' || what === 'engine-discovery' || what === 'refresh') {
+      const enginesNow = enginePlanKey();
+      if (enginesNow !== knownEngines) {
+        knownEngines = enginesNow;
+        invalidatePlan();
+      }
+    }
+    render();
+  }
 }
 
 let submitting = false;
 async function submit(mode, button) {
-  if (mode === 'prepare_and_start' && isRunningSelection(S.current)) { go('chat'); return; }
+  if (mode === 'prepare_and_start' && isRunningSelection(S.current, planBuildOf(currentPlan()))) { go('chat'); return; }
   if (submitting) return;
   submitting = true;
   try {
@@ -648,7 +694,7 @@ export const actions = {
     P.visionFetch = 'busy';
     render();
     try {
-      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, root, false, cur.source, cur.revision, cur.revision ? undefined : plan?.smart_source_commit || cur.smart_source_commit, true, libraryId);
+      const r = await api.downloadStart(cur.repo, cur.file, cur.engine, root, false, cur.source, cur.revision, cur.revision ? undefined : plan?.smart_source_commit || cur.smart_source_commit, true, libraryId, cur.build || null);
       if (planKeyOf(S.current, root) !== key) return;
       newRun(r.task_id, r.plan, 'download_only');
       P.visionFetch = 'done';
@@ -776,4 +822,18 @@ export async function onChange(e) {
     render();
   }
   if (e.target.id === 'eng') { await setCurrent({ ...S.current, engine: e.target.value }); }
+  if (e.target.id === 'build') {
+    const select = e.target;
+    const next = { ...S.current };
+    if (select.value) next.build = select.value; else delete next.build;
+    select.disabled = true;
+    // A build choice belongs to this plan: clear the settled plan, errors and fit cache before the
+    // store notification starts the new plan, so no result from the old build can be reused or raced.
+    invalidatePlan();
+    dropFits();
+    try {
+      await setCurrent(next);
+    } finally { select.disabled = false; }
+    render();
+  }
 }

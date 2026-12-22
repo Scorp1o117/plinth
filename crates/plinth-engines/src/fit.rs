@@ -166,6 +166,10 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     if is_basalt_pack(model) && engine != EngineId::Basalt {
         return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
     }
+    // The same for a `.ninfer` pack: only NInfer reads it, and no GGUF engine can be given it.
+    if is_ninfer_pack(model) && engine != EngineId::Ninfer {
+        return FitReport::refuse(EngineId::Ninfer, Code::EngineUnavailable, "This is a native NInfer pack: only NInfer reads a .ninfer file, so no GGUF engine can be given it. Start it with NInfer. Nothing is started.");
+    }
     let plan = match adapter.plan_for_hardware(model, opts, hw) {
         Ok(p) => p,
         Err(e) => return FitReport::refuse(engine, Code::EngineUnavailable, e.to_string()).with("detail", e.to_string()),
@@ -174,6 +178,12 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
         let support = adapter.probe_model(model, hw);
         if support.level == SupportLevel::Unsupported {
             return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
+        }
+    }
+    if is_ninfer_pack(model) {
+        let support = adapter.probe_model(model, hw);
+        if support.level == SupportLevel::Unsupported {
+            return FitReport::refuse(EngineId::Ninfer, Code::EngineUnavailable, format!("This NInfer pack can only run where NInfer can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
         }
     }
     let derived_not_ready = plan.derived.as_ref().is_some_and(|d| d.state != "ready");
@@ -296,10 +306,16 @@ pub fn estimate_with(engine: EngineId, model: &ModelFiles, opts: &LaunchOptions,
         return r;
     }
 
-    // The native Basalt pack is not a GGUF and has no tensor table to size: it runs as it is (Basalt owns its memory planning), and it
-    // is never sent through the GGUF reader for an estimate. Its own engine's limits and the card check still apply.
-    if is_basalt_pack(model) {
-        notes.push("The native Basalt pack is run as it is; its memory is not estimated from a GGUF header.".into());
+    // The native packs are not GGUF and have no tensor table to size: they run as they are (the engine owns their memory
+    // planning), and are never sent through the GGUF reader for an estimate. Their own engine's limits and the card check
+    // still apply.
+    if is_basalt_pack(model) || is_ninfer_pack(model) {
+        let note = if is_basalt_pack(model) {
+            "The native Basalt pack is run as it is; its memory is not estimated from a GGUF header."
+        } else {
+            "The native NInfer pack is run as it is; its memory is not estimated from a GGUF header."
+        };
+        notes.push(note.into());
         let mut r = unestimated(engine, hw, &cards, &resolved.context, notes, mode.auto);
         let needs_gpu = launch_uses_gpu(engine, backend, &effective, false);
         r.gpus = mode.gpus.as_ref().map(|p| p.summary(hw));
@@ -891,6 +907,10 @@ fn unestimated(engine: EngineId, hw: &HardwareFacts, cards: &crate::hardware::Gp
 /// Whether this model is the native Basalt pack (a .basalt file), which only Basalt reads.
 pub(crate) fn is_basalt_pack(model: &ModelFiles) -> bool {
     model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")))
+}
+
+pub(crate) fn is_ninfer_pack(model: &ModelFiles) -> bool {
+    model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")))
 }
 
 fn label_of(p: &Path) -> String {

@@ -16,6 +16,7 @@ const el = () => $('[data-view=engines]');
 /** The one-line summary under an engine's name; a note without one of these codes still reads, by its full note. */
 const ENGINE_SUMMARY = {
   engine_note_llama: 'studio.engine_summary_llama',
+  engine_note_ninfer: 'studio.engine_summary_ninfer',
   engine_note_strata: 'studio.engine_summary_strata',
   engine_note_polystrata: 'studio.engine_summary_polystrata',
   engine_note_basalt: 'studio.engine_summary_basalt',
@@ -82,7 +83,7 @@ function engineRows() {
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
-    const canInstall = !e.installed && id !== 'llama_cpp';
+    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
@@ -151,7 +152,7 @@ function engineFolders() {
   const seen = new Set(), found = [];
   for (const e of S.engines || []) {
     for (const f of e.found || []) {
-      const k = f.engine + '|' + f.root.toLowerCase();
+      const k = f.engine + '|' + f.root.toLowerCase() + '|' + (f.exe || '').toLowerCase();
       if (!seen.has(k)) { seen.add(k); found.push(f); }
     }
   }
@@ -163,14 +164,14 @@ function engineFolders() {
       const exe = f.exe ? `<span class="t-meta mono">${esc(f.exe)}</span>` : '';
       // Basalt only: the explicit check against the official package of a release the person names (issue #281). Nothing is
       // fetched and nothing is imported by opening it; the dialog shows what the check would do before anything is confirmed.
-      const verify = f.engine === 'basalt' ? `<button class="btn btn-ghost sm" data-action="official-open" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${ico('verify', true)}${t('official.entry')}</button>` : '';
+      const verify = f.engine === 'basalt' ? `<button class="btn btn-ghost sm" data-action="official-open" data-root="${esc(f.root)}" data-exe="${esc(f.exe || '')}" ${busy ? 'aria-disabled="true"' : ''}>${ico('verify', true)}${t('official.entry')}</button>` : '';
       return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} <span class="badge mist">${t('studio.found_not_usable')}</span></span><span class="t-meta mono">${esc(f.root)}</span>${exe}<span class="t-meta">${esc(f.reason || '')}</span></span>${verify}</li>`;
     }
     const sampleButtons = f.engine === 'llama_cpp' ? `<span class="chips">
-      <button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-pick="true" ${busy ? 'aria-disabled="true"' : ''}>${t('engupd.pick_found')}</button>
-      ${!f.linked && S.foundUse?.root === f.root && sampleFailed(S.foundUse.result?.smoke) ? `<button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-health="true">${t('engupd.health_only')}</button>` : ''}
+      <button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-exe="${esc(f.exe || '')}" data-pick="true" ${busy ? 'aria-disabled="true"' : ''}>${t('engupd.pick_found')}</button>
+      ${!f.linked && S.foundUse?.root === f.root && sampleFailed(S.foundUse.result?.smoke) ? `<button class="btn btn-ghost sm" data-action="found-use" data-eng="llama_cpp" data-root="${esc(f.root)}" data-exe="${esc(f.exe || '')}" data-health="true">${t('engupd.health_only')}</button>` : ''}
     </span>` : '';
-    return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}${sampleButtons}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`;
+    return `<li>${ico(ENGINE_ICON[f.engine] || 'engine-llama', true)}<span class="grow"><span class="t-item">${esc(f.name)} ${esc(f.version)} <span class="badge mist">${esc(f.backend)}</span>${f.linked ? `<span class="badge sage">${t('studio.in_your_library')}</span>` : ''}</span><span class="t-meta mono">${esc(f.root)} · ${fmtGb(f.size_bytes / 1e9)}</span>${foundTestPanel(f.root)}${sampleButtons}</span>${f.linked ? '' : `<button class="btn btn-outline sm" data-action="found-use" data-eng="${f.engine}" data-root="${esc(f.root)}" data-exe="${esc(f.exe || '')}" ${busy ? 'aria-disabled="true"' : ''}>${busy && S.foundUse.root === f.root ? t('studio.found_testing') : t('studio.use_this_build')}</button>`}</li>`;
   };
   const rows = found.map(row).join('');
   return `<div class="eng-folders">
@@ -322,7 +323,7 @@ export const actions = {
     render();
     startFoundClock();
     let r;
-    try { r = await api.engineUseFound(eng, root, b.dataset.pick === 'true', b.dataset.health === 'true'); }
+    try { r = await api.engineUseFound(eng, root, b.dataset.pick === 'true', b.dataset.health === 'true', b.dataset.exe || null); }
     catch (e) {
       stopFoundClock();
       S.foundUse = { ...S.foundUse, state: 'done', ended: Date.now(), error: e.coded || e.message };

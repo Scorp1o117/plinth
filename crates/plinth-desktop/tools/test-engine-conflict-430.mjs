@@ -391,10 +391,10 @@ test('a delayed catalog response from a switch cannot overwrite another model pa
     extra_args: ['--temp', '0.7'],
   }, engine: 'strata', name: 'model-a.gguf' });
   let release;
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
   catalogGate = new Promise((resolve) => { release = resolve; });
   const switching = params.actions['params-engine-switch']();
-  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
-  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the first switch is waiting for its catalog');
+  await waitForCatalog(catalogsBefore, 'the first switch is waiting for its catalog');
   const second = await open({ name: 'model-b.gguf', engine: 'llama_cpp', diskExtra: { engine: 'llama_cpp', context: 4096, alias: 'second-model', tuning: { threads: 4 } } });
   assert.match(command(), /^llama-server\.exe /);
   assert.match(html(), /id="ctx-num"[^>]*value="4096"/, 'the second model context is drawn');
@@ -445,10 +445,10 @@ test('a deferred same-row switch stays non-writable until the draft is built, th
     extra_args: ['--temp', '0.7'],
   }, engine: 'strata' });
   let release;
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
   catalogGate = new Promise((resolve) => { release = resolve; });
   const switching = params.actions['params-engine-switch']();
-  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
-  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the switch is waiting for the Strata catalog');
+  await waitForCatalog(catalogsBefore, 'the switch is waiting for the Strata catalog');
   // A store re-render while the catalog is pending keeps the conflict prompt and its buttons disabled.
   await params.render();
   assert.equal(conflict(), true, 'the conflict prompt stays up while the draft is being built');
@@ -521,10 +521,10 @@ test('a stale switch catalog response after the same model reloads is ignored', 
     extra_args: ['--temp', '0.7'],
   }, engine: 'strata' });
   let release;
+  const catalogsBefore = hubCalls.filter((r) => r.path === '/params/catalog').length;
   catalogGate = new Promise((resolve) => { release = resolve; });
   const switching = params.actions['params-engine-switch']();
-  for (let i = 0; i < 50 && !hubCalls.some((r) => r.path === '/params/catalog'); i++) await new Promise((r) => setImmediate(r));
-  assert.ok(hubCalls.some((r) => r.path === '/params/catalog'), 'the Strata catalog request is pending');
+  await waitForCatalog(catalogsBefore, 'the Strata catalog request is pending');
   // The same exact row becomes PolyStrata again and the page reloads while the old switch response is still in flight.
   S.current = { ...S.current, engine: 'polystrata' };
   await params.render();

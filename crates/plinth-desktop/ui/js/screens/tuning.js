@@ -4,7 +4,7 @@ import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxExact, ctxCommitExact, ctxFacts
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
 import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, hasDraft, watchPointer, watchFocusOut, afterPress } from '../numinput.js';
 import { imeKeystroke } from '../compose.js';
-import { S, cardOf, fileOf, setCurrent, instanceBusy, notify, currentSavePending, currentSavingMessage, sameSelection } from '../store.js';
+import { S, cardOf, fileOf, setCurrent, instanceBusy, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { H, ask, fitText, rawDetails, PRESET_NAME, ENGINE_LABEL, exactIdOf, fitNow, extraRows, ensureModels, ensureMeta, saveProfile, deleteProfile, setDefaultProfile, profileText, profileNameProblem } from '../hub.js';
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, kvSpec, notesHtml, kvAccepted, kvAcceptedOptions, kvBytes, rawKv } from '../kv.js';
 import { api } from '../api.js';
@@ -549,7 +549,7 @@ export const actions = {
     // A launch profile belongs to the model the page shows; while its selection is still being saved, that model is
     // not the saved one yet, and this request must not name it (nor quietly start the older one).
     if (currentSavePending()) { toast(currentSavingMessage(), 'info'); return; }
-    try { await api.start(S.current.repo, S.current.file, p.engine, null, name, S.current.revision, S.current.library_id || null); go('workspace'); } catch (e) { fail(name, e.message); bad(b); render(); }
+    try { await api.start(S.current.repo, S.current.file, p.engine, null, name, S.current.revision, S.current.library_id || null, buildKeyOf(S.current.build) || null); go('workspace'); } catch (e) { fail(name, e.message); bad(b); render(); }
   },
   async 'prof-default'(b) {
     try { await setDefaultProfile(curId(), b.dataset.on ? b.dataset.name : null); P.err = ''; P.errAt = ''; toast(b.dataset.on ? t('tuning.is_now_the_default_profile', { name: b.dataset.name }) : t('tuning.there_is_no_default_profile'), 'success'); }
@@ -605,7 +605,7 @@ export const actions = {
     // The parameters write takes a moment: if a selection save was refused (or a later click replaced it) meanwhile,
     // the page no longer shows this model, and this click must not start either one on its own.
     if (currentSavePending() || !sameSelection(S.current, cur)) return;
-    try { await api.start(cur.repo, cur.file, cur.engine, T.vals, null, cur.revision, cur.library_id || null); go('workspace'); } catch (e) { bad(b, e.message); }
+    try { await api.start(cur.repo, cur.file, cur.engine, T.vals, null, cur.revision, cur.library_id || null, buildKeyOf(cur.build) || null); go('workspace'); } catch (e) { bad(b, e.message); }
   },
 };
 

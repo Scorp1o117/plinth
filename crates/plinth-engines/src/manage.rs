@@ -24,7 +24,7 @@ use crate::host::EngineHost;
 use crate::inputs::ResolvedInputs;
 use crate::library::Library;
 use crate::supervisor::StartOptions;
-use crate::types::{EngineId, LaunchOptions, PresetId};
+use crate::types::{BuildRef, EngineId, LaunchOptions, PresetId};
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -118,6 +118,10 @@ pub struct LoadRequest {
     pub context: Option<u32>,
     /// The name clients use in the `model` field.
     pub alias: Option<String>,
+    /// An explicit installed build to prepare and load instead of the engine's active/default one.
+    /// A missing or uninstalled selection is refused by the adapter rather than replaced by another build.
+    #[serde(default)]
+    pub build: Option<BuildRef>,
     /// A saved launch profile of the model (see [`crate::modelmeta`]). Without one, the model's default profile
     /// is used if it has one. `engine`, `preset`, `context` and `alias` above override what the profile says.
     #[serde(default)]
@@ -230,7 +234,7 @@ fn collect(root: &Path, out: &mut Vec<LibraryModel>) {
             let lower = name.to_ascii_lowercase();
             // A family's companions are never models of their own (issues #75, #94, #163): a GGUF projector, a
             // `*-MTP.gguf` draft layer, a native pack's `Vision`/`MTP` companion.
-            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
+            if !(lower.ends_with(".gguf") || lower.ends_with(".basalt") || lower.ends_with(".strata") || lower.ends_with(".ninfer")) || is_projector_file(&lower) || plinth_runtime::gguf_peek::is_companion(&file.absolute) {
                 continue;
             }
             let (shards, size) = match shard_of(name) {
@@ -395,7 +399,7 @@ fn check_id(id: &str) -> Result<(), ManageError> {
 }
 
 fn is_model_name(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("ninfer"))
 }
 
 /// The file behind an auxiliary library id (a structured DFlash2 drafter pack/sidecar): the same safe resolution as
@@ -491,6 +495,7 @@ pub fn library_factory(lib: Library) -> AdapterFactory {
         let dl: Arc<dyn crate::download::Downloader> = Arc::new(dl);
         Ok(match id {
             EngineId::LlamaCpp => Arc::new(crate::llama_cpp::LlamaCppAdapter::new(lib.clone(), dl)) as Arc<dyn EngineAdapter>,
+            EngineId::Ninfer => Arc::new(crate::ninfer::NinferAdapter::new(lib.clone())) as Arc<dyn EngineAdapter>,
             EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
@@ -1012,6 +1017,26 @@ impl Management for HostManager {
             if let Some(id) = EngineId::for_native_pack(&launch.model_path).filter(|id| *id != launch.engine) {
                 return Err(ManageError::new(400, Code::InvalidEngine, format!("This native pack requires {}.", id.label())));
             }
+            if let Some(build) = &req.build {
+                if build.engine != launch.engine {
+                    return Err(ManageError::new(400, Code::InvalidRequest, format!("build engine {} does not match {}", build.engine.as_str(), launch.engine.as_str())));
+                }
+                if build.version.trim().is_empty() {
+                    return Err(ManageError::new(400, Code::InvalidRequest, "build version must not be empty"));
+                }
+                if crate::engine_build::selected_build(&me.library, launch.engine, Some(build)).is_none() {
+                    return Err(ManageError::new(400, Code::NoBuild, format!("the selected {} build {} is not installed", launch.engine.label(), build.dir_name())).with("engine", launch.engine.as_str()));
+                }
+                launch.options.build = Some(build.clone());
+            } else {
+                match crate::engine_build::default_build_choice(&me.library, launch.engine) {
+                    crate::engine_build::DefaultBuildChoice::Pinned(build) => launch.options.build = Some(build),
+                    crate::engine_build::DefaultBuildChoice::MissingActive => {
+                        return Err(ManageError::new(400, Code::NoBuild, format!("the active {} build named by active.json is not installed", launch.engine.label())).with("engine", launch.engine.as_str()));
+                    }
+                    crate::engine_build::DefaultBuildChoice::Unpinned => {}
+                }
+            }
             if let Some(p) = req.preset.as_deref() {
                 launch.preset = p.parse().map_err(|e: String| ManageError::new(400, Code::InvalidPreset, e))?;
             }
@@ -1177,6 +1202,18 @@ mod tests {
         let ids: Vec<_> = l.iter().map(|m| (m.id.as_str(), m.size_bytes, m.shards)).collect();
         assert_eq!(ids, [("o/big/main/big-00001-of-00002.gguf", 1500, 2), ("o/vis/main/vis-Q8_0.gguf", 7, 1), ("unsloth/a-GGUF/main/a-Q4_K_M.gguf", 100, 1)]);
         assert_eq!(l[2].name, "a-Q4_K_M");
+    }
+
+    #[test]
+    fn library_listing_keeps_the_ninfer_pack_and_skips_ngram_override_tables() {
+        let (_d, lib) = lib_with(&[
+            ("local/demo/imported/demo.ninfer", 1000),
+            ("local/demo/imported/demo.ngram-q8.ninfer", 200),
+            ("local/only-table/imported/demo.ngram-q8.ninfer", 200),
+        ]);
+        let l = list_library_models(&lib);
+        let ids: Vec<(&str, u64)> = l.iter().map(|m| (m.id.as_str(), m.size_bytes)).collect();
+        assert_eq!(ids, [("local/demo/imported/demo.ninfer", 1000)], "the table override is not a runnable model");
     }
 
     #[test]

@@ -70,6 +70,17 @@ pub struct Facts {
     pub cards: Evidence<usize>,
     /// Whether the config this launch writes carries a `kv-resident` key. Plinth writes none.
     pub kv_resident: bool,
+    /// NInfer's own build answers (which optional CLI flags exist and whether the executable
+    /// carries the KV ring switches) plus the model's vision/MTP components.
+    pub ninfer: Option<NinferFacts>,
+}
+
+/// What the NInfer parameter catalog may show for the installed build and chosen model.
+#[derive(Debug, Clone, Default)]
+pub struct NinferFacts {
+    pub caps: crate::ninfer::Capabilities,
+    pub has_vision: bool,
+    pub has_mtp: bool,
 }
 
 /// One reason, as an i18n key (so both interface languages say the same thing about the same control) and as the
@@ -115,6 +126,7 @@ impl Decision {
 pub fn default_word(engine: EngineId) -> Option<&'static str> {
     match engine {
         EngineId::LlamaCpp => None,
+        EngineId::Ninfer => None,
         EngineId::Strata => Some(crate::control::default_kv(engine)),
         EngineId::Polystrata | EngineId::Basalt => Some("fp16"),
     }
@@ -131,6 +143,8 @@ pub fn options(engine: EngineId, _facts: &Facts) -> Vec<&'static str> {
         EngineId::Strata => vec!["f16", "q8_0", "q4_0"],
         EngineId::Polystrata => vec!["f16", "q8_0", "q4_0", "nvfp4"],
         EngineId::Basalt => vec!["nvfp4"],
+        // NInfer's KV format is chosen by the adapter (`--kv-dtype k8v4` in the built-in presets).
+        EngineId::Ninfer => Vec::new(),
     }
 }
 
@@ -148,6 +162,8 @@ pub fn decide(engine: EngineId, requested: Option<CacheType>, facts: &Facts) -> 
             Decision { word: Some(requested.engine_word(engine)), applied: Some(requested), notes: Vec::new() }
         }
         EngineId::Basalt => basalt(requested, facts, default.unwrap_or("fp16")),
+        // The built-in NInfer launch line fixes its own KV precision; a parameter-screen request is not written.
+        EngineId::Ninfer => Decision { word: None, applied: None, notes: Vec::new() },
     }
 }
 
@@ -276,6 +292,7 @@ mod tests {
             native_pack: true,
             cards: Evidence::Known(1),
             kv_resident: false,
+            ninfer: None,
         }
     }
 

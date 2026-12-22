@@ -494,6 +494,7 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                 g.port = info.port;
             }
             g.engine = info.engine.to_string();
+            g.build = Some(info.build.clone());
             if g.instance_id != info.instance {
                 g.started_ms = now_ms();
             }
@@ -506,6 +507,7 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         return;
     }
     let status = host.supervisor.status().await;
+    let known_build = host.running().map(|r| r.build);
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
         match status {
@@ -517,6 +519,7 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                     g.state = "running";
                     g.alias = st.alias.clone();
                     g.engine = st.engine.to_string();
+                    g.build = known_build;
                     g.port = st.port;
                     g.pid = st.pid.unwrap_or(0);
                     g.instance_id = st.id.clone();

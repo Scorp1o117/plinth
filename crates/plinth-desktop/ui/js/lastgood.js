@@ -27,7 +27,7 @@ export function comparison(p) {
 }
 
 export function targetEngineFor(row, file, current) {
-  const pack = file?.match(/\.(strata|basalt)$/i)?.[1].toLowerCase();
+  const pack = file?.match(/\.(strata|basalt|ninfer)$/i)?.[1].toLowerCase();
   return pack || row.engine || (current?.repo === row.repo && current.engine) || 'llama_cpp';
 }
 

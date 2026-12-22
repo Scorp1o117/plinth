@@ -15,7 +15,7 @@
 //! | `POST /models/params/profile` | `{model, name, file?}` | saves the file's options as a named profile |
 //! | `GET /params/catalog?engine=&native=` | | the parameter catalog, grouped and typed |
 //! | `GET /models/projectors` | | `{data: [id ...]}` all `mmproj*.gguf` files, for the override |
-//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, extra_args?, embedding?}` | a [`FitReport`](crate::fit::FitReport) |
+//! | `POST /models/fit` | `{model, profile?, engine?, preset?, context?, tuning?, extra_args?, embedding?, build?}` | a [`FitReport`](crate::fit::FitReport) |
 //! | `GET /autoload`, `POST /autoload` | `{timeout_secs?, idle_unload_minutes?, allow_remote?, switch_on_request?}` | the settings |
 //! | `GET /running` | | what is loaded now (engine, build, model, options, who loaded it) or `null` |
 //! | `POST /bench`, `POST /bench/cancel` | | the speed test status |
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use crate::bench;
 use crate::manage::{Inner, ManageError};
 use crate::modelmeta::{AutoLoadPolicy, LaunchProfile, MmprojSetting, ModelStore};
-use crate::types::{ModelFiles, PresetId, Tuning};
+use crate::types::{BuildRef, ModelFiles, PresetId, Tuning};
 
 type Reply = Option<Result<(u16, Value), ManageError>>;
 
@@ -72,12 +72,94 @@ fn bad(msg: impl Into<String>) -> ManageError {
     ManageError::new(400, Code::InvalidRequest, msg)
 }
 
+/// An explicit selected build in a POST body: either `BuildRef::dir_name`/query text or a BuildRef
+/// object (`{engine, version, backend}`). A missing/null field means no pin.
+fn parse_build_field(engine: crate::types::EngineId, value: &Value) -> Result<Option<BuildRef>, ManageError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let build = match value {
+        Value::String(text) => {
+            let text = text.trim();
+            let parse = |version: &str, backend: &str| -> Result<BuildRef, ManageError> {
+                let backend = parse_backend(backend).ok_or_else(|| bad(format!("unknown backend {backend:?} in build parameter")))?;
+                if version.trim().is_empty() {
+                    return Err(bad("build version must not be empty"));
+                }
+                Ok(BuildRef { engine, version: version.to_string(), backend })
+            };
+            if let Some((version, backend)) = text.split_once(':') {
+                parse(version, backend)?
+            } else if let Some((version, backend)) = text.split_once('/') {
+                parse(version, backend)?
+            } else if let Some((version, backend)) = text.rsplit_once('-') {
+                parse(version, backend)?
+            } else {
+                return Err(bad(format!("unknown build {text:?}: expected <version>-<backend> or <version>:<backend>")));
+            }
+        }
+        _ => {
+            let build: BuildRef = serde_json::from_value(value.clone())
+                .map_err(|e| bad(format!("build is not a version/backend selection: {e}")))?;
+            if build.engine != engine {
+                return Err(bad(format!("build engine {} does not match {}", build.engine.as_str(), engine.as_str())));
+            }
+            if build.version.trim().is_empty() {
+                return Err(bad("build version must not be empty"));
+            }
+            build
+        }
+    };
+    Ok(Some(build))
+}
+
 fn need_str(body: &Option<Value>, key: &str) -> Result<String, ManageError> {
     body.as_ref()
         .and_then(|b| b.get(key))
         .and_then(Value::as_str)
         .map(String::from)
         .ok_or_else(|| bad(format!("the request needs a \"{key}\" text field")))
+}
+
+fn parse_backend(text: &str) -> Option<crate::types::Backend> {
+    serde_json::from_value(Value::String(text.to_string())).ok()
+}
+
+/// Explicit build selection sent by the parameter screen: `build=<version>-<backend>` (a
+/// `BuildRef::dir_name`), `build=<version>/<backend>`, or `build_version` + `build_backend`.
+/// The outer `None` means the request named no build; the inner `None` means it named one
+/// that cannot be resolved, which must stay unknown instead of falling back to another build.
+fn selected_build_from_query(
+    lib: &crate::library::Library,
+    engine: crate::types::EngineId,
+    build: Option<String>,
+    version: Option<String>,
+    backend: Option<String>,
+) -> Option<Option<BuildRef>> {
+    if build.is_none() && version.is_none() && backend.is_none() {
+        return None;
+    }
+    let parsed = match (version, backend) {
+        (Some(v), Some(b)) => parse_backend(&b).map(|backend| BuildRef { engine, version: v, backend }),
+        (None, None) => build.and_then(|value| {
+            let installed = crate::engine_build::installed_builds(lib, engine);
+            if let Some(found) = installed.iter().find(|b| b.build.dir_name() == value || b.build.version == value) {
+                return Some(found.build.clone());
+            }
+            for sep in ['/', ':'] {
+                if let Some((v, b)) = value.split_once(sep) {
+                    if let Some(backend) = parse_backend(b) {
+                        return Some(BuildRef { engine, version: v.to_string(), backend });
+                    }
+                }
+            }
+            value.match_indices('-').rev().find_map(|(at, _)| {
+                parse_backend(&value[at + 1..]).map(|backend| BuildRef { engine, version: value[..at].to_string(), backend })
+            })
+        }),
+        _ => None,
+    };
+    Some(parsed)
 }
 
 pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str, body: Option<Value>) -> Reply {
@@ -109,6 +191,9 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
             // model's own metadata), so the conversation cache precision is described from the actual build and file. It
             // runs no program of the engine and touches no card; a model that cannot be read gets the engine's own list.
             let model = query_value(query, "model").map(String::from);
+            let build = query_value(query, "build");
+            let build_version = query_value(query, "build_version");
+            let build_backend = query_value(query, "build_backend");
             Ok((200, match engine {
                 None => crate::params::catalog_all(),
                 Some(e) => {
@@ -117,19 +202,55 @@ pub(crate) async fn handle(me: &Arc<Inner>, method: &str, sub: &str, query: &str
                         Err(e) => return Some(Err(ManageError::new(400, Code::InvalidEngine, e))),
                     };
                     let lib = me.library.clone();
-                    let facts = tokio::task::spawn_blocking(move || match model {
-                        None => crate::kvsupport::Facts::default(),
-                        Some(m) => match crate::modelmeta::resolve_launch(&lib, &m, None, false) {
-                            Ok(launch) => match crate::types::ModelFiles::open(&launch.model_path) {
-                                Ok(files) => crate::params::facts_for(id, &lib, Some(&files)),
-                                Err(_) => crate::kvsupport::Facts::default(),
-                            },
-                            Err(_) => crate::kvsupport::Facts::default(),
-                        },
+                    let id_for_facts = id;
+                    let (facts, selected_build) = tokio::task::spawn_blocking(move || match model {
+                        None => (crate::kvsupport::Facts::default(), None),
+                        Some(m) => {
+                            let requested = selected_build_from_query(&lib, id_for_facts, build, build_version, build_backend);
+                            match crate::modelmeta::resolve_launch(&lib, &m, None, false) {
+                                Ok(launch) => match crate::types::ModelFiles::open(&launch.model_path) {
+                                    Ok(files) => {
+                                        // An explicit query selection wins and a miss stays unknown; otherwise
+                                        // use the launch's explicit build, else the active installed build (the
+                                        // same selection preparation reads), never a different build that merely
+                                        // sorts first in a cache miss.
+                                        match requested {
+                                            Some(None) => (crate::params::facts_for_unresolved(id_for_facts, Some(&files)), None),
+                                            Some(Some(build)) => {
+                                                let facts = crate::params::facts_for(id_for_facts, &lib, Some(&files), Some(&build));
+                                                (facts, Some(build))
+                                            }
+                                            None => {
+                                                let selected = launch.options.build.clone().or_else(|| {
+                                                    (id_for_facts == crate::types::EngineId::Ninfer)
+                                                        .then(|| crate::engine_build::selected_build(&lib, id_for_facts, None).map(|b| b.build))
+                                                        .flatten()
+                                                });
+                                                (crate::params::facts_for(id_for_facts, &lib, Some(&files), selected.as_ref()), selected)
+                                            }
+                                        }
+                                    }
+                                    Err(_) => (crate::kvsupport::Facts::default(), None),
+                                },
+                                Err(_) => (crate::kvsupport::Facts::default(), None),
+                            }
+                        }
                     })
                     .await
                     .unwrap_or_default();
-                    json!({ "schemaVersion": crate::launchfile::SCHEMA_VERSION, "engine": id, "native": native, "owned_flags": crate::types::extra_args::owned_flags(id), "params": crate::params::catalog_with(id, native, &facts) })
+                    json!({
+                        "schemaVersion": crate::launchfile::SCHEMA_VERSION,
+                        "engine": id,
+                        "native": native,
+                        "owned_flags": crate::types::extra_args::owned_flags(id),
+                        "params": crate::params::catalog_with(id, native, &facts),
+                        "ninfer_caps": if id == crate::types::EngineId::Ninfer { facts.ninfer.as_ref().map(|n| &n.caps) } else { None },
+                        "ninfer_selected_build": if id == crate::types::EngineId::Ninfer { selected_build.map(|b| json!({
+                            "version": b.version,
+                            "backend": b.backend,
+                            "dir": b.dir_name(),
+                        })) } else { None },
+                    })
                 }
             }))
         }
@@ -359,6 +480,20 @@ async fn fit(me: &Arc<Inner>, body: Option<Value>) -> Result<(u16, Value), Manag
     if let Some(e) = asked_engine {
         launch.engine = e.parse().map_err(|e: String| ManageError::new(400, Code::InvalidEngine, e))?;
     }
+    if let Some(value) = b.get("build") {
+        if let Some(build) = parse_build_field(launch.engine, value)? {
+            launch.options.build = Some(build);
+        }
+    }
+    if launch.options.build.is_none() {
+        match crate::engine_build::default_build_choice(&me.library, launch.engine) {
+            crate::engine_build::DefaultBuildChoice::Pinned(build) => launch.options.build = Some(build),
+            crate::engine_build::DefaultBuildChoice::MissingActive => {
+                return Err(ManageError::new(400, Code::NoBuild, format!("the active {} build named by active.json is not installed", launch.engine.label())).with("engine", launch.engine.as_str()));
+            }
+            crate::engine_build::DefaultBuildChoice::Unpinned => {}
+        }
+    }
     if let Some(p) = b.get("preset").and_then(Value::as_str) {
         launch.preset = p.parse::<PresetId>().map_err(|e| ManageError::new(400, Code::InvalidPreset, e))?;
     }
@@ -432,5 +567,46 @@ mod tests {
         assert_eq!(query_value("model=a+b", "model").as_deref(), Some("a b"));
         assert_eq!(query_value("model=100%", "model").as_deref(), Some("100%"));
         assert_eq!(query_value("a=1", "model"), None);
+    }
+
+    #[test]
+    fn build_field_accepts_query_text_or_build_ref_and_checks_the_engine() {
+        let engine = crate::types::EngineId::Ninfer;
+        assert_eq!(parse_build_field(engine, &json!("120a:cuda13")).unwrap().unwrap().version, "120a");
+        assert_eq!(parse_build_field(engine, &json!("86-cuda13")).unwrap().unwrap().version, "86");
+        let object = json!({"engine": "ninfer", "version": "86", "backend": "cuda13"});
+        assert_eq!(parse_build_field(engine, &object).unwrap().unwrap().version, "86");
+        assert!(parse_build_field(engine, &Value::Null).unwrap().is_none());
+        assert!(parse_build_field(engine, &json!({"engine": "llama_cpp", "version": "b1", "backend": "cpu"})).is_err());
+        assert!(parse_build_field(engine, &json!({"engine": "ninfer", "version": "", "backend": "cuda13"})).is_err());
+        assert!(parse_build_field(engine, &json!("120a")).is_err());
+    }
+
+    #[test]
+    fn explicit_catalog_build_is_parsed_and_a_missing_selection_stays_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = crate::library::Library::new(dir.path().join("library"));
+        let engine = crate::types::EngineId::Ninfer;
+        assert_eq!(selected_build_from_query(&lib, engine, None, None, None), None);
+        let want = BuildRef { engine, version: "120a".into(), backend: crate::types::Backend::Cuda13 };
+        for (b, v, k) in [
+            (Some("120a-cuda13".to_string()), None, None),
+            (Some("120a/cuda13".to_string()), None, None),
+            (None, Some("120a".to_string()), Some("cuda13".to_string())),
+        ] {
+            assert_eq!(selected_build_from_query(&lib, engine, b, v, k), Some(Some(want.clone())));
+        }
+        for unresolved in ["999-missing", "not-a-build", "120a:cuda99"] {
+            assert_eq!(
+                selected_build_from_query(&lib, engine, Some(unresolved.into()), None, None),
+                Some(None),
+                "an explicit unresolved build must stay distinct from the default: {unresolved}",
+            );
+        }
+        assert_eq!(
+            selected_build_from_query(&lib, engine, None, Some("120a".into()), None),
+            Some(None),
+            "a partial version/backend selection is unresolved, not the active default",
+        );
     }
 }

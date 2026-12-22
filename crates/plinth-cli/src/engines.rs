@@ -16,6 +16,7 @@ use plinth_engines::host::EngineHost;
 use plinth_engines::basalt::{native_pack, BasaltAdapter};
 use plinth_engines::llama_cpp::LlamaCppAdapter;
 use plinth_engines::modelmeta;
+use plinth_engines::ninfer::NinferAdapter;
 use plinth_engines::polystrata::PolyStrataAdapter;
 use plinth_engines::strata::StrataAdapter;
 use plinth_engines::supervisor::StartOptions;
@@ -66,6 +67,7 @@ pub(crate) enum Adapter {
     Strata(Arc<StrataAdapter>),
     Poly(Arc<PolyStrataAdapter>),
     Basalt(Arc<BasaltAdapter>),
+    Ninfer(Arc<NinferAdapter>),
 }
 
 impl Adapter {
@@ -75,6 +77,7 @@ impl Adapter {
             Adapter::Strata(a) => a.clone(),
             Adapter::Poly(a) => a.clone(),
             Adapter::Basalt(a) => a.clone(),
+            Adapter::Ninfer(a) => a.clone(),
         }
     }
 
@@ -84,6 +87,7 @@ impl Adapter {
             Adapter::Strata(a) => a.library().clone(),
             Adapter::Poly(a) => a.library().clone(),
             Adapter::Basalt(a) => a.library().clone(),
+            Adapter::Ninfer(a) => a.library().clone(),
         }
     }
 }
@@ -164,6 +168,13 @@ impl LibraryArgs {
                     a = a.with_converter_dir(p);
                 }
                 Adapter::Basalt(Arc::new(a))
+            }
+            EngineId::Ninfer => {
+                let mut a = NinferAdapter::new(lib);
+                for d in self.scan_dirs() {
+                    a = a.with_scan_dir(d, origin);
+                }
+                Adapter::Ninfer(Arc::new(a))
             }
         })
     }
@@ -612,7 +623,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library().ok();
     let mut builds = Vec::new();
     let mut rejected = Vec::new();
-    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
+    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt] } else { &[] };
     for &id in engines {
         let a = lib.adapter_for(id)?;
         // one read-only pass: the builds, and the folders that hold something engine-shaped but are not (yet) usable,
@@ -659,7 +670,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     if library.is_none() {
         println!("no library is chosen yet, so only the folders are listed (plinth autoload show)");
     } else if builds.is_empty() {
-        println!("no {} build was found in them", "llama.cpp, Strata, PolyStrata or Basalt");
+        println!("no {} build was found in them", "llama.cpp, NInfer, Strata, PolyStrata or Basalt");
     } else {
         println!("builds found in them:");
         for b in &builds {
@@ -881,10 +892,10 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             let t = Instant::now();
             let ad = lib.adapter_for(id)?;
             let r = match ad.clone() {
-                Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress()),
+Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress()),
                 Adapter::Poly(a) => a.adopt_tokenizer(&ready_json, verify_output_hash, &progress()),
                 Adapter::Basalt(a) => a.adopt_pack(&ready_json, verify_output_hash, &progress()),
-                Adapter::Llama(_) => unreachable!(),
+                Adapter::Llama(_) | Adapter::Ninfer(_) => unreachable!(),
             };
             match r {
                 Ok(rep) => {
@@ -1201,6 +1212,9 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     if id == EngineId::LlamaCpp {
         return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
     }
+    if id == EngineId::Ninfer && !gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")) {
+        return Err(out::usage(format!("NInfer runs native .ninfer packs; {} is not one.", gguf.display())));
+    }
     let ad = lib.adapter_for(id)?;
     let a = ad.dynamic();
     // a Strata native pack (`.strata`) is prepared like a GGUF: its tokenizer is a conversion that needs approval
@@ -1211,6 +1225,11 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
         }
         plinth_engines::basalt::native_pack::model_files(&gguf)?
+    } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")) {
+        if id != EngineId::Ninfer {
+            return Err(out::usage(format!("{} reads GGUF files; {} is a NInfer pack. Use --engine ninfer for it.", id.label(), gguf.display())));
+        }
+        plinth_engines::ninfer::model_files(&gguf)?
     } else if id == EngineId::Strata {
         // Only Strata's GGUF route may pair a differently named pure PLE table with a missing last split piece; the
         // opener itself verifies the split and PLE headers and otherwise keeps the original shard_missing refusal.
@@ -1219,15 +1238,17 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         ModelFiles::from_gguf(&gguf)?
     };
     if a.installed().is_empty() {
-        return Err(missing_error(
-            plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()),
+        let hint = if id == EngineId::Ninfer {
+            format!("no {} build in the library. Run `plinth engine import --engine {} --scan <folder>` first; NInfer is not downloaded.", id.label(), id.as_str())
+        } else {
             format!(
                 "no {} build in the library. Run `plinth engine install --engine {}` (or `plinth engine import --engine {} --scan <folder>`) first.",
                 id.label(),
                 id.as_str(),
                 id.as_str()
-            ),
-        ));
+            )
+        };
+        return Err(missing_error(plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()), hint));
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ple_gguf, ..Default::default() };
     let mut plan = a.plan_for_hardware(&model, &opts, &HardwareFacts::probe_basic())?;
@@ -1612,7 +1633,7 @@ fn derived_line(ad: &Adapter) -> Option<String> {
             Ok((dir, st)) => format!(".basalt pack: {} ({})", txt(&st), dir.display()),
             Err(e) => format!(".basalt pack: cannot be checked ({e})"),
         }),
-        Adapter::Llama(_) => None,
+        Adapter::Llama(_) | Adapter::Ninfer(_) => None,
     }
 }
 
@@ -1869,6 +1890,7 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
                 out::note(format!("No build in the library yet; importing {} {} from {} (hardlink, nothing is copied).", f.version, f.backend.label(), f.root.display()));
                 adapter.import(&f, &progress())?;
             }
+            None if engine == EngineId::Ninfer => return Err(format!("no {} build available: run `plinth engine import --engine ninfer --scan <folder>` first; NInfer is not downloaded", engine.label()).into()),
             None => return Err(format!("no {0} build available: run `plinth engine install --engine {1}` or `plinth engine import --engine {1} --scan <folder>` first", engine.label(), engine.as_str()).into()),
         }
     }

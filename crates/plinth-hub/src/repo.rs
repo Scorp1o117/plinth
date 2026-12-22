@@ -124,7 +124,7 @@ pub struct RepoLayout {
     /// `.bin`/`.pt`/`.pth` pickled weights (cannot be read without code execution).
     pub pickle_weights: Vec<RepoFile>,
     pub onnx: Vec<RepoFile>,
-    /// Native pack candidates (`*.strata` and `*.basalt`).
+    /// Native pack candidates (`*.strata`, `*.basalt` and `*.ninfer`).
     pub native_packs: Vec<RepoFile>,
     pub configs: ConfigFiles,
     /// `model_index.json` present (diffusers pipeline).
@@ -235,7 +235,10 @@ pub fn layout(files: &[RepoFile], ple_files: &[String]) -> RepoLayout {
             }
         } else if lname.ends_with(".onnx") {
             l.onnx.push(f.clone());
-        } else if lname.ends_with(".strata") || lname.ends_with(".basalt") {
+        } else if lname.ends_with(".strata") || lname.ends_with(".basalt")
+            || (lname.ends_with(".ninfer") && !plinth_core::native::is_ninfer_override_table(&lname))
+        {
+            // `.ngram-*.ninfer` are optional NInfer table overrides, not standalone model choices.
             l.native_packs.push(f.clone());
         }
         let c = &mut l.configs;
@@ -322,6 +325,20 @@ mod tests {
         let l = layout(&files, &[]);
         assert_eq!(l.models().count(), 1);
         assert_eq!(l.models().next().unwrap().id, "A-Q4_0");
+    }
+
+    #[test]
+    fn ninfer_entries_are_native_packs_and_their_parts_and_metadata_are_not() {
+        let files = vec![
+            f("text.ninfer", 1000, Some("aa")),
+            f("text.ninfer.part-0001", 700, Some("bb")),
+            f("text.ninfer.part-0002", 300, Some("cc")),
+            f("text.ninfer.conversion.json", 20, None),
+            f("text.ngram-q8.ninfer", 1000, Some("dd")),
+        ];
+        let l = layout(&files, &[]);
+        assert_eq!(l.native_packs.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), vec!["text.ninfer"]);
+        assert!(l.gguf.is_empty() && l.safetensors.is_none());
     }
 
     #[test]

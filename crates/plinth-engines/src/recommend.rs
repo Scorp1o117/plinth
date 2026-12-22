@@ -45,6 +45,8 @@ pub struct ModelShape {
     pub native_pack: bool,
     /// The first file is the native Basalt `.basalt` pack: only Basalt reads it.
     pub basalt_pack: bool,
+    /// The first file is a native NInfer `.ninfer` artifact: only NInfer reads it.
+    pub ninfer_pack: bool,
 }
 
 impl ModelShape {
@@ -53,6 +55,7 @@ impl ModelShape {
             architecture: model.facts.architecture.clone(),
             native_pack: model.shards.first().is_some_and(|p| qwen4::is_strata_native(p)),
             basalt_pack: model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"))),
+            ninfer_pack: model.shards.first().is_some_and(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer"))),
         }
     }
 
@@ -65,7 +68,7 @@ impl ModelShape {
 
     /// A GGUF of the one family Strata, PolyStrata and Basalt were built for (`qwen4exp`).
     pub fn qwen4(&self) -> bool {
-        !self.native_pack && !self.basalt_pack && self.architecture.as_deref() == Some(qwen4::ARCH)
+        !self.native_pack && !self.basalt_pack && !self.ninfer_pack && self.architecture.as_deref() == Some(qwen4::ARCH)
     }
 }
 
@@ -132,7 +135,9 @@ pub fn engine_order(hw: &HardwareFacts, shape: &ModelShape, support: &dyn Fn(Eng
         .into_iter()
         .filter(|s| reads(s.engine, shape))
         .map(|s| {
-            let reason = if shape.listed(s.engine) || s.engine == EngineId::LlamaCpp || shape.native_pack || shape.basalt_pack {
+            let reason = if shape.ninfer_pack {
+                Coded::new(Code::EngineChoiceNinfer)
+            } else if shape.listed(s.engine) || s.engine == EngineId::LlamaCpp || shape.native_pack || shape.basalt_pack {
                 s.reason
             } else {
                 Coded::new(Code::EngineChoiceUnlisted).with("engine", s.engine.label().to_string())
@@ -149,7 +154,7 @@ pub fn engine_order(hw: &HardwareFacts, shape: &ModelShape, support: &dyn Fn(Eng
     // engine leads, and a specialist that does document the family keeps its seat ahead of llama.cpp: this prefers, it never
     // hides an engine.
     let direct_specialist = shape.listed(EngineId::Strata) || shape.listed(EngineId::Polystrata);
-    if !shape.native_pack && !shape.basalt_pack && !direct_specialist {
+    if !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack && !direct_specialist {
         if let Some(llama) = order.iter().position(|c| c.engine == EngineId::LlamaCpp) {
             let l = order.remove(llama);
             order.insert(0, l);
@@ -229,6 +234,10 @@ pub fn first_ready<'a>(order: &'a [EngineChoice], ready: impl Fn(EngineId) -> bo
 fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
     let seat = |engine: EngineId, tier: Tier, code: Code| Seat { engine, tier, reason: Coded::new(code) };
     let no_package = |engine: EngineId, tier: Tier| Seat { engine, tier, reason: Coded::new(Code::EngineChoiceNoPackage).with("engine", engine.label().to_string()) };
+    // A native NInfer artifact has one reader: NInfer itself.
+    if shape.ninfer_pack {
+        return vec![Seat { engine: EngineId::Ninfer, tier: Tier::Nvidia, reason: Coded::new(Code::EngineChoiceNinfer) }];
+    }
     // A native Basalt pack has one reader, and it is the only thing the order can offer (llama.cpp cannot read it).
     if shape.basalt_pack {
         return vec![seat(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasalt)];
@@ -327,14 +336,16 @@ struct Seat {
 /// none for any specialist on a processor-only PC — those removals are the binaries', not a family whitelist.
 fn reads(engine: EngineId, shape: &ModelShape) -> bool {
     match engine {
-        // The general GGUF engine; it cannot read either native pack.
-        EngineId::LlamaCpp => !shape.native_pack && !shape.basalt_pack,
+        // The general GGUF engine; it cannot read another engine's native pack.
+        EngineId::LlamaCpp => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
         // Strata reads its own `.strata` pack and any GGUF (its tools convert, the engine labels the result).
-        EngineId::Strata => shape.native_pack || !shape.basalt_pack,
+        EngineId::Strata => !shape.ninfer_pack && (shape.native_pack || !shape.basalt_pack),
         // PolyStrata reads GGUF files; it has no pack route in Plinth.
-        EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack,
+        EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
         // Basalt reads its own `.basalt` pack, and converts any GGUF it is given once.
-        EngineId::Basalt => shape.basalt_pack || !shape.native_pack,
+        EngineId::Basalt => !shape.ninfer_pack && (shape.basalt_pack || !shape.native_pack),
+        // NInfer reads only its own `.ninfer` artifact.
+        EngineId::Ninfer => shape.ninfer_pack,
     }
 }
 
@@ -386,15 +397,15 @@ mod tests {
     }
 
     fn gguf(arch: &str) -> ModelShape {
-        ModelShape { architecture: Some(arch.into()), native_pack: false, basalt_pack: false }
+        ModelShape { architecture: Some(arch.into()), native_pack: false, basalt_pack: false, ninfer_pack: false }
     }
 
     fn strata_pack() -> ModelShape {
-        ModelShape { architecture: Some("qwen4exp".into()), native_pack: true, basalt_pack: false }
+        ModelShape { architecture: Some("qwen4exp".into()), native_pack: true, basalt_pack: false, ninfer_pack: false }
     }
 
     fn basalt_pack() -> ModelShape {
-        ModelShape { architecture: Some("qwen4exp".into()), native_pack: false, basalt_pack: true }
+        ModelShape { architecture: Some("qwen4exp".into()), native_pack: false, basalt_pack: true, ninfer_pack: false }
     }
 
     /// Every adapter says it can run the model: the order then shows exactly the seats, which is what these tests are

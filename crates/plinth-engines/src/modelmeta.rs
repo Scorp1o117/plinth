@@ -351,7 +351,7 @@ fn entry_of(f: &FolderFile, file: &str, dir: &Path) -> Result<ModelMeta, String>
 }
 
 fn is_metadata_file(path: &str) -> bool {
-    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt"))
+    Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf") || e.eq_ignore_ascii_case("strata") || e.eq_ignore_ascii_case("basalt") || e.eq_ignore_ascii_case("ninfer"))
 }
 
 /// Find the stored entry for `rel`, the file's path inside the settings folder. The canonical key is that full path.

@@ -556,10 +556,10 @@ impl Updater {
     // ---- checking ------------------------------------------------------------------------
 
     /// One answer per engine, in the order llama.cpp, Strata, PolyStrata, Basalt. Never fails: a
-    /// problem is written into the entry.
+    /// problem is written into the entry. NInfer is used in place and is not part of the update list.
     pub fn check_all(&self, force: bool) -> Vec<EngineUpdateInfo> {
         if force { self.clear_check_cache(); }
-        EngineId::ALL.iter().map(|e| self.check_one(*e, force)).collect()
+        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer).map(|e| self.check_one(*e, force)).collect()
     }
 
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
@@ -575,7 +575,11 @@ impl Updater {
     }
 
     fn blank(&self, engine: EngineId) -> EngineUpdateInfo {
-        let (support, note) = (UpdateSupport::Automatic, None::<String>);
+        let (support, note) = if engine == EngineId::Ninfer {
+            (UpdateSupport::ManualImportOnly, Some("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into()))
+        } else {
+            (UpdateSupport::Automatic, None::<String>)
+        };
         EngineUpdateInfo {
             engine,
             label: engine.label().into(),
@@ -943,6 +947,7 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
             _ => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
         },
         EngineId::LlamaCpp => false,
+        EngineId::Ninfer => false,
     }
 }
 
@@ -1238,6 +1243,15 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), vec![5u8; 12_000]);
         let seen = seen.lock().unwrap();
         assert!(!seen.is_empty() && seen.iter().all(|l| l.contains(&origin)), "every request went through the proxy: {seen:?}");
+    }
+
+    #[test]
+    fn ninfer_update_check_keeps_manual_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let u = Updater::new(Library::new(t.path()), &[], None).unwrap();
+        let info = u.check(EngineId::Ninfer, true);
+        assert_eq!(info.support, UpdateSupport::ManualImportOnly);
+        assert!(info.update_available == false);
     }
 
     fn target(name: &str, size: u64, sha: Option<&str>, trust: ChecksumTrust) -> TargetAsset {

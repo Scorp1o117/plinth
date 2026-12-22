@@ -25,6 +25,7 @@ pub const TRY_AGAIN: Next = ("act.try_again", "retry_launch");
 pub const OPEN_LOGS: Next = ("act.open_logs", "open_logs");
 pub const GO_WORKSPACE: Next = ("act.go_workspace", "open_workspace");
 pub const GO_PREPARE: Next = ("act.go_prepare", "choose_location");
+pub const GO_ENGINES: Next = ("act.go_engines", "choose-engine");
 pub const GO_LAUNCH: Next = ("act.go_launch", "open_workspace");
 pub const GO_PARAMS: Next = ("act.go_params", "open_params");
 pub const GO_MODELS: Next = ("act.go_models", "choose_file");
@@ -78,6 +79,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         // attachment refusals are fixed in the composer itself, so they offer nothing.
         C::ChatVisionRequired => &[CHOOSE_OTHER_MODEL],
         C::ChatAttachmentCount | C::ChatAttachmentType | C::ChatAttachmentSize => &[],
+        C::QengNinferMissing => &[GO_ENGINES],
         _ => &[OPEN_LOGS],
     };
     v.to_vec()

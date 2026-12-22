@@ -323,9 +323,9 @@ pub fn is_vision_architecture(architecture: &str) -> bool {
 }
 
 /// What a native pack's own files say about its vision tower: the `.basalt` section table Basalt reads
-/// ([`crate::basalt::pack_meta::vision_tower`]), or the picture companion beside a `.strata` pack. A file whose
-/// extension says `.strata`/`.basalt` and nothing else answers [`PackVision::Unknown`] — the extension says which
-/// reader to use, never that the pack can see.
+/// ([`crate::basalt::pack_meta::vision_tower`]), the picture companion beside a `.strata` pack, or the vision
+/// component inside a `.ninfer` pack. A file whose extension says `.strata`/`.basalt`/`.ninfer` and nothing else
+/// answers [`PackVision::Unknown`] — the extension says which reader to use, never that the pack can see.
 pub fn pack_vision_of(pack: &Path) -> PackVision {
     let name = pack.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
     if name.ends_with(".basalt") {
@@ -333,6 +333,15 @@ pub fn pack_vision_of(pack: &Path) -> PackVision {
             crate::basalt::pack_meta::VisionTower::Tower { .. } => PackVision::Tower,
             crate::basalt::pack_meta::VisionTower::NoTower => PackVision::NoTower,
             crate::basalt::pack_meta::VisionTower::Unknown => PackVision::Unknown,
+        };
+    }
+    if name.ends_with(".ninfer") {
+        if !pack.is_file() {
+            return PackVision::Unknown;
+        }
+        return match crate::ninfer::model_files(pack) {
+            Ok(model) => if crate::ninfer::model_components(&model).0 { PackVision::Tower } else { PackVision::NoTower },
+            Err(_) => PackVision::Unknown,
         };
     }
     if !name.ends_with(".strata") {
@@ -358,12 +367,13 @@ pub fn pack_vision_of(pack: &Path) -> PackVision {
 /// the header and the file name declare.
 ///
 /// A native pack is never answered from its extension (issue #282): its own files are read — the `.basalt` section
-/// table, or the picture companion beside a `.strata` pack — and the user's own choice is applied on top
+/// table, the picture companion beside a `.strata` pack, or the vision component of a `.ninfer` pack — and the
+/// user's own choice is applied on top
 /// ([`pack_vision_requested`]), so "the pack has no tower", "the pack could not be read" and "the user turned
 /// pictures off" stay three different answers.
 pub fn multimodal_state(model_first: &Path, choice: Option<&MmprojChoice>) -> MultimodalState {
     let name = model_first.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_ascii_lowercase();
-    if name.ends_with(".strata") || name.ends_with(".basalt") {
+    if name.ends_with(".strata") || name.ends_with(".basalt") || name.ends_with(".ninfer") {
         let tower = pack_vision_of(model_first);
         return MultimodalState {
             understands_images: pack_vision_requested(tower, choice),
@@ -412,6 +422,8 @@ pub fn multimodal_state_declared(pipeline_tag: Option<&str>, repository_has_proj
 pub fn route_of(engine: EngineId) -> VisionRoute {
     match engine {
         EngineId::LlamaCpp => VisionRoute::EngineArgument,
+        // NInfer switches on the vision tower built into the .ninfer artifact with its own `--vision` flag.
+        EngineId::Ninfer => VisionRoute::Pack,
         EngineId::Strata | EngineId::Polystrata => VisionRoute::Reader,
         EngineId::Basalt => VisionRoute::Pack,
     }
@@ -609,6 +621,60 @@ mod tests {
         assert_eq!(gone.pack_vision, Some(PackVision::Unknown));
         assert!(!gone.understands_images && !gone.turned_off, "{gone:?}");
         assert_eq!(gone.label(), "native_pack_unknown", "unknown is never called text only");
+    }
+
+    /// A `.ninfer` pack states vision in its own JSON header: with the vision component it reads pictures, without
+    /// it the pack is text only, and the user's Off choice still wins. A file that is not a NInfer header is unknown.
+    #[test]
+    fn a_ninfer_pack_answers_from_its_own_header_vision_component() {
+        let d = tempfile::tempdir().unwrap();
+        let tower = d.path().join("vision.ninfer");
+        write_ninfer(&tower, true);
+        let state = multimodal_state(&tower, None);
+        assert!(state.understands_images && !state.turned_off, "{state:?}");
+        assert_eq!(state.kind, VisionKind::NativePack);
+        assert_eq!(state.pack_vision, Some(PackVision::Tower));
+        assert!(!state.projector_missing(), "{state:?}");
+        assert_eq!(state.label(), "text_vision");
+
+        let text = d.path().join("text.ninfer");
+        write_ninfer(&text, false);
+        let state = multimodal_state(&text, None);
+        assert!(!state.understands_images && state.pack_vision == Some(PackVision::NoTower), "{state:?}");
+        assert_eq!(state.label(), "text");
+
+        let off = multimodal_state(&tower, Some(&MmprojChoice::Off));
+        assert!(!off.understands_images && off.turned_off && off.pack_vision == Some(PackVision::Tower), "{off:?}");
+
+        let junk = d.path().join("junk.ninfer");
+        std::fs::write(&junk, b"not a NInfer header").unwrap();
+        let state = multimodal_state(&junk, None);
+        assert!(!state.understands_images && state.pack_vision == Some(PackVision::Unknown), "{state:?}");
+        assert_eq!(state.label(), "native_pack_unknown");
+    }
+
+    /// A minimal valid NInfer v3 entry with one byte of payload and the requested vision component.
+    fn write_ninfer(path: &Path, vision: bool) {
+        let header = if vision {
+            serde_json::json!({
+                "components": {"text": {"config": {"model_type": "test"}}, "vision": {"config": {}}},
+                "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 1}],
+                "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 1}]
+            })
+        } else {
+            serde_json::json!({
+                "components": {"text": {"config": {"model_type": "test"}}},
+                "objects": [{"id": "weights", "kind": "resource", "encoding": "raw", "offset": 0, "bytes": 1}],
+                "bindings": {}, "uses": [], "files": [{"path": null, "payload_bytes": 1}]
+            })
+        };
+        let body = serde_json::to_vec(&header).unwrap();
+        let mut bytes = vec![0u8; 32];
+        bytes[..8].copy_from_slice(b"NINFER\0\x03");
+        bytes[8..16].copy_from_slice(&(body.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&body);
+        bytes.resize(4097, 0);
+        std::fs::write(path, bytes).unwrap();
     }
 
     /// A `.basalt` pack answers from its own section table (issue #282): the tower, no tower, and a file that is not

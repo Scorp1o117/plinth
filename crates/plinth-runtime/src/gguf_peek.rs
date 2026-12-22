@@ -459,7 +459,8 @@ pub fn file_role_with_arch(path: &Path) -> (plinth_core::native::PackRole, Optio
 pub fn is_companion(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned).unwrap_or_else(|| path.to_string_lossy().into_owned());
     let lower = name.to_ascii_lowercase();
-    (plinth_core::native::is_pack(&name) || lower.ends_with(".gguf")) && file_role(path).is_sidecar()
+    plinth_core::native::is_ninfer_override_table(&name)
+        || ((plinth_core::native::is_pack(&name) || lower.ends_with(".gguf")) && file_role(path).is_sidecar())
 }
 
 /// Whether `path` is a true GGUF draft (MTP) layer: its name says draft and its header does not
@@ -582,6 +583,12 @@ mod tests {
         let pack = dir.path().join("MTP/Qwen4-MTP.strata");
         assert_eq!(file_role(&pack), PackRole::Draft);
         assert!(!is_gguf_draft(&pack));
+        let table = dir.path().join("demo.ngram-q8.ninfer");
+        assert!(is_companion(&table));
+        assert_eq!(file_role(&table), PackRole::Draft);
+        let base = dir.path().join("demo.ninfer");
+        assert!(!is_companion(&base), "the base NInfer pack is the model");
+        assert_eq!(file_role(&base), PackRole::Main);
     }
 
     #[test]

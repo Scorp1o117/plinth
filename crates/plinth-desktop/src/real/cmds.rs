@@ -257,6 +257,9 @@ pub struct PlanArgs {
     /// Explicit user choice to fetch the published vision projector (never implied by a normal plan/run).
     #[serde(default)]
     download_projector: bool,
+    /// Explicit installed build chosen on the Prepare page; absent means the active build.
+    #[serde(default)]
+    build: Option<String>,
 }
 
 impl From<PlanArgs> for PlanReq {
@@ -267,7 +270,8 @@ impl From<PlanArgs> for PlanReq {
 
 #[tauri::command]
 pub async fn prepare_plan(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
-    prepare::plan(app.inner(), &handle, req.into()).await
+    let build = req.build.clone();
+    prepare::plan_with_build(app.inner(), &handle, req.into(), build).await
 }
 
 #[derive(Deserialize)]
@@ -295,7 +299,8 @@ pub fn basalt_pack_run(handle: AppHandle, app: A<'_>, req: RunReq) -> R<String> 
 #[tauri::command]
 pub async fn download_start(handle: AppHandle, app: A<'_>, req: PlanArgs) -> R<Value> {
     let confirm = req.confirm;
-    let plan = prepare::plan(app.inner(), &handle, req.into()).await?;
+    let build = req.build.clone();
+    let plan = prepare::plan_with_build(app.inner(), &handle, req.into(), build).await?;
     let id = plan["id"].as_str().unwrap_or_default().to_string();
     let task = prepare::spawn_run(app.inner(), handle, &id, "download_only", confirm)?;
     Ok(json!({ "task_id": task, "plan": plan }))
@@ -405,6 +410,9 @@ pub struct UseFoundReq {
     health_only: bool,
     engine: String,
     root: String,
+    /// Exact executable inside root when one folder contains several NInfer builds.
+    #[serde(default)]
+    exe: Option<String>,
 }
 
 /// Bring a build found in one of the engine folders into the library and use it, if its start-up test passes.
@@ -414,7 +422,7 @@ pub async fn engine_use_found(app: A<'_>, handle: AppHandle, req: UseFoundReq) -
         let Some(path) = engine::pick_sample(&handle) else { return Ok(serde_json::json!({"cancelled": true})); };
         Some(path)
     } else { None };
-    engine::use_found(app.inner(), handle, req.engine, req.root, sample, req.health_only).await
+    engine::use_found(app.inner(), handle, req.engine, req.root, req.exe, sample, req.health_only).await
 }
 
 /// Marks a task finished when its future ends, whichever way it ends.
@@ -574,6 +582,7 @@ pub(super) async fn publish_instance_inner(
         None => view.mmproj.clone(),
     };
     info.options.mmproj = mmproj.clone();
+    let actual_build = info.build.clone();
     let Some(publication_generation) = host.adopt_runner_run(info, runner_generation, runner.clone(), host_events) else {
         return Err(UiErr::of(Coded::new(Code::InstanceFailed).with("alias", alias.to_string()).with("detail", "the instance exited before it could be published")));
     };
@@ -608,6 +617,7 @@ pub(super) async fn publish_instance_inner(
             i.name = name;
             i.file = file;
             i.engine = engine;
+            i.build = Some(actual_build);
             i.ctx = ctx;
             i.started_ms = super::state::now_ms();
             i.library_id = Some(library_id);
@@ -660,6 +670,23 @@ pub struct StartReq {
     /// a revision and cannot be named as one). Empty or absent: the old `repo`/`file`/`revision` resolution, unchanged.
     #[serde(default)]
     library_id: Option<String>,
+    /// Explicit installed build chosen in Parameters/Prepare (`version-backend`); absent keeps the active default.
+    #[serde(default)]
+    build: Option<String>,
+}
+
+pub(super) fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -> Result<Option<plinth_engines::BuildRef>, String> {
+    match build.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(text) => {
+            let id = engine.parse::<plinth_engines::EngineId>().ok()
+                .or_else(|| super::native_hub::engine(file))
+                .unwrap_or(plinth_engines::EngineId::LlamaCpp);
+            plinth_engines::engine_build::parse_build_ref(id, text)
+                .map(Some)
+                .ok_or_else(|| super::errors::err(Code::NoBuild, &[("engine", json!(id.label()))]))
+        }
+    }
 }
 
 #[tauri::command]
@@ -667,6 +694,7 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     if req.repo.is_empty() {
         return Err(super::errors::err(Code::NoModelChosen, &[]));
     }
+    let build = parse_start_build(&req.engine, &req.file, req.build.as_deref())?;
     let app = app.inner().clone();
     tauri::async_runtime::spawn(async move {
         // A recorded instance whose model is exactly the selected live library row is started as-is,
@@ -675,7 +703,7 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
         let root = app.library_root().await;
         let explicit_preset = !req.preset.is_null() && req.preset != json!({});
         let explicit_profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-        if !explicit_preset && !explicit_profile {
+        if build.is_none() && !explicit_preset && !explicit_profile {
             if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()).await {
                 if req.engine.is_empty() || req.engine.eq_ignore_ascii_case(&matched.engine) {
                     if let Err(u) = super::prepare::start_adopted(&app, &handle, &matched).await {
@@ -698,7 +726,7 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
             }
         }
         // On failure `start_instance` has already put the instance into the error state and written the log.
-        let _ = engine::start_instance_approved(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref()).await;
+        let _ = engine::start_instance_approved_with_build(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref(), build.as_ref()).await;
     });
     Ok(())
 }
@@ -712,8 +740,9 @@ pub async fn instance_switch(handle: AppHandle, app: A<'_>, req: StartReq) -> R<
     if req.repo.is_empty() {
         return Err(super::errors::err(Code::NoModelChosen, &[]));
     }
+    let build = parse_start_build(&req.engine, &req.file, req.build.as_deref())?;
     let app = app.inner().clone();
-    engine::switch_instance(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, req.revision.as_deref(), req.library_id.as_deref())
+    engine::switch_instance_with_build(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, req.revision.as_deref(), req.library_id.as_deref(), build.as_ref())
         .await
         .map_err(|u| u.json().to_string())
 }
@@ -1585,6 +1614,18 @@ pub fn about_info(handle: AppHandle) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_build_field_parses_explicit_ninfer_build_and_preserves_default() {
+        assert!(parse_start_build("ninfer", "m.ninfer", None).unwrap().is_none());
+        let build = parse_start_build("ninfer", "m.ninfer", Some("2025.2-cuda13")).unwrap().unwrap();
+        assert_eq!(build.engine, plinth_engines::EngineId::Ninfer);
+        assert_eq!((build.version.as_str(), build.backend), ("2025.2", plinth_engines::Backend::Cuda13));
+        let from_pack = parse_start_build("", "m.ninfer", Some("2025.2-cuda13")).unwrap().unwrap();
+        assert_eq!(from_pack.engine, plinth_engines::EngineId::Ninfer, "a native pack file supplies the engine when the request omits it");
+        let err = parse_start_build("ninfer", "m.ninfer", Some("not-a-build")).unwrap_err();
+        assert!(err.contains("no_build"), "an unresolved explicit start build is refused, not dropped: {err}");
+    }
 
     #[test]
     fn model_settings_request_distinguishes_a_missing_ple_field_from_json_null_clear() {

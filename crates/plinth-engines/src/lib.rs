@@ -71,6 +71,7 @@ pub(crate) mod ple_gguf;
 pub mod mtp;
 pub mod modelmeta;
 pub mod net;
+pub mod ninfer;
 pub mod nvml;
 pub mod platform;
 pub mod polystrata;

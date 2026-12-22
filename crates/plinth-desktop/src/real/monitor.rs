@@ -381,6 +381,7 @@ fn instance_from_parts(info: &RunInfo, repo: String, file: String, name: String,
         name,
         file,
         engine: info.engine.as_str().to_string(),
+        build: Some(info.build.clone()),
         port,
         pid,
         ram_mb,
@@ -815,11 +816,13 @@ mod tests {
     /// source) and the message the workspace words as an automatic load.
     #[test]
     fn a_published_auto_load_is_shown_as_an_auto_load() {
-        let i = instance_from_parts(&auto_run(), "Qwen/Qwen3-0.6B-GGUF".into(), "Qwen3-0.6B-Q8_0.gguf".into(), "Qwen3-0.6B-GGUF".into(), 17870, 4242, Some(8192), 87);
+        let info = auto_run();
+        let i = instance_from_parts(&info, "Qwen/Qwen3-0.6B-GGUF".into(), "Qwen3-0.6B-Q8_0.gguf".into(), "Qwen3-0.6B-GGUF".into(), 17870, 4242, Some(8192), 87);
         assert_eq!(i.state, "running");
         assert_eq!(i.origin, "auto");
         assert_eq!(i.message.as_ref().map(|m| m.code), Some(Code::InstAutoRunning));
         assert_eq!(i.ctx, 8192);
+        assert_eq!(i.build.as_ref(), Some(&info.build), "the published instance names the build it actually runs");
     }
 
     #[test]

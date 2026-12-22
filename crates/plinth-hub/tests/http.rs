@@ -849,3 +849,33 @@ async fn a_modelscope_failed_envelope_message_resembling_404_does_not_count_as_m
         assert_eq!(failed.requests().len(), 4, "the failed envelope is retried once per lookup in each ordering");
     }
 }
+
+#[tokio::test]
+async fn cli_search_filters_non_gguf_hits_before_applying_the_requested_limit() {
+    let fake = Fake::start(|r| {
+        if r.path.starts_with("/api/models?") {
+            assert!(r.path.contains("filter=gguf"), "{}", r.path);
+            assert!(!r.path.contains("filter=ninfer"), "the CLI search stays GGUF-only: {}", r.path);
+            let item = |id: &str, tags: &[&str]| serde_json::json!({ "id": id, "tags": tags, "library_name": "gguf" });
+            // Enough GGUF hits to fill a limit of three, preceded by NInfer-only hits a
+            // registry might return in a mixed response despite the filter.
+            Response::json(serde_json::json!([
+                { "id": "org/ninfer-first", "tags": ["ninfer"], "library_name": "ninfer" },
+                { "id": "org/ninfer-second", "tags": ["ninfer"], "library_name": "ninfer" },
+                item("org/one-GGUF", &["gguf"]),
+                item("org/two-GGUF", &["gguf"]),
+                item("org/three-GGUF", &["gguf"]),
+                item("org/four-GGUF", &["gguf"])
+            ]))
+        } else {
+            Response::status(404)
+        }
+    })
+    .await;
+    let client = HfClient::new(config(vec![fake.url.clone()])).unwrap();
+    let hits = client.search("qwen", 3).await.unwrap();
+    let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+    assert_eq!(ids, vec!["org/one-GGUF", "org/two-GGUF", "org/three-GGUF"]);
+    assert!(hits.iter().all(|h| h.is_gguf));
+    assert_eq!(fake.requests().len(), 1, "the CLI search asks only the GGUF endpoint");
+}

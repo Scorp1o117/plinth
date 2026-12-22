@@ -14,17 +14,19 @@ use crate::gguf::{self, GgufFacts};
 #[serde(rename_all = "snake_case")]
 pub enum EngineId {
     LlamaCpp,
+    Ninfer,
     Strata,
     Polystrata,
     Basalt,
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 4] = [EngineId::LlamaCpp, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+    pub const ALL: [EngineId; 5] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
 
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
-        if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
+        if ext.eq_ignore_ascii_case("ninfer") { Some(Self::Ninfer) }
+        else if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
         else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
         else { None }
     }
@@ -32,6 +34,7 @@ impl EngineId {
     pub fn as_str(self) -> &'static str {
         match self {
             EngineId::LlamaCpp => "llama_cpp",
+            EngineId::Ninfer => "ninfer",
             EngineId::Strata => "strata",
             EngineId::Polystrata => "polystrata",
             EngineId::Basalt => "basalt",
@@ -41,6 +44,7 @@ impl EngineId {
     pub fn label(self) -> &'static str {
         match self {
             EngineId::LlamaCpp => "llama.cpp",
+            EngineId::Ninfer => "NInfer",
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
@@ -59,10 +63,11 @@ impl FromStr for EngineId {
     fn from_str(s: &str) -> std::result::Result<Self, String> {
         match s.to_ascii_lowercase().replace(['-', '.'], "_").as_str() {
             "llama_cpp" | "llama" | "llamacpp" => Ok(EngineId::LlamaCpp),
+            "ninfer" => Ok(EngineId::Ninfer),
             "strata" => Ok(EngineId::Strata),
             "polystrata" => Ok(EngineId::Polystrata),
             "basalt" => Ok(EngineId::Basalt),
-            other => Err(format!("unknown engine {other:?}; expected llama_cpp, strata, polystrata or basalt")),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata or basalt")),
         }
     }
 }
@@ -389,6 +394,7 @@ impl ModelFiles {
     /// for the gateway, the adapters and the desktop, so a registered native pack is never parsed as a GGUF.
     pub fn open(path: &Path) -> Result<Self> {
         match EngineId::for_native_pack(path) {
+            Some(EngineId::Ninfer) => crate::ninfer::model_files(path),
             Some(EngineId::Strata) => crate::strata::native_model(path),
             Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
             _ => Self::from_gguf(path),
@@ -972,6 +978,124 @@ pub struct Tuning {
     /// length of its own is not given a guessed factor: pass the flags yourself in the extra arguments then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yarn_target: Option<u32>,
+    /// NInfer `--kv-dtype` word (for example `k8v4` or `bf16`). Unset keeps Plinth's `k8v4` when the build lists it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_dtype: Option<String>,
+    /// NInfer `--kv-capacity`: tokens in the device KV pool, or `auto`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_capacity: Option<ConversationCache>,
+    /// NInfer `--host-kv-mib`: host KV pool in MiB. Unset keeps the preset's value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_host_kv_mib: Option<u32>,
+    /// NInfer `--host-cache-mib`: a single host cache ceiling instead of the separate host pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_host_cache_mib: Option<u32>,
+    /// NInfer `--kv-headroom-mib`: headroom kept free when `--kv-capacity auto` sizes the pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_headroom_mib: Option<u32>,
+    /// NInfer CUDA graphs: unset/`true` keeps them on, `false` passes `--no-cuda-graph`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_cuda_graphs: Option<bool>,
+    /// NInfer `--cuda-graph-allowance-mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_cuda_graph_allowance_mib: Option<u32>,
+    /// NInfer `--disk-kv-path`: folder for the disk KV tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_disk_kv_path: Option<String>,
+    /// NInfer `--disk-kv-gib`: GiB cap for the disk KV tier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_disk_kv_gib: Option<u32>,
+    /// NInfer `--disk-kv-restore`: load the disk KV tier back on start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_disk_kv_restore: Option<bool>,
+    /// Optional KV ring cache, environment switch `NINFER_KV_RING` (only shown when the executable has the ring).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_ring: Option<bool>,
+    /// Optional KV ring window in tokens, environment switch `NINFER_KV_WINDOW`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_ring_window: Option<u32>,
+    /// Optional KV ring retrieval budget in tokens, environment switch `NINFER_KV_RETRIEVE`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_kv_ring_retrieve: Option<u32>,
+    /// NInfer `--default-max-tokens`. Unset keeps the preset's value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_default_max_tokens: Option<u32>,
+    /// NInfer `--default-reasoning-effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_reasoning_effort: Option<String>,
+    /// NInfer `--default-thinking-budget`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_thinking_budget: Option<u32>,
+    /// NInfer `--temperature`, stored as decimal text so the tuning record keeps exact equality.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_number_text")]
+    pub ninfer_temperature: Option<String>,
+    /// NInfer `--top-p`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_number_text")]
+    pub ninfer_top_p: Option<String>,
+    /// NInfer `--top-k`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_top_k: Option<u32>,
+    /// NInfer `--presence-penalty`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_number_text")]
+    pub ninfer_presence_penalty: Option<String>,
+    /// NInfer `--min-p`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "de_opt_number_text")]
+    pub ninfer_min_p: Option<String>,
+    /// NInfer `--greedy`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_greedy: Option<bool>,
+    /// NInfer `--structured-output`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_structured_output: Option<bool>,
+    /// NInfer `--vision`: unset follows the model component, `false` turns image input off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_vision: Option<bool>,
+    /// NInfer `--vision-residency` (`resident`, `overlay` or `cpu` as the build lists them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_vision_residency: Option<String>,
+    /// NInfer `--vision-max-merged`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_vision_max_merged: Option<u32>,
+    /// NInfer `--media-cache-mib`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_media_cache_mib: Option<u32>,
+    /// NInfer `--context-cache-policy` (`default` or `rolling`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_context_cache_policy: Option<String>,
+    /// NInfer `--max-shared-prefixes`; unset keeps 7, or 0 while the KV ring is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_max_shared_prefixes: Option<u32>,
+    /// NInfer `--derive-session-keys`: unset/`true` keeps it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_derive_session_keys: Option<bool>,
+    /// NInfer `--auto-long-anchors`: unset/`true` keeps it on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_auto_long_anchors: Option<bool>,
+    /// NInfer `--long-anchor-spacing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_long_anchor_spacing: Option<u32>,
+    /// NInfer `--draft-tokens` (MTP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_draft_tokens: Option<u32>,
+    /// NInfer `--mtp-attention-window`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ninfer_mtp_attention_window: Option<u32>,
+}
+
+fn de_opt_number_text<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Value {
+        Text(String),
+        Number(f64),
+    }
+    Ok(Option::<Value>::deserialize(d)?.map(|v| match v {
+        Value::Text(s) => s,
+        Value::Number(n) => format!("{n}"),
+    }))
 }
 
 impl Tuning {
@@ -1006,6 +1130,108 @@ impl Tuning {
         keep(&mut self.yarn_target, other.yarn_target);
         if other.devices.is_some() {
             self.devices = other.devices.clone();
+        }
+        if other.ninfer_kv_dtype.is_some() {
+            self.ninfer_kv_dtype = other.ninfer_kv_dtype.clone();
+        }
+        if other.ninfer_kv_capacity.is_some() {
+            self.ninfer_kv_capacity = other.ninfer_kv_capacity;
+        }
+        if other.ninfer_host_kv_mib.is_some() {
+            self.ninfer_host_kv_mib = other.ninfer_host_kv_mib;
+        }
+        if other.ninfer_host_cache_mib.is_some() {
+            self.ninfer_host_cache_mib = other.ninfer_host_cache_mib;
+        }
+        if other.ninfer_kv_headroom_mib.is_some() {
+            self.ninfer_kv_headroom_mib = other.ninfer_kv_headroom_mib;
+        }
+        if other.ninfer_cuda_graphs.is_some() {
+            self.ninfer_cuda_graphs = other.ninfer_cuda_graphs;
+        }
+        if other.ninfer_cuda_graph_allowance_mib.is_some() {
+            self.ninfer_cuda_graph_allowance_mib = other.ninfer_cuda_graph_allowance_mib;
+        }
+        if other.ninfer_disk_kv_path.is_some() {
+            self.ninfer_disk_kv_path = other.ninfer_disk_kv_path.clone();
+        }
+        if other.ninfer_disk_kv_gib.is_some() {
+            self.ninfer_disk_kv_gib = other.ninfer_disk_kv_gib;
+        }
+        if other.ninfer_disk_kv_restore.is_some() {
+            self.ninfer_disk_kv_restore = other.ninfer_disk_kv_restore;
+        }
+        if other.ninfer_kv_ring.is_some() {
+            self.ninfer_kv_ring = other.ninfer_kv_ring;
+        }
+        if other.ninfer_kv_ring_window.is_some() {
+            self.ninfer_kv_ring_window = other.ninfer_kv_ring_window;
+        }
+        if other.ninfer_kv_ring_retrieve.is_some() {
+            self.ninfer_kv_ring_retrieve = other.ninfer_kv_ring_retrieve;
+        }
+        if other.ninfer_default_max_tokens.is_some() {
+            self.ninfer_default_max_tokens = other.ninfer_default_max_tokens;
+        }
+        if other.ninfer_reasoning_effort.is_some() {
+            self.ninfer_reasoning_effort = other.ninfer_reasoning_effort.clone();
+        }
+        if other.ninfer_thinking_budget.is_some() {
+            self.ninfer_thinking_budget = other.ninfer_thinking_budget;
+        }
+        if other.ninfer_temperature.is_some() {
+            self.ninfer_temperature = other.ninfer_temperature.clone();
+        }
+        if other.ninfer_top_p.is_some() {
+            self.ninfer_top_p = other.ninfer_top_p.clone();
+        }
+        if other.ninfer_top_k.is_some() {
+            self.ninfer_top_k = other.ninfer_top_k;
+        }
+        if other.ninfer_presence_penalty.is_some() {
+            self.ninfer_presence_penalty = other.ninfer_presence_penalty.clone();
+        }
+        if other.ninfer_min_p.is_some() {
+            self.ninfer_min_p = other.ninfer_min_p.clone();
+        }
+        if other.ninfer_greedy.is_some() {
+            self.ninfer_greedy = other.ninfer_greedy;
+        }
+        if other.ninfer_structured_output.is_some() {
+            self.ninfer_structured_output = other.ninfer_structured_output;
+        }
+        if other.ninfer_vision.is_some() {
+            self.ninfer_vision = other.ninfer_vision;
+        }
+        if other.ninfer_vision_residency.is_some() {
+            self.ninfer_vision_residency = other.ninfer_vision_residency.clone();
+        }
+        if other.ninfer_vision_max_merged.is_some() {
+            self.ninfer_vision_max_merged = other.ninfer_vision_max_merged;
+        }
+        if other.ninfer_media_cache_mib.is_some() {
+            self.ninfer_media_cache_mib = other.ninfer_media_cache_mib;
+        }
+        if other.ninfer_context_cache_policy.is_some() {
+            self.ninfer_context_cache_policy = other.ninfer_context_cache_policy.clone();
+        }
+        if other.ninfer_max_shared_prefixes.is_some() {
+            self.ninfer_max_shared_prefixes = other.ninfer_max_shared_prefixes;
+        }
+        if other.ninfer_derive_session_keys.is_some() {
+            self.ninfer_derive_session_keys = other.ninfer_derive_session_keys;
+        }
+        if other.ninfer_auto_long_anchors.is_some() {
+            self.ninfer_auto_long_anchors = other.ninfer_auto_long_anchors;
+        }
+        if other.ninfer_long_anchor_spacing.is_some() {
+            self.ninfer_long_anchor_spacing = other.ninfer_long_anchor_spacing;
+        }
+        if other.ninfer_draft_tokens.is_some() {
+            self.ninfer_draft_tokens = other.ninfer_draft_tokens;
+        }
+        if other.ninfer_mtp_attention_window.is_some() {
+            self.ninfer_mtp_attention_window = other.ninfer_mtp_attention_window;
         }
     }
 
@@ -1063,6 +1289,47 @@ impl Tuning {
         if self.yarn_target.is_some() {
             v.push("yarn_target");
         }
+        macro_rules! field {
+            ($name:ident) => {
+                if self.$name.is_some() {
+                    v.push(stringify!($name));
+                }
+            };
+        }
+        field!(ninfer_kv_dtype);
+        field!(ninfer_kv_capacity);
+        field!(ninfer_host_kv_mib);
+        field!(ninfer_host_cache_mib);
+        field!(ninfer_kv_headroom_mib);
+        field!(ninfer_cuda_graphs);
+        field!(ninfer_cuda_graph_allowance_mib);
+        field!(ninfer_disk_kv_path);
+        field!(ninfer_disk_kv_gib);
+        field!(ninfer_disk_kv_restore);
+        field!(ninfer_kv_ring);
+        field!(ninfer_kv_ring_window);
+        field!(ninfer_kv_ring_retrieve);
+        field!(ninfer_default_max_tokens);
+        field!(ninfer_reasoning_effort);
+        field!(ninfer_thinking_budget);
+        field!(ninfer_temperature);
+        field!(ninfer_top_p);
+        field!(ninfer_top_k);
+        field!(ninfer_presence_penalty);
+        field!(ninfer_min_p);
+        field!(ninfer_greedy);
+        field!(ninfer_structured_output);
+        field!(ninfer_vision);
+        field!(ninfer_vision_residency);
+        field!(ninfer_vision_max_merged);
+        field!(ninfer_media_cache_mib);
+        field!(ninfer_context_cache_policy);
+        field!(ninfer_max_shared_prefixes);
+        field!(ninfer_derive_session_keys);
+        field!(ninfer_auto_long_anchors);
+        field!(ninfer_long_anchor_spacing);
+        field!(ninfer_draft_tokens);
+        field!(ninfer_mtp_attention_window);
         v
     }
 
@@ -1082,6 +1349,23 @@ impl Tuning {
             // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
             // other engines take; Plinth writes it only when the person set it.
             (EngineId::Basalt, _) => &["cache_type", "devices", "parallel"],
+            // NInfer takes its own flag family plus the shared request count, prefill chunk,
+            // drafting choice and graphics-card choice. Options that exist only in some builds
+            // (disk KV, vision residency, KV ring, ...) are gated by the build's own answers.
+            (EngineId::Ninfer, _) => &[
+                "parallel", "prefill", "drafting", "devices",
+                "ninfer_kv_dtype", "ninfer_kv_capacity", "ninfer_host_kv_mib", "ninfer_host_cache_mib",
+                "ninfer_kv_headroom_mib", "ninfer_cuda_graphs", "ninfer_cuda_graph_allowance_mib",
+                "ninfer_disk_kv_path", "ninfer_disk_kv_gib", "ninfer_disk_kv_restore",
+                "ninfer_kv_ring", "ninfer_kv_ring_window", "ninfer_kv_ring_retrieve",
+                "ninfer_default_max_tokens", "ninfer_reasoning_effort", "ninfer_thinking_budget",
+                "ninfer_temperature", "ninfer_top_p", "ninfer_top_k", "ninfer_presence_penalty",
+                "ninfer_min_p", "ninfer_greedy", "ninfer_structured_output",
+                "ninfer_vision", "ninfer_vision_residency", "ninfer_vision_max_merged", "ninfer_media_cache_mib",
+                "ninfer_context_cache_policy", "ninfer_max_shared_prefixes", "ninfer_derive_session_keys",
+                "ninfer_auto_long_anchors", "ninfer_long_anchor_spacing",
+                "ninfer_draft_tokens", "ninfer_mtp_attention_window",
+            ],
         }
     }
 
@@ -1100,7 +1384,7 @@ impl Tuning {
 
     /// The rules a saved profile's tuning must meet; the message names the field.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let ranges: [(&str, Option<u32>, u32, u32); 8] = [
+        let ranges: [(&str, Option<u32>, u32, u32); 24] = [
             ("batch", self.batch, 1, 65_536),
             ("threads", self.threads, 1, 1024),
             ("parallel", self.parallel, 1, 64),
@@ -1110,6 +1394,22 @@ impl Tuning {
             ("prefill", self.prefill, 1, 1_048_576),
             // the launch file's own rule for a context (launchfile.rs), so an extension is bounded by the same numbers
             ("yarn_target", self.yarn_target, 256, 4_194_304),
+            ("ninfer_host_kv_mib", self.ninfer_host_kv_mib, 0, 1_048_576),
+            ("ninfer_host_cache_mib", self.ninfer_host_cache_mib, 0, 1_048_576),
+            ("ninfer_kv_headroom_mib", self.ninfer_kv_headroom_mib, 0, 1_048_576),
+            ("ninfer_cuda_graph_allowance_mib", self.ninfer_cuda_graph_allowance_mib, 0, 1_048_576),
+            ("ninfer_disk_kv_gib", self.ninfer_disk_kv_gib, 1, 4096),
+            ("ninfer_kv_ring_window", self.ninfer_kv_ring_window, 1024, 1_048_576),
+            ("ninfer_kv_ring_retrieve", self.ninfer_kv_ring_retrieve, 0, 262_144),
+            ("ninfer_default_max_tokens", self.ninfer_default_max_tokens, 0, 4_194_304),
+            ("ninfer_thinking_budget", self.ninfer_thinking_budget, 0, 4_194_304),
+            ("ninfer_top_k", self.ninfer_top_k, 0, 100),
+            ("ninfer_vision_max_merged", self.ninfer_vision_max_merged, 1, 65_536),
+            ("ninfer_media_cache_mib", self.ninfer_media_cache_mib, 0, 1_048_576),
+            ("ninfer_max_shared_prefixes", self.ninfer_max_shared_prefixes, 0, 4096),
+            ("ninfer_long_anchor_spacing", self.ninfer_long_anchor_spacing, 0, 4_194_304),
+            ("ninfer_draft_tokens", self.ninfer_draft_tokens, 1, 15),
+            ("ninfer_mtp_attention_window", self.ninfer_mtp_attention_window, 0, 65_536),
         ];
         for (name, value, lo, hi) in ranges {
             if let Some(n) = value {
@@ -1121,6 +1421,42 @@ impl Tuning {
         if let Some(n) = self.conversation_cache_mib.and_then(ConversationCache::mib) {
             if n > 1_048_576 {
                 return Err("conversation_cache_mib must be between 0 and 1048576, or auto".into());
+            }
+        }
+        if let Some(n) = self.ninfer_kv_capacity.and_then(ConversationCache::mib) {
+            if !(1024..=4_194_304).contains(&n) {
+                return Err("ninfer_kv_capacity must be between 1024 and 4194304, or auto".into());
+            }
+        }
+        for (name, value, lo, hi) in [
+            ("ninfer_temperature", &self.ninfer_temperature, 0.0, 2.0),
+            ("ninfer_top_p", &self.ninfer_top_p, 0.0, 1.0),
+            ("ninfer_presence_penalty", &self.ninfer_presence_penalty, -2.0, 2.0),
+            ("ninfer_min_p", &self.ninfer_min_p, 0.0, 1.0),
+        ] {
+            if let Some(text) = value {
+                let n: f64 = text.trim().parse().map_err(|_| format!("{name} must be a number"))?;
+                if !n.is_finite() || n < lo || n > hi {
+                    return Err(format!("{name} must be between {lo} and {hi}"));
+                }
+            }
+        }
+        for (name, value) in [
+            ("ninfer_kv_dtype", &self.ninfer_kv_dtype),
+            ("ninfer_reasoning_effort", &self.ninfer_reasoning_effort),
+            ("ninfer_vision_residency", &self.ninfer_vision_residency),
+            ("ninfer_context_cache_policy", &self.ninfer_context_cache_policy),
+        ] {
+            if let Some(text) = value {
+                let word = text.trim();
+                if word.is_empty() || word.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                    return Err(format!("{name} must be one word"));
+                }
+            }
+        }
+        if let Some(path) = &self.ninfer_disk_kv_path {
+            if path.trim().is_empty() || path.chars().any(|c| c.is_control()) || path.chars().count() > 1024 {
+                return Err("ninfer_disk_kv_path must be a non-empty path without control characters".into());
             }
         }
         Ok(())
@@ -1611,6 +1947,12 @@ pub mod extra_args {
         "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--device", "--gpu", "--vision",
     ];
     const POLYSTRATA_OWNED: &[&str] = &["--model", "--device", "--gpu"];
+    /// NInfer's network, identity, Web UI, CORS and request-log paths belong to the launcher. Inference and memory
+    /// settings stay overridable, because NInfer accepts the last value on its command line.
+    const NINFER_OWNED: &[&str] = &[
+        "--host", "--port", "--model-id", "--api-key", "--no-webui", "--webui-mcp-proxy", "--cors",
+        "--stats-port", "--request-log-jsonl", "--request-log-keep", "--request-log-max-mib",
+    ];
 
     /// Whether the person's own extra arguments name the thinking level the engine takes at start: `--reasoning-effort
     /// <level>`, or the `--reasoning-effort=<level>` spelling.
@@ -1644,6 +1986,7 @@ pub mod extra_args {
     pub fn owned_flags(engine: EngineId) -> &'static [&'static str] {
         match engine {
             EngineId::LlamaCpp => LLAMA_OWNED,
+            EngineId::Ninfer => NINFER_OWNED,
             EngineId::Strata => STRATA_OWNED,
             EngineId::Polystrata => POLYSTRATA_OWNED,
             EngineId::Basalt => &[],
