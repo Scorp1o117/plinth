@@ -347,14 +347,14 @@ where
     }
 
     pub(crate) fn stage(&self, caller: &Window, req: super::Draft, id: String) -> Result<String> {
+        let mut state = self.authorize(caller)?;
+        // An authorized replacement revokes any earlier confirmation before text validation or
+        // the fallible profile read. Unauthorized callers return before touching the old slot.
+        let generation = self.main.session.invalidate()?;
+        state.slot = None;
         if req.text.contains('\0') || diag::contains_known_secret(&req.text) {
             return Err(super::INVALID);
         }
-        let mut state = self.authorize(caller)?;
-        // Revoke any earlier confirmation before the fallible profile read. If the
-        // replacement fails, its old receipt must not stay live after the slot is gone.
-        let generation = self.main.session.invalidate()?;
-        state.slot = None;
         let profile = self.main.session.locked(|store| super::preview_profile(store, &req.key_ref))?;
         let turn = self.main.session.prepare_with_generation(generation, &profile, req.text)?;
         https::destination(&turn.endpoint)?;

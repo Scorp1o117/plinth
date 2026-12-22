@@ -773,6 +773,8 @@ fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
     });
     assert_eq!(result, Err("byok_after_handoff"));
     assert_failed_replacement_blocks_old_confirmation();
+    assert_rejected_replacement_text_revokes_old_confirmation("nul\0text".into());
+    assert_rejected_replacement_text_revokes_old_confirmation(format!("known {KEY}"));
 }
 
 #[test]
@@ -1373,6 +1375,72 @@ fn assert_failed_replacement_blocks_old_confirmation() {
     assert!(host.cancel(&owner, "new").is_err());
 }
 
+fn assert_rejected_replacement_text_revokes_old_confirmation(text: String) {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let live_slot: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let presenter_entered = entered.clone();
+    let presenter_release = release.clone();
+    let presenter_live = live_slot.clone();
+    let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
+        if confirmations.fetch_add(1, Ordering::SeqCst) == 0 {
+            *presenter_live.lock().unwrap() = Some(live);
+            presenter_entered.wait();
+            presenter_release.wait();
+        } else {
+            assert!(live());
+        }
+        Some(doc.to_vec())
+    }));
+    host.stage(&owner, turn_draft(&profile), "old".into()).unwrap();
+    let old_generation = *session.generation.borrow();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_review = posted.clone();
+    let host_review = host.clone();
+    let owner_review = owner.clone();
+    std::thread::scope(|scope| {
+        let review = scope.spawn(move || {
+            host_review.review_with(&owner_review, "old", move |_, _, _| {
+                let posted = posted_review;
+                Ok(move || {
+                    posted.fetch_add(1, Ordering::SeqCst);
+                    Ok((200, answer("old-must-not-send").into_bytes()))
+                })
+            })
+        });
+        entered.wait();
+        let live = live_slot.lock().unwrap().clone().expect("old confirmation did not expose live");
+        assert!(live());
+        let rejected = host.stage(&owner, super::super::Draft { key_ref: profile.key_ref.clone(), text }, "rejected".into());
+        let live_after = live();
+        let generation_after = *session.generation.borrow();
+        let old_unaddressable = host.cancel(&owner, "old").is_err();
+        release.wait();
+        let review_result = review.join().unwrap();
+        assert_eq!(rejected, Err(super::INVALID));
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "rejected replacement must not send the old confirmation");
+        assert_eq!(review_result, Err(CANCELLED));
+        assert!(!live_after, "rejected replacement must revoke the old confirmation");
+        assert_eq!(generation_after, old_generation + 1);
+        assert!(old_unaddressable, "rejected replacement must leave the old ticket unaddressable");
+    });
+    host.stage(&owner, turn_draft(&profile), "new".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+}
+
+#[test]
+fn host_turns_rejected_replacement_text_revokes_old_confirmation_without_send() {
+    assert_rejected_replacement_text_revokes_old_confirmation("nul\0text".into());
+    assert_rejected_replacement_text_revokes_old_confirmation(format!("known {KEY}"));
+}
+
 fn assert_unauthorized_stage_does_not_change_existing_turn() {
     let (_dir, session, profile) = lifecycle_session();
     let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
@@ -1382,6 +1450,8 @@ fn assert_unauthorized_stage_does_not_change_existing_turn() {
     let forged = Window::main("main", 42).unwrap();
     assert!(!main.owner.same(&forged));
     assert_eq!(host.stage(&forged, turn_draft(&profile), "forged".into()), Err(STALE));
+    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: "nul\0text".into() }, "forged-nul".into()), Err(STALE));
+    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: format!("known {KEY}") }, "forged-secret".into()), Err(STALE));
     assert_eq!(host.close(&forged), Err(STALE));
     assert_eq!(host.cancel(&forged, "kept"), Err(STALE));
     assert_eq!(host.review_with(&forged, "kept", never), Err(STALE));
