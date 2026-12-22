@@ -145,6 +145,19 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 请求——它会停掉整个网关。
 流式命令与恢复检查见 `docs/cli-for-agents.md`；这些步骤针对上面的本地 llama.cpp 实例，不代表所有引擎。
 
+**聊天和嵌入同时使用。** 同一个网关里已经加载的独立 embedding 实例（llama.cpp 示例中其定义启用了
+`launch.embedding: true`）可以在两条聊天流运行时处理 `/v1/embeddings`。从 `GET /v1/models` 取出它的实际 `id`
+（它的 `alias`，或可选的 `model_alias`）填进 `model`。记录的检查在两条聊天流仍活跃时向同一个网关发送了这个请求：
+
+    curl -s "$GATEWAY_URL/v1/embeddings" -H 'Content-Type: application/json' \
+      -d '{"model":"embed","input":"Plinth three-way overlap check"}'
+
+`GATEWAY_URL` 用 `plinth serve --instances` 打印的基地址。200 JSON 响应的向量在 `data[0].embedding`，响应的 `model`
+标明路由到的实例；向量长度由模型自己决定——记录的检查中 EmbeddingGemma Q3_K 是 768 维，不是其他模型的固定值。两路
+聊天流仍在输出时，`/v1/models` 中三个实例的 id 都保持 `loaded:true`，两路聊天继续收到 `[DONE]`。同时加载只是共驻；
+真正的并发是在这两条聊天流活跃期间发出这条嵌入请求。是否支持以及向量维度都取决于引擎和模型：这些步骤只覆盖上面的
+本地 llama.cpp CPU 实例，不代表所有引擎或 GPU，也不承诺速度或自主编排。
+
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。

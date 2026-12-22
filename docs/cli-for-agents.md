@@ -306,6 +306,24 @@ stream can continue and the other instance keeps running; restart only that alia
 `plinth instance start agent --json` when needed. Do not use `plinth stop` to cancel one client request — it stops the
 gateway itself. These steps cover the two local llama.cpp instances above, not every engine.
 
+**Using a loaded embedding instance alongside two chat streams (local llama.cpp instances).**
+
+A separate instance configured for embeddings (`launch.embedding: true` in its llama.cpp definition) must already be
+loaded; take its actual `id` from `GET /v1/models` (its `alias`, or optional `model_alias`). While the two chat streams
+above are still receiving chunks, send this minimal request to the same local gateway:
+
+    curl -s "$GATEWAY_URL/v1/embeddings" -H 'Content-Type: application/json' \
+      -d '{"model":"embed","input":"Plinth three-way overlap check"}'
+
+Replace `embed` with the embedding instance's printed `id`; the recorded check used `embed`, returned HTTP 200 JSON
+with the vector in `data[0].embedding` and the response `model` naming that instance, and produced a 768-element vector
+for the EmbeddingGemma Q3_K instance. The length is that model's own dimension, not a fixed constant; check
+`data[0].embedding` is an array and judge success from the status/model, not from a hardcoded length. Both chat streams
+still reach `[DONE]`, and `/v1/models` keeps all three instances' ids `loaded:true`. Three loaded instances are only
+co-resident; actual concurrency is the overlap of the active chat streams with this embedding request. Support and
+dimensions belong to the engine/model; this was verified on the local llama.cpp CPU instances above, not every engine
+or GPU, and it makes no speed or autonomous-orchestration claim.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until

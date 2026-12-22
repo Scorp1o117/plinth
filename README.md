@@ -149,6 +149,22 @@ continue, the other instance keeps running, and `plinth instance start <alias>` 
 Do not use `plinth stop` to cancel one request — it stops the gateway. The streaming commands and recovery checks are
 in `docs/cli-for-agents.md`; they describe the local llama.cpp instances above, not every engine.
 
+**Chat plus embeddings at once.** A separate embedding instance already loaded in the same gateway (for the
+llama.cpp example, its definition has `launch.embedding: true`) can serve `/v1/embeddings` while the two chat streams
+are running. Take its actual `id` from `GET /v1/models` (its `alias`, or optional `model_alias`) and put that id in
+`model`. The recorded check sent this request to the same gateway while both chats were still active:
+
+    curl -s "$GATEWAY_URL/v1/embeddings" -H 'Content-Type: application/json' \
+      -d '{"model":"embed","input":"Plinth three-way overlap check"}'
+
+Use the base URL printed by `plinth serve --instances` for `GATEWAY_URL`. A 200 JSON response carries the vector in
+`data[0].embedding` and the response `model` names the routed instance; its length is the model's own dimension — 768
+for the EmbeddingGemma Q3_K instance in the recorded check, not a fixed value for other models. While both chat streams
+are still receiving chunks, `/v1/models` keeps all three instances' ids `loaded:true` and both chats continue to `[DONE]`.
+Loaded together is only co-residency; actual concurrency is sending this embedding request while the chat streams are
+active. Support and dimensions belong to the engine/model: these steps cover the local llama.cpp CPU instances above,
+not every engine or GPU, and promise no speed or autonomous orchestration.
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
