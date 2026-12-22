@@ -128,6 +128,13 @@ model while another request is being answered: that request gets `409 switch_bus
 length of a switch any request for another model gets `409 another_model_loading`, also with `Retry-After`. The switch
 can be turned off in the settings ("Switch models when a request asks for another one").
 
+**Several models at once.** To keep two or more registered local instances running behind one gateway, write their
+definitions with `plinth instance create`, start the gateway in instance mode with `plinth serve --instances`, and start
+each alias with `plinth instance start <alias>`; starting one instance leaves the others running. `GET /v1/models`
+lists every name that routes (each instance's alias and optional `model_alias`); put that name in `model` to choose the
+instance. The desktop app keeps its single-workspace-model flow; the full recipe is in
+[`docs/cli-for-agents.md`](docs/cli-for-agents.md).
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
