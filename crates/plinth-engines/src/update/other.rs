@@ -368,9 +368,10 @@ fn checked_strata_engine_version(row: &Value) -> std::result::Result<&str, &'sta
 }
 
 /// Select the unique latest compatible Qwen4 engine row for `backend` on `platform`, using
-/// the existing version comparison instead of feed order. Missing rows, same-version
-/// ambiguity, unknown ordering and malformed matching rows are errors; no candidate is
-/// invented and no older package is guessed as a fallback.
+/// Strata's component version order (semantic precedence for prereleases and four-part
+/// revisions) instead of feed order. Missing rows, same-version ambiguity, unknown ordering
+/// and malformed matching rows are errors; no candidate is invented and no older package is
+/// guessed as a fallback.
 fn select_strata_engine_package<'a>(feed: &'a Value, backend: Backend, platform: crate::platform::HostPlatform) -> Result<&'a Value> {
     let plat_word = if platform == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
     let matches: Vec<&Value> = feed
@@ -392,7 +393,7 @@ fn select_strata_engine_package<'a>(feed: &'a Value, backend: Backend, platform:
     }
     for i in 1..candidates.len() {
         for j in 0..i {
-            match crate::update::issues::compare_versions(candidates[i].1, candidates[j].1) {
+            match crate::strata::packages::component_order(candidates[i].1, candidates[j].1) {
                 Some(std::cmp::Ordering::Equal) => {
                     return Err(Error::Unsupported(format!(
                         "The Strata feed lists more than one Qwen4 engine package for the {plat_word} {} build at version {}; refusing to guess.",
@@ -411,7 +412,7 @@ fn select_strata_engine_package<'a>(feed: &'a Value, backend: Backend, platform:
     }
     let (mut best, mut best_version) = candidates[0];
     for &(row, version) in &candidates[1..] {
-        if crate::update::issues::compare_versions(version, best_version) == Some(std::cmp::Ordering::Greater) {
+        if crate::strata::packages::component_order(version, best_version) == Some(std::cmp::Ordering::Greater) {
             best = row;
             best_version = version;
         }
@@ -3575,6 +3576,50 @@ mod tests {
             let err = select_strata_engine_package(&bad_feed, Backend::Cuda13, win).unwrap_err().to_string();
             assert!(err.contains("invalid or incomplete Qwen4 engine package") && err.contains(why), "{field}: {err}");
         }
+    }
+
+    #[test]
+    fn strata_final_versions_outrank_same_version_prereleases_in_both_feed_orders() {
+        use crate::platform::HostPlatform;
+        let win = HostPlatform::Windows;
+        let row = |version: &str, name_version: Option<&str>| {
+            let mut r = unified_hip_row();
+            r["version"] = serde_json::json!(version);
+            r["url"] = serde_json::json!(format!(
+                "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-{}-windows-x86_64-hip.tar.gz",
+                name_version.unwrap_or(version)
+            ));
+            r
+        };
+        // Same base version: 0.1.89-rc.1 must not outrank the final 0.1.89 in either feed order.
+        let rc = row("0.1.89-rc.1", None);
+        let final_release = row("0.1.89", None);
+        for packages in [vec![rc.clone(), final_release.clone()], vec![final_release.clone(), rc.clone()]] {
+            let feed = serde_json::json!({"shape_engines": {"packages": packages}});
+            let chosen = select_strata_engine_package(&feed, Backend::HipRdna4, win).unwrap();
+            assert_eq!(chosen["version"], "0.1.89", "the unique comparable final release wins over its RC: {chosen}");
+            assert_eq!(chosen["url"], UNIFIED_HIP_URL);
+        }
+        // The four-part numeric revision is compared by the Strata component order, not as an
+        // RC suffix: 0.1.75.1 is a final revision above 0.1.75-rc.1.
+        let four_part = row("0.1.75.1", None);
+        let rc_short = row("0.1.75-rc.1", None);
+        for packages in [vec![rc_short.clone(), four_part.clone()], vec![four_part.clone(), rc_short.clone()]] {
+            let feed = serde_json::json!({"shape_engines": {"packages": packages}});
+            let chosen = select_strata_engine_package(&feed, Backend::HipRdna4, win).unwrap();
+            assert_eq!(chosen["version"], "0.1.75.1", "component_order keeps four-part final revisions above RC: {chosen}");
+        }
+        // Same-version different identity is still an ambiguity, including duplicate RC rows.
+        let duplicate_rc = serde_json::json!({"shape_engines": {"packages": [rc.clone(), rc.clone()]}});
+        let err = select_strata_engine_package(&duplicate_rc, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("more than one Qwen4 engine package") && err.contains("refusing to guess"), "{err}");
+        // Unorderable versions are still refused (kept from the selector's existing constraints).
+        let unordered = serde_json::json!({"shape_engines": {"packages": [
+            row("0.1.89", None),
+            row("b12971", None),
+        ]}});
+        let err = select_strata_engine_package(&unordered, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("cannot be ordered") && err.contains("refusing to guess"), "{err}");
     }
 
     #[test]
