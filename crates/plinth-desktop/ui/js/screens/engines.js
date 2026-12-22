@@ -183,13 +183,39 @@ function engineFolders() {
   </div>`;
 }
 
+const POINTER_NOTES = {
+  active: {
+    absent: 'engines.pointer.active_absent',
+    broken: 'engines.pointer.active_broken',
+    missing: 'engines.pointer.active_missing',
+  },
+  previous: {
+    absent: 'engines.pointer.previous_absent',
+    broken: 'engines.pointer.previous_broken',
+    missing: 'engines.pointer.previous_missing',
+    same_as_active: 'engines.pointer.previous_same_as_active',
+  },
+};
+function pointerNotes(e) {
+  const keys = [];
+  const active = POINTER_NOTES.active[e?.active_state];
+  if (active) keys.push(active);
+  const previous = POINTER_NOTES.previous[e?.previous_state];
+  if (previous) keys.push(previous);
+  return keys;
+}
+function pointerAbnormal(e) {
+  return ['missing', 'broken'].includes(e?.active_state)
+    || ['missing', 'broken', 'same_as_active'].includes(e?.previous_state);
+}
+
 /** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
 function installedBuildsCard() {
   if (!(S.engines || []).length) return '';
   const rows = S.engines.map((e) => {
     const { builds, isArray, incomplete } = parseBuilds(e?.builds);
     return { e, builds, unavailable: !isArray && !!e?.installed, incomplete };
-  }).filter(({ e, builds }) => e?.installed || builds.length);
+  }).filter(({ e, builds }) => e?.installed || builds.length || pointerAbnormal(e));
   const body = rows.map(({ e, builds, unavailable, incomplete }) => {
     const roles = buildRoles(builds);
     const list = builds.map((b, i) => {
@@ -200,6 +226,7 @@ function installedBuildsCard() {
     const notes = [];
     if (incomplete) notes.push(th('engines.installed_builds_incomplete'));
     if (!builds.length && !incomplete) notes.push(th(unavailable ? 'engines.installed_builds_unavailable' : 'engines.installed_builds_none'));
+    for (const key of pointerNotes(e)) notes.push(th(key));
     return `<div class="eng-installed-row" data-engine="${esc(e.id || '')}">
       <p class="t-item">${esc(e.name || ENGINE_NAME[e.id] || e.id || t('common.unknown'))}</p>
       ${list ? `<ul class="eng-build-list">${list}</ul>` : ''}

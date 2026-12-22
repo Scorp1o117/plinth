@@ -137,7 +137,32 @@ fn level(l: SupportLevel) -> &'static str {
 pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Value {    let (role, name) = ("specialist", label(id));
     let Ok(a) = make_with_scan(app, root, id, true) else { return json!({ "id": id.as_str(), "name": name, "role": role, "installed": false, "note": Value::Null, "size_mb": 0 }) };
     let sup = a.probe_support(facts);
-    let installed = installed_for(a.as_ref(), facts);
+    let lib = EngLibrary::new(root);
+    let pointer_read = plinth_engines::active::read_state(&lib, id);
+    let built: Vec<InstalledBuild> = a.installed();
+    let folders: Vec<String> = built.iter().map(plinth_engines::active::dir_name).collect();
+    let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
+    let reading = match &pointer_read {
+        plinth_engines::active::PointerRead::Absent => roles::Reading::Absent,
+        plinth_engines::active::PointerRead::Broken => roles::Reading::Broken,
+        plinth_engines::active::PointerRead::Present(pointer) => roles::Reading::Present {
+            active: pointer.active.as_str(),
+            previous: pointer.previous.as_deref(),
+        },
+    };
+    let assessment = roles::assess(&folder_refs, reading);
+    let active_state = assessment.active_state;
+    let previous_state = assessment.previous_state;
+    let role_rows = assessment.roles;
+    let wanted = a.recommend_build(facts);
+    let mut installed = Vec::new();
+    let mut builds_json = Vec::new();
+    for (b, role) in built.into_iter().zip(role_rows) {
+        if wanted.is_none() || install::usable_build(id, facts, b.build.backend) {
+            builds_json.push(engine_list_build_entry_json(&b, role));
+            installed.push(b);
+        }
+    }
     // The builds, and the folders that hold an engine-shaped executable but are not (yet) usable, in one scan: a folder someone
     // pointed Plinth at is listed with what to fix instead of being silently left out (issue #124).
     let (builds, rejected) = a.discover_with_rejected();
@@ -146,15 +171,6 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         super::engine::found_json(&f, linked)
     }).collect();
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
-    let lib = EngLibrary::new(root);
-    let pointer = if installed.is_empty() { None } else { plinth_engines::active::read(&lib, id) };
-    let folders: Vec<String> = installed.iter().map(plinth_engines::active::dir_name).collect();
-    let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
-    let role_rows = roles::flags(
-        &folder_refs,
-        pointer.as_ref().map(|p| (p.active.as_str(), p.previous.as_deref())),
-    );
-    let builds_json: Vec<Value> = installed.iter().zip(role_rows).map(|(b, role)| engine_list_build_entry_json(b, role)).collect();
     // A shared control bundle alone is not a downloadable engine (#307).
     let plan = if id == EngineId::Ninfer {
         install_plan_for(&lib, id, facts).ok()
@@ -178,6 +194,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "id": id.as_str(), "name": name, "role": role, "note": note,
         "build": installed.first().map(|b| format!("{} {} · {}", name, b.build.version, b.build.backend.label())).unwrap_or_default(),
         "builds": builds_json,
+        "active_state": active_state, "previous_state": previous_state,
         "size_mb": missing / 1_000_000, "needs_convert": id != EngineId::Polystrata, "installed": !installed.is_empty(),
         "draft_vocab": draft_vocab,
         "ram": ram_json(id, ram_now(id)),

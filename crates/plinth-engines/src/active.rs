@@ -30,9 +30,34 @@ fn path(lib: &Library, engine: EngineId) -> PathBuf {
     lib.engines_dir(engine).join(FILE)
 }
 
+/// What reading `active.json` found: no file, an unreadable/malformed file, or a parsed pointer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PointerRead {
+    Absent,
+    Broken,
+    Present(ActivePointer),
+}
+
 /// The pointer, or `None` when there is none or it cannot be read.
 pub fn read(lib: &Library, engine: EngineId) -> Option<ActivePointer> {
-    serde_json::from_slice(&std::fs::read(path(lib, engine)).ok()?).ok()
+    match read_state(lib, engine) {
+        PointerRead::Present(pointer) => Some(pointer),
+        PointerRead::Absent | PointerRead::Broken => None,
+    }
+}
+
+/// Reads `active.json` once and distinguishes absent, broken, and present pointers.
+pub fn read_state(lib: &Library, engine: EngineId) -> PointerRead {
+    let file = path(lib, engine);
+    let bytes = match std::fs::read(&file) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return PointerRead::Absent,
+        Err(_) => return PointerRead::Broken,
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(pointer) => PointerRead::Present(pointer),
+        Err(_) => PointerRead::Broken,
+    }
 }
 
 /// Writes the pointer atomically (temp file, then rename).
@@ -218,5 +243,22 @@ mod tests {
         assert!(!lib.engines_dir(EngineId::LlamaCpp).join("active.json.tmp").exists());
         std::fs::write(lib.engines_dir(EngineId::LlamaCpp).join("active.json"), b"{broken").unwrap();
         assert!(read(&lib, EngineId::LlamaCpp).is_none());
+    }
+
+    #[test]
+    fn read_state_distinguishes_absent_broken_and_present() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        assert_eq!(read_state(&lib, EngineId::Basalt), PointerRead::Absent);
+        std::fs::create_dir_all(lib.engines_dir(EngineId::Basalt)).unwrap();
+        std::fs::write(lib.engines_dir(EngineId::Basalt).join("active.json"), b"{broken").unwrap();
+        assert_eq!(read_state(&lib, EngineId::Basalt), PointerRead::Broken);
+        assert!(write(&lib, EngineId::Basalt, "b3-cuda13", None, "refuse broken pointer").is_err(), "Basalt write keeps refusing an unreadable pointer");
+
+        // A separate library proves normal write/read without touching the broken-pointer protection.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_lib = Library::new(fresh.path());
+        let pointer = write(&fresh_lib, EngineId::Basalt, "b2-cuda13", Some("b1-cuda12"), "test").unwrap();
+        assert_eq!(read_state(&fresh_lib, EngineId::Basalt), PointerRead::Present(pointer));
     }
 }
