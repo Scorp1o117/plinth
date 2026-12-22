@@ -157,6 +157,121 @@ class Author(unittest.TestCase):
             self.assertEqual(engine.read_bytes(), b"inert data")
             self.assertEqual(list(alice.iterdir()), [])
 
+    def test_market_bound_profiles_isolated_across_update_withdraw_and_unbind(self):
+        root = TOOL.resolve().parents[2]
+        with patch.object(sys, "path", [str(root), *sys.path]):
+            catalog = import_module("scripts.plugin_market.private_catalog")
+        binding_script = TOOL.with_name("binding.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            catalog_dir = directory / "private catalog"
+            profile_a, profile_b = directory / "profile-a", directory / "profile-b"
+            profile_a.mkdir()
+            profile_b.mkdir()
+            files = {
+                profile_a: (directory / "inert-a", b"inert A, never run"),
+                profile_b: (directory / "inert-b", b"inert B, never run"),
+            }
+            for path, content in files.values():
+                path.write_bytes(content)
+            file_info = {profile: (path, content, path.stat())
+                         for profile, (path, content) in files.items()}
+
+            raw1 = self.raw
+            digest1 = sha256(raw1).hexdigest()
+            package2 = json.loads(json.dumps(self.package))
+            package2["version"] = "2.0.0"
+            raw2 = call("export", {"package": package2, "local": {}})
+            digest2 = sha256(raw2).hexdigest()
+            params = {"build": "/synthetic/build", "model": "/synthetic/model.gguf",
+                      "port": 9300, "format": "gguf", "context": 2048, "gpu_layers": 0}
+            params_arg = json.dumps(params)
+
+            def market(*args, data=b""):
+                return subprocess.run(
+                    [sys.executable, "-IBS", catalog.__file__, str(catalog_dir),
+                     *map(str, args)], input=data, capture_output=True,
+                    timeout=15, cwd=cwd)
+
+            def market_ok(*args, data=b""):
+                proc = market(*args, data=data)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            def binding_cmd(*args):
+                return subprocess.run(
+                    [sys.executable, "-IBS", str(binding_script), *map(str, args)],
+                    input=b"", capture_output=True, timeout=15, cwd=cwd)
+
+            def check(profile):
+                path = file_info[profile][0]
+                proc = binding_cmd("check", profile, digest1, path)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+            def assert_files_unchanged():
+                for path, content, info in file_info.values():
+                    self.assertEqual(path.read_bytes(), content)
+                    now = path.stat()
+                    self.assertEqual((now.st_dev, now.st_ino, now.st_size,
+                                      now.st_mtime_ns),
+                                     (info.st_dev, info.st_ino, info.st_size,
+                                      info.st_mtime_ns))
+
+            market_ok("init")
+            share1 = market_ok("submit", "alice", digest1, data=raw1)["share"]
+            self.assertEqual(share1, "alice/firefly-demo@1.0.0")
+            for profile, (path, content) in files.items():
+                self.assertEqual(list(profile.iterdir()), [])
+                preview = market_ok("preview", profile, path, share1, params_arg)
+                self.assertNotIn("start_confirmation", preview)
+                self.assertTrue(Path(preview["local"]["path"]).samefile(path))
+                imported = market_ok("import", profile, path, share1, params_arg,
+                                     "--confirm", preview["confirmation"])
+                self.assertEqual((imported["bound"], imported["sha256"],
+                                  imported["trust"]), (True, digest1, "external"))
+                self.assertNotIn("start_confirmation", imported)
+            expected = check(profile_a)
+            self.assertEqual(expected, check(profile_b))
+            self.assertEqual((expected["bound"], expected["id"], expected["version"],
+                              expected["sha256"], expected["trust"], expected["support"]),
+                             (True, "firefly-demo", "1.0.0", digest1,
+                              "external", "unknown"))
+            assert_files_unchanged()
+            for profile in (profile_a, profile_b):
+                self.assertEqual([entry.name for entry in profile.iterdir()],
+                                 [".plinth-engine-bindings-v1"])
+
+            # Catalog update and withdrawal of the bound version must not
+            # silently rebind either independent configuration.
+            share2 = market_ok("submit", "alice", digest2, data=raw2)["share"]
+            self.assertEqual(share2, "alice/firefly-demo@2.0.0")
+            self.assertEqual(check(profile_a), expected)
+            self.assertEqual(check(profile_b), expected)
+            assert_files_unchanged()
+            self.assertEqual(market_ok("withdraw", "alice", share1),
+                             {"withdrawn": share1})
+            self.assertEqual(check(profile_a), expected)
+            self.assertEqual(check(profile_b), expected)
+            assert_files_unchanged()
+
+            # Explicit unbind clears only A; B stays bound and both inert files
+            # and the catalog stay untouched.
+            revoked = binding_cmd("revoke", profile_a, digest1, "--confirm")
+            self.assertEqual(revoked.returncode, 0, revoked.stderr)
+            self.assertEqual(json.loads(revoked.stdout),
+                             {"bound": False, "sha256": digest1})
+            no_a = binding_cmd("check", profile_a, digest1, file_info[profile_a][0])
+            self.assertNotEqual(no_a.returncode, 0)
+            self.assertEqual(no_a.stdout, b"")
+            self.assertIn(b"no active binding", no_a.stderr)
+            self.assertNotIn(b"Traceback", no_a.stderr)
+            self.assertEqual(check(profile_b), expected)
+            assert_files_unchanged()
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_closed_schema(self):
         for data in [b"[]", b"\xff", b"{" * 17000, b"[" * 1200,
                      self.raw.replace(b'"schema":1', b'"schema":1,"schema":1'),
