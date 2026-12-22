@@ -22,6 +22,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::custom::Description;
 use super::custom_binding::{
@@ -120,6 +121,15 @@ pub struct HostBindingOffer {
     pub summary: HostBindingSummary,
 }
 
+/// Process-local monotonic ordering shared by confirmation issuance and explicit session
+/// revocation. It stores no binding data and is not persistent; it only lets revocations
+/// reject confirmations issued before the revocation while accepting confirmations issued after.
+static NEXT_BINDING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_binding_sequence() -> u64 {
+    NEXT_BINDING_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+}
+
 /// One completed read-only confirmation bound to the window instance that performed it.
 /// It contains no path in its public surface and never registers, authorizes, executes or
 /// persists anything by itself; an explicit independent consent through the session
@@ -129,6 +139,7 @@ pub struct ConfirmedHostBinding {
     confirmed: ConfirmedLocalBinding,
     window_label: String,
     window_generation: u64,
+    issued_sequence: u64,
 }
 
 impl fmt::Debug for ConfirmedHostBinding {
@@ -164,6 +175,12 @@ impl ConfirmedHostBinding {
 
     pub fn window_generation(&self) -> u64 {
         self.window_generation
+    }
+
+    /// Process-local issuance order used by the session registration layer to invalidate
+    /// confirmations that predate an explicit revocation. Numeric and non-sensitive.
+    pub(crate) fn issued_sequence(&self) -> u64 {
+        self.issued_sequence
     }
 }
 
@@ -449,6 +466,10 @@ impl HostBindingSession {
         current_description_json: &str,
         current_format: ModelFormat,
     ) -> Result<ConfirmedHostBinding, HostBindingError> {
+        // Reserve the ordering point before rechecking. If a revoke happens while this
+        // confirmation is being computed, its sequence is earlier than the revoke's watermark
+        // and the registration layer rejects it; confirmations started after a revoke sort after.
+        let issued_sequence = next_binding_sequence();
         let sync = self.sync_window(window)?;
         if matches!(sync, WindowSync::Reopened) {
             return Err(HostBindingError::StaleWindow);
@@ -480,6 +501,7 @@ impl HostBindingSession {
             confirmed,
             window_label: window.label().to_string(),
             window_generation: window.generation(),
+            issued_sequence,
         })
     }
 

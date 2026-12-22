@@ -10,11 +10,15 @@
 //! * Only [`SessionBindingRegistration::register`] with the separate, explicit
 //!   [`RegistrationConsent::Explicit`] commits it to memory, and only while that exact window
 //!   generation is current.
-//! * [`SessionBindingRegistration::revoke`] explicitly withdraws it;
+//! * [`SessionBindingRegistration::revoke`] explicitly withdraws it and advances a revocation
+//!   watermark tied to the shared confirmation ordering, so previously issued but unconsumed
+//!   confirmations are invalidated too and a fresh confirmation/recheck is required;
 //!   [`SessionBindingRegistration::destroy`] clears everything for that window incarnation.
+//! * Offers are opaque credentials bound to their issuing session identity; register/cancel
+//!   reject an offer from another session without changing local pending/registered state.
 //! * A newer generation of the same label never inherits old pending/registered state; an
 //!   older generation, another window label, stale offer or confirmation from a previous/
-//!   destroyed generation is rejected without disturbing newer state.
+//!   destroyed/revoked generation is rejected without disturbing newer state.
 //! * Cancelling a pending registration, declining consent, or a failed confirmation never
 //!   registers anything.
 //!
@@ -26,10 +30,19 @@
 //! engine ids, arguments and confirmation tokens.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::custom_binding::BindingSupport;
-use super::custom_binding_host::{ConfirmedHostBinding, HostWindow};
+use super::custom_binding_host::{next_binding_sequence, ConfirmedHostBinding, HostWindow};
 use super::ModelFormat;
+
+/// Process-local unique identity for one in-memory registration session instance. It is not
+/// persisted and no registry maps it back to a session.
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_session_id() -> u64 {
+    NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst)
+}
 
 /// Explicit registration consent, independent from the read-only binding confirmation.
 /// A confirmation or prepared offer never registers without this separate explicit value.
@@ -41,13 +54,25 @@ pub enum RegistrationConsent {
     Declined,
 }
 
-/// Opaque identifier for one staged (not yet registered) confirmation offer. Numeric only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RegistrationOffer(u64);
+/// Opaque credential for one staged (not yet registered) confirmation offer, used by both
+/// register and cancel. It carries the issuing session identity and its local sequence number;
+/// another session with the same numeric sequence cannot consume or cancel it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RegistrationOffer {
+    session_id: u64,
+    id: u64,
+}
+
+impl fmt::Debug for RegistrationOffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationOffer").field("id", &self.id).finish()
+    }
+}
 
 impl RegistrationOffer {
+    /// Local offer sequence within its issuing session (not a cross-session identity).
     pub fn get(self) -> u64 {
-        self.0
+        self.id
     }
 }
 
@@ -68,6 +93,8 @@ pub enum SessionRegistrationError {
     NoPendingRegistration,
     /// Explicit consent was not given; the staged offer was consumed and nothing registered.
     ConsentRequired,
+    /// The offer was issued by another `SessionBindingRegistration` instance.
+    WrongSession,
     /// This window generation already has an in-memory registration; revoke it first.
     AlreadyRegistered,
 }
@@ -86,6 +113,7 @@ impl fmt::Display for SessionRegistrationError {
             Self::ConsentRequired => {
                 "explicit registration consent is required; nothing was registered"
             }
+            Self::WrongSession => "this registration offer belongs to another session",
             Self::AlreadyRegistered => {
                 "this window already has a session registration; revoke it first"
             }
@@ -166,9 +194,11 @@ enum WindowSync {
 /// destroy or replace current state.
 pub struct SessionBindingRegistration {
     initiating_window: String,
+    session_id: u64,
     active_generation: Option<u64>,
     lifecycle: WindowLifecycle,
     next_offer: u64,
+    revoked_through: u64,
     pending: Option<PendingRegistration>,
     registered: Option<RegisteredBinding>,
 }
@@ -190,16 +220,21 @@ impl SessionBindingRegistration {
     pub fn new(initiating_window: impl Into<String>) -> Self {
         Self {
             initiating_window: initiating_window.into(),
+            session_id: next_session_id(),
             active_generation: None,
             lifecycle: WindowLifecycle::Active,
             next_offer: 1,
+            revoked_through: 0,
             pending: None,
             registered: None,
         }
     }
 
     fn next_offer(&mut self) -> RegistrationOffer {
-        let offer = RegistrationOffer(self.next_offer);
+        let offer = RegistrationOffer {
+            session_id: self.session_id,
+            id: self.next_offer,
+        };
         self.next_offer = self.next_offer.saturating_add(1);
         offer
     }
@@ -239,9 +274,10 @@ impl SessionBindingRegistration {
     }
 
     /// Stage one read-only confirmed binding for the current window generation without
-    /// registering it. The confirmation must belong to this window's current generation:
-    /// a confirmation from the same label's newer generation clears old state and is staged
-    /// for that new generation; a confirmation from an older or destroyed generation returns
+    /// registering it. The confirmation must belong to this window's current generation and
+    /// must be issued after the latest explicit revoke/destroy watermark: a confirmation from
+    /// the same label's newer generation clears old state and is staged for that new generation;
+    /// a confirmation from an older, destroyed or pre-revocation state returns
     /// [`SessionRegistrationError::ExpiredConfirmation`]. A pending offer is superseded by a
     /// newer prepared offer; an already registered window must be explicitly revoked first.
     pub fn prepare(
@@ -259,6 +295,9 @@ impl SessionBindingRegistration {
                 return Err(SessionRegistrationError::ExpiredConfirmation)
             }
             Err(error) => return Err(error),
+        }
+        if confirmed.issued_sequence() <= self.revoked_through {
+            return Err(SessionRegistrationError::ExpiredConfirmation);
         }
         if self.registered.is_some() {
             return Err(SessionRegistrationError::AlreadyRegistered);
@@ -283,6 +322,9 @@ impl SessionBindingRegistration {
         offer: RegistrationOffer,
         consent: RegistrationConsent,
     ) -> Result<SessionRegistrationSummary, SessionRegistrationError> {
+        if offer.session_id != self.session_id {
+            return Err(SessionRegistrationError::WrongSession);
+        }
         self.sync_window(window)?;
         let matches = matches!(
             &self.pending,
@@ -312,6 +354,9 @@ impl SessionBindingRegistration {
         window: &HostWindow,
         offer: RegistrationOffer,
     ) -> Result<(), SessionRegistrationError> {
+        if offer.session_id != self.session_id {
+            return Err(SessionRegistrationError::WrongSession);
+        }
         self.sync_window(window)?;
         let matches = matches!(
             &self.pending,
@@ -329,9 +374,12 @@ impl SessionBindingRegistration {
     }
 
     /// Explicitly withdraw the current window generation's session registration and any
-    /// staged offer. Repeating it on an already empty current window is harmless.
+    /// staged offer, and advance the revocation watermark so any previously confirmed but
+    /// unconsumed binding is rejected as expired (a fresh confirmation/recheck is required).
+    /// Repeating it on an already empty current window is harmless.
     pub fn revoke(&mut self, window: &HostWindow) -> Result<(), SessionRegistrationError> {
         self.sync_window(window)?;
+        self.revoked_through = next_binding_sequence();
         self.clear_state();
         Ok(())
     }
@@ -347,6 +395,7 @@ impl SessionBindingRegistration {
             None => {
                 self.active_generation = Some(window.generation());
                 self.lifecycle = WindowLifecycle::Destroyed;
+                self.revoked_through = next_binding_sequence();
                 self.clear_state();
                 Ok(())
             }
@@ -355,6 +404,7 @@ impl SessionBindingRegistration {
                     return Ok(());
                 }
                 self.lifecycle = WindowLifecycle::Destroyed;
+                self.revoked_through = next_binding_sequence();
                 self.clear_state();
                 Ok(())
             }
@@ -363,6 +413,7 @@ impl SessionBindingRegistration {
                 // any old state and leave the newest generation destroyed/empty.
                 self.active_generation = Some(window.generation());
                 self.lifecycle = WindowLifecycle::Destroyed;
+                self.revoked_through = next_binding_sequence();
                 self.clear_state();
                 Ok(())
             }
@@ -757,6 +808,147 @@ mod tests {
             Err(SessionRegistrationError::AlreadyRegistered)
         );
         assert!(registrations.registered(&window).unwrap().is_some());
+    }
+
+    #[test]
+    fn revoke_invalidates_unconsumed_confirmations_and_requires_fresh_confirmation() {
+        let fixture = Fixture::new(b"inert fixture bytes eight");
+        let window = main_window();
+        let mut host = HostBindingSession::new(MAIN);
+        let mut registrations = SessionBindingRegistration::new(MAIN);
+
+        // A confirmation issued before revoke but never prepared must be invalidated by revoke.
+        let unconsumed_before_revoke = confirmed(&mut host, &window, &fixture, DESC_A);
+        let staged_before_revoke = registrations
+            .prepare(confirmed(&mut host, &window, &fixture, DESC_A))
+            .unwrap();
+        registrations.revoke(&window).unwrap();
+        assert_eq!(
+            registrations.prepare(unconsumed_before_revoke),
+            Err(SessionRegistrationError::ExpiredConfirmation)
+        );
+        assert_eq!(
+            registrations.register(&window, staged_before_revoke, RegistrationConsent::Explicit),
+            Err(SessionRegistrationError::NoPendingRegistration)
+        );
+        assert_eq!(registrations.registered(&window).unwrap(), None);
+
+        // A confirmation/recheck performed after revoke is fresh and can register.
+        let fresh_offer = registrations
+            .prepare(confirmed(&mut host, &window, &fixture, DESC_A))
+            .unwrap();
+        let registered = registrations
+            .register(&window, fresh_offer, RegistrationConsent::Explicit)
+            .unwrap();
+        assert!(registered.registered && !registered.persistent && !registered.authorized);
+
+        // Revoking again invalidates a confirmation held across the second revocation too.
+        let unconsumed_second = confirmed(&mut host, &window, &fixture, DESC_B);
+        registrations.revoke(&window).unwrap();
+        assert_eq!(registrations.registered(&window).unwrap(), None);
+        assert_eq!(
+            registrations.prepare(unconsumed_second),
+            Err(SessionRegistrationError::ExpiredConfirmation)
+        );
+        let fresh_offer = registrations
+            .prepare(confirmed(&mut host, &window, &fixture, DESC_B))
+            .unwrap();
+        assert!(registrations
+            .register(&window, fresh_offer, RegistrationConsent::Explicit)
+            .is_ok());
+    }
+
+    #[test]
+    fn offers_are_bound_to_issuing_session_across_same_sequence_numbers() {
+        let fixture = Fixture::new(b"inert fixture bytes nine");
+        let window = main_window();
+        let mut host_a = HostBindingSession::new(MAIN);
+        let mut session_a = SessionBindingRegistration::new(MAIN);
+        let offer_a = session_a
+            .prepare(confirmed(&mut host_a, &window, &fixture, DESC_A))
+            .unwrap();
+        let mut host_b = HostBindingSession::new(MAIN);
+        let mut session_b = SessionBindingRegistration::new(MAIN);
+        let offer_b = session_b
+            .prepare(confirmed(&mut host_b, &window, &fixture, DESC_A))
+            .unwrap();
+        assert_eq!(offer_a.get(), 1);
+        assert_eq!(offer_b.get(), 1);
+        assert_ne!(offer_a, offer_b, "same numeric sequence in another session is a distinct credential");
+
+        // Foreign registration/cancel credentials are rejected without consuming session B's
+        // pending offer or registering anything.
+        assert_eq!(
+            session_b.register(&window, offer_a, RegistrationConsent::Explicit),
+            Err(SessionRegistrationError::WrongSession)
+        );
+        assert_eq!(
+            session_b.cancel(&window, offer_a),
+            Err(SessionRegistrationError::WrongSession)
+        );
+        assert_eq!(session_b.registered(&window).unwrap(), None);
+        let registered_b = session_b
+            .register(&window, offer_b, RegistrationConsent::Explicit)
+            .unwrap();
+        assert_eq!(session_b.registered(&window).unwrap(), Some(registered_b));
+        assert_eq!(
+            session_b.cancel(&window, offer_a),
+            Err(SessionRegistrationError::WrongSession)
+        );
+        assert!(session_b.registered(&window).unwrap().is_some());
+
+        // Session A's own credential still works for its own independent pending/confirmation.
+        assert!(session_a
+            .register(&window, offer_a, RegistrationConsent::Explicit)
+            .is_ok());
+
+        // After a cross-session rejection, a fresh confirmation in B can still register.
+        session_b.revoke(&window).unwrap();
+        let fresh_b = session_b
+            .prepare(confirmed(&mut host_b, &window, &fixture, DESC_B))
+            .unwrap();
+        assert_eq!(fresh_b.get(), 2);
+        assert!(session_b
+            .register(&window, fresh_b, RegistrationConsent::Explicit)
+            .is_ok());
+    }
+
+    #[test]
+    fn same_label_rebuild_with_recreated_session_rejects_old_offer_and_confirmation() {
+        let fixture = Fixture::new(b"inert fixture bytes ten");
+        let first = main_window();
+        let second = reopened_main();
+        let mut host_old = HostBindingSession::new(MAIN);
+        let mut old_session = SessionBindingRegistration::new(MAIN);
+        let old_confirmation = confirmed(&mut host_old, &first, &fixture, DESC_A);
+        let old_offer = old_session
+            .prepare(confirmed(&mut host_old, &first, &fixture, DESC_A))
+            .unwrap();
+
+        // Recreated same-label session at generation 2 starts empty and rejects the old
+        // session's offer/confirmation without consuming its own fresh pending offer.
+        let mut host_new = HostBindingSession::new(MAIN);
+        let mut new_session = SessionBindingRegistration::new(MAIN);
+        let fresh_offer = new_session
+            .prepare(confirmed(&mut host_new, &second, &fixture, DESC_B))
+            .unwrap();
+        assert_eq!(new_session.registered(&second).unwrap(), None);
+        assert_eq!(
+            new_session.register(&second, old_offer, RegistrationConsent::Explicit),
+            Err(SessionRegistrationError::WrongSession)
+        );
+        assert_eq!(
+            new_session.cancel(&second, old_offer),
+            Err(SessionRegistrationError::WrongSession)
+        );
+        assert_eq!(
+            new_session.prepare(old_confirmation),
+            Err(SessionRegistrationError::ExpiredConfirmation)
+        );
+        let registered = new_session
+            .register(&second, fresh_offer, RegistrationConsent::Explicit)
+            .unwrap();
+        assert_eq!(new_session.registered(&second).unwrap(), Some(registered));
     }
 
     #[test]
