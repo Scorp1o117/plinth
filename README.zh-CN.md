@@ -166,6 +166,14 @@ llama.cpp CPU 检查中，把 embedding ID 用在 chat 得到 HTTP 500
 `server_error`，把聊天 ID 用在 `/v1/embeddings` 得到 HTTP 501 `not_supported_error`——这些只是已验证实例上的示例，
 不是通用状态码；错误文本、重试行为和恢复方式取决于引擎/模型，也不承诺自动修复。
 
+**同一模型文件，两个实例 ID。** 两份定义可以指向同一模型文件但使用不同的别名/model_alias。在记录的官方 v0.2.0
+本地 llama.cpp CPU 检查中，`alpha`/`alpha-chat` 和 `beta`/`beta-chat` 从同一个文件同时启动；`/v1/models` 列出全部四个
+ID 且都 `loaded:true`——请求时从那里选择对应实例 ID——显式请求分别返回 `alpha-chat` 或 `beta-chat` 响应模型，指标也分别
+归属 `alpha` 或 `beta`。执行 `plinth instance stop alpha` 后，点名 `alpha`/`alpha-chat` 的请求返回 503
+`instance_not_running`、alias `alpha`，不会
+自动改投 `beta`；`beta`/`beta-chat` 继续应答。读取同一个文件并不表示它们共用内存或零额外资源：它们是两个独立引擎
+进程/端口，各有自己的内存与上下文开销。这仅覆盖官方 v0.2.0 本地 llama.cpp CPU，不保证 GPU 或其他引擎。
+
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。

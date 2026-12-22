@@ -177,6 +177,15 @@ chat ID on `/v1/embeddings` returned HTTP 501 `not_supported_error` — these ar
 not universal status codes; error text, retry behavior and recovery depend on the engine/model, with no automatic fix
 promised.
 
+**Same model file, two instance IDs.** Two definitions can point at the same model file under different aliases/model
+aliases. In the recorded official v0.2.0 local llama.cpp CPU check, `alpha`/`alpha-chat` and `beta`/`beta-chat` both
+started from one file; `/v1/models` listed all four IDs `loaded:true` — choose the instance's ID there for each request —
+and explicit requests returned response models `alpha-chat` or `beta-chat` with metrics attributed to `alpha` or `beta`.
+After `plinth instance stop alpha`, requests naming `alpha`/`alpha-chat` returned 503 `instance_not_running` with alias
+`alpha` and were not automatically routed to `beta`; `beta`/`beta-chat` kept answering. Reading the same file does not mean shared memory or zero extra resource
+use: these are two engine processes/ports with their own memory/context footprint. This covers official v0.2.0 local
+llama.cpp CPU only — not a GPU or all-engine guarantee.
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);
