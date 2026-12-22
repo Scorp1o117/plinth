@@ -252,6 +252,42 @@ market compare "$BOB" "$FILE" "$H1" "$V2"
 review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
 ```
 
+**Check before unbinding / 解绑前只读检查** — Before either `binding revoke`
+command below, inspect the active reference read-only with the profile directory
+chosen for import and the reviewed lowercase package SHA-256. Do not pass the
+selected file digest or share, and do not guess catalog/offline source:
+`market preview` JSON shows `profile` and `package.sha256`; `browse` JSON/text
+shows the same values; `market import` and `binding check` confirm the package
+digest for the profile/input supplied but print no profile path. Offline input
+uses the same chosen profile and the digest supplied with `-` (here `$H1`).
+
+```sh
+# Catalog or offline: $BOB is the import profile and $H1 the reviewed package digest.
+# 目录或离线：$BOB 是导入 profile，$H1 是已核对的包摘要。
+binding revoke-preview "$BOB" "$H1"
+# Read-only: returns bound, sha256, writes_nothing:true and fixed impact only.
+# 只读：仅返回 bound、sha256、writes_nothing:true 与固定 impact。
+# No path/source/token/write/unbind; actual removal still needs the separate command:
+# 不含路径/来源/token，不写盘不解绑；真正移除仍需另行运行：
+# binding revoke "$BOB" "$H1" --confirm
+```
+
+`binding revoke-preview` and `binding revoke` only clear one profile's active
+local reference for that package, keeping the stored public package, offline
+copy, selected file and other bindings/profiles. They are not start
+authorization and not an uninstall; starting needs separate host authorization,
+and this folder has no uninstall CLI.
+
+解绑前先用导入时选定的 profile 目录和已核对的小写包 SHA-256 只读检查当前引用。
+不要传所选文件摘要或分享标识，也不要猜目录/离线来源：`market preview` JSON 会显示
+`profile` 与 `package.sha256`；`browse` JSON/文本显示相同值；`market import` 与
+`binding check` 只确认所传 profile/输入的包摘要，不打印 profile 路径。离线导入沿用
+同一选定 profile 和随 `-` 提供的摘要（本工作流为 `$H1`）。
+
+`binding revoke-preview` 与 `binding revoke` 只清除一个 profile 中该包的当前活动
+本地引用，保留已存公开包、离线副本、所选文件及其他绑定/其他 profile；它们不是
+启动授权，也不是卸载：启动需要独立宿主授权，本目录工具没有卸载 CLI。
+
 Only if v2 is bound and you agree to remove Bob's v1 reference, run this
 separate step. For the rollback example, complete this step first.
 仅在 v2 绑定成功且同意移除 Bob 的 v1 引用时执行。下方回滚示例以此步已完成为前提。
