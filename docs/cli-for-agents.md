@@ -302,10 +302,9 @@ receiving chunks to `[DONE]`. Check recovery with `curl -s "$GATEWAY_URL/v1/mode
 To stop a whole instance instead, run `plinth instance stop agent --json` (or `translate`): its ids become
 `loaded:false`, and an SSE stream already receiving from it can end part-way without `[DONE]` — do not treat that as a
 complete reply. The 503 `instance_not_running` answer applies to new requests naming it after the stop; the other
-stream can continue and the other instance keeps running; restart only that alias with `plinth instance start
-agent --json` when needed. Do not
-use `plinth stop` to cancel one client request — it stops the gateway itself. These steps cover the two local llama.cpp
-instances above, not every engine.
+stream can continue and the other instance keeps running; restart only that alias with
+`plinth instance start agent --json` when needed. Do not use `plinth stop` to cancel one client request — it stops the
+gateway itself. These steps cover the two local llama.cpp instances above, not every engine.
 
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
