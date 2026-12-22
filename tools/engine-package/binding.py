@@ -291,6 +291,28 @@ def check(profile, expected, engine):
                 "sha256": expected, "trust": "external", "support": "unknown"}
 
 
+REVOKE_IMPACT = (
+    "Revoking clears only the active local reference for this package in this profile; "
+    "it keeps the stored public package bytes, other bindings and other profiles, and the "
+    "selected file. It is not start authorization and is not an uninstall."
+)
+
+
+def revoke_preview(profile, expected):
+    db = location(profile)
+    if not os.path.lexists(db.parent):
+        author.require(not os.path.lexists(db.parent.parent / db.name), CONFLICT)
+        active = False
+    else:
+        with database(db, "check") as conn:
+            conn.execute("BEGIN")
+            row = conn.execute(
+                "SELECT binding FROM packages WHERE digest=?", (expected,)).fetchone()
+            active = row is not None and row[0] is not None
+    return {"bound": active, "sha256": expected, "writes_nothing": True,
+            "impact": REVOKE_IMPACT}
+
+
 def revoke(profile, expected):
     # Revocation still works if the selected file has disappeared or changed.
     db = location(profile)
@@ -304,7 +326,12 @@ def revoke(profile, expected):
 def main(args):
     usage = ("usage: binding.py (preview PROFILE SHA256 FILE | "
              "import PROFILE SHA256 FILE --confirm TOKEN | "
-             "check PROFILE SHA256 FILE | revoke PROFILE SHA256 --confirm)")
+             "check PROFILE SHA256 FILE | revoke-preview PROFILE SHA256 | "
+             "revoke PROFILE SHA256 --confirm)")
+    if len(args) == 3 and args[0] == "revoke-preview":
+        _, profile, expected = args
+        author.require(author.text(expected, "[0-9a-f]{64}"), "expected lowercase SHA-256")
+        return revoke_preview(profile, expected)
     author.require(len(args) in (4, 6), usage)
     action, profile, expected, choice, *rest = args
     author.require(author.text(expected, "[0-9a-f]{64}"), "expected lowercase SHA-256")
