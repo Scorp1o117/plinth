@@ -37,6 +37,13 @@ class Author(unittest.TestCase):
                  "key": "PRIVATE", "observed": True}
         exported = call("export", {"package": self.package, "local": local})
         self.assertEqual(exported, self.raw)
+        preview = json.loads(call("export-preview", {"package": self.package, "local": local}))
+        self.assertEqual(preview, {"filename": "firefly-demo-1.0.0.json",
+                                   "bytes": len(self.raw),
+                                   "sha256": sha256(self.raw).hexdigest(),
+                                   "package": self.package})
+        self.assertNotIn(b"PRIVATE", call("export-preview", {"package": self.package, "local": local}))
+        call("export-preview", {"package": self.package}, invalid=True)
         self.assertEqual(json.loads(call("check", exported)), {"valid": True})
         self.assertEqual(json.loads(call("pec", exported)), self.package["engine"])
         profile = {"build": "/opt/new build", "model": "/tmp/模型 a.gguf",

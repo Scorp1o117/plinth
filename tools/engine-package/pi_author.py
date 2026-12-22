@@ -1,4 +1,4 @@
-"""Local author entry for a Pi caller: list templates/formats, summarize changes, adapt, preview, or cancel.
+"""Local author entry for a Pi caller: list templates/formats, summarize changes, adapt, preview, export, or cancel.
 
 Reuses the existing author and binding preview functions. It never imports,
 binds, starts, uploads, or persists an authorization, and every normal response
@@ -17,7 +17,7 @@ if __name__ == "__main__":
 author = import_module("tools.engine-package.author")
 binding = import_module("tools.engine-package.binding")
 
-ACTIONS = ("describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel")
+ACTIONS = ("describe", "templates", "changes", "preview", "pec", "export", "export-preview", "verify", "cancel")
 OVERRIDES = {"id", "version", "name", "executable", "args", "formats"}
 BOUNDARY = {"writes_nothing": True, "authorized": False, "executed": False}
 
@@ -126,6 +126,14 @@ def export(request):
     return dict(BOUNDARY, action="export", text=text, bytes=len(raw))
 
 
+def export_preview(request):
+    author.require(type(request) is dict and set(request) <= {"overrides"},
+                   "missing or unexpected fields")
+    package = adaptation(request.get("overrides", {}))
+    preview = author.run("export-preview", author.encode({"package": package, "local": {}}))
+    return dict(BOUNDARY, action="export-preview", **preview)
+
+
 def verify(request):
     author.fields(request, "package_text")
     author.require(isinstance(request["package_text"], str), "expected package text")
@@ -166,11 +174,11 @@ def cancel():
 
 
 def run(action, raw):
-    author.require(action in ACTIONS, "usage: pi_author.py describe|templates|changes|preview|pec|export|verify|cancel")
+    author.require(action in ACTIONS, "usage: pi_author.py describe|templates|changes|preview|pec|export|export-preview|verify|cancel")
     if action == "cancel":
         return cancel()
     author.require(len(raw) <= author.LIMIT, "input exceeds 16 KiB")
-    request = {} if action in ("describe", "templates", "changes", "pec", "export") and not raw.strip() else author.decode(raw)
+    request = {} if action in ("describe", "templates", "changes", "pec", "export", "export-preview") and not raw.strip() else author.decode(raw)
     if action == "describe":
         return describe(request)
     if action == "templates":
@@ -181,6 +189,8 @@ def run(action, raw):
         return pec(request)
     if action == "export":
         return export(request)
+    if action == "export-preview":
+        return export_preview(request)
     if action == "verify":
         return verify(request)
     return preview(request)
@@ -188,7 +198,7 @@ def run(action, raw):
 
 if __name__ == "__main__":
     try:
-        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|templates|changes|preview|pec|export|verify|cancel")
+        author.require(len(sys.argv) == 2, "usage: pi_author.py describe|templates|changes|preview|pec|export|export-preview|verify|cancel")
         mode = sys.argv[1]
         data = b"" if mode == "cancel" else sys.stdin.buffer.read(author.LIMIT + 1)
         sys.stdout.buffer.write(author.encode(run(mode, data)) + b"\n")

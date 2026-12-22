@@ -292,6 +292,53 @@ class PiAuthor(unittest.TestCase):
             cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_export_preview_matches_export_bytes_filename_and_digest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            adapter = dict(ADAPTER, id="preview-fixture", version="2.4.0",
+                           name="Synthetic 适配", executable="bin/合成",
+                           formats=["gguf", "sherpa_onnx"])
+            preview = json.loads(cli(TOOL, "export-preview",
+                                     data={"overrides": adapter}, cwd=cwd))
+            self.assertEqual((preview["action"], preview["writes_nothing"],
+                              preview["authorized"], preview["executed"]),
+                             ("export-preview", True, False, False))
+            self.assertEqual(preview["filename"], "preview-fixture-2.4.0.json")
+            self.assertEqual(len(preview["sha256"]), 64)
+            described = json.loads(cli(TOOL, "describe",
+                                       data={"overrides": adapter}, cwd=cwd))
+            self.assertEqual(preview["package"], described["package"])
+            self.assertEqual(preview["sha256"], described["package_sha256"])
+            exported = json.loads(cli(TOOL, "export",
+                                      data={"overrides": adapter}, cwd=cwd))
+            raw = exported["text"].encode("utf-8")
+            self.assertEqual(preview["bytes"], exported["bytes"])
+            self.assertEqual(preview["bytes"], len(raw))
+            self.assertEqual(preview["sha256"], sha256(raw).hexdigest())
+            self.assertEqual(json.loads(exported["text"]), preview["package"])
+            self.assertEqual(set(exported),
+                             {"action", "bytes", "text", "writes_nothing",
+                              "authorized", "executed"})
+            direct = json.loads(cli(AUTHOR, "export-preview", data={
+                "package": preview["package"],
+                "local": {"build": "PRIVATE", "secret": "PRIVATE"}}, cwd=cwd))
+            self.assertEqual(direct, {
+                "filename": preview["filename"], "bytes": preview["bytes"],
+                "sha256": preview["sha256"], "package": preview["package"]})
+            self.assertNotIn("PRIVATE", json.dumps(direct))
+            self.assertEqual(cli(AUTHOR, "export", data={
+                "package": preview["package"], "local": {}}, cwd=cwd), raw)
+            for extra in ({"profile": PARAMS},
+                          {"private_profile": "PRIVATE"},
+                          {"selected_file": "PRIVATE"},
+                          {"local": {"build": "PRIVATE"}},
+                          {"command": "PRIVATE"}):
+                cli(TOOL, "export-preview", data=dict({"overrides": adapter}, **extra),
+                    invalid=True, cwd=cwd)
+            cli(TOOL, "export-preview", data=b" " * (16 * 1024 + 1),
+                invalid=True, cwd=cwd)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_cli_interop_changes_export_market_submit_fetch_browse_pec_verify(self):
         root = TOOL.resolve().parents[2]
         market = root / "scripts/plugin_market/private_catalog.py"
