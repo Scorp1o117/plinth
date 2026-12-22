@@ -112,7 +112,9 @@ function rowHtml(row) {
   const engine = engineLine(row);
   const device = savedDevice(d?.launch?.devices);
   const model = d?.model?.name || row.model_alias || d?.model?.library_id || '';
-  const modelAlias = row.model_alias ? `<span class="t-meta ins-model-alias">${esc(t('instances.model_alias', { model_alias: row.model_alias }))}</span>` : '';
+  const modelAlias = row.model_alias && d?.model?.name ? `<span class="t-meta ins-model-alias">${esc(t('instances.model_alias', { model_alias: row.model_alias }))}</span>` : '';
+  // Only a real stopped definition that can be started gets this hint; failed rows keep their own
+  // failure line and a record without a selected build keeps its no-build guidance.
   const stoppedHint = st === 'stopped' && canStart(row) ? `<span class="t-meta ins-stopped-hint">${esc(t('instances.stopped_hint'))}</span>` : '';
   const url = serving(row) ? urlOf(row) : '';
   // A stopped instance shows the last line its engine said on the way out; a running one shows what it serves.

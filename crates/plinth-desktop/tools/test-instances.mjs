@@ -178,13 +178,39 @@ test('a stopped instance shows its model alias and stopped/not-loaded hint with 
     model_alias: 'beta-chat',
     definition: { ...CODER.definition, alias: 'beta', model_alias: 'beta-chat' },
   };
+  const failed = {
+    ...WRITER,
+    alias: 'failed',
+    model_alias: 'failed-chat',
+    state: 'failed',
+    last_exit: { line: 'engine exited with code 1', code: 1 },
+    definition: { ...WRITER.definition, alias: 'failed', model_alias: 'failed-chat' },
+  };
+  const noModelName = {
+    ...WRITER,
+    alias: 'fallback',
+    model_alias: 'fallback-chat',
+    definition: {
+      ...WRITER.definition,
+      alias: 'fallback',
+      model_alias: 'fallback-chat',
+      model: { ...WRITER.definition.model, name: '' },
+    },
+  };
+  const weird = 'alias-<tag>&"x';
+  const escaped = {
+    ...WRITER,
+    alias: 'escaped',
+    model_alias: weird,
+    definition: { ...WRITER.definition, alias: 'escaped', model_alias: weird },
+  };
   try {
     for (const lang of ['en', 'zh-CN']) {
       i18n.setLanguage(lang);
-      setup({ rows: [stopped, running, DRAFT] });
+      setup({ rows: [stopped, running, failed, DRAFT, noModelName, escaped] });
       const out = html();
       const rows = out.split('class="row ins-row"').slice(1);
-      assert.equal(rows.length, 3, `${lang}: one row per definition`);
+      assert.equal(rows.length, 6, `${lang}: one row per definition`);
       // Stopped definition: alias, public model alias, stopped state, not-loaded hint and enabled Start.
       assert.ok(rows[0].includes('alpha'), `${lang}: the alias is shown`);
       assert.ok(rows[0].includes(esc(t('instances.model_alias', { model_alias: 'alpha-chat' }))), `${lang}: the model alias is shown`);
@@ -199,12 +225,24 @@ test('a stopped instance shows its model alias and stopped/not-loaded hint with 
       // Running row shows its model alias but never the stopped/not-loaded hint.
       assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
       assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
+      // Failed row keeps its own failure state/reason and never gets the stopped hint (canStart includes failed).
+      assert.ok(rows[2].includes(esc(t('instances.state_failed'))), `${lang}: the failed state is shown`);
+      assert.ok(rows[2].includes(esc(t('instances.last_exit', { line: failed.last_exit.line }))), `${lang}: the failure reason is kept`);
+      assert.ok(!rows[2].includes(esc(t('instances.stopped_hint'))), `${lang}: failed does not get the stopped hint`);
       // A draft with no model_alias and no build shows neither a model-alias line nor the Start hint.
-      assert.ok(!rows[2].includes('Model alias:') && !rows[2].includes('模型别名：'), `${lang}: no model alias line without a model_alias`);
-      assert.ok(!rows[2].includes(esc(t('instances.stopped_hint'))), `${lang}: no Start hint when the build is missing`);
+      assert.ok(!rows[3].includes('Model alias:') && !rows[3].includes('模型别名：'), `${lang}: no model alias line without a model_alias`);
+      assert.ok(!rows[3].includes(esc(t('instances.stopped_hint'))), `${lang}: no Start hint when the build is missing`);
       assert.ok(disabled(out, 'ins-start', 'draft'), `${lang}: Start is disabled without a build`);
+      // Without a model name, the existing model line already falls back to row.model_alias: do not repeat it.
+      assert.ok(rows[4].includes('fallback-chat'), `${lang}: the fallback model line names the alias`);
+      assert.ok(!rows[4].includes(esc(t('instances.model_alias', { model_alias: 'fallback-chat' }))), `${lang}: no repeated model alias line when model name is missing`);
+      assert.equal((rows[4].match(/fallback-chat/g) || []).length, 1, `${lang}: the fallback alias appears once`);
+      // The real row.model_alias is escaped, never injected as markup.
+      assert.ok(rows[5].includes(esc(t('instances.model_alias', { model_alias: weird }))), `${lang}: the model alias is escaped`);
+      assert.ok(!rows[5].includes(weird), `${lang}: the raw model alias is not injected`);
       const hint = t('instances.stopped_hint');
       assert.ok(!hint.includes('/') && !hint.includes('\\'), `${lang}: the new hint shows no path`);
+      assert.ok(!/restart|重启/i.test(hint), `${lang}: the hint promises no restart behavior`);
     }
   } finally {
     i18n.setLanguage('zh-CN');

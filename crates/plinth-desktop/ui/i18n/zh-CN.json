@@ -1215,7 +1215,7 @@
   "instances.state_stopping": "正在停止",
   "instances.state_unknown": "文件用不了",
   "instances.stopped": "{alias} 已停止",
-  "instances.stopped_hint": "定义仍保留但尚未加载：需要时点“启动”加载；正常重启网关后，已停止的定义仍会列出",
+  "instances.stopped_hint": "已停止的定义仍会列出但尚未加载，需要时点“启动”加载",
   "instances.unavailable": "这个构建还读不到实例列表",
   "lang.en": "English",
   "lang.zh-CN": "简体中文",
