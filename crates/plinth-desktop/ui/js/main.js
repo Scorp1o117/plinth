@@ -24,6 +24,7 @@ import * as hub from './hub.js';
 import { renderRail, RAIL } from './rail.js';
 import { TITLES, parse, hashOf } from './routes.js';
 import { t, th, ta, lz, raw, loadCatalogs, resolve, applyStatic, msgText } from './i18n.js';
+import { applyUiFont } from './font.js';
 import { composing, watchInput } from './compose.js';
 import { notesHtml, notesView, releaseUrl } from './updatenotes.js';
 import { badgeView } from './updatebadge.js';
@@ -422,6 +423,7 @@ async function boot() {
     return;
   }
   resolve(S.settings.ui_language, S.settings.ui_language_effective);
+  applyUiFont(S.settings?.ui_font);
   applyStatic();
   renderRail();
   setTheme(S.settings.theme || 'system');

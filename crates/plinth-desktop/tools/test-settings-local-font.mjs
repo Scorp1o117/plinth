@@ -1,0 +1,349 @@
+// Local interface font setting: synthetic, isolated UI checks for local preview, explicit apply/cancel/reset,
+// saved-value reload, save-failure retry, special characters and unchanged fallback/monospace behavior.
+// Run: node --test tools/test-settings-local-font.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+
+const en = JSON.parse(readFileSync(new URL('../ui/i18n/en.json', import.meta.url), 'utf8'));
+const zh = JSON.parse(readFileSync(new URL('../ui/i18n/zh-CN.json', import.meta.url), 'utf8'));
+const js = (name) => new URL('../ui/js/' + name, import.meta.url).href;
+
+globalThis.window = globalThis;
+globalThis.matchMedia = () => ({ matches: true });
+globalThis.addEventListener = () => {};
+globalThis.requestAnimationFrame = (fn) => { fn(0); return 1; };
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+globalThis.setInterval = () => 1;
+globalThis.clearInterval = () => {};
+globalThis.MutationObserver = class { observe() {} disconnect() {} };
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
+globalThis.HTMLDialogElement = class {};
+globalThis.CSS = { escape: (s) => String(s) };
+globalThis.location = { hash: '#/settings' };
+
+function trackingStyle() {
+  const props = new Map();
+  return {
+    fontFamily: '',
+    setProperty(name, value) { props.set(name, String(value)); },
+    removeProperty(name) { const old = props.get(name) || ''; props.delete(name); return old; },
+    getPropertyValue(name) { return props.get(name) || ''; },
+    keys() { return [...props.keys()]; },
+  };
+}
+
+function fakeEl(extra = {}) {
+  const node = {
+    classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
+    style: trackingStyle(), dataset: {}, children: [], offsetWidth: 0, open: false, isConnected: true,
+    append(child) { node.children.push(child); }, remove() {},
+    animate: () => ({ finished: Promise.resolve(), cancel() {} }),
+    addEventListener() {}, setAttribute(name, value) { (node._attrs ||= {})[name] = String(value); },
+    getAttribute(name) { return node._attrs?.[name] ?? null; }, removeAttribute(name) { if (node._attrs) delete node._attrs[name]; },
+    querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
+    focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {}, showModal() {}, close() {},
+    replaceChildren() {}, replaceWith() {}, textContent: '', innerHTML: '',
+    ...extra,
+  };
+  return node;
+}
+
+const toasts = [];
+const toastHost = fakeEl({ append: (el) => { toasts.push(el); } });
+const project = fakeEl({ id: 'settings-project', open: false });
+const projectBody = fakeEl({ id: 'project-body' });
+const main = { scrollTop: 0 };
+const settingsView = fakeEl({ id: 'settings-view' });
+const fontInput = fakeEl({ id: 's-ui-font', tagName: 'INPUT', type: 'text', value: '' });
+const fontPreview = fakeEl({ id: 'ui-font-preview', tagName: 'DIV' });
+const fontStatus = fakeEl({ id: 'ui-font-status', tagName: 'SPAN' });
+settingsView.contains = (node) => [fontInput, fontPreview, fontStatus, settingsView].includes(node);
+Object.defineProperty(settingsView, 'innerHTML', {
+  get() { return this._html || ''; },
+  set(v) { this._html = v; },
+});
+
+const ids = { 's-ui-font': fontInput, 'ui-font-preview': fontPreview, 'ui-font-status': fontStatus };
+globalThis.document = {
+  documentElement: { lang: 'en', dataset: {}, style: trackingStyle() },
+  hidden: false, activeElement: null,
+  addEventListener() {},
+  querySelector: (s) => {
+    if (s === '[data-view=settings]') return settingsView;
+    if (s === '#toasts') return toastHost;
+    if (s === '#main') return main;
+    if (s === '#project-body') return projectBody;
+    if (s === '#settings-project') return project;
+    return null;
+  },
+  querySelectorAll: () => [],
+  createElement: () => fakeEl(),
+  body: fakeEl(),
+  getElementById: (id) => ids[id] || null,
+};
+
+const clone = (v) => structuredClone(v);
+let disk = { ui_font: '' };
+let failSet = null;
+let failGet = null;
+const calls = [];
+globalThis.window.__TAURI__ = {
+  core: {
+    invoke: async (cmd, args) => {
+      const req = args?.req || {};
+      calls.push([cmd, clone(req)]);
+      if (cmd === 'settings_get') {
+        if (failGet) throw failGet;
+        return clone(disk);
+      }
+      if (cmd === 'settings_set') {
+        if (failSet) throw JSON.stringify({ code: 'settings_not_saved', params: { detail: failSet } });
+        const patch = clone(req.patch || {});
+        disk = { ...disk, ...patch };
+        return clone(disk);
+      }
+      return {};
+    },
+  },
+  event: { listen: async () => () => {} },
+};
+
+const I = await import(js('i18n.js'));
+I.setCatalogs({ en, 'zh-CN': zh });
+I.setLanguage('en');
+const store = await import(js('store.js'));
+const font = await import(js('font.js'));
+const settings = await import(js('screens/settings.js'));
+const { S } = store;
+
+const toastText = () => toasts.map((el) => String(el.innerHTML || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
+const setCalls = () => calls.filter(([cmd]) => cmd === 'settings_set');
+const defaultText = '"Resource Han Rounded", "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
+const defaultDisplay = '"Resource Han Rounded", "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif';
+
+function reset(uiFont = '') {
+  settings.actions['ui-font-cancel']();
+  disk = { ui_font: uiFont };
+  S.settings = clone(disk);
+  S.legacy = null;
+  calls.length = 0;
+  toasts.length = 0;
+  failSet = null;
+  failGet = null;
+  document.documentElement.style = trackingStyle();
+  fontInput.value = '';
+  fontPreview.style.fontFamily = '';
+  fontStatus.textContent = '';
+  settings.render();
+  // Simulate a fresh boot reading the saved preference before the settings card is shown.
+  font.applyUiFont(disk.ui_font);
+  calls.length = 0;
+  toasts.length = 0;
+}
+const inputAndPreview = (value) => {
+  fontInput.value = value;
+  settings.onInput({ target: fontInput });
+};
+
+test('the setting has bilingual accessible controls, a marked preview and unchanged defaults', () => {
+  for (const key of ['settings.ui_font', 'settings.ui_font_hint', 'settings.ui_font_placeholder', 'settings.ui_font_apply', 'settings.ui_font_cancel', 'settings.ui_font_reset', 'settings.ui_font_preview', 'settings.ui_font_preview_text', 'settings.ui_font_invalid', 'settings.ui_font_not_saved']) {
+    assert.equal(typeof en[key], 'string', `en ${key}`);
+    assert.equal(typeof zh[key], 'string', `zh ${key}`);
+  }
+  assert.equal(font.DEFAULT_TEXT_STACK, defaultText);
+  assert.equal(font.DEFAULT_DISPLAY_STACK, defaultDisplay);
+  const tokens = readFileSync(new URL('../../../design/tokens/tokens.css', import.meta.url), 'utf8');
+  assert.ok(tokens.includes(`--font-text: ${defaultText};`), 'default text stack matches generated tokens');
+  assert.ok(tokens.includes(`--font-display: ${defaultDisplay};`), 'default display stack matches generated tokens');
+  assert.ok(tokens.includes('--font-mono: "SF Mono", "Cascadia Mono", Consolas, "Microsoft YaHei UI", ui-monospace, monospace;'));
+  const mainSrc = readFileSync(new URL('../ui/js/main.js', import.meta.url), 'utf8');
+  assert.match(mainSrc, /applyUiFont\(S\.settings\?\.ui_font\)/, 'boot applies the saved preference');
+  reset('');
+  assert.ok(settingsView.innerHTML.includes('for="s-ui-font"'), 'label points to the input');
+  assert.ok(settingsView.innerHTML.includes('id="s-ui-font"'), 'font input exists');
+  assert.ok(settingsView.innerHTML.includes('aria-describedby="ui-font-hint ui-font-status"'));
+  for (const action of ['ui-font-apply', 'ui-font-cancel', 'ui-font-reset']) assert.ok(settingsView.innerHTML.includes(`data-action="${action}"`), action);
+  assert.ok(settingsView.innerHTML.includes('id="ui-font-preview"'));
+  assert.ok(settingsView.innerHTML.includes('class="mono"'), 'monospace sample stays marked');
+  assert.equal(fontInput.value, '');
+  assert.equal(fontPreview.style.fontFamily, defaultText);
+  assert.equal(fontStatus.textContent, '');
+  assert.deepEqual(document.documentElement.style.keys(), [], 'default appearance adds no inline font override');
+  assert.equal(setCalls().length, 0, 'rendering never saves');
+});
+
+test('typing previews locally without saving or touching the applied font; cancel restores the saved draft', async () => {
+  reset('Saved Family');
+  assert.equal(fontInput.value, 'Saved Family');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Family", ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-display'), `"Saved Family", ${defaultDisplay}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-mono'), '');
+
+  inputAndPreview('Draft Family');
+  assert.equal(fontPreview.style.fontFamily, `"Draft Family", ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Family", ${defaultText}`, 'preview is local only');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-display'), `"Saved Family", ${defaultDisplay}`);
+  assert.deepEqual(disk, { ui_font: 'Saved Family' });
+  assert.equal(setCalls().length, 0, 'typing does not save');
+
+  // An unrelated redraw preserves the unsaved draft and preview.
+  settings.render();
+  font.applyUiFont(S.settings.ui_font);
+  assert.equal(fontInput.value, 'Draft Family');
+  assert.equal(fontPreview.style.fontFamily, `"Draft Family", ${defaultText}`);
+
+  settings.actions['ui-font-cancel']();
+  assert.equal(fontInput.value, 'Saved Family');
+  assert.equal(fontPreview.style.fontFamily, `"Saved Family", ${defaultText}`);
+  assert.equal(setCalls().length, 0, 'cancel does not save');
+  assert.deepEqual(disk, { ui_font: 'Saved Family' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved Family", ${defaultText}`);
+
+  // Keyboard Escape cancels a draft, while Enter explicitly applies the input.
+  inputAndPreview('Keyboard draft');
+  let prevented = false;
+  settings.onKey({ key: 'Escape', target: fontInput, preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(fontInput.value, 'Saved Family');
+  assert.equal(fontPreview.style.fontFamily, `"Saved Family", ${defaultText}`);
+  inputAndPreview('Keyboard Family');
+  await settings.onKey({ key: 'Enter', target: fontInput, preventDefault() { prevented = true; } });
+  assert.deepEqual(disk, { ui_font: 'Keyboard Family' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Keyboard Family", ${defaultText}`);
+  settings.actions['ui-font-cancel']();
+});
+
+test('explicit apply saves one trimmed family safely, survives special characters, reloads and resets to default', async () => {
+  reset('');
+  const raw = '  Fam "one" \\ two, url(https://example.invalid/font); </code> 中文  ';
+  const expected = 'Fam "one" \\ two, url(https://example.invalid/font); </code> 中文';
+  const expectedFamily = '"Fam \\"one\\" \\\\ two, url(https://example.invalid/font); </code> 中文"';
+  inputAndPreview(raw);
+  assert.equal(setCalls().length, 0, 'no save before apply');
+  assert.equal(fontPreview.style.fontFamily, `${expectedFamily}, ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), '', 'global font still default before apply');
+
+  await settings.actions['ui-font-apply']({});
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(setCalls()[0][1], { patch: { ui_font: expected } }, 'only the single ui_font string is saved');
+  assert.deepEqual(disk, { ui_font: expected });
+  assert.equal(fontInput.value, expected);
+  assert.equal(fontStatus.textContent, '');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `${expectedFamily}, ${defaultText}`);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-display'), `${expectedFamily}, ${defaultDisplay}`);
+  assert.deepEqual(document.documentElement.style.keys().sort(), ['--font-display', '--font-text'], 'only text/display font names change');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-mono'), '', 'monospace stays on the bundled default stack');
+  assert.equal(document.documentElement.dataset.theme, undefined, 'theme is untouched');
+  assert.ok(toastText().length > 0, 'successful apply is acknowledged');
+
+  // Simulate a fresh page reload: the saved value is applied and shown in the input.
+  document.documentElement.style = trackingStyle();
+  fontInput.value = '';
+  fontPreview.style.fontFamily = '';
+  font.applyUiFont(disk.ui_font);
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `${expectedFamily}, ${defaultText}`);
+  settings.render();
+  assert.equal(fontInput.value, expected);
+  assert.equal(fontPreview.style.fontFamily, `${expectedFamily}, ${defaultText}`);
+  assert.ok(settingsView.innerHTML.includes('&lt;/code&gt; 中文'), 'the saved value is HTML-escaped in the input');
+  assert.equal(settingsView.innerHTML.includes('Fam "one"'), false, 'quotes in the input are escaped');
+
+  // Reset explicitly saves empty and removes both overrides; no other preference is touched.
+  calls.length = 0;
+  toasts.length = 0;
+  await settings.actions['ui-font-reset']({});
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(setCalls()[0][1], { patch: { ui_font: '' } });
+  assert.deepEqual(disk, { ui_font: '' });
+  assert.equal(fontInput.value, '');
+  assert.equal(fontPreview.style.fontFamily, defaultText);
+  assert.deepEqual(document.documentElement.style.keys(), [], 'reset returns to the default appearance');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-mono'), '', 'monospace stays default');
+});
+
+test('invalid and stored arbitrary values stay safe, reject saving and never form a CSS list or URL', async () => {
+  reset('');
+  for (const invalid of ['Bad\nFont', 'Bad\tFont', 'x'.repeat(201), 'Bad\u0000Font', 42, null, {}]) {
+    document.documentElement.style = trackingStyle();
+    font.applyUiFont(invalid);
+    assert.deepEqual(document.documentElement.style.keys(), [], 'invalid stored value falls back without inline CSS');
+    assert.equal(fontPreview.style.fontFamily, defaultText);
+  }
+  reset('Bad\nStored');
+  assert.equal(fontInput.value, '', 'invalid stored value is shown as default');
+  assert.deepEqual(document.documentElement.style.keys(), []);
+
+  for (const candidate of ['A, B', 'url(https://example.invalid/a.woff2)', 'system-ui', 'Fam </span> "quoted"']) {
+    document.documentElement.style = trackingStyle();
+    font.applyUiFont(candidate);
+    assert.deepEqual(document.documentElement.style.keys().sort(), ['--font-display', '--font-text']);
+    const text = document.documentElement.style.getPropertyValue('--font-text');
+    assert.equal(text, `${font.cssFontFamily(candidate)}, ${defaultText}`, 'the whole input is one quoted family, never parsed as a list or URL');
+    assert.equal(document.documentElement.style.getPropertyValue('--font-mono'), '');
+  }
+
+  reset('Saved');
+  inputAndPreview('Bad\nDraft');
+  assert.equal(fontStatus.textContent, en['settings.ui_font_invalid']);
+  assert.equal(fontPreview.style.fontFamily, defaultText, 'invalid draft previews the safe default');
+  assert.equal(fontInput.getAttribute('aria-invalid'), 'true');
+  calls.length = 0;
+  await settings.actions['ui-font-apply']({});
+  assert.equal(setCalls().length, 0, 'invalid input is not saved');
+  assert.deepEqual(disk, { ui_font: 'Saved' });
+  assert.equal(fontInput.value, 'Bad\nDraft', 'invalid input remains for correction');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved", ${defaultText}`, 'applied font is unchanged');
+});
+
+test('save failure reverts to the applied value, keeps the input for retry and succeeds on the second apply', async () => {
+  reset('Saved');
+  const raw = 'Retry "font" \\ 中文';
+  const expected = 'Retry "font" \\ 中文';
+  inputAndPreview(raw);
+  failSet = 'disk full';
+  const before = document.documentElement.style.getPropertyValue('--font-text');
+  await settings.actions['ui-font-apply']({});
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(disk, { ui_font: 'Saved' });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), before, 'failed save does not apply the draft globally');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Saved", ${defaultText}`);
+  assert.equal(fontInput.value, raw, 'failed input is preserved for retry');
+  assert.ok(fontStatus.textContent.includes('disk full'), 'inline error carries the failure detail');
+  assert.ok(toastText().some((m) => m.includes('disk full')), 'error toast carries the detail');
+  assert.ok(!toastText().some((m) => /Settings saved/i.test(m)), 'failure never claims success');
+  assert.equal(fontPreview.style.fontFamily, `"Retry \\"font\\" \\\\ 中文", ${defaultText}`, 'preview keeps the pending draft');
+  settings.render();
+  assert.equal(fontInput.value, raw, 'a redraw keeps the retryable failed input');
+  assert.ok(fontStatus.textContent.includes('disk full'), 'the inline error survives a redraw');
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), before, 'redraw still leaves the applied font unchanged');
+
+  calls.length = 0;
+  toasts.length = 0;
+  failSet = null;
+  await settings.actions['ui-font-apply']({});
+  assert.equal(setCalls().length, 1);
+  assert.deepEqual(disk, { ui_font: expected });
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Retry \\"font\\" \\\\ 中文", ${defaultText}`);
+  assert.equal(fontInput.value, expected);
+  assert.equal(fontStatus.textContent, '');
+  assert.ok(toastText().some((m) => /Settings saved/i.test(m)));
+
+  // A reset save failure likewise leaves the saved font applied and allows retrying.
+  calls.length = 0;
+  failSet = 'read-only preference file';
+  await settings.actions['ui-font-reset']({});
+  assert.equal(document.documentElement.style.getPropertyValue('--font-text'), `"Retry \\"font\\" \\\\ 中文", ${defaultText}`);
+  assert.deepEqual(disk, { ui_font: expected });
+  assert.equal(fontInput.value, '');
+  assert.ok(fontStatus.textContent.includes('read-only preference file'));
+  calls.length = 0;
+  toasts.length = 0;
+  failSet = null;
+  await settings.actions['ui-font-reset']({});
+  assert.deepEqual(disk, { ui_font: '' });
+  assert.deepEqual(document.documentElement.style.keys(), []);
+  assert.equal(fontInput.value, '');
+});
