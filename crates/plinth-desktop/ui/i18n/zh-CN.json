@@ -540,7 +540,7 @@
   "downloads.this_download": "这个下载",
   "downloads.verifying_note": "100% 只表示字节传完；校验和导入完成后才算可用。",
   "engines.current_engine": "当前引擎",
-  "engines.custom_binding_note_body": "本次预览无法证明既有绑定来源，也不能判断该包是否已绑定或验证状态；解除绑定只清当前配置中该包的本地引用，保留公开包、原文件与其他绑定；启动需单独授权，解除绑定不卸载",
+  "engines.custom_binding_note_body": "本次预览无法确认已有绑定的来源，也无法判断该包是否已绑定、是否通过验证。解除绑定只会清除当前配置中该包的本地引用，保留公开包、原文件和其他绑定。启动需要单独授权。解除绑定不会卸载引擎。",
   "engines.custom_binding_note_title": "绑定与解除绑定",
   "engines.custom_preview_check": "预览",
   "engines.custom_preview_checking": "正在检查描述...",
