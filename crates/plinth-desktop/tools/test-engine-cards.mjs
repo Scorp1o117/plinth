@@ -143,6 +143,34 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
   assert.match(zh['msg.engine_note_basalt'], /同版转换器/, 'the Basalt note explains the pairing requirement');
   assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
+  // The summary and conversion notes name the CPU conversion step and the Blackwell main card the pack needs to run.
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    assert.match(cat['studio.engine_summary_basalt'], /CPU/, `${lang} summary names the CPU conversion`);
+    assert.match(cat['studio.engine_summary_basalt'], lang === 'en' ? /Blackwell main card/ : /Blackwell 主卡/, `${lang} summary names the Blackwell main card`);
+    for (const key of ['msg.basalt_gguf_compat', 'msg.engine_choice_basalt_converted', 'msg.engine_note_basalt']) {
+      assert.match(cat[key], /CPU/, `${lang} ${key} marks conversion as the CPU step`);
+      assert.match(cat[key], lang === 'en' ? /Blackwell main card/ : /Blackwell 主卡/, `${lang} ${key} names the Blackwell main card for running`);
+    }
+  }
+  // Conversion space separates the final pack from the temporary peak; the SC117 UD-Q4_K_XL + MTP numbers stay conditioned.
+  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL 文件集（含 MTP，默认 down 专家设置）/);
+  assert.match(zh['msg.engine_note_basalt'], /最终包约 38\.7 GB/);
+  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（含约 8\.6 GB 临时文件/);
+  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL file set with MTP and the default down-expert setting/);
+  assert.match(en['msg.engine_note_basalt'], /final pack is about 38\.7 GB/);
+  assert.match(en['msg.engine_note_basalt'], /writes peak at about 47\.3 GB including about 8\.6 GB of temporary files/);
+  assert.doesNotMatch(zh['msg.engine_note_basalt'] + en['msg.engine_note_basalt'], /about 37 GB|37 GB/, 'the old single 37 GB conversion size is gone');
+  // The stale-pack message points at checking the plan and estimated write amount before confirming; it must not
+  // promise a separate final/temporary breakdown on Prepare, imply automatic conversion or fallback, or call the total
+  // write the free space required.
+  for (const [lang, cat] of [['zh-CN', zh], ['en', en]]) {
+    const text = cat['msg.start_pack_too_old.why'];
+    assert.match(text, lang === 'zh-CN' ? /确认前请在准备页查看转换计划和预计写入量/ : /review the conversion plan and the estimated write amount in Prepare before confirming/, `${lang} stale-pack message points to the conversion plan and write amount before confirming`);
+    assert.match(text, lang === 'zh-CN' ? /Plinth 不会自己开始转换/ : /Plinth never starts that by itself/, `${lang} stale-pack message does not imply an automatic conversion`);
+    assert.match(text, lang === 'zh-CN' ? /还装着的旧版 Basalt 上继续运行/ : /keeps running on the older Basalt build if it is installed/, `${lang} stale-pack message keeps the existing model on the old build`);
+    assert.doesNotMatch(text, lang === 'zh-CN' ? /分别显示|最终包体积|临时空间峰值|所需空闲空间|自动切回|自动恢复/ : /separate temporary peak|final pack size|required free space|free space needed|automatic(?:ally)? (?:switch|restore|fall back)/i, `${lang} stale-pack message no longer misstates the Prepare page or implies fallback/free-space total`);
+  }
+  assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
 test('the current-engine hero does not call a failed start “in use”', () => {
