@@ -23,6 +23,7 @@ class PiExtensionOffline(unittest.TestCase):
                       result.stdout)
         self.assertIn("templates:", result.stdout)
         self.assertIn("changes:", result.stdout)
+        self.assertIn("recovery:", result.stdout)
         self.assertIn("preview_formats_usable", result.stdout)
         self.assertIn("matches_author_pec", result.stdout)
         self.assertIn("matches_author_export", result.stdout)
