@@ -165,6 +165,52 @@ test('one row per definition: the alias, the engine build and version, the model
   assert.ok(out.includes(t('instances.port', { port: 17880 })), 'a running one shows the port it serves on');
 });
 
+test('a stopped instance shows its model alias and stopped/not-loaded hint with a manual Start entry in both languages', () => {
+  const stopped = {
+    ...WRITER,
+    alias: 'alpha',
+    model_alias: 'alpha-chat',
+    definition: { ...WRITER.definition, alias: 'alpha', model_alias: 'alpha-chat' },
+  };
+  const running = {
+    ...CODER,
+    alias: 'beta',
+    model_alias: 'beta-chat',
+    definition: { ...CODER.definition, alias: 'beta', model_alias: 'beta-chat' },
+  };
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [stopped, running, DRAFT] });
+      const out = html();
+      const rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 3, `${lang}: one row per definition`);
+      // Stopped definition: alias, public model alias, stopped state, not-loaded hint and enabled Start.
+      assert.ok(rows[0].includes('alpha'), `${lang}: the alias is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.model_alias', { model_alias: 'alpha-chat' }))), `${lang}: the model alias is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.state_stopped'))), `${lang}: the stopped state is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped/not-loaded hint is shown`);
+      assert.ok(!disabled(out, 'ins-start', 'alpha'), `${lang}: manual Start is offered for the stopped definition`);
+      assert.ok(disabled(out, 'ins-stop', 'alpha'), `${lang}: Stop stays disabled while stopped`);
+      assert.match(rows[0], /data-action="ins-start" data-alias="alpha"/, `${lang}: Start binds this alias`);
+      assert.deepEqual(rows[0].match(/data-action="[^"]+"/g), [
+        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
+      ], `${lang}: no new row action is added`);
+      // Running row shows its model alias but never the stopped/not-loaded hint.
+      assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
+      assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
+      // A draft with no model_alias and no build shows neither a model-alias line nor the Start hint.
+      assert.ok(!rows[2].includes('Model alias:') && !rows[2].includes('模型别名：'), `${lang}: no model alias line without a model_alias`);
+      assert.ok(!rows[2].includes(esc(t('instances.stopped_hint'))), `${lang}: no Start hint when the build is missing`);
+      assert.ok(disabled(out, 'ins-start', 'draft'), `${lang}: Start is disabled without a build`);
+      const hint = t('instances.stopped_hint');
+      assert.ok(!hint.includes('/') && !hint.includes('\\'), `${lang}: the new hint shows no path`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
 test('saved devices stay with each alias, including stopped instances and missing definitions', () => {
   const withDevices = (row, devices) => ({ ...row, definition: { ...row.definition, launch: { devices } } });
   try {

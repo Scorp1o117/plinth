@@ -112,6 +112,8 @@ function rowHtml(row) {
   const engine = engineLine(row);
   const device = savedDevice(d?.launch?.devices);
   const model = d?.model?.name || row.model_alias || d?.model?.library_id || '';
+  const modelAlias = row.model_alias ? `<span class="t-meta ins-model-alias">${esc(t('instances.model_alias', { model_alias: row.model_alias }))}</span>` : '';
+  const stoppedHint = st === 'stopped' && canStart(row) ? `<span class="t-meta ins-stopped-hint">${esc(t('instances.stopped_hint'))}</span>` : '';
   const url = serving(row) ? urlOf(row) : '';
   // A stopped instance shows the last line its engine said on the way out; a running one shows what it serves.
   const exit = row.last_exit?.line ? `<span class="t-meta ins-exit">${esc(t('instances.last_exit', { line: row.last_exit.line }))}</span>` : '';
@@ -120,7 +122,9 @@ function rowHtml(row) {
     <span class="grow">
       <span class="t-item ins-title"><span class="ins-alias">${esc(row.alias)}</span>${badge(colour, icon, t(key))}${row.port && serving(row) ? badge('mist', 'api', t('instances.port', { port: row.port })) : ''}</span>
       ${engine || model ? `<span class="t-meta ins-what">${esc([engine, model].filter(Boolean).join(' · '))}</span>` : ''}
+      ${modelAlias}
       ${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}
+      ${stoppedHint}
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
