@@ -469,6 +469,104 @@ async fn stop_a_while_b_serves_and_stopped_answers_instance_not_running() {
     let _ = rig.reg.stop("coder").await;
 }
 
+/// One instance stopped or crashed keeps its own name and its own error; the other instance
+/// keeps its process, port and model-name route, and nothing falls back to it for the failed name.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_or_failing_one_instance_keeps_the_other_serving_its_own_model_name() {
+    let q = QueueParams::default();
+    let rig = rig(
+        &[
+            definition("default", Some("main-model"), q),
+            definition("coder", Some("coder-model"), q),
+        ],
+        false,
+    )
+    .await;
+    let ea = engine_for("answer from default");
+    let ec = engine_for("answer from coder");
+    let concrete = FakeEngine::new(helper());
+    let pa = prepared_for(&concrete, rig.dir.path(), "default");
+    let pc = prepared_for(&concrete, rig.dir.path(), "coder");
+    start(&rig, &ea, &pa, "default").await;
+    start(&rig, &ec, &pc, "coder").await;
+
+    let c = client();
+    for (model, text) in [("main-model", "answer from default"), ("coder-model", "answer from coder")] {
+        let (s, v, _) = chat(&c, &rig.base, "/v1/chat/completions", serde_json::json!(model)).await;
+        assert_eq!(s, 200, "{model}: {v}");
+        assert_eq!(content(&v), text, "{model}: {v}");
+    }
+    let default = rig.reg.get("default").await.expect("default");
+    let default_port = default.view.port;
+    let default_pid = default.view.pid;
+
+    // Stopped: the other model name still routes to its own instance, and the stopped name is
+    // answered as stopped rather than falling back to the healthy instance.
+    rig.reg.stop("coder").await.expect("stop coder");
+    let (s, v, _) = chat(&c, &rig.base, "/v1/chat/completions", serde_json::json!("main-model")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(content(&v), "answer from default", "{v}");
+    let (s, v, _) = chat(&c, &rig.base, "/v1/chat/completions", serde_json::json!("coder-model")).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "instance_not_running", "{v}");
+    assert_eq!(v["error"]["params"]["alias"], "coder", "{v}");
+    let default = rig.reg.get("default").await.expect("default");
+    assert_eq!(default.view.port, default_port, "the healthy instance keeps its port");
+    assert_eq!(default.view.pid, default_pid, "the healthy instance keeps its process");
+
+    // Explicitly started again, then killed behind the runner: the failed name carries its own
+    // status and detail, while the other instance stays untouched and serves its own name.
+    start(&rig, &ec, &pc, "coder").await;
+    let coder_pid = rig.reg.get("coder").await.expect("coder").view.pid.expect("coder pid");
+    kill_pid(coder_pid);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let state = rig.reg.get("coder").await.map(|i| i.view.state);
+        if state == Some(plinth_engines::runner::RunnerState::Failed) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "coder did not record its crash: {state:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let (s, v, _) = chat(&c, &rig.base, "/v1/chat/completions", serde_json::json!("main-model")).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(content(&v), "answer from default", "{v}");
+    let (s, v, _) = chat(&c, &rig.base, "/v1/chat/completions", serde_json::json!("coder-model")).await;
+    assert_eq!(s, 503, "{v}");
+    assert_eq!(v["error"]["code"], "instance_failed", "{v}");
+    assert_eq!(v["error"]["params"]["alias"], "coder", "{v}");
+    assert!(v["error"]["params"]["detail"].as_str().is_some(), "the failure carries its detail: {v}");
+    let default = rig.reg.get("default").await.expect("default");
+    assert_eq!(default.view.port, default_port, "the healthy instance keeps its port");
+    assert_eq!(default.view.pid, default_pid, "the healthy instance keeps its process");
+    let health: serde_json::Value = c.get(format!("{}/health", rig.base)).send().await.unwrap().json().await.unwrap();
+    let state = |alias: &str| health["instances"].as_array().unwrap().iter().find(|i| i["alias"] == alias).map(|i| i["state"].clone()).unwrap_or(serde_json::Value::Null);
+    assert_eq!(state("default"), "running", "{health}");
+    assert_eq!(state("coder"), "failed", "{health}");
+
+    let _ = rig.reg.stop("default").await;
+    let _ = rig.reg.stop("coder").await;
+}
+
+fn kill_pid(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(0x0800_0000)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_instances_keeps_no_model_running() {
     let rig = rig(&[], false).await;

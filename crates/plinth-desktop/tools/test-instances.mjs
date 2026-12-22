@@ -271,6 +271,39 @@ test('every refusal of §4.6 is one message with the next step, in both language
   assert.ok(!unknown.includes('>instance_something_new<'), 'and its identifier is never shown as the message');
 });
 
+test('a port-ownership failure names its own instance, says what to do, and retries only that alias', () => {
+  const failed = {
+    ...CODER,
+    state: 'failed',
+    published: false,
+    port: null,
+    pid: null,
+    last_exit: { line: 'port 51234 is owned by pid 9876, which is not part of this launch', code: null },
+  };
+  const healthy = { ...CODER, alias: 'default', port: 17881 };
+  const params = { alias: 'coder', port: 51234, pid: 9876 };
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [failed, healthy], opError: { code: 'instance_port_unowned', params } });
+      const out = html();
+      const said = msgText({ code: 'instance_port_unowned', params });
+      assert.ok(said.includes('coder'), `${lang}: the refusal names the instance it belongs to`);
+      assert.ok(out.includes(esc(said)), `${lang}: the port-ownership sentence is on the page`);
+      assert.ok(out.includes(t('instances.next_port_unowned', params)), `${lang}: the next step is specific to a port conflict`);
+      assert.ok(!out.includes(t('instances.next_generic')), `${lang}: not the generic next step`);
+      const retry = button(out, 'ins-start', 'coder');
+      assert.ok(retry && !/aria-disabled="true"/.test(retry), `${lang}: retrying the failed instance stays offered`);
+      assert.doesNotMatch(button(out, 'ins-reload', 'coder'), /./, `${lang}: the retry is not an unrelated list reload`);
+      assert.ok(out.includes('data-alias="default"'), `${lang}: the healthy instance stays visible`);
+      assert.ok(!disabled(out, 'ins-stop', 'default'), `${lang}: the healthy instance stays operable`);
+      assert.ok(!disabled(out, 'ins-restart', 'default'), `${lang}: the healthy instance can still be restarted`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
 test('an unreadable list is a state with a next step, not a thrown error or an English message', async () => {
   i18n.setLanguage('en');
   setup({ rows: [], loaded: false, error: { code: null } });

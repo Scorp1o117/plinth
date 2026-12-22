@@ -495,6 +495,19 @@ impl Request {
         let mut files = bundle.outputs;
         let package_root = registered::package_root(&b)?;
         let import = registered::Import::open(lib, &inst.model.library_id, &mut files)?;
+        let draft_import = match active_draft_id {
+            Some(id)
+                if opts
+                    .draft_model
+                    .as_ref()
+                    .is_some_and(|p| !p.starts_with(lib.root()))
+                    && crate::manage::model_folder(lib, id).0
+                        != crate::manage::model_folder(lib, &inst.model.library_id).0 =>
+            {
+                registered::Import::open_draft(lib, id, &mut files)?
+            }
+            _ => None,
+        };
         let hub = registered::hub_files(lib, inst, &path, &mut files)?;
         if let Some(auto) = bundle.artifacts.get("strata/auto-vision") {
             if vision_path.as_ref() != Some(auto) {
@@ -560,11 +573,17 @@ impl Request {
         let mut proof = ContentProof::new();
         let mut watched = BTreeMap::new();
         let mut external = BTreeMap::new();
+        let mut draft_external = BTreeMap::new();
         let mut stamp = |p: &PathBuf| -> Result<FileStamp> {
             let s = if p.starts_with(lib.root()) {
                 let models = lib.root().join("models");
                 let root = if p.starts_with(&models) { models.as_path() } else { lib.root() };
                 proof.capture(&inside(root, p)?, p)?
+            } else if opts.draft_model.as_ref() == Some(p) && draft_import.is_some() {
+                let registered = draft_import.as_ref().expect("checked drafted import");
+                let s = registered.stamp(p, &mut proof)?;
+                draft_external.insert(p.clone(), s.path.clone());
+                s
             } else {
                 let registered = import.as_ref().ok_or("Unregistered external Strata input")?;
                 let s = registered.stamp(p, &mut proof)?;
@@ -643,6 +662,9 @@ impl Request {
         }
         if let Some(source) = &import {
             source.recheck(&external)?;
+        }
+        if let Some(source) = &draft_import {
+            source.recheck(&draft_external)?;
         }
         if !hub.is_empty() && registered::hub_files(lib, inst, &path, &mut Files::new())? != hub {
             return Err("Strata Hub inventory changed during preparation".into());
@@ -742,6 +764,8 @@ impl Request {
             watched,
             import,
             external,
+            draft_import,
+            draft_external,
             bundle.conversion.is_some(),
             proof.clone(),
         )?;

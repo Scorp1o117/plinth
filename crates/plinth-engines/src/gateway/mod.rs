@@ -2407,11 +2407,9 @@ async fn route_instances(
         let v = cur.view();
         if !v.is_published() || v.port != Some(port) {
             drop(permit);
-            let detail = v.last_exit_line.clone().unwrap_or_default();
-            let msg = if detail.is_empty() { format!("instance {alias:?} is not running") } else { format!("instance {alias:?} failed: {detail}") };
-            let mut r = err(&mut g, 503, Coded::new(Code::InstanceStopping).with("alias", alias.as_str()), &msg, "instance_stopping");
-            retry_after(&mut r, Some(crate::autoload::RETRY_AFTER_SECS));
-            return r;
+            // The state the runner reports now: a failure is `instance_failed` with its own
+            // detail, a stop is `instance_stopping`, a stop that finished is `instance_not_running`.
+            return state_answer(&alias, &v).answer(&mut g, messages);
         }
     }
 
