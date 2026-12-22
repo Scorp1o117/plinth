@@ -583,7 +583,7 @@ export async function summarize() {
 }
 
 function summaryReplaceNeeded(text) {
-  return !!(parked?.text?.trim() && parked.text !== text);
+  return typeof parked?.text === 'string' && parked.text.length > 0 && parked.text !== text;
 }
 
 async function previewSummary(text) {

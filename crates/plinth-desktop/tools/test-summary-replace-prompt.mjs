@@ -143,10 +143,10 @@ async function parkExternal(active, saved, text) {
   assert.equal(active.box, null);
 }
 
-test('empty, whitespace-only, or identical parked external draft keeps one-step summary preview', async () => {
-  for (const scenario of ['none', 'whitespace', 'same']) {
+test('empty or raw-identical parked external draft keeps one-step summary preview', async () => {
+  for (const scenario of ['none', 'same-raw']) {
     chat.destroy();
-    const summary = 'ONE-STEP-SUMMARY';
+    const summary = '  ONE-STEP-RAW-SUMMARY  ';
     const active = resetChat({ messages: summaryMessages(summary), draft: 'LOCAL-KEEP' });
     let saved = profileA;
     handler = async (cmd, req) => {
@@ -154,18 +154,66 @@ test('empty, whitespace-only, or identical parked external draft keeps one-step 
       if (cmd === 'byok_check_target') return saved;
       throw new Error(`unexpected bridge call ${cmd}`);
     };
-    if (scenario !== 'none') {
-      const parkedText = scenario === 'same' ? summary : '   ';
-      await parkExternal(active, () => saved, parkedText);
-    }
+    if (scenario === 'same-raw') await parkExternal(active, () => saved, summary);
     const before = calls.length;
     await actions['chat-summary-byok']({ dataset: { i: '0' } });
     await flush();
     assert.equal(active.html.includes('id="chat-summary-replace"'), false, `${scenario}: no prompt`);
-    assert.equal(active.box.value, summary, `${scenario}: preview directly holds the summary`);
+    assert.equal(active.box.value, summary, `${scenario}: preview directly holds the raw summary`);
     assert.deepEqual(calls.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
     assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
     assert.equal(chat.draftText(), 'LOCAL-KEEP');
+  }
+});
+
+test('any non-empty raw difference including whitespace-only prompts and preserves the exact choice', async () => {
+  // A whitespace-only parked draft is non-empty and different from the summary.
+  {
+    const summary = 'WHITESPACE-SUMMARY';
+    const external = '   ';
+    const active = resetChat({ messages: summaryMessages(summary), draft: 'LOCAL-KEEP' });
+    await parkExternal(active, () => profileA, external);
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.match(active.html, /id="chat-summary-replace"/);
+    actions['chat-summary-replace-cancel']();
+    assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+    await actions['chat-byok']();
+    assert.equal(active.box.value, external, 'cancel preserves the raw whitespace-only parked draft');
+    chat.destroy();
+    chat.render();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.match(active.html, /id="chat-summary-replace"/);
+    const before = calls.length;
+    await actions['chat-summary-replace-confirm']();
+    await flush();
+    assert.equal(active.box.value, summary);
+    assert.deepEqual(calls.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(chat.draftText(), 'LOCAL-KEEP');
+    chat.destroy();
+  }
+  // One trailing whitespace difference is still a difference; confirmation keeps the raw summary.
+  {
+    const summary = '  STRICT-RAW-SUMMARY  ';
+    const external = '   STRICT-RAW-SUMMARY  ';
+    const active = resetChat({ messages: summaryMessages(summary), draft: 'LOCAL-KEEP-2' });
+    await parkExternal(active, () => profileA, external);
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.match(active.html, /id="chat-summary-replace"/);
+    assert.equal(active.html.includes(external), false);
+    actions['chat-summary-replace-cancel']();
+    await actions['chat-byok']();
+    assert.equal(active.box.value, external);
+    chat.destroy();
+    chat.render();
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    const before = calls.length;
+    await actions['chat-summary-replace-confirm']();
+    await flush();
+    assert.equal(active.box.value, summary, 'preview holds the raw summary with exact spaces');
+    assert.deepEqual(calls.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(chat.draftText(), 'LOCAL-KEEP-2');
   }
 });
 
@@ -230,12 +278,84 @@ test('return navigation clears an unanswered prompt but preserves the parked ext
   assert.equal(active.html.includes('id="chat-summary-replace"'), false, 'prompt is in-memory UI only across navigation');
   assert.equal(active.box, null);
   assert.equal(chat.draftText(), 'LOCAL-KEEP');
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-EDITED-AFTER-RETURN' } });
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-RETURN');
   const before = calls.length;
   await actions['chat-byok']();
   assert.equal(active.box.value, external, 'parked external draft survives return navigation');
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-RETURN');
   assert.deepEqual(calls.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
   assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
   assert.equal(JSON.stringify(calls).includes(external), false);
+});
+
+test('editing the local draft after the prompt keeps the new text through cancel and confirm', async () => {
+  const summary = 'EDIT-AFTER-PROMPT-SUMMARY';
+  const external = 'EXTERNAL-BEFORE-EDIT';
+  const active = resetChat({ messages: summaryMessages(summary), draft: 'LOCAL-BEFORE-PROMPT' });
+  await parkExternal(active, () => profileA, external);
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-EDITED-AFTER-PROMPT' } });
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-PROMPT');
+  assert.match(active.html, /id="chat-summary-replace"/, 'prompt remains while the local draft is edited');
+  const beforeCancel = calls.length;
+  actions['chat-summary-replace-cancel']();
+  assert.equal(calls.length, beforeCancel);
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-PROMPT');
+  await actions['chat-byok']();
+  assert.equal(active.box.value, external, 'cancel preserves parked external draft');
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-PROMPT');
+  chat.destroy();
+  chat.render();
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-EDITED-BEFORE-CONFIRM' } });
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-BEFORE-CONFIRM');
+  const beforeConfirm = calls.length;
+  await actions['chat-summary-replace-confirm']();
+  await flush();
+  assert.equal(active.box.value, summary);
+  assert.equal(active.box.value.includes(external), false);
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-BEFORE-CONFIRM', 'confirm keeps the newer local draft');
+  assert.deepEqual(calls.slice(beforeConfirm).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+});
+
+test('switching Chat session while a replacement prompt is pending clears old prompt and parked draft', async () => {
+  const oldSummary = 'OLD-SESSION-SUMMARY';
+  const oldExternal = 'OLD-SESSION-PARKED-MARKER';
+  const newSummary = 'NEW-SESSION-SUMMARY';
+  const active = resetChat({ messages: summaryMessages(oldSummary), draft: 'OLD-SESSION-DRAFT' });
+  await parkExternal(active, () => profileA, oldExternal);
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  assert.equal(active.html.includes(oldExternal), false);
+
+  chat.clearChat();
+  S.chat = {
+    messages: summaryMessages(newSummary),
+    busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+  };
+  chat.onInput({ target: { id: 'chat-in', value: 'NEW-SESSION-DRAFT' } });
+  chat.render();
+  assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+  assert.equal(chat.draftText(), 'NEW-SESSION-DRAFT');
+  await actions['chat-byok']();
+  assert.equal(active.box.value, '', 'old parked external draft is not carried to the new session preview');
+  assert.equal(active.box.value.includes(oldExternal), false);
+  assert.equal(JSON.stringify(calls).includes(oldExternal), false);
+  actions['chat-local']();
+  chat.render();
+  const beforeSummary = calls.length;
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.equal(active.html.includes('id="chat-summary-replace"'), false, 'new session summary stays one-step');
+  assert.equal(active.box.value, newSummary);
+  assert.equal(active.box.value.includes(oldExternal), false);
+  assert.equal(active.box.value.includes(oldSummary), false);
+  assert.deepEqual(calls.slice(beforeSummary).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(chat.draftText(), 'NEW-SESSION-DRAFT');
 });
 
 test('old target switch clears the pending prompt and never carries old draft or summary into the new target', async () => {
@@ -254,6 +374,8 @@ test('old target switch clears the pending prompt and never carries old draft or
   assert.equal(active.html.includes('id="chat-summary-replace"'), false);
   assert.equal(active.html.includes(external), false);
   assert.equal(calls.length, beforeChange);
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-EDITED-AFTER-TARGET-SWITCH' } });
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-TARGET-SWITCH');
   await actions['chat-byok']();
   assert.equal(active.box.value, '', 'old target draft is not restored on the new target');
   assert.match(active.html, /b\.invalid\/v1/);
@@ -269,6 +391,7 @@ test('old target switch clears the pending prompt and never carries old draft or
   assert.deepEqual(calls.slice(beforeSummary).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
   assert.equal(JSON.stringify(calls).includes(external), false);
   assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(chat.draftText(), 'LOCAL-EDITED-AFTER-TARGET-SWITCH');
 
   // Old target changes while confirm is waiting for its check: invalidated preview must not inject the old summary.
   chat.destroy();
@@ -314,4 +437,38 @@ test('old target switch clears the pending prompt and never carries old draft or
   assert.match(active2.html, /b\.invalid\/v1/);
   assert.equal(active2.box.value, summary);
   assert.equal(active2.box.value.includes(external), false);
+});
+
+test('late target verification after returning and editing the new draft cannot overwrite it', async () => {
+  const summary = 'STALE-CONFIRM-SUMMARY';
+  const external = 'STALE-PARKED-EXTERNAL';
+  const active = resetChat({ messages: summaryMessages(summary), draft: 'LOCAL-BEFORE' });
+  await parkExternal(active, () => profileA, external);
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  let resolveStaleCheck;
+  handler = async (cmd) => {
+    if (cmd === 'byok_get') return profileA;
+    if (cmd === 'byok_check_target') return new Promise((resolve) => { resolveStaleCheck = () => resolve(profileA); });
+    throw new Error(`unexpected bridge call ${cmd}`);
+  };
+  const pendingConfirm = actions['chat-summary-replace-confirm']();
+  await flush();
+  assert.ok(resolveStaleCheck, 'confirm started target verification');
+  actions['chat-local']();
+  chat.render();
+  chat.onInput({ target: { id: 'chat-in', value: 'NEW-DRAFT-AFTER-LATE-CHECK' } });
+  assert.equal(chat.draftText(), 'NEW-DRAFT-AFTER-LATE-CHECK');
+  assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+  const localHtml = active.html;
+  resolveStaleCheck();
+  await pendingConfirm;
+  await flush();
+  assert.equal(chat.draftText(), 'NEW-DRAFT-AFTER-LATE-CHECK');
+  assert.equal(active.html, localHtml, 'late verification does not rebuild or inject into the local view');
+  assert.equal(active.html.includes(en['chat.target_verified']), false);
+  assert.equal(active.box, null);
+  assert.equal(calls.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(JSON.stringify(calls).includes(external), false);
+  assert.deepEqual(S.chat.messages.map((m) => [m.role, m.content]), [['system', summary]]);
 });
