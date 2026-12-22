@@ -253,7 +253,12 @@ mod tests {
         std::fs::create_dir_all(lib.engines_dir(EngineId::Basalt)).unwrap();
         std::fs::write(lib.engines_dir(EngineId::Basalt).join("active.json"), b"{broken").unwrap();
         assert_eq!(read_state(&lib, EngineId::Basalt), PointerRead::Broken);
-        let pointer = write(&lib, EngineId::Basalt, "b2-cuda13", Some("b1-cuda12"), "test").unwrap();
-        assert_eq!(read_state(&lib, EngineId::Basalt), PointerRead::Present(pointer));
+        assert!(write(&lib, EngineId::Basalt, "b3-cuda13", None, "refuse broken pointer").is_err(), "Basalt write keeps refusing an unreadable pointer");
+
+        // A separate library proves normal write/read without touching the broken-pointer protection.
+        let fresh = tempfile::tempdir().unwrap();
+        let fresh_lib = Library::new(fresh.path());
+        let pointer = write(&fresh_lib, EngineId::Basalt, "b2-cuda13", Some("b1-cuda12"), "test").unwrap();
+        assert_eq!(read_state(&fresh_lib, EngineId::Basalt), PointerRead::Present(pointer));
     }
 }
