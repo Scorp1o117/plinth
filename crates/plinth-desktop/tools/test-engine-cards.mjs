@@ -143,6 +143,26 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.match(zh['msg.engine_note_basalt'], /v0\.7\.1/, 'the Basalt note keeps the verified version');
   assert.match(zh['msg.engine_note_basalt'], /同版转换器/, 'the Basalt note explains the pairing requirement');
   assert.match(en['msg.engine_note_basalt'], /v0\.7\.1/, 'the English Basalt note keeps the verified version');
+  // The summary and conversion notes name the CPU conversion step and the Blackwell main card the pack needs to run.
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    assert.match(cat['studio.engine_summary_basalt'], /CPU/, `${lang} summary names the CPU conversion`);
+    assert.match(cat['studio.engine_summary_basalt'], lang === 'en' ? /Blackwell main card/ : /Blackwell 主卡/, `${lang} summary names the Blackwell main card`);
+    for (const key of ['msg.basalt_gguf_compat', 'msg.engine_choice_basalt_converted', 'msg.engine_note_basalt']) {
+      assert.match(cat[key], /CPU/, `${lang} ${key} marks conversion as the CPU step`);
+      assert.match(cat[key], lang === 'en' ? /Blackwell main card/ : /Blackwell 主卡/, `${lang} ${key} names the Blackwell main card for running`);
+    }
+  }
+  // Conversion space separates the final pack from the temporary peak; the SC117 UD-Q4_K_XL + MTP numbers stay conditioned.
+  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL 文件集（含 MTP，默认 down 专家设置）/);
+  assert.match(zh['msg.engine_note_basalt'], /最终包约 38\.7 GB/);
+  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（含约 8\.6 GB 临时文件/);
+  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL file set with MTP and the default down-expert setting/);
+  assert.match(en['msg.engine_note_basalt'], /final pack is about 38\.7 GB/);
+  assert.match(en['msg.engine_note_basalt'], /writes peak at about 47\.3 GB including about 8\.6 GB of temporary files/);
+  assert.doesNotMatch(zh['msg.engine_note_basalt'] + en['msg.engine_note_basalt'], /about 37 GB|37 GB/, 'the old single 37 GB conversion size is gone');
+  assert.match(zh['msg.start_pack_too_old.why'], /最终包体积与转换所需的临时空间峰值/);
+  assert.match(en['msg.start_pack_too_old.why'], /final pack size and the separate temporary peak that conversion needs/);
+  assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
 test('the current-engine hero does not call a failed start “in use”', () => {
