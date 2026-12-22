@@ -186,8 +186,26 @@ def compare(history, catalog_id, profile, engine, digest, share):
             "old_binding_retained": True}
 
 
+def submission_confirmation(catalog_id, actor, digest, item):
+    return sha256(author.encode([
+        "plinth.catalog-submit/v1",
+        catalog_id,
+        actor.name,
+        digest,
+        item.share,
+        item.id,
+        item.version,
+        item.name,
+        item.sha256,
+        item.source,
+        item.digest_checked,
+        item.verified,
+    ])).hexdigest()
+
+
 def main(args):
-    usage = ("private_catalog.py DIR (init | submit AUTHOR SHA256 | withdraw AUTHOR SHARE | "
+    usage = ("private_catalog.py DIR (init | submit-preview AUTHOR SHA256 | "
+             "submit AUTHOR SHA256 [--confirm TOKEN] | withdraw AUTHOR SHARE | "
              "search [QUERY] | fetch SHARE | compare PROFILE FILE SHA256 SHARE | "
              "preview ... | import ...)")
     author.require(len(args) >= 2, usage)
@@ -199,10 +217,19 @@ def main(args):
         author.require(not rest, usage)
         return initialize(root)
 
-    change = action in ("submit", "withdraw")
-    if change:
+    change = action in ("submit", "submit-preview", "withdraw")
+    confirmation = None
+    if action == "submit-preview":
         author.require(len(rest) == 2, usage)
-    if action == "submit":
+    elif action == "submit":
+        if len(rest) == 4 and rest[2] == "--confirm":
+            author.require(bool(rest[3]), "confirm the submission preview first")
+            confirmation = rest[3]
+        else:
+            author.require(len(rest) == 2, usage)
+    elif change:
+        author.require(len(rest) == 2, usage)
+    if action in ("submit", "submit-preview"):
         raw = sys.stdin.buffer.read(author.LIMIT + 1)
         digest = rest[1].lower()
         binding.inspect_package(raw, digest)
@@ -223,8 +250,17 @@ def main(args):
                 author.require(len(rest) == 4, usage)
                 return compare(history, catalog_id, *rest)
             return link.main([action, *rest], market=market)
+        if action == "submit-preview":
+            item = market.submit(actor, raw, digest)
+            token = submission_confirmation(catalog_id, actor, digest, item)
+            return dict(asdict(item), share=item.share, status="submission-preview",
+                        catalog_id=catalog_id, catalog_written=False, confirmation=token)
         if action == "submit":
             item = market.submit(actor, raw, digest)
+            if confirmation is not None:
+                expected = submission_confirmation(catalog_id, actor, digest, item)
+                author.require(confirmation == expected,
+                               "submission preview changed; preview and confirm again")
             events.append([action, actor.name, raw.decode(), digest])
             result = dict(asdict(item), share=item.share)
         elif action == "withdraw":

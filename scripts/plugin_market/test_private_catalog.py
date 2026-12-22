@@ -109,6 +109,86 @@ class PrivateCatalogTest(unittest.TestCase):
         self.assertEqual((staged[0] / "owner").read_bytes(), b"foreign")
         self.assertEqual((old / "owner").read_bytes(), b"keep")
 
+    def test_submit_preview_and_confirmation_keep_explicit_source_and_version(self):
+        before = self.snapshot()
+        original_bytes = (self.store / "catalog").read_bytes()
+        preview = self.call("submit-preview", "alice", SHA, data=RAW)
+        self.assertEqual(preview["status"], "submission-preview")
+        self.assertEqual((preview["author"], preview["share"], preview["id"],
+                          preview["version"], preview["name"]),
+                         ("alice", SHARE, "firefly-demo", "1.0.0", "Firefly Demo"))
+        self.assertEqual((preview["source"], preview["sha256"],
+                          preview["digest_checked"], preview["verified"]),
+                         ("catalog", SHA, True, False))
+        self.assertEqual(len(preview["confirmation"]), 64)
+        self.assertFalse(preview["catalog_written"])
+        preview_text = json.dumps(preview).encode()
+        self.assertNotIn(b"PRIVATE", preview_text)
+        self.assertNotIn(str(self.store).encode(), preview_text)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.store / "catalog").read_bytes(), original_bytes)
+        token = preview["confirmation"]
+
+        wrong = self.call("submit", "alice", SHA, "--confirm", "wrong",
+                          data=RAW, reject=True)
+        self.assertIn(b"submission preview changed; preview and confirm again", wrong)
+        empty = self.call("submit", "alice", SHA, "--confirm", "",
+                          data=RAW, reject=True)
+        self.assertIn(b"confirm the submission preview first", empty)
+        bob_token = self.call("submit", "bob", SHA, "--confirm", token,
+                              data=RAW, reject=True)
+        self.assertIn(b"submission preview changed; preview and confirm again", bob_token)
+        changed = RAW.replace(b"1.0.0", b"2.0.0")
+        changed_digest = sha256(changed).hexdigest()
+        changed_token = self.call("submit", "alice", changed_digest, "--confirm", token,
+                                  data=changed, reject=True)
+        self.assertIn(b"submission preview changed; preview and confirm again", changed_token)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual((self.store / "catalog").read_bytes(), original_bytes)
+        self.assertEqual(self.call("search"), [])
+
+        original_store = self.store
+        self.store = original_store.with_name("second")
+        self.call("init")
+        second = self.call("submit-preview", "alice", SHA, data=RAW)
+        self.assertNotEqual(second["confirmation"], token)
+        cross = self.call("submit", "alice", SHA, "--confirm", token,
+                          data=RAW, reject=True)
+        self.assertIn(b"submission preview changed; preview and confirm again", cross)
+        second_entry = self.call("submit", "alice", SHA,
+                                 "--confirm", second["confirmation"], data=RAW)
+        self.assertEqual(second_entry["share"], SHARE)
+        self.store = original_store
+        self.assertEqual((self.store / "catalog").read_bytes(), original_bytes)
+
+        entry = self.call("submit", "alice", SHA, "--confirm", token, data=RAW)
+        self.assertEqual(entry, {
+            "id": "firefly-demo", "version": "1.0.0", "name": "Firefly Demo",
+            "sha256": SHA, "source": "catalog", "digest_checked": True,
+            "author": "alice", "verified": False, "share": SHARE,
+        })
+        self.assertNotIn("confirmation", entry)
+        self.assertEqual(self.call("search"), [entry])
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+        self.assertEqual([list(self.a.iterdir()), list(self.b.iterdir())], [[], []])
+
+        params = {"build": str(self.store.parent / "build"),
+                  "model": str(self.store.parent / "model.gguf"),
+                  "format": "gguf", "port": 9300, "context": 2048, "gpu_layers": 0}
+        browse = subprocess.run(
+            [sys.executable, "-IBS", str(ROOT / "scripts/plugin_market/browse.py"),
+             str(self.store), str(self.b), str(self.engine), json.dumps(params), "--json"],
+            input=(SHARE + chr(10)).encode(), capture_output=True, timeout=10)
+        self.assertEqual(browse.returncode, 0, browse.stderr)
+        view = json.loads(browse.stdout)
+        self.assertEqual((view["selection"]["share"], view["version"], view["source"],
+                          view["preview"]["package"]["sha256"]),
+                         (SHARE, "1.0.0", "catalog", SHA))
+        self.assertFalse(view["binding_written"])
+        self.assertTrue(view["permissions"]["import_requires_separate_confirmation"])
+        self.assertEqual(list(self.b.iterdir()), [])
+        self.assertEqual(self.call("fetch", SHARE), RAW)
+
     def test_restart_withdraw_and_reject_both_old_confirmations(self):
         entry = self.call("submit", "alice", SHA, data=RAW)
         self.assertEqual(entry["share"], SHARE)

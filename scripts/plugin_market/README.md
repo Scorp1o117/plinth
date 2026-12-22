@@ -71,6 +71,14 @@ printf '%s\n' 'demo only' > "$FILE"
 market() { python3 -IBS scripts/plugin_market/private_catalog.py "$DIR" "$@"; }
 author() { python3 -IBS tools/engine-package/author.py "$@"; }
 binding() { python3 -IBS tools/engine-package/binding.py "$@"; }
+submit_package() {
+  local who="$1" digest="$2" package="$3" plan token
+  plan=$(market submit-preview "$who" "$digest" < "$package") || return 1
+  printf '%s\n' "$plan"
+  printf '%s' 'Paste submission confirmation or press Enter to cancel / 粘贴投稿确认值或回车取消 > '
+  IFS= read -r token && test -n "$token" &&
+    market submit "$who" "$digest" --confirm "$token" < "$package"
+}
 market init
 author template > "$ALICE/draft.json"
 author check < "$ALICE/draft.json"
@@ -92,9 +100,24 @@ export_version 1.0.0
 export_version 2.0.0
 H1=$(sha256sum < "$ALICE/1.0.0.json" | cut -d ' ' -f 1)
 H2=$(sha256sum < "$ALICE/2.0.0.json" | cut -d ' ' -f 1)
-market submit alice "$H1" < "$ALICE/1.0.0.json"
+submit_package alice "$H1" "$ALICE/1.0.0.json"
 market search firefly
 ```
+
+`submit_package` first runs read-only `submit-preview`, which prints the public
+author, source, version, exact shared identity and package SHA-256 plus a
+single submission `confirmation` without writing the catalog. Paste that value
+only after reviewing the public fields; a blank line cancels and changes
+nothing. `submit ... --confirm TOKEN` reuses the existing submission path and
+writes only when the token matches the current catalog, author and package;
+wrong or stale tokens are rejected with no write. The legacy direct
+`market submit AUTHOR SHA256 < file` form remains available for existing
+callers; the preview/confirm step is the recommended user flow.
+`submit_package` 先执行只读 `submit-preview`，输出公开作者、来源、版本、精确分享标识、
+包 SHA-256 与一次投稿 `confirmation`，不写入目录；核对公开字段后再粘贴该确认值，
+空行取消且不改变任何内容。`submit ... --confirm TOKEN` 复用既有投稿路径，仅当确认值
+匹配当前目录、作者与包时写入；错误或过期的确认值以不写入拒绝。原有直接
+`market submit AUTHOR SHA256 < file` 形式仍保留给既有调用，推荐用户使用预览/确认步骤。
 
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
 Check the fetched copy against Alice's digest. For each import below, review
@@ -124,7 +147,7 @@ The comparison cannot authorize import. Check v2 before retiring v1.
 用当前 v1 摘要与指定的 v2 分享标识比较。比较不产生授权。先确认 v2 引用有效，再决定是否解绑 v1。
 
 ```sh
-market submit alice "$H2" < "$ALICE/2.0.0.json"
+submit_package alice "$H2" "$ALICE/2.0.0.json"
 market compare "$BOB" "$FILE" "$H1" "$V2"
 review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
 ```
