@@ -384,6 +384,104 @@ JSON 结果，不写绑定、确认 token 或预览路径。越界页码（如 `
 `basalt_pack`）仍可预览，并报告 `declared: no`、`support: unknown`、
 `trust: external`。
 
+### List active same-plugin versions before comparing / 比较前列出同插件活动版本
+
+Use `--versions` for an optional read-only list of active versions that share
+the selected entry's exact `author` and plugin `id`; `browse.py DIR --versions
+[--json]` needs only the catalog, and the full existing form validates local
+inputs internally without printing them. Combine it with
+`--query`/`--format`/`--page`/`--page-size` to choose the current entry from a
+filtered/paged menu: selection still accepts only the current page's displayed
+number or exact share and is revalidated against the originally listed entry.
+After revalidation, the versions list is taken from all active entries with the
+same exact `author` and `id` in the current locked catalog snapshot, preserving
+catalog order. It is intentionally not limited by the initial query/format
+filter or page/page-size slice; those options only choose the current entry.
+Same-name packages from another author, same-author packages with another id,
+and withdrawn versions are excluded. The list does not auto-select any version,
+sort by version number, label old/new, run `--compare-old`, or write anything;
+copy an exact listed share into `--compare-old` only when you choose to compare.
+用 `--versions` 可选地只读列出与当前条目精确同 `author` 同插件 `id` 的活动版本；
+`browse.py DIR --versions [--json]` 只需目录，既有完整参数形式仅内部校验本地输入且不输出。
+可与 `--query`/`--format`/`--page`/`--page-size` 组合以从筛选/分页菜单选择当前条目：
+选择仍只接受当前页展示编号或精确分享，并按原列出条目重取锁复核。复核后的版本列表取自
+当前锁定目录快照中全部精确同 `author` 同 `id` 的活动条目，保持目录顺序；它刻意不受
+初始 query/format 筛选或 page/page-size 分页限制，这些选项只用于选择当前条目。公开名
+相同的其他作者、同作者其他 id 以及已撤回版本都不会混入。列表不会自动选中任何版本、
+不按版本号排序、不标旧/新、不执行 `--compare-old`、不写任何文件；仅在选择比较时把清单中
+的精确分享标识复制给 `--compare-old`。
+
+The menu printed before input may reflect entries active at listing time. If
+another active candidate is withdrawn while the browser waits, the
+post-selection locked snapshot excludes it from the versions result (no stale
+withdrawn share is listed there). If the selected entry itself is withdrawn or
+changed while waiting, the browser rejects with the existing refresh message,
+exit 1 and empty stdout; rerun the browser to refresh the list and choose again.
+A blank line, `q` or `cancel` cancels without revalidation or writes.
+`--versions --json` returns `status:"versions"`, the selected `selection`, the
+ordered `versions` public entries (each with `share`, `version`, `source`,
+`author`, `id`, `name`, `sha256`, `digest_checked`, `verified` and
+`withdrawn:false`) and `binding_written:false`; menu/filter/page prompts stay on
+stderr. Plain text prints the selected entry and one `version X: share` line per
+active version with a listing-only notice. `--versions` conflicts with `--pec`
+and `--compare-old` (exit 1, empty stdout, `unavailable:` message), while
+`--json` is supported and cancel keeps the existing cancelled behavior. Existing
+default output, `--pec` pure output and `--compare-old` read-only output are
+unchanged.
+输入前菜单可能显示列出时仍活动的条目；等待期间若其他候选被撤回，选择后的锁定快照会把
+它排除在版本结果之外（清单不输出已撤回旧分享）。若选定条目自身在等待期间被撤回或修改，
+沿用既有刷新提示以退出 1、空 stdout 拒绝；重跑浏览器刷新列表后重选。空行、`q` 或
+`cancel` 取消时不复查也不写入。`--versions --json` 返回 `status:"versions"`、当前
+`selection`、按目录顺序的公开 `versions` 条目（含 `share`、`version`、`source`、
+`author`、`id`、`name`、`sha256`、`digest_checked`、`verified`、`withdrawn:false`）
+及 `binding_written:false`；菜单/筛选/页码提示留在 stderr。普通文本输出当前条目及每个
+活动版本的 `version X: share` 行与会仅列出、不自动比较的说明。`--versions` 与 `--pec`
+或 `--compare-old` 互斥（退出 1、空 stdout、`unavailable:` 提示），支持 `--json`，
+取消沿用既有行为。默认输出、`--pec` 纯输出与 `--compare-old` 只读输出保持不变。
+
+The `author` value is a simulated catalog actor/label, not authentication: an
+exact `author/id@version` share or listing entry never proves who published a
+package, verifies its engine, authorizes execution/installation, or changes
+`verified` (which remains false); compare results likewise do not authenticate
+the author. Use `--versions` only to obtain explicit active shares for
+`--compare-old`, not as trust or identity verification.
+`author` 只是模拟目录中的操作者标签，不构成认证：精确 `author/id@version` 分享或列表条目
+不能证明发布者身份、验证引擎、授权执行/安装或改变 `verified`（仍为 false）；比较结果
+同样不认证作者。`--versions` 仅用于取得供 `--compare-old` 使用的显式活动分享，不是信任
+或身份认证。
+
+Using the two active Firefly versions from the workflow above (before withdrawing
+v2), this replayable example selects v2 through a filtered page while the
+versions list still includes both active same-plugin versions in catalog order:
+沿用上方工作流中两个活动的 Firefly 版本（撤回 v2 之前），下面的可重放示例通过筛选页
+选中 v2，同时版本列表仍按目录顺序列出两个活动同插件版本：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --versions --json --query firefly --page-size 1 --page 2
+# stderr page: 2/2 (packages 2-2 of 2)
+# stdout JSON: status "versions"; selection alice/firefly-demo@2.0.0;
+# versions in catalog order include alice/firefly-demo@1.0.0 (1.0.0)
+# and alice/firefly-demo@2.0.0 (2.0.0); binding_written false.
+
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --json --query firefly --page-size 1 --page 2 \
+  --compare-old alice/firefly-demo@1.0.0
+```
+
+The first command lists the exact share to use for `--compare-old`; the second
+performs the explicit read-only comparison after revalidation and returns no
+confirmation token or local path. `--versions` itself never selects an old
+version or issues a comparison. `--versions` with `--pec` or `--compare-old`
+conflicts; `--versions` with an out-of-range page follows the existing page
+error behavior.
+第一条命令列出可供 `--compare-old` 使用的精确分享标识；第二条在复核后执行显式只读
+比较，不返回确认 token 或本机路径。`--versions` 本身不会选择旧版本或发起比较；
+`--versions` 与 `--pec` 或 `--compare-old` 互斥；带越界页面的 `--versions`
+沿用既有页码错误行为。
+
 ### Compare the selected version with an old share / 与显式旧版分享比较
 
 Use `--compare-old OLD_SHARE` (alias `--compare OLD_SHARE`) with an explicit old
