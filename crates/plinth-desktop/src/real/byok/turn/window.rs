@@ -115,7 +115,7 @@ pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlug
 // The same lifecycle Main is stored in HostTurns::new_native via TurnHost.
 #[cfg(not(test))]
 pub(crate) fn turn_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
-    let host = Arc::new(super::TurnHost::new_native());
+    let host: super::super::TurnHostState = Arc::new(super::TurnHost::new_native());
     let setup_host = host.clone();
     let ready_host = host.clone();
     tauri::plugin::Builder::<R>::new("byok-turn-lifecycle")

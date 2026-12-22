@@ -57,6 +57,10 @@ where
         self.turns.cancel(&self.main.owner, id)
     }
 
+    pub(crate) fn expire(&self, id: &str) -> Result<()> {
+        self.turns.expire(id)
+    }
+
     pub(crate) fn close(&self) -> Result<()> {
         self.turns.close(&self.main.owner)
     }

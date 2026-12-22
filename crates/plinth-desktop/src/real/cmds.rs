@@ -1040,24 +1040,68 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
-// A window label and the current window handle are not proof of the originating WebView. The lifecycle-bound
-// HostTurns API requires a host-owned Window token that an IPC argument cannot provide, so these commands fail closed.
-#[tauri::command]
-pub async fn byok_prepare_turn(window: tauri::WebviewWindow, req: super::byok::Draft) -> R<String> {
-    let _ = (window, req);
-    Err(super::byok::CALLER_UNVERIFIED.into())
+// Use the host-owned main WebView turn instance created by the lifecycle plugin. The renderer never supplies a
+// Window/owner identity, URL or key; the native confirmation shows the exact snapshot before the one POST.
+#[cfg(all(windows, not(test)))]
+fn current_turn_host(handle: &AppHandle) -> Result<super::byok::turn::TurnInstance<super::byok::turn::NativePresenter>, String> {
+    use tauri::Manager as _;
+    let host = handle.try_state::<super::byok::TurnHostState>().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())?;
+    host.current().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())
 }
 
 #[tauri::command]
-pub async fn byok_cancel_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<bool> {
-    let _ = (window, req);
-    Err(super::byok::CALLER_UNVERIFIED.into())
+pub async fn byok_prepare_turn(handle: AppHandle, req: super::byok::Draft) -> R<String> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let instance = current_turn_host(&handle)?;
+        let abandon = instance.clone();
+        let id = tokio::task::spawn_blocking(move || instance.prepare(req))
+            .await.map_err(|_| "byok_request_failed".to_string())?
+            .map_err(String::from)?;
+        let expired = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let _ = abandon.expire(&expired);
+        });
+        return Ok(id);
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (handle, req);
+        Err("byok_unavailable".into())
+    }
 }
 
 #[tauri::command]
-pub async fn byok_review_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<String> {
-    let _ = (window, req);
-    Err(super::byok::CALLER_UNVERIFIED.into())
+pub async fn byok_cancel_turn(handle: AppHandle, req: super::byok::Ticket) -> R<bool> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let instance = current_turn_host(&handle)?;
+        return tokio::task::spawn_blocking(move || instance.cancel(&req.id))
+            .await.map_err(|_| "byok_request_failed".to_string())?
+            .map_err(String::from);
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (handle, req);
+        Err("byok_unavailable".into())
+    }
+}
+
+#[tauri::command]
+pub async fn byok_review_turn(handle: AppHandle, req: super::byok::Ticket) -> R<String> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let instance = current_turn_host(&handle)?;
+        return tokio::task::spawn_blocking(move || instance.review(&req.id))
+            .await.map_err(|_| "byok_request_failed".to_string())?
+            .map_err(String::from);
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (handle, req);
+        Err("byok_unavailable".into())
+    }
 }
 
 #[tauri::command]
