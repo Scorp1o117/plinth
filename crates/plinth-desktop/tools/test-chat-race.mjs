@@ -1439,6 +1439,104 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
   }
 });
 
+test('post-confirm BYOK failure states uncertainty, keeps the editable draft, and retries only after a fresh confirmation', async () => {
+  reset();
+  chat.destroy();
+  S.instance = { state: 'stopped' };
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-post-confirm', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let html, box, button;
+  let prepareSeq = 0, reviewSeq = 0;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') { prepareSeq++; seen.push([cmd, args?.req]); return `ticket-${prepareSeq}`; }
+    if (cmd === 'byok_review_turn') {
+      reviewSeq++; seen.push([cmd, args?.req]);
+      // The host maps an unavailable or timed-out send after native confirmation to byok_after_handoff.
+      if (reviewSeq === 1) throw 'byok_after_handoff';
+      throw 'byok_cancelled'; // A retry opens a fresh confirmation review, cancelled here.
+    }
+    if (cmd === 'byok_cancel_turn') { seen.push([cmd, args?.req]); return false; }
+    throw new Error(`unexpected bridge call ${cmd}`);
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+  const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+  const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  const localDraft = 'local draft stays';
+  const draft = '  post-confirm draft\n第二行  ';
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      prepareSeq = 0; reviewSeq = 0;
+      chat.destroy();
+      i18n.setLanguage(lang);
+      S.chat = {
+        messages: [{ role: 'user', content: 'local history', done: true }],
+        busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+      };
+      chat.onInput({ target: { id: 'chat-in', value: localDraft } });
+      await actions['chat-local']();
+      await actions['chat-byok']();
+      type(draft);
+      const catalog = lang === 'en' ? en : zh;
+      const warning = catalog['chat.turn_discarded'];
+      assert.match(warning, lang === 'en' ? /outcome is uncertain/i : /结果不确定/);
+      assert.match(warning, lang === 'en' ? /may have received/i : /可能已收到/);
+      assert.match(warning, lang === 'en' ? /do not resend/i : /请勿重复发送/);
+      assert.match(warning, lang === 'en' ? /confirm again/i : /重新确认/);
+      seen.length = 0;
+      button.click();
+      await settle(); await settle();
+      assert.deepEqual(seen, [
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: draft }],
+        ['byok_review_turn', { id: 'ticket-1' }],
+      ], `${lang}: one confirmed attempt only`);
+      assert.equal(html.includes(warning), true, `${lang}: uncertain-outcome warning shown`);
+      assert.equal(html.includes(catalog['chat.turn_failed']), false, `${lang}: not the generic pre-send failure text`);
+      assert.equal(html.includes(catalog['chat.turn_reply']), false, `${lang}: must not report success`);
+      assert.equal(box.value, draft, `${lang}: draft remains`);
+      assert.doesNotMatch(html, /id="byok-text"[^>]*readonly/, `${lang}: failed textarea is editable`);
+      assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched`);
+      assert.equal(seen.length, 2, `${lang}: neither automatic resend nor automatic retry`);
+      assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+      const edited = draft + ' edited after failure';
+      type(edited);
+      assert.equal(box.value, edited);
+      const beforeRetry = seen.length;
+      button.click();
+      await settle(); await settle();
+      const retry = seen.slice(beforeRetry);
+      assert.deepEqual(retry, [
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: edited }],
+        ['byok_review_turn', { id: 'ticket-2' }],
+      ], `${lang}: retry needs an explicit click and a fresh confirmation ticket`);
+      assert.notEqual(retry[1][1].id, 'ticket-1');
+      assert.equal(html.includes(catalog['chat.turn_cancelled']), true, `${lang}: cancelling the fresh confirmation sends nothing`);
+      assert.equal(html.includes(catalog['chat.turn_reply']), false);
+      assert.equal(box.value, edited, `${lang}: edited draft survives cancelled retry confirmation`);
+      assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, `${lang}: exactly two explicit review requests`);
+    }
+  } finally {
+    i18n.setLanguage('en');
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
+
 test('summary BYOK preview carries only the chosen editable summary and never sends automatically', async () => {
   reset();
   chat.destroy();
