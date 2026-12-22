@@ -58,6 +58,7 @@ const scan = async (lang, folder_hint, ...candidates) => {
   assert.deepEqual(requests, [{ path: input.value, confirm: false, only: [], replace: false }]);
 };
 const hintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-hint" role="status">.*?<\/p>/)?.[0];
+const missingHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-missing-shards-hint" role="status">.*?<\/p>/)?.[0];
 const guidanceLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];
 const requireGuidance = (text, lang) => {
   if (lang === 'en') {
@@ -343,5 +344,87 @@ test('ordinary scans and older backends render no guessed hint even for shards a
     assert.ok(!view.innerHTML.includes(t('models.import_mixed_weights_shards')));
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
     requireGuidance(guidanceLine(), lang);
+  }
+});
+
+test('mixed_weights lists unlisted standard shard parts bilingually without claiming disk absence', async () => {
+  for (const lang of languages) {
+    const c = withFiles('local/MixedFlat', [
+      ['Model-00001-of-00003.gguf'],
+      ['Model-00003-of-00003.gguf'],
+      ['Other-Q4_K_M.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', c);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')));
+    const line = missingHintLine();
+    assert.ok(line, 'missing shard detail line shown');
+    const expectedGroup = t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['2'], total: 3 });
+    assert.ok(line.includes(expectedGroup), `${lang}: shows part 2 of 3`);
+    assert.ok(line.includes(t('models.import_mixed_weights_missing_shards', { groups: expectedGroup })));
+    if (lang === 'en') {
+      assert.match(line, /does not prove the files are missing on disk/i);
+      assert.match(line, /still continue with this preview/i);
+    } else {
+      assert.match(line, /不表示磁盘上一定缺少文件/);
+      assert.match(line, /仍可按当前预览导入/);
+    }
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: [c.id], replace: false });
+    assert.equal(missingHintLine(), undefined, 'detail is hidden after confirm');
+  }
+});
+
+test('mixed_weights lists sorted unlisted standard shard groups and parts within bounds', async () => {
+  for (const lang of languages) {
+    const c = withFiles('local/MixedFlat', [
+      ['Alpha-00001-of-00003.gguf'],
+      ['Beta-00002-of-00002.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', c);
+    const line = missingHintLine();
+    assert.ok(line);
+    const alpha = t('models.import_mixed_weights_missing_group', { base: 'Alpha', parts: ['2', '3'], total: 3 });
+    const beta = t('models.import_mixed_weights_missing_group', { base: 'Beta', parts: ['1'], total: 2 });
+    assert.ok(line.includes(alpha));
+    assert.ok(line.includes(beta));
+    assert.ok(line.indexOf(alpha) < line.indexOf(beta), 'groups sorted by base');
+    assert.ok(line.length < 600, `bounded line length (${line.length})`);
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
+
+test('mixed_weights skips unlisted shard parts when metadata or limits are unreliable', async () => {
+  const cases = [
+    ['conflicting totals', [['Conf-00001-of-00002.gguf'], ['Conf-00002-of-00003.gguf'], ['Other.gguf']]],
+    ['renamed suffix', [['Model-00001-of-00003 (1).gguf'], ['Model-00003-of-00003.gguf'], ['Other.gguf']]],
+    ['non-standard part names', [['Model-part1.gguf'], ['Model-part2.gguf'], ['Other.gguf']]],
+    ['too many missing parts', [['Gap-00001-of-00064.gguf'], ['Other.gguf']]],
+    ['too many groups', [['A-00001-of-00002.gguf'], ['B-00001-of-00002.gguf'], ['C-00001-of-00002.gguf']]],
+    ['overlong base', [[`${'X'.repeat(65)}-00001-of-00002.gguf`], ['Other.gguf']]],
+  ];
+  for (const lang of languages) {
+    for (const [name, entries] of cases) {
+      const c = withFiles('local/MixedFlat', entries);
+      await scan(lang, 'mixed_weights', c);
+      assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')), `${lang} ${name}: generic shard advice remains`);
+      assert.equal(missingHintLine(), undefined, `${lang} ${name}: no guessed unlisted-part list`);
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    }
+  }
+});
+
+test('mixed_weights unlisted shard parts escape base text and keep the hint line bounded', async () => {
+  for (const lang of languages) {
+    const base = 'Model<&Q4';
+    const c = withFiles('local/MixedFlat', [[`${base}-00001-of-00002.gguf`], ['Other.gguf']]);
+    await scan(lang, 'mixed_weights', c);
+    const line = missingHintLine();
+    assert.ok(line);
+    const expected = t('models.import_mixed_weights_missing_group', { base, parts: ['2'], total: 2 });
+    assert.ok(line.includes(escHtml(expected)));
+    assert.ok(!line.includes(base), 'raw filename text is not injected');
+    assert.ok(line.length < 500, `bounded escaped line length (${line.length})`);
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
   }
 });
