@@ -134,6 +134,28 @@ printf '%s' '{"overrides":{"id":"demo-engine","executable":"bin/demo","args":["-
 python3 -IBS tools/engine-package/pi_author.py export
 ```
 
+`export-preview` takes the same optional `overrides` as `export` and returns
+read-only metadata for the exact public package bytes `export` would emit,
+without writing, uploading, signing or authorizing anything: `filename` (the
+suggested basename `<id>-<version>.json`; if its first dot-separated component
+is a Windows reserved device name — `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9`
+or `LPT1`–`LPT9`, matched case-insensitively — the basename is prefixed with
+`engine-`, so `con.demo` becomes `engine-con.demo-1.0.0.json`; other names are
+unchanged and package validation/bytes are untouched), `bytes` (UTF-8 byte
+count), `sha256` (the SHA-256 of exactly those bytes) and the validated public
+`package`. Use it
+before export to see the filename, size and digest to share and compare
+`sha256` with `describe.package_sha256`; after export, compare `bytes` and
+`sha256` with the saved package. Existing `describe`, `preview`, `pec` and
+`export` output contracts are unchanged. The offline `author.py
+export-preview` action accepts the same `{"package":..., "local":...}` input as
+`author.py export` and returns the same metadata object.
+
+```sh
+printf '%s' '{"overrides":{"version":"2.0.0","formats":["gguf"]}}' |
+python3 -IBS tools/engine-package/pi_author.py export-preview
+```
+
 `verify` reads one JSON request object `{"package_text":"<received public
 package JSON text>"}` on stdin; the **entire UTF-8 request including the JSON
 envelope and all JSON escaping** must be at most 16 KiB. `package_text` must be
@@ -214,8 +236,8 @@ pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
 It registers one `plinth_author` tool with the `describe`, `templates`,
-`changes`, `preview`, `pec`, `export`, `verify` and `cancel` actions, mapping
-them to the existing `pi_author.py` entry. `templates` accepts only
+`changes`, `preview`, `pec`, `export`, `export-preview`, `verify` and `cancel`
+actions, mapping them to the existing `pi_author.py` entry. `templates` accepts only
 `action:"templates"` and returns each listed template's ready-to-use
 `overrides`, declared and previewable formats and required `profile_fields`;
 it reads only the bundled template source, writes nothing and never executes an
