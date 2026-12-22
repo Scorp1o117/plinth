@@ -187,6 +187,45 @@ test('ambiguous build data: malformed entries are skipped and conflicting or non
   assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'a non-boolean active value is not treated as reliable');
 });
 
+test('pointer state notes are bilingual, read-only and never guess roles or reveal paths', () => {
+  const cases = [
+    ['absent', 'absent', ['engines.pointer.active_absent', 'engines.pointer.previous_absent']],
+    ['broken', 'broken', ['engines.pointer.active_broken', 'engines.pointer.previous_broken']],
+    ['missing', 'missing', ['engines.pointer.active_missing', 'engines.pointer.previous_missing']],
+    ['resolved', 'same_as_active', ['engines.pointer.previous_same_as_active']],
+    ['resolved', 'resolved', []],
+  ];
+  const pointerKeys = ['active_absent', 'active_broken', 'active_missing', 'previous_absent', 'previous_broken', 'previous_missing', 'previous_same_as_active'].map((k) => `engines.pointer.${k}`);
+  for (const cat of [en, zh]) {
+    for (const key of pointerKeys) {
+      assert.ok(cat[key], key);
+      assert.doesNotMatch(cat[key], /rollback|回滚|\{[^}]+\}|[\\/]/i, `${key} stays path-free and non-committal`);
+    }
+  }
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    for (const [activeState, previousState, expected] of cases) {
+      setup([engine('strata', 'Strata', {
+        active_state: activeState, previous_state: previousState,
+        builds: [{ version: '0.1.80', backend: 'cuda13', value: '0.1.80-cuda13', active: false, previous: false }],
+      })]);
+      engines.render();
+      const section = installedSection();
+      const row = engineRow(section, 'strata');
+      for (const key of expected) assert.ok(row.includes(t(key)), `${lang} ${activeState}/${previousState}: ${key}`);
+      const allowed = new Set(expected.map((k) => t(k)));
+      for (const key of pointerKeys) {
+        const text = t(key);
+        if (!allowed.has(text)) assert.ok(!row.includes(text), `${lang}: unexpected ${key}`);
+      }
+      assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'a state note never invents a role');
+      assert.doesNotMatch(section, /<button|data-action=/, 'state notes are read-only');
+      assert.doesNotMatch(row, /C:\\|D:\\|\/Users\/|\/home\//, 'state notes do not expose paths');
+    }
+  }
+  i18n.setLanguage('en');
+});
+
 test('both languages give the view and recovery paths and warn that manual removal can strand a pinned instance', () => {
   for (const [lang, parts] of [
     ['en', [
