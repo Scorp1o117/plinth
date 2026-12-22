@@ -176,24 +176,47 @@ Windows 编辑器可能加入 CRLF、末尾换行或 UTF-8 BOM：对这些改动
 匹配也会以 `expected UTF-8 JSON` 拒绝。请将导出原件保存为无 BOM、无额外换行符的
 UTF-8。
 
-The short example is for POSIX Bash/sh using the workflow helpers above; do
-not use encoding-changing Windows PowerShell or cmd.exe text redirection.
-下方短例仅适用于使用上述辅助函数的 POSIX Bash/sh；不要使用会改变编码的 Windows
-PowerShell 或 cmd.exe 文本重定向。
+The short example is for Linux Bash using the workflow helpers above; do not
+use encoding-changing Windows PowerShell or cmd.exe text redirection. Set
+`EXPECTED_SHA` from an `export-preview.sha256` you reviewed first; the example
+computes the saved file's digest only to check equality, then passes that
+expected digest to the original confirmation step. `submit-preview` checks the
+actual saved file bytes, so only an unchanged export matches the export digest.
+下方短例仅适用于使用上述辅助函数的 Linux Bash；不要使用会改变编码的 Windows
+PowerShell 或 cmd.exe 文本重定向。请先将已核对的 `export-preview.sha256` 填入
+`EXPECTED_SHA`；示例只计算保存文件的摘要以核验相等，随后将预期摘要交给原确认步骤。
+`submit-preview` 按实际保存的文件字节校验，因此只有保持原样的导出文件与导出摘要一致。
 
-```sh
-# POSIX Bash/sh only. request.json holds {"package": ..., "local": {}};
-# export writes compact UTF-8 bytes without BOM or trailing newline.
-# mktemp -d gives a new output path; never overwrite an existing export.
-OUT=$(mktemp -d "${WORK:?}/export.XXXXXXXX")/package.json
-author export < request.json > "$OUT"
-sha256sum < "$OUT"   # must equal export-preview.sha256
-DIGEST=$(sha256sum < "$OUT" | cut -d ' ' -f 1)
-# Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
-# On Windows write bytes in binary mode; do not use text redirection.
-# Review the preview, then use submit_package and paste its confirmation;
-# never skip digest/preview confirmation.
-submit_package alice "$DIGEST" "$OUT"
+```bash
+# Linux Bash using the workflow helpers above. request.json holds
+# {"package": ..., "local": {}}; export writes compact UTF-8 bytes without
+# BOM or trailing newline. Do not use Windows PowerShell/cmd.exe text
+# redirection; on Windows write bytes in binary mode.
+# Copy EXPECTED_SHA from the export-preview.sha256 you reviewed; never fill
+# it with the freshly computed saved-file digest.
+EXPECTED_SHA='paste-reviewed-export-preview-sha256'
+(
+  set -euC   # exit on failure, unset variables, and noclobber redirection
+  # Explicit exits keep failures local even without caller errexit.
+  tmpdir=$(mktemp -d "${WORK:?set WORK first}/export.XXXXXXXX") || exit 1
+  [ -n "$tmpdir" ] && [ -d "$tmpdir" ] || exit 1
+  OUT="$tmpdir/package.json"
+  [ ! -e "$OUT" ] || exit 1   # fresh dir + noclobber: refuse overwrite
+  author export < request.json > "$OUT" || exit 1
+  actual=$(sha256sum < "$OUT") || exit 1
+  actual=${actual%% *}
+  [ -n "$actual" ] || exit 1
+  [ "${#EXPECTED_SHA}" -eq 64 ] || exit 1
+  [ "$actual" = "$EXPECTED_SHA" ] || {
+    printf '%s\n' 'saved export digest does not match reviewed export-preview.sha256; stop' >&2
+    exit 1
+  }
+  # Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
+  # submit-preview checks the actual saved file bytes; only this unchanged
+  # export matches export-preview.sha256. Review the preview, then paste its
+  # confirmation through submit_package; never skip preview/digest confirmation.
+  submit_package alice "$EXPECTED_SHA" "$OUT"
+)
 ```
 
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
