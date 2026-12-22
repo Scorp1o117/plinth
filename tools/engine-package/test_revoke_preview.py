@@ -310,6 +310,60 @@ class RevokePreviewTests(unittest.TestCase):
                               "writes_nothing": True, "impact": IMPACT})
             self.assertEqual(self._snapshot(root), before)
 
+    def test_revoke_preview_keeps_reference_when_selected_file_missing_or_replaced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "PRIVATE-profile"
+            profile.mkdir()
+            engine = root / "PRIVATE-engine"
+            engine.write_bytes(b"original inert content")
+            self._bind(profile, engine)
+            expected = {"bound": True, "sha256": DIGEST, "writes_nothing": True,
+                        "impact": IMPACT}
+
+            ok = self._run(profile, "check", engine)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            profile_before = self._snapshot(profile)
+            engine.unlink()
+            missing_preview = self._run(profile, "revoke-preview")
+            self.assertEqual(missing_preview.returncode, 0, missing_preview.stderr)
+            missing_payload = json.loads(missing_preview.stdout)
+            self.assertEqual(missing_payload, expected)
+            self.assertEqual(set(missing_payload),
+                             {"bound", "sha256", "writes_nothing", "impact"})
+            self.assertIn("not start authorization", missing_payload["impact"])
+            self.assertIn("not an uninstall", missing_payload["impact"])
+            self.assertNotIn(b"PRIVATE", missing_preview.stdout)
+            self.assertNotIn(str(root).encode(), missing_preview.stdout)
+            self.assertEqual(self._snapshot(profile), profile_before)
+            self.assertFalse(engine.exists())
+
+            missing_check = self._run(profile, "check", engine)
+            self.assertEqual(missing_check.returncode, 1)
+            self.assertEqual(missing_check.stdout, b"")
+            self.assertNotIn(b"Traceback", missing_check.stderr)
+            self.assertEqual(missing_check.stderr.splitlines(), [GENERIC.encode()])
+            for value in (str(root), profile.name, engine.name, "PRIVATE"):
+                self.assertNotIn(value.encode(), missing_check.stderr)
+
+            engine.write_bytes(b"replaced inert content")
+            replaced_before = self._snapshot(profile)
+            replaced_preview = self._run(profile, "revoke-preview")
+            self.assertEqual(replaced_preview.returncode, 0, replaced_preview.stderr)
+            self.assertEqual(json.loads(replaced_preview.stdout), expected)
+            self.assertEqual(self._snapshot(profile), replaced_before)
+            self.assertEqual(engine.read_bytes(), b"replaced inert content")
+
+            replaced_check = self._run(profile, "check", engine)
+            self.assertEqual(replaced_check.returncode, 1)
+            self.assertEqual(replaced_check.stdout, b"")
+            self.assertNotIn(b"Traceback", replaced_check.stderr)
+            self.assertEqual(replaced_check.stderr.splitlines(),
+                             [b"binding changed or stale"])
+            for value in (str(root), profile.name, engine.name, "PRIVATE"):
+                self.assertNotIn(value.encode(), replaced_check.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
