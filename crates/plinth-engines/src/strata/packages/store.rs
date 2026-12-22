@@ -6,6 +6,35 @@ use std::{
     path::Path,
 };
 
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PUBLISH_RENAME_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_publish_rename_hook(hook: impl FnOnce() + 'static) {
+    AFTER_PUBLISH_RENAME_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn clear_after_publish_rename_hook() {
+    AFTER_PUBLISH_RENAME_HOOK.with(|slot| {
+        *slot.borrow_mut() = None;
+    });
+}
+
+fn run_after_publish_rename_hook() {
+    #[cfg(test)]
+    AFTER_PUBLISH_RENAME_HOOK.with(|slot| {
+        if let Some(hook) = slot.borrow_mut().take() {
+            hook();
+        }
+    });
+}
+
 /// Reason recorded when a library-local registration points at a Strata installation kept outside
 /// the library. The record is only a registration; it is not authorization to read those files.
 pub const BLOCKED_REFERENCE_REASON: &str = "external Strata registration is preserved but blocked: the in-library package slice does not read, trust or authorize library-external objects, and the existing cross-volume import path is unchanged; host object authorization remains a separate unresolved requirement";
@@ -136,6 +165,9 @@ impl<'a> Store<'a> {
             library: library.into(),
             policy,
         })
+    }
+    pub(crate) fn library_root(&self) -> &Path {
+        &self.library
     }
     fn engines(&self) -> PathBuf {
         self.library.join("engines").join("strata")
@@ -384,6 +416,7 @@ impl<'a> Store<'a> {
         fs::hard_link(package.join(RECEIPT), &witness)?;
         require(!exists(&dest)?, "destination changed during import")?;
         fs::rename(&package, &dest)?;
+        run_after_publish_rename_hook();
         match self.open(&dest) {
             Ok(row) => Ok(row),
             Err(err) => {

@@ -86,7 +86,7 @@ fn strata_stable_tag(tag: &str) -> bool {
 }
 
 /// The upstream feed may refer to a fixed older official GitHub asset, not a new download host.
-fn strata_producer_tag<'a>(url: &'a str, expected_name: &str) -> Option<&'a str> {
+pub(crate) fn strata_producer_tag<'a>(url: &'a str, expected_name: &str) -> Option<&'a str> {
     let path = url.strip_prefix("https://github.com/Niko1221/Strata/releases/download/")?;
     let (tag, file) = path.split_once('/')?;
     (strata_stable_tag(tag) && file == expected_name && file.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))

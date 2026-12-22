@@ -260,9 +260,19 @@ pub fn extract_zip(archive: &Path, dest: &Path, map: &dyn Fn(&str) -> Option<Pat
     sink.event(ProgressEvent { task: task.to_string(), done_bytes: total, total_bytes: Some(total), message: None });
     Ok(completed)
     })();
-    if result.is_err() {
-        if let Some(t) = &tally {
-            t.refund();
+    match &result {
+        Ok(written) => {
+            if let Some(t) = &tally {
+                if let Err(error) = t.charge_path(dest, *written) {
+                    t.refund();
+                    return Err(error.into());
+                }
+            }
+        }
+        Err(_) => {
+            if let Some(t) = &tally {
+                t.refund();
+            }
         }
     }
     result
@@ -445,9 +455,19 @@ fn extract_tar_gz_mapped(archive: &Path, dest: &Path, task: &str, sink: &dyn Pro
     sink.event(ProgressEvent { task: task.to_string(), done_bytes: size, total_bytes: Some(size), message: None });
     Ok(written)
     })();
-    if result.is_err() {
-        if let Some(t) = &tally {
-            t.refund();
+    match &result {
+        Ok(written) => {
+            if let Some(t) = &tally {
+                if let Err(error) = t.charge_path(dest, *written) {
+                    t.refund();
+                    return Err(error.into());
+                }
+            }
+        }
+        Err(_) => {
+            if let Some(t) = &tally {
+                t.refund();
+            }
         }
     }
     result
