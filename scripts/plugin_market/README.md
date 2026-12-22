@@ -252,14 +252,17 @@ market compare "$BOB" "$FILE" "$H1" "$V2"
 review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
 ```
 
-**Check before unbinding / 解绑前只读检查** — Before either `binding revoke`
-command below, inspect the active reference read-only. `binding.py PROFILE`
-takes the existing private profile directory you originally chose for import
-(here `$BOB`), not the author parameter object also called `profile`; the
-directory path reported as `profile` by `market preview` JSON (top-level
-`profile`) or `browse --json` (inside `preview.profile`) is that resolved
-directory, not a profile ID or name. Pass the reviewed lowercase package
-SHA-256 (`package.sha256`, here `$H1`), never the selected file digest
+**Check before unbinding / 解绑前只读检查** — Before each `binding revoke ...
+--confirm` below, inspect only the exact target package about to be removed. The
+two removals below use different package digests: `$H1` for the first v1 removal
+and `$H2` for the later v2 removal; never use `$H1` to preview the `$H2` removal
+(or vice versa). For `binding revoke-preview PROFILE SHA256`, `PROFILE` must be
+the existing private profile directory you originally chose for import (here
+`$BOB`), not the author parameter object also called `profile`; the directory
+path reported as `profile` by `market preview` JSON (top-level `profile`) or
+`browse --json` (inside `preview.profile`) is that resolved directory path, not
+a profile ID or name. Pass the reviewed lowercase package SHA-256
+(`package.sha256`; `$H1` for v1, `$H2` for v2), never the selected file digest
 (`local.sha256` or text `file sha256`), the share, or a guessed catalog/offline
 source. `market preview` JSON shows `profile`, `package.sha256` and
 `local.sha256` for both catalog and offline input; `browse` JSON/text shows the
@@ -270,36 +273,45 @@ uses the same originally chosen profile and the digest supplied with `-` (here
 `$H1`).
 
 ```sh
-# Supply the profile directory originally chosen for import ($BOB) and the
-# reviewed lowercase package SHA-256 ($H1), never local.sha256.
-# 传入导入时原选的配置目录（$BOB）和已核对的小写包 SHA-256（$H1），不要用 local.sha256。
-binding revoke-preview "$BOB" "$H1"
-# Read-only: only bound, sha256, writes_nothing:true and fixed impact are returned.
-# 只读：仅返回 bound、sha256、writes_nothing:true 与固定 impact。
-# No path/source/token/write/unbind; the separate confirmed command below is still required.
-# 不含路径/来源/token，不写盘不解绑；仍须另行运行下方独立的确认命令。
+# Use only the line matching the exact target about to be removed; both are
+# read-only previews. First v1 removal below uses $H1; later v2 removal uses $H2.
+# 只选与即将移除目标一致的对应行；两行都是只读预览。下方先移除 v1 用 $H1，后续移除 v2 用 $H2。
+binding revoke-preview "$BOB" "$H1"   # before removing v1 / 移除 v1 前
+binding revoke-preview "$BOB" "$H2"   # before removing v2 / 移除 v2 前
+# Returns bound, sha256, writes_nothing:true and fixed impact only; no
+# path/source/token/write and no unbind. Only the separate explicitly confirmed
+# `binding revoke ... --confirm` below clears a reference.
+# 仅返回 bound、sha256、writes_nothing:true 与固定 impact；不含路径/来源/
+# token，不写盘、不解绑；只有下方另行显式确认的 `binding revoke ... --confirm`
+# 才清除引用。
 ```
 
-`binding revoke-preview` and `binding revoke` only clear one profile's active
-local reference for that package, keeping the stored public package, offline
-copy, selected file and other bindings/profiles. They are not start
-authorization and not an uninstall; starting needs separate host authorization,
-and this folder has no uninstall CLI.
+`binding revoke-preview` is completely read-only and never clears or changes any
+reference or file. Only the separate explicitly confirmed `binding revoke ...
+--confirm` clears one profile's active local reference for that package, keeping
+the stored public package, offline copy, selected file and other
+bindings/profiles. Unbinding is not start authorization and not an uninstall;
+starting needs separate host authorization, and this folder has no uninstall
+CLI.
 
-解绑前在下方任一 `binding revoke` 命令前只读检查当前引用。`binding.py PROFILE` 需要
-导入时自己原选的现有私有配置目录（本处 `$BOB`），不是作者参数对象 `profile`；
-`market preview` JSON 顶层 `profile` 或 `browse --json` 的 `preview.profile` 报告的
-是该解析后的目录路径，不是 profile 标识/名称。传入已核对的小写包 SHA-256
-（`package.sha256`，本处 `$H1`），不要传所选文件摘要（`local.sha256` 或文本
-`file sha256`）、分享标识或猜出的目录/离线来源。`market preview` JSON 对目录与离线
-输入都会显示 `profile`、`package.sha256` 与 `local.sha256`；`browse` JSON/文本在目录
-选择路径显示相同包 SHA-256 与 `profile`（文本另标 `file sha256`）；`market import`
-与 `binding check` 只报告所传 profile/输入的包摘要，不打印 profile 路径。离线导入
-沿用同一原选 profile 和随 `-` 提供的摘要（本工作流为 `$H1`）。
+解绑前在下方每个 `binding revoke ... --confirm` 前只检查即将移除的确切目标包。下方
+两次撤销使用不同包摘要：首次移除 v1 用 `$H1`，后续移除 v2 用 `$H2`；不要用 `$H1`
+预览 `$H2` 的撤销（反之亦然）。对于 `binding revoke-preview PROFILE SHA256`，
+`PROFILE` 必须是导入时自己原选的现有私有配置目录（本处 `$BOB`），不是作者参数对象
+`profile`；`market preview` JSON 顶层 `profile` 或 `browse --json` 的
+`preview.profile` 报告的是该解析后的目录路径，不是 profile 标识/名称。传入已核对的
+小写包 SHA-256（`package.sha256`；v1 用 `$H1`，v2 用 `$H2`），不要传所选文件摘要
+（`local.sha256` 或文本 `file sha256`）、分享标识或猜出的目录/离线来源。
+`market preview` JSON 对目录与离线输入都会显示 `profile`、`package.sha256` 与
+`local.sha256`；`browse` JSON/文本在目录选择路径显示相同包 SHA-256 与 `profile`
+（文本另标 `file sha256`）；`market import` 与 `binding check` 只报告所传 profile/
+输入的包摘要，不打印 profile 路径。离线导入沿用同一原选 profile 和随 `-` 提供的
+摘要（本工作流为 `$H1`）。
 
-`binding revoke-preview` 与 `binding revoke` 只清除一个 profile 中该包的当前活动
-本地引用，保留已存公开包、离线副本、所选文件及其他绑定/其他 profile；它们不是
-启动授权，也不是卸载：启动需要独立宿主授权，本目录工具没有卸载 CLI。
+`binding revoke-preview` 完全只读，绝不清除或改动任何引用或文件；只有另行显式确认的
+`binding revoke ... --confirm` 才清除一个 profile 中该包的当前活动本地引用，并保留
+已存公开包、离线副本、所选文件及其他绑定/其他 profile。解绑不是启动授权，也不是
+卸载：启动需要独立宿主授权，本目录工具没有卸载 CLI。
 
 Only if v2 is bound and you agree to remove Bob's v1 reference, run this
 separate step. For the rollback example, complete this step first.
