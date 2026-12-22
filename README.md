@@ -142,8 +142,10 @@ and put that id in each client's `model` field — for example `agent` for one c
 the recipe in `docs/cli-for-agents.md`. With `"stream":true` both streams can run concurrently. Interrupting or
 closing one client cancels only that request: the other stream still finishes with `data: [DONE]`, both instances stay
 `loaded:true` in `/v1/models` and `running` in `plinth instance list --json`, and the interrupted alias answers again.
-Stopping a whole instance is different: `plinth instance stop <alias>` sets its ids to `loaded:false`, calls naming it
-return 503 `instance_not_running`, and the other instance keeps running; `plinth instance start <alias>` brings it back.
+Stopping a whole instance is different: `plinth instance stop <alias>` sets its ids to `loaded:false`, and an SSE
+stream already receiving from it can end part-way without `data: [DONE]` — do not treat that as a complete reply.
+The 503 `instance_not_running` answer applies to new requests naming it after the stop; the other stream can
+continue, the other instance keeps running, and `plinth instance start <alias>` brings the stopped one back.
 Do not use `plinth stop` to cancel one request — it stops the gateway. The streaming commands and recovery checks are
 in `docs/cli-for-agents.md`; they describe the local llama.cpp instances above, not every engine.
 
