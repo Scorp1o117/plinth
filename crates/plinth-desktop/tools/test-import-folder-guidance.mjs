@@ -151,11 +151,12 @@ test('mixed_weights without file metadata keeps the fixed generic bilingual advi
   }
 });
 
-test('mixed_weights with standalone GGUF files gives bilingual split-folder advice', async () => {
+test('mixed_weights with plain GGUF names gives provisional bilingual advice without confirming', async () => {
   for (const lang of languages) {
     const candidateWithFiles = withFiles('local/mixed', [
       ['Alpha-Q4_K_M.gguf', 'model'],
       ['Beta-Q8_0.gguf', 'model'],
+      // Real preview kind is 'model' for Main-role support files too; the hint must not rely on kind alone.
       ['tokenizer.json', 'model'],
       ['config.json', 'model'],
     ]);
@@ -166,14 +167,20 @@ test('mixed_weights with standalone GGUF files gives bilingual split-folder advi
     assert.ok(!line.includes(t('models.import_mixed_weights')));
     const text = t('models.import_mixed_weights_independent');
     if (lang === 'en') {
-      assert.match(text, /multiple standalone GGUF files/i);
-      assert.match(text, /each independent model in its own folder/i);
+      assert.match(text, /may contain multiple standalone GGUF files/i);
+      assert.match(text, /non-standard names cannot be ruled out/i);
+      assert.match(text, /preview alone/i);
+      assert.match(text, /put each one in its own folder/i);
       assert.match(text, /shards and companion files together/i);
+      assert.match(text, /parts of one model/i);
       assert.match(text, /continue with this preview/i);
     } else {
-      assert.match(text, /多个独立 GGUF 文件/);
+      assert.match(text, /可能包含多个独立 GGUF 文件/);
+      assert.match(text, /仅凭预览无法排除/);
+      assert.match(text, /命名不规范的分片模型/);
       assert.match(text, /一个独立模型单独放在一个文件夹/);
       assert.match(text, /完整分片和配套文件放在一起/);
+      assert.match(text, /同一模型的分片/);
       assert.match(text, /按当前预览继续导入/);
     }
     assert.ok(view.innerHTML.indexOf('id="import-folder-hint"') < view.innerHTML.indexOf('class="items imp-cands"'));
@@ -184,12 +191,37 @@ test('mixed_weights with standalone GGUF files gives bilingual split-folder advi
   }
 });
 
+test('mixed_weights keeps provisional advice for part/shard words that are not shard signs', async () => {
+  const candidateWithFiles = withFiles('local/mixed', [
+    ['Department-Q8_0.gguf', 'model'],
+    ['Partner-Q4_K_M.gguf', 'model'],
+  ]);
+  for (const lang of languages) {
+    await scan(lang, 'mixed_weights', candidateWithFiles);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_independent')));
+    assert.ok(!hintLine().includes(t('models.import_mixed_weights_shards')));
+  }
+});
+
 test('mixed_weights with shards or companions gives bilingual complete-shard advice without guessing', async () => {
   const cases = [
     ['mixed shard sets', withFiles('local/mixed', [
       ['a-00001-of-00002.gguf', 'model'],
       ['a-00002-of-00002.gguf', 'model'],
       ['b-00001-of-00002.gguf', 'model'],
+    ])],
+    ['non-standard part names', withFiles('local/mixed', [
+      ['Model-part1.gguf', 'model'],
+      ['Model-part2.gguf', 'model'],
+    ])],
+    ['uppercase OF shard names', withFiles('local/mixed', [
+      ['a-00001-OF-00002.gguf', 'model'],
+      ['a-00002-OF-00002.gguf', 'model'],
+      ['b-00001-OF-00002.gguf', 'model'],
+    ])],
+    ['non-five-digit shard names', withFiles('local/mixed', [
+      ['a-0001-of-0002.gguf', 'model'],
+      ['b-0001-of-0002.gguf', 'model'],
     ])],
     ['plain GGUF plus mmproj', withFiles('local/mixed', [
       ['first.gguf', 'model'],
@@ -220,12 +252,14 @@ test('mixed_weights with shards or companions gives bilingual complete-shard adv
       assert.ok(!line.includes(t('models.import_mixed_weights')), name);
       const text = t('models.import_mixed_weights_shards');
       if (lang === 'en') {
+        assert.match(text, /names that may indicate split parts or companion files/i);
         assert.match(text, /cannot be confirmed as separate standalone GGUF models/i);
         assert.match(text, /complete shards and companion files/i);
         assert.match(text, /missing shard/i);
         assert.match(text, /continue with this preview/i);
       } else {
-        assert.match(text, /无法确认是否为独立 GGUF/);
+        assert.match(text, /文件名可能表示分片/);
+        assert.match(text, /无法确认它们是独立 GGUF 模型/);
         assert.match(text, /完整分片和配套文件放在一起/);
         assert.match(text, /补齐缺片/);
         assert.match(text, /按当前预览继续导入/);
