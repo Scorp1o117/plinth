@@ -428,3 +428,52 @@ test('mixed_weights unlisted shard parts escape base text and keep the hint line
     assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
   }
 });
+
+test('mixed_weights incremental boundaries keep candidate and relative-prefix shards separate without exposing paths', async () => {
+  for (const lang of languages) {
+    const one = withFiles('local/One', [['Model-00001-of-00002.gguf'], ['OtherOne.gguf']]);
+    const two = withFiles('local/Two', [['Model-00002-of-00002.gguf'], ['OtherTwo.gguf']]);
+    await scan(lang, 'mixed_weights', one, two);
+    const cross = missingHintLine();
+    assert.ok(cross, 'each mixed entry still shows its own missing part');
+    assert.ok(cross.includes(t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['2'], total: 2 })));
+    assert.ok(cross.includes(t('models.import_mixed_weights_missing_group', { base: 'Model', parts: ['1'], total: 2 })));
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+
+    const splitDirs = withFiles('local/MixedFlat', [
+      ['left/Model-00001-of-00002.gguf'],
+      ['right/Model-00002-of-00002.gguf'],
+      ['Other.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', splitDirs);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')));
+    assert.equal(missingHintLine(), undefined, 'shards under different relative prefixes are never combined');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+
+    const nestedOne = withFiles('local/MixedFlat', [
+      ['private/secret/SecretModel-00001-of-00003.gguf'],
+      ['Other.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', nestedOne);
+    const nested = missingHintLine();
+    assert.ok(nested);
+    assert.ok(nested.includes(t('models.import_mixed_weights_missing_group', { base: 'SecretModel', parts: ['2', '3'], total: 3 })));
+    assert.ok(!nested.includes('private') && !nested.includes('secret'), 'relative directories are not displayed');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
+
+test('mixed_weights incremental boundaries fall back on duplicate canonical entries and huge totals', async () => {
+  const cases = [
+    ['duplicate canonical part', [['Dup-00001-of-00002.gguf'], ['Dup-00001-of-00002.gguf'], ['Other.gguf']]],
+    ['huge total', [['Huge-00001-of-99999.gguf'], ['Other.gguf']]],
+  ];
+  for (const lang of languages) {
+    for (const [name, entries] of cases) {
+      await scan(lang, 'mixed_weights', withFiles('local/MixedFlat', entries));
+      assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')), `${lang} ${name}: generic shard advice remains`);
+      assert.equal(missingHintLine(), undefined, `${lang} ${name}: falls back without guessing`);
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    }
+  }
+});

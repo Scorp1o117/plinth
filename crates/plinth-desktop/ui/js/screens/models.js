@@ -504,8 +504,9 @@ const MISSING_SHARD_LIMITS = { candidates: 8, files: 256, total: 64, groups: 2, 
  * Name-only missing shard part numbers for standard canonical `-NNNNN-of-NNNNN.gguf` sequences in
  * already-returned preview candidates. This only says which parts the preview did not list, never
  * that files are absent on disk. Returns null when the metadata is insufficient or ambiguous, a
- * non-canonical shard-like name is present, or output/computation limits would be exceeded; the
- * caller then keeps the existing generic shard advice.
+ * non-canonical shard-like name is present, duplicate part entries or directory prefixes conflict,
+ * or output/computation limits would be exceeded; the caller then keeps the existing generic shard
+ * advice.
  */
 function mixedWeightsMissingShards(candidates) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > MISSING_SHARD_LIMITS.candidates) return null;
@@ -513,9 +514,10 @@ function mixedWeightsMissingShards(candidates) {
   const mixed = [];
   for (const c of candidates) {
     const files = Array.isArray(c?.files) ? c.files : null;
-    if (!files || !files.length || files.some((f) => !f || typeof f.name !== 'string' || typeof f.kind !== 'string')) return null;
+    if (!files || !files.length) return null;
     scanned += files.length;
     if (scanned > MISSING_SHARD_LIMITS.files) return null;
+    if (files.some((f) => !f || typeof f.name !== 'string' || typeof f.kind !== 'string')) return null;
     const groups = new Set();
     for (const f of files) {
       const key = importWeightKey(f);
@@ -541,19 +543,24 @@ function mixedWeightsMissingShards(candidates) {
       const part = Number(m[2]);
       const total = Number(m[3]);
       if (!baseName || baseName.length > MISSING_SHARD_LIMITS.base || total < 2 || total > MISSING_SHARD_LIMITS.total || part < 1 || part > total) return null;
+      const slash = f.name.lastIndexOf('/');
+      const dir = slash >= 0 ? f.name.slice(0, slash).toLowerCase() : '';
       const key = baseName.toLowerCase();
       let g = groups.get(key);
       if (!g) {
-        g = { base: baseName, bases: new Set(), totals: new Set(), partsByTotal: new Map() };
+        g = { base: baseName, bases: new Set(), totals: new Set(), dirs: new Set(), partsByTotal: new Map() };
         groups.set(key, g);
       }
       g.bases.add(baseName);
       g.totals.add(total);
+      g.dirs.add(dir);
       if (!g.partsByTotal.has(total)) g.partsByTotal.set(total, new Set());
-      g.partsByTotal.get(total).add(part);
+      const have = g.partsByTotal.get(total);
+      if (have.has(part)) return null;
+      have.add(part);
     }
     for (const g of groups.values()) {
-      if (g.bases.size !== 1 || g.totals.size !== 1) return null;
+      if (g.bases.size !== 1 || g.totals.size !== 1 || g.dirs.size !== 1) return null;
       const total = [...g.totals][0];
       const have = g.partsByTotal.get(total);
       const missing = [];
