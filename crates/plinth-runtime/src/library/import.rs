@@ -994,10 +994,17 @@ fn native_companion_warnings(candidate: &ImportCandidate, dir: &Path) -> Vec<Cod
     }
     let base = |f: &String| f.rsplit('/').next().unwrap_or(f).to_string();
     let packs: Vec<&String> = candidate.files.iter().filter(|f| native::is_pack(f)).collect();
-    if !packs.iter().any(|f| native::pack_role(f) == native::PackRole::Main) {
+    let Some(main) = packs.iter().find(|f| native::pack_role(f) == native::PackRole::Main) else {
         // companions alone: there is no model here to prepare, so the preview says which files these are
         let files = packs.iter().map(|f| base(f)).collect::<Vec<_>>().join(", ");
         return vec![Coded::new(Code::ImportStrataSidecarOnly).with("folder", dir.to_string_lossy().into_owned()).with("files", files)];
+    };
+    if let Some(shape) = native::strata_pack_shape_hint(&format!("{}/{}", candidate.folder, *main))
+        .filter(|shape| !shape.is_qwen4())
+    {
+        return vec![Coded::new(Code::StrataShapeUnsupported)
+            .with("shape", shape.label())
+            .with("file", base(*main))];
     }
     let mut missing: Vec<String> = Vec::new();
     if !candidate.files.iter().any(|f| native::ple_file(f).is_some()) {
@@ -1912,6 +1919,21 @@ mod tests {
         assert_eq!(shard_of("big-00002-of-00002-2.gguf"), Some((2, 2, "big")));
         assert_eq!(shard_of("big-00002-of-00002 (1).gguf"), Some((2, 2, "big")));
         assert_eq!(shard_of("big-00002-of-00002 copy.gguf"), Some((2, 2, "big")));
+    }
+
+    #[test]
+    fn named_other_strata_pack_is_not_told_to_add_qwen4_companions() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Inkling");
+        write(&src.join("Inkling-2-Mini-SQ-10-abliterated.strata"), &[0u8; 4000]);
+        let scan = scan_import(&src).unwrap();
+        let c = &scan.candidates[0];
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        let w = &c.warnings[0];
+        assert_eq!(w.code, Code::StrataShapeUnsupported, "{w:?}");
+        assert_eq!(w.params["shape"], serde_json::json!("Inkling 2"));
+        assert_eq!(w.params["file"], serde_json::json!("Inkling-2-Mini-SQ-10-abliterated.strata"));
+        assert!(!serde_json::to_string(&w.params).unwrap().contains("PLE-Q4"));
     }
 
     /// Issues #75 and #94: a Strata package is one model. Its `MTP/` draft layer and its `Vision.strata` picture file

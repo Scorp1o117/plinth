@@ -194,6 +194,15 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
                 None => format!("This is the {kind} companion of a pack, not a model. Choose the repository's main .strata pack instead."),
             }));
         }
+        if let Some(shape) = plinth_core::native::strata_pack_shape_hint(&format!("{}/{}", report.repo, file.path))
+            .filter(|shape| !shape.is_qwen4())
+        {
+            return Err(refuse(format!(
+                "{} is a {} Strata native pack. This build supports only the Qwen4 Strata native route; the Qwen4 PLE table and tokenizer files do not apply to it, and nothing was downloaded.",
+                file.path,
+                shape.label()
+            )));
+        }
         for name in std::iter::once(qwen4::NATIVE_PLE.file_name()).chain(qwen4::NATIVE_TOKENIZER.iter().map(|p| p.name)) {
             let path = if file.dir().is_empty() { name.to_string() } else { format!("{}/{name}", file.dir()) };
             // The tokenizer files are plain (non-LFS) Hub files, so the tree carries no SHA-256 for them, unlike the

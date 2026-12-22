@@ -58,6 +58,91 @@ impl PackRole {
     }
 }
 
+/// The Strata native-pack families this build can name from a package or file name.
+/// Used only to explain a refusal: it grants no trust and supports no launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrataPackShape {
+    Q4Lite,
+    Hy4,
+    Inkling2,
+    Ling32,
+    NemoChonk,
+    Dsv41,
+}
+
+impl StrataPackShape {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Q4Lite => "Qwen4",
+            Self::Hy4 => "Hy4",
+            Self::Inkling2 => "Inkling 2",
+            Self::Ling32 => "Ling 3.2",
+            Self::NemoChonk => "NemoChonk",
+            Self::Dsv41 => "DSV41",
+        }
+    }
+
+    pub const fn is_qwen4(self) -> bool {
+        matches!(self, Self::Q4Lite)
+    }
+}
+
+fn strata_shape_of_segment(segment: &str) -> Option<StrataPackShape> {
+    let lower = segment.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let compact = words.concat();
+    let found = [
+        (StrataPackShape::Inkling2, words.iter().any(|word| word.contains("inkling"))),
+        (StrataPackShape::NemoChonk, words.iter().any(|word| word.contains("nemochonk"))),
+        (
+            StrataPackShape::Hy4,
+            words.iter().any(|word| *word == "hy4" || word.contains("hunyuan")),
+        ),
+        (
+            StrataPackShape::Ling32,
+            compact.contains("ling32")
+                || words.iter().any(|word| word.contains("ling32") || *word == "bailing"),
+        ),
+        (
+            StrataPackShape::Dsv41,
+            words.iter().any(|word| word.contains("dsv41")) || compact.contains("deepseekv41"),
+        ),
+        (
+            StrataPackShape::Q4Lite,
+            words.iter().any(|word| word.contains("qwen4")),
+        ),
+    ];
+    let mut hit = None;
+    for (shape, matched) in found {
+        if matched {
+            if hit.is_some_and(|other| other != shape) {
+                return None;
+            }
+            hit = Some(shape);
+        }
+    }
+    hit
+}
+
+/// A name/path hint for the Strata native-pack shape used only to word diagnostics.
+/// It reads the path segments and file name, never file contents; conflicting names
+/// answer `None` so every caller falls back to the conservative Qwen4 check.
+pub fn strata_pack_shape_hint(name: &str) -> Option<StrataPackShape> {
+    let mut hit = None;
+    for segment in name.rsplit(['/', '\\']) {
+        let Some(shape) = strata_shape_of_segment(segment) else { continue };
+        if hit.is_some_and(|other| other != shape) {
+            return None;
+        }
+        hit = Some(shape);
+    }
+    hit
+}
+
 /// The words a companion's name uses. Matched as whole words of the file stem (`-`, `_`, `.` and a space separate
 /// words), so `Qwen4-35B-A3B-MTP-ptq-Q4.strata` is a draft layer while `Qwen4-35B-A3B-Compact-abliterated.strata` is
 /// the model.

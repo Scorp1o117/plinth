@@ -133,6 +133,8 @@ codes! {
     // can offer to open it.
     StrataPleMissing = "strata_ple_missing" ["pack", "pack_dir", "file", "searched", "repo"] WhatWhy;
     StrataTokenizerMissing = "strata_tokenizer_missing" ["pack", "pack_dir", "tokenizer_dir", "files", "searched", "repo"] WhatWhy;
+    // A non-Qwen4 native pack: Qwen4's PLE/tokenizer companions do not apply and this build has no launch route for it.
+    StrataShapeUnsupported = "strata_shape_unsupported" ["shape", "file"] WhatWhy;
     // A companion pack (the Vision picture file or an MTP draft layer) was chosen as the model: name the main pack.
     StrataSidecarChosen = "strata_sidecar_chosen" ["file", "kind", "pack", "pack_dir"] Text;
     StrataSidecarOnly = "strata_sidecar_only" ["file", "kind", "dir"] WhatWhy;

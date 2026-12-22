@@ -2145,6 +2145,8 @@
   "msg.strata_ple_outside_library.why": "{file} is not a file the library lists under {root}. Plinth did not copy, move or rename it. Add the file or its folder to the model library (or use the CLI with --ple-gguf for a one-off run), then choose it again; cancelling leaves this model's settings unchanged.",
   "msg.strata_ple_missing.what": "The Strata pack's PLE table is missing",
   "msg.strata_ple_missing.why": "Strata reads the per-layer token table ({file}) from that GGUF file with --ple-gguf, and without it the first layer's table is silently skipped, which changes every number. Nothing is converted. Plinth looked at: {searched}. Put the table beside the main pack {pack} (in {pack_dir}) — it comes from the same Hugging Face repository as the pack ({repo}) — or choose the PLE file yourself.",
+  "msg.strata_shape_unsupported.what": "This Strata pack is not a Qwen4 native pack",
+  "msg.strata_shape_unsupported.why": "The name identifies {file} as a {shape} Strata native pack. This build supports only the Qwen4 Strata native route; the Qwen4 PLE table and tokenizer files do not apply to it and are not needed. Nothing was converted or started.",
   "msg.strata_sidecar_chosen": "{file} is the {kind} companion of the pack, not the model. Plinth prepares the main pack {pack} in {pack_dir} instead.",
   "msg.strata_sidecar_only.what": "{file} is a companion of a pack, not a model",
   "msg.strata_sidecar_only.why": "Plinth cannot prepare a {kind} companion on its own: it is not the model. Nothing is converted. Choose the main .strata pack of the package in {dir} (that is the model's file, and this companion is then used beside it), or import the whole folder that holds it.",
