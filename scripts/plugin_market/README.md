@@ -505,6 +505,57 @@ silently swap packages. Default output and `--pec` pure output are unchanged;
 与选项冲突显式拒绝，旧版撤回/跨包/失效按原比较策略且绝不静默换包。默认与 `--pec` 纯输出不变，
 `--pec` 与 `--compare-old` 冲突。
 
+Use `--format-diff` only with `--compare-old OLD_SHARE` to show an independent
+old-to-new difference of the declared preview formats after the same selection
+revalidation: `old` is always the explicit `--compare-old` share and `new` is the
+selected entry, even when the old share has a higher version label; no version
+sorting, automatic upgrade or ordering is applied. `added`/`removed` list only
+format declarations present in the new/old declaration and absent from the
+old/new one, in original declaration order. An empty declaration is reported as
+unknown (`old_unknown`/`new_unknown`), not as unsupported, and declarations do
+not prove runtime support. Without `--format-diff`, existing compare text and
+JSON are unchanged; with it, JSON adds an independent `format_diff` key and text
+adds a separate `Format declarations (old -> new; declaration only, not
+runtime-tested):` section. `--format-diff` without `--compare-old` exits 1 with
+empty stdout; cancellation keeps the existing cancelled result and writes
+nothing.
+仅在配合 `--compare-old OLD_SHARE` 时可用 `--format-diff`，在相同选择复核后独立展示
+声明预览格式从旧到新的差异：`old` 始终是显式 `--compare-old` 指定分享，`new` 始终是
+当前选定条目，即使用户给出的旧分享版本号更高或顺序反向，也不会按版本号排序、自动升级
+或交换新旧；`added`/`removed` 仅列出新/旧声明中新增/移除的格式声明，保留声明原顺序。
+空声明标为未知（`old_unknown`/`new_unknown`），不视作不支持；声明本身不证明运行支持。
+不带 `--format-diff` 时既有比较文本与 JSON 完全不变；带上时 JSON 仅新增独立
+`format_diff` 键，文本追加独立
+`Format declarations (old -> new; declaration only, not runtime-tested):` 小节。
+在无 `--compare-old` 时使用 `--format-diff` 会以退出 1、空 stdout 拒绝；取消沿用既有
+cancelled 结果且不写入任何文件。
+
+For example, with active `alice/firefly-demo@1.0.0` declaring `gguf` and
+`strata_pack` and `alice/firefly-demo@2.0.0` declaring only `gguf` (the same
+synthetic browser regression data), compare old v1 with selected v2:
+例如目录中活动的 `alice/firefly-demo@1.0.0` 声明 `gguf` 与 `strata_pack`，
+`alice/firefly-demo@2.0.0` 仅声明 `gguf`（与浏览器合成回归数据相同），比较旧 v1
+与选中的 v2：
+
+```sh
+printf '%s\n' '2' |
+  python3 -IBS scripts/plugin_market/browse.py "$DIR" \
+  --json --compare-old alice/firefly-demo@1.0.0 --format-diff
+# stdout adds format_diff: direction "old->new",
+# old_share alice/firefly-demo@1.0.0, new_share alice/firefly-demo@2.0.0,
+# old_formats ["gguf","strata_pack"], new_formats ["gguf"],
+# added [], removed ["strata_pack"], changed true,
+# old_unknown false, new_unknown false,
+# declaration_only true, runtime_tested false, unlisted_unknown true.
+```
+
+Reversing the explicit shares (`--compare-old alice/firefly-demo@2.0.0`, select `1`)
+still shows `old->new` as 2.0.0 -> 1.0.0 with `added: ["strata_pack"]`,
+`removed: []`; omitting `--format-diff` keeps the existing output.
+反向显式分享（`--compare-old alice/firefly-demo@2.0.0` 并选择 `1`）仍按
+2.0.0 -> 1.0.0 的 `old->new` 显示并给出 `added: ["strata_pack"]`、`removed: []`；
+省略 `--format-diff` 则保持既有输出。
+
 Enter a listed number or exact share. A blank line, `q` or `cancel` stops
 without showing a preview or writing anything. `--json` emits the structured
 result on stdout and keeps the menu and prompt on stderr. The permissions block
