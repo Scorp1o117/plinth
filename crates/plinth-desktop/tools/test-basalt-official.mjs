@@ -271,6 +271,31 @@ test('the confirmation sent is the one the offer answered, and the run reports i
   assert.ok(html.includes(t('msg.basalt_official_verified', { release: 'v0.7.4', folder: ROOT, files: 6 })), 'the verified sentence');
   assert.ok(html.includes(t('official.done_next')), 'the next step');
   assert.ok(html.includes('the CUDA 13 runtime libraries'), 'what the build still lacks');
+  assert.ok(html.includes(t('official.missing_parts_basalt', { list: 'the CUDA 13 runtime libraries' })), 'the Basalt import gets the Basalt-only missing-parts note');
+  assert.ok(!html.includes('needs no Python') && html.includes('serving Python is separate'), 'serving Python stays a separate requirement');
+});
+
+test('another engine result uses the shared missing-parts summary, never the Basalt-only explanation', async () => {
+  setup();
+  answers.engine_official_offer = OFFER();
+  answers.engine_official_verify = { task_id: 'official-other' };
+  official.openOfficial(ROOT);
+  S.official.release = 'v0.7.4';
+  await official.actions['official-preview']();
+  await official.actions['official-verify']();
+  emit('official://state', {
+    task_id: 'official-other', state: 'done',
+    result: {
+      verified: { code: 'basalt_official_verified', params: { release: 'v0.7.4', folder: ROOT, files: 6 } },
+      release: 'v0.7.4', folder: ROOT, files: 6,
+      imported: { engine: 'strata', version: 'v0.7.4', backend: 'cuda13', root: 'D:\\Plinth\\engines\\strata\\v0.7.4-cuda13', mode: 'Hardlinked' },
+      missing: ['the CUDA 13 runtime libraries'], notes: [],
+    },
+  });
+  official.draw();
+  const html = drawn();
+  assert.ok(html.includes(t('official.missing_parts', { list: 'the CUDA 13 runtime libraries' })), 'the shared list wording is shown for a non-Basalt engine');
+  assert.ok(!html.includes(t('official.missing_parts_basalt', { list: 'the CUDA 13 runtime libraries' })), 'the Basalt-specific explanation is not shown to another engine');
 });
 
 test('a refusal of the run is shown with its own words, and nothing is imported', async () => {

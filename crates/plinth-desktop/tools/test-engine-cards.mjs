@@ -173,6 +173,21 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
+test('the official-import missing-parts summary keeps Basalt details out of the shared text and does not promise serving Python', () => {
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    const generic = cat['official.missing_parts'];
+    assert.match(generic, /\{list\}/, `${lang} shared summary keeps the list placeholder`);
+    assert.doesNotMatch(generic, /Basalt|\.basalt|Python|converter|转换器|转换/i, `${lang} shared summary contains no Basalt-specific explanation`);
+    const basalt = cat['official.missing_parts_basalt'];
+    assert.ok(basalt, `${lang} has the Basalt-only missing-parts text`);
+    assert.match(basalt, lang === 'en' ? /existing compatible Basalt pack needs no GGUF conversion or converter/ : /已有兼容的 Basalt 包不需要 GGUF 转换或转换器/, `${lang} states only the conversion/converter exemption`);
+    assert.match(basalt, lang === 'en' ? /serving Python is separate and depends on this build's environment/ : /服务 Python 另计，取决于这个版本的环境/, `${lang} keeps serving Python as a separate environment check`);
+    assert.match(basalt, /uv\.lock/, `${lang} names the version lock check where it applies`);
+    assert.match(basalt, lang === 'en' ? /does not guarantee it starts as it is/ : /不能保证它能直接启动/, `${lang} does not promise direct startup`);
+    assert.doesNotMatch(basalt, /needs no Python|不需要 Python|runs as it is and needs no|照原样运行，不需要 Python|basalt-converter-071/i, `${lang} overclaim or old converter hint is gone`);
+  }
+});
+
 test('the current-engine hero does not call a failed start “in use”', () => {
   setup();
   S.instance = { state: 'error', engine: 'strata' };
