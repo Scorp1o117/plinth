@@ -73,7 +73,7 @@ fn registers_lists_and_removes_external_services_without_local_instances_or_cont
     let data = d.join("data");
     let started = Instant::now();
     // TEST-NET-1 is intentionally unreachable; registration must finish at once and never probe it.
-    let add = run_json(&data, &["service", "add", "--protocol", "openai", "https://192.0.2.1:9/tenant/v1/"]);
+    let add = run_json(&data, &["service", "add", "--protocol", "openai", "https://192.0.2.1:9/tenant/v1///"]);
     assert_eq!(add.code, 0, "{}", add.stderr);
     assert!(started.elapsed() < Duration::from_secs(5), "registration must not probe or contact the address");
     let v = add.json();
@@ -89,12 +89,15 @@ fn registers_lists_and_removes_external_services_without_local_instances_or_cont
         "local_instance": false,
     }));
 
-    let again = run_json(&data, &["service", "add", "--protocol", "openai", "https://192.0.2.1:9/tenant/v1"]);
-    assert_eq!(again.code, 0, "{}", again.stderr);
-    assert_eq!(again.json()["added"], false);
-    assert_eq!(again.json()["count"], 1, "identical protocol/address is idempotent");
+    for spelling in ["https://192.0.2.1:9/tenant/v1/", "https://192.0.2.1:9/tenant/v1//", "https://192.0.2.1:9/tenant/v1"] {
+        let again = run_json(&data, &["service", "add", "--protocol", "openai", spelling]);
+        assert_eq!(again.code, 0, "{} {}", spelling, again.stderr);
+        assert_eq!(again.json()["added"], false, "{spelling}");
+        assert_eq!(again.json()["count"], 1, "{spelling}: identical normalized address is idempotent");
+        assert_eq!(again.json()["service"]["baseUrl"], "https://192.0.2.1:9/tenant/v1", "{spelling} does not drift");
+    }
 
-    let ollama = run_json(&data, &["service", "add", "--protocol", "ollama", "https://192.0.2.1:9/"]);
+    let ollama = run_json(&data, &["service", "add", "--protocol", "ollama", "https://192.0.2.1:9///"]);
     assert_eq!(ollama.code, 0, "{}", ollama.stderr);
     assert_eq!(ollama.json()["added"], true);
     assert_eq!(ollama.json()["service"]["baseUrl"], "https://192.0.2.1:9/api");

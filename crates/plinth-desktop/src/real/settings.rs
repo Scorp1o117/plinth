@@ -971,26 +971,29 @@ mod tests {
         assert_eq!(before["external_services"], json!([]));
 
         let saved = set(&app, json!({ "external_services": [
-            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/" },
-            { "protocol": "ollama", "baseUrl": "https://api.example.invalid/tenant/api/" },
-            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1" },
-            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1" }
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9///" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api///" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1///" },
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1/" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api/" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1//" }
         ] })).await.expect("external services save without contacting them");
         assert_eq!(saved["external_services"], json!([
             { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1", "modelsUrl": "http://127.0.0.1:9/v1/models" },
-            { "protocol": "ollama", "baseUrl": "https://api.example.invalid/tenant/api", "modelsUrl": "https://api.example.invalid/tenant/api/tags" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api", "modelsUrl": "https://api.example.invalid//tenant//api/tags" },
             { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1", "modelsUrl": "https://api.example.invalid/tenant/v1/models" }
         ]));
         let stored = app.store.load().expect("settings reload");
         assert_eq!(stored.external_services, vec![
             plinth_runtime::settings::ExternalService { protocol: "openai".into(), base_url: "http://127.0.0.1:9/v1".into() },
-            plinth_runtime::settings::ExternalService { protocol: "ollama".into(), base_url: "https://api.example.invalid/tenant/api".into() },
+            plinth_runtime::settings::ExternalService { protocol: "ollama".into(), base_url: "https://api.example.invalid//tenant//api".into() },
             plinth_runtime::settings::ExternalService { protocol: "openai".into(), base_url: "https://api.example.invalid/tenant/v1".into() },
         ]);
+        assert_eq!(json!(stored.external_service_descriptions()), saved["external_services"], "list output matches after reload");
         let on_disk: Value = serde_json::from_slice(&std::fs::read(d.path().join("settings.json")).unwrap()).unwrap();
         assert_eq!(on_disk["external_services"], json!([
             { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1" },
-            { "protocol": "ollama", "baseUrl": "https://api.example.invalid/tenant/api" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api" },
             { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1" }
         ]));
         assert!(!d.path().join("lib").join("instances").exists(), "no local instance was created");

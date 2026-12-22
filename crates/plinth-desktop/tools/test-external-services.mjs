@@ -20,27 +20,39 @@ test('the shared description cases stay in step with validation and registration
   }
 });
 
-test('registration canonicalizes, dedupes, keeps protocols apart and never mutates input', () => {
-  const input = [{ protocol: 'openai', baseUrl: 'https://api.example.invalid/v1', modelsUrl: 'ignored' }];
-  const same = addExternalService(input, 'openai', 'https://api.example.invalid/');
+test('registration canonicalizes trailing slashes once, preserves middle paths, dedupes and never mutates input', () => {
+  const input = [{ protocol: 'openai', baseUrl: 'https://api.example.invalid//tenant//v1', modelsUrl: 'ignored' }];
+  const same = addExternalService(input, 'openai', 'https://api.example.invalid//tenant//v1///');
   assert.equal(same.added, false);
-  assert.deepEqual(same.services, [{ protocol: 'openai', baseUrl: 'https://api.example.invalid/v1' }]);
+  assert.deepEqual(same.services, [{ protocol: 'openai', baseUrl: 'https://api.example.invalid//tenant//v1' }]);
   assert.notEqual(same.services, input);
   assert.equal(input.length, 1);
+  assert.deepEqual(same.description, {
+    protocol: 'openai',
+    baseUrl: 'https://api.example.invalid//tenant//v1',
+    modelsUrl: 'https://api.example.invalid//tenant//v1/models',
+  });
+  assert.deepEqual(addExternalService([], 'openai', same.description.baseUrl).description, same.description,
+    'the canonical form is a fixed point');
+  for (const spelling of ['https://api.example.invalid//tenant//v1/', 'https://api.example.invalid//tenant//v1//']) {
+    const again = addExternalService(input, 'openai', spelling);
+    assert.equal(again.added, false, spelling);
+    assert.deepEqual(again.description, same.description, `${spelling} does not drift`);
+  }
 
-  const added = addExternalService(input, 'ollama', 'https://api.example.invalid/');
+  const added = addExternalService(input, 'ollama', 'https://api.example.invalid///');
   assert.equal(added.added, true);
   assert.deepEqual(added.services, [
-    { protocol: 'openai', baseUrl: 'https://api.example.invalid/v1' },
+    { protocol: 'openai', baseUrl: 'https://api.example.invalid//tenant//v1' },
     { protocol: 'ollama', baseUrl: 'https://api.example.invalid/api' },
   ]);
   assert.equal(input.length, 1, 'input stays untouched');
 
-  const removed = removeExternalService(added.services, 'openai', 'https://api.example.invalid/v1');
+  const removed = removeExternalService(added.services, 'openai', 'https://api.example.invalid//tenant//v1///');
   assert.equal(removed.removed, true);
   assert.deepEqual(removed.services, [{ protocol: 'ollama', baseUrl: 'https://api.example.invalid/api' }]);
-  assert.equal(removeExternalService(removed.services, 'openai', 'https://api.example.invalid/v1').removed, false);
-  assert.equal(removeExternalService(removed.services, 'ollama', 'https://api.example.invalid/v1').removed, false);
+  assert.equal(removeExternalService(removed.services, 'openai', 'https://api.example.invalid//tenant//v1').removed, false);
+  assert.equal(removeExternalService(removed.services, 'ollama', 'https://api.example.invalid/other/api//').removed, false);
 
   for (const [protocol, baseUrl] of [['auto', 'http://localhost'], ['openai', 'localhost'], ['ollama', 'https://localhost/?key=fake']]) {
     assert.throws(() => addExternalService([], protocol, baseUrl), TypeError);

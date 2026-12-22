@@ -80,6 +80,60 @@
       "modelsUrl": "http://127.0.0.1:9080/v1/extra/models"
     }
   },
+  {
+    "protocol": "openai",
+    "baseUrl": "https://api.example.invalid/tenant/v1///",
+    "expected": {
+      "protocol": "openai",
+      "baseUrl": "https://api.example.invalid/tenant/v1",
+      "modelsUrl": "https://api.example.invalid/tenant/v1/models"
+    }
+  },
+  {
+    "protocol": "ollama",
+    "baseUrl": "http://127.0.0.1:11434/api//",
+    "expected": {
+      "protocol": "ollama",
+      "baseUrl": "http://127.0.0.1:11434/api",
+      "modelsUrl": "http://127.0.0.1:11434/api/tags"
+    }
+  },
+  {
+    "protocol": "openai",
+    "baseUrl": "https://api.example.invalid///",
+    "expected": {
+      "protocol": "openai",
+      "baseUrl": "https://api.example.invalid/v1",
+      "modelsUrl": "https://api.example.invalid/v1/models"
+    }
+  },
+  {
+    "protocol": "ollama",
+    "baseUrl": "https://api.example.invalid//",
+    "expected": {
+      "protocol": "ollama",
+      "baseUrl": "https://api.example.invalid/api",
+      "modelsUrl": "https://api.example.invalid/api/tags"
+    }
+  },
+  {
+    "protocol": "openai",
+    "baseUrl": "https://api.example.invalid//team//v1///",
+    "expected": {
+      "protocol": "openai",
+      "baseUrl": "https://api.example.invalid//team//v1",
+      "modelsUrl": "https://api.example.invalid//team//v1/models"
+    }
+  },
+  {
+    "protocol": "ollama",
+    "baseUrl": "https://api.example.invalid//tenant/api////",
+    "expected": {
+      "protocol": "ollama",
+      "baseUrl": "https://api.example.invalid//tenant/api",
+      "modelsUrl": "https://api.example.invalid//tenant/api/tags"
+    }
+  },
   { "protocol": "auto", "baseUrl": "http://localhost", "expected": null },
   { "protocol": "openai", "baseUrl": "", "expected": null },
   { "protocol": "openai", "baseUrl": "localhost", "expected": null },

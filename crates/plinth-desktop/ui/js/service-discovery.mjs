@@ -26,8 +26,9 @@ export function describeService(protocol, baseUrl) {
     throw new TypeError('Invalid service base URL');
   }
   const openai = protocol === 'openai';
-  if (url.pathname === '/') url.pathname = openai ? '/v1' : '/api';
-  const base = url.href.replace(/\/$/, '');
+  if (/^\/+$/.test(url.pathname)) url.pathname = openai ? '/v1' : '/api';
+  // One stable normalization: strip every trailing slash at once, preserving middle path segments.
+  const base = url.href.replace(/\/+$/, '');
   return { protocol, baseUrl: base, modelsUrl: base + (openai ? '/models' : '/tags') };
 }
 

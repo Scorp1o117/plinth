@@ -349,11 +349,12 @@ pub fn describe_service(protocol: &str, base_url: &str) -> std::result::Result<S
     {
         return Err(SERVICE_URL_ERROR);
     }
-    if url.path() == "/" {
+    if url.path().chars().all(|c| c == '/') {
         url.set_path(if protocol == "openai" { "/v1" } else { "/api" });
     }
     let serialized = url.as_str();
-    let base = serialized.strip_suffix('/').unwrap_or(serialized);
+    // One stable normalization: strip every trailing slash at once, preserving middle path segments.
+    let base = serialized.trim_end_matches('/');
     Ok(ServiceDescription {
         protocol: protocol.to_string(),
         base_url: base.to_string(),
@@ -2515,11 +2516,30 @@ mod tests {
         }
         assert_eq!(s.external_services.len(), 1, "refused adds change nothing");
 
+        // Multiple trailing slashes normalize once, stay stable, keep middle path segments and cannot register twice.
+        let mut stable = Settings::default();
+        let raw = "https://api.example.invalid//tenant//v1///";
+        let (desc, added) = stable.add_external_service("openai", raw).unwrap();
+        assert!(added);
+        assert_eq!(desc.base_url, "https://api.example.invalid//tenant//v1");
+        assert_eq!(desc.models_url, "https://api.example.invalid//tenant//v1/models");
+        for spelling in [raw, "https://api.example.invalid//tenant//v1/", "https://api.example.invalid//tenant//v1//"] {
+            let (again, added) = stable.add_external_service("openai", spelling).unwrap();
+            assert!(!added, "{spelling} is the same registration");
+            assert_eq!(again, desc, "{spelling} does not drift");
+            assert_eq!(describe_service(&again.protocol, &again.base_url).unwrap(), desc, "the canonical form is a fixed point");
+        }
+        assert_eq!(stable.external_services.len(), 1);
+        let (origin, added) = stable.add_external_service("ollama", "https://api.example.invalid///").unwrap();
+        assert!(added);
+        assert_eq!(origin.base_url, "https://api.example.invalid/api");
+        assert_eq!(stable.external_service_descriptions(), vec![desc, origin]);
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(
             &path,
-            r#"{"schema":1,"language":"en","gateway_port":17999,"external_services":[{"protocol":"openai","baseUrl":"https://api.example.invalid/"},{"protocol":"openai","baseUrl":"https://api.example.invalid/v1"}]}"#,
+            r#"{"schema":1,"language":"en","gateway_port":17999,"external_services":[{"protocol":"openai","baseUrl":"https://api.example.invalid/tenant/v1///"},{"protocol":"openai","baseUrl":"https://api.example.invalid/tenant/v1/"}]}"#,
         )
         .unwrap();
         let store = SettingsStore::at(&path);
@@ -2528,16 +2548,20 @@ mod tests {
         assert_eq!(loaded.gateway_port, 17999);
         assert_eq!(
             loaded.external_services,
-            vec![ExternalService { protocol: "openai".into(), base_url: "https://api.example.invalid/v1".into() }]
+            vec![ExternalService { protocol: "openai".into(), base_url: "https://api.example.invalid/tenant/v1".into() }]
         );
         let mut updated = loaded;
-        updated.add_external_service("ollama", "https://api.example.invalid").unwrap();
+        updated.add_external_service("ollama", "https://api.example.invalid///").unwrap();
+        let listed = updated.external_service_descriptions();
         store.save(&updated).unwrap();
+        let reloaded = SettingsStore::at(&path).load().unwrap();
+        assert_eq!(reloaded.external_services, updated.external_services, "save/reload keeps the canonical registrations");
+        assert_eq!(reloaded.external_service_descriptions(), listed, "list output is consistent after reload");
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["language"], "en");
         assert_eq!(saved["gateway_port"], 17999);
         assert_eq!(saved["external_services"], serde_json::json!([
-            { "protocol": "openai", "baseUrl": "https://api.example.invalid/v1" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1" },
             { "protocol": "ollama", "baseUrl": "https://api.example.invalid/api" }
         ]));
         assert!(!dir.path().join("instances").exists(), "registration touches no local instance");
