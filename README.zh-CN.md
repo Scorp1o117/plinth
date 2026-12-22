@@ -158,6 +158,13 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 真正的并发是在这两条聊天流活跃期间发出这条嵌入请求。是否支持以及向量维度都取决于引擎和模型：这些步骤只覆盖上面的
 本地 llama.cpp CPU 实例，不代表所有引擎或 GPU，也不承诺速度或自主编排。
 
+**模型 ID 或端点用错。** `GET /v1/models` 里的 `loaded:true` 只说明实例已加载，不保证该模型支持你调用的端点。按用途选择
+实际 `id`——聊天实例用于 `/v1/chat/completions`，embedding 实例用于 `/v1/embeddings`——并填进 `model`。如果网关返回明确
+错误，先对照 `/v1/models` 和实例配置的用途核对 `model` id 与端点，再在同一网关重试用修正后的组合；Plinth 不会悄悄切换
+实例，也不会替你改写 id。在记录的官方 v0.2.0 本地 llama.cpp CPU 检查中，把 embedding ID 用在 chat 得到 HTTP 500
+`server_error`，把聊天 ID 用在 `/v1/embeddings` 得到 HTTP 501 `not_supported_error`——这些只是已验证实例上的示例，
+不是通用状态码；错误文本、重试行为和恢复方式取决于引擎/模型，也不承诺自动修复。
+
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。
