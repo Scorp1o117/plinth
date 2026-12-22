@@ -143,6 +143,67 @@ class PiAuthor(unittest.TestCase):
                 invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_changes_summarizes_public_differences_without_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            empty = json.loads(cli(TOOL, "changes", cwd=cwd))
+            self.assertEqual(empty, {
+                "writes_nothing": True, "authorized": False, "executed": False,
+                "action": "changes", "changed_fields": [],
+                "format_additions": [], "format_removals": [],
+            })
+            explicit = {
+                "id": "changed-id", "version": "2.3.4",
+                "name": "PRIVATE Changed", "executable": "bin/PRIVATE",
+                "args": ["-m", "{model}", "--port", "{port}"],
+                "formats": ["gguf", "sherpa_onnx"],
+            }
+            result = json.loads(cli(TOOL, "changes",
+                                    data={"overrides": explicit}, cwd=cwd))
+            self.assertEqual(set(result), {"writes_nothing", "authorized",
+                                          "executed", "action", "changed_fields",
+                                          "format_additions", "format_removals"})
+            self.assertEqual((result["action"], result["writes_nothing"],
+                              result["authorized"], result["executed"]),
+                             ("changes", True, False, False))
+            self.assertEqual(result["changed_fields"],
+                             ["id", "version", "name", "executable", "args", "formats"])
+            self.assertEqual(result["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(result["format_removals"], ["strata_pack"])
+            response = json.dumps(result, ensure_ascii=False)
+            for private in ("PRIVATE", "changed-id", "2.3.4", "bin/PRIVATE",
+                            "PRIVATE Changed"):
+                self.assertNotIn(private, response)
+
+            formats_only = json.loads(cli(TOOL, "changes", data={
+                "overrides": {"formats": ["gguf", "sherpa_onnx"]}}, cwd=cwd))
+            self.assertEqual(formats_only["changed_fields"], ["formats"])
+            self.assertEqual(formats_only["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(formats_only["format_removals"], ["strata_pack"])
+
+            for data in (
+                {"overrides": ADAPTER, "private_profile": "PRIVATE"},
+                {"overrides": ADAPTER, "selected_file": "PRIVATE"},
+                {"overrides": ADAPTER, "command": "PRIVATE"},
+                {"overrides": ADAPTER, "profile": PARAMS},
+                {"overrides": ADAPTER, "local": {"build": "PRIVATE"}},
+                {"overrides": {"name": "Valid", "private_profile": "PRIVATE"}},
+                {"overrides": {"name": "Valid", "command": "PRIVATE"}},
+            ):
+                cli(TOOL, "changes", data=data, invalid=True, cwd=cwd)
+            cli(TOOL, "changes", data=b" " * (16 * 1024 + 1),
+                invalid=True, cwd=cwd)
+            invalid_format = subprocess.run(
+                [sys.executable, "-I", "-B", str(TOOL), "changes"],
+                input=json.dumps({"overrides": {"formats": ["PRIVATE-FORMAT"]}}).encode(),
+                capture_output=True, cwd=cwd, check=False)
+            self.assertEqual(invalid_format.returncode, 2)
+            self.assertEqual(invalid_format.stdout, b"")
+            stderr = invalid_format.stderr.decode("utf-8")
+            self.assertEqual(stderr.splitlines(), ["invalid or duplicate PEC format"])
+            self.assertNotIn("PRIVATE", stderr)
+            self.assertEqual(list(cwd.iterdir()), [])
+
     def test_pec_text_matches_author_and_desktop_input_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)

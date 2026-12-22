@@ -36,7 +36,7 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "templates", "preview", "pec", "export", "verify", "cancel"]);
+  ["describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel"]);
 assert.equal(tool.parameters.properties.overrides.properties.formats.items.enum, undefined);
 assert.equal(tool.parameters.properties.profile.properties.format.enum, undefined);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -116,6 +116,50 @@ try {
   console.log("templates:", JSON.stringify({
     action: listed.action, templates: listed.templates.length,
     formats: listed.formats, preview_formats_usable: true,
+  }));
+
+  const changesEmptyResult = await tool.execute(
+    "changes-empty", { action: "changes" });
+  assert.equal(changesEmptyResult.isError, undefined);
+  assert.equal(changesEmptyResult.content.length, 1);
+  assert.equal(changesEmptyResult.content[0].type, "text");
+  const changesEmpty = JSON.parse(changesEmptyResult.content[0].text);
+  assert.deepEqual(changesEmptyResult.details, changesEmpty);
+  assert.equal(changesEmpty.action, "changes");
+  assert.equal(changesEmpty.writes_nothing, true);
+  assert.equal(changesEmpty.authorized, false);
+  assert.equal(changesEmpty.executed, false);
+  assert.deepEqual(changesEmpty.changed_fields, []);
+  assert.deepEqual(changesEmpty.format_additions, []);
+  assert.deepEqual(changesEmpty.format_removals, []);
+
+  const changesResult = await tool.execute("changes-1", {
+    action: "changes",
+    overrides: { ...adapter, name: "PRIVATE Changes",
+      formats: ["gguf", "sherpa_onnx"] },
+  });
+  assert.equal(changesResult.isError, undefined);
+  assert.equal(changesResult.content.length, 1);
+  assert.equal(changesResult.content[0].type, "text");
+  const changes = JSON.parse(changesResult.content[0].text);
+  assert.deepEqual(changesResult.details, changes);
+  assert.equal(changes.action, "changes");
+  assert.equal(changes.writes_nothing, true);
+  assert.equal(changes.authorized, false);
+  assert.equal(changes.executed, false);
+  assert.deepEqual(changes.changed_fields,
+    ["id", "version", "name", "executable", "args", "formats"]);
+  assert.deepEqual(changes.format_additions, ["sherpa_onnx"]);
+  assert.deepEqual(changes.format_removals, ["strata_pack"]);
+  const changesJson = JSON.stringify(changesResult);
+  for (const value of ["PRIVATE", "synthetic-adapter", "bin/synthetic-adapter",
+    "Synthetic Adapter"]) {
+    assert.ok(!changesJson.includes(value), `changes echoed value: ${value}`);
+  }
+  console.log("changes:", JSON.stringify({
+    action: changes.action, changed_fields: changes.changed_fields,
+    format_additions: changes.format_additions,
+    format_removals: changes.format_removals, no_values: true,
   }));
 
   const described = parseSuccess(await tool.execute(
@@ -269,6 +313,19 @@ try {
       action: "preview", overrides: adapter,
       profile: { ...profile, env: { PATH: sentinelDir } },
     }, "unexpected field"],
+    ["changes private", {
+      action: "changes", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
+    ["changes command", {
+      action: "changes", overrides: adapter, command: "PRIVATE",
+    }, "unexpected field"],
+    ["changes format", {
+      action: "changes", overrides: { ...adapter, formats: ["PRIVATE-FORMAT"] },
+    }, "local author tool refused the request"],
+    ["changes oversized", {
+      action: "changes", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
+    }, "request exceeds 16 KiB"],
     ["profile format", {
       action: "preview", overrides: adapter,
       profile: { ...profile, format: "PRIVATE-FORMAT-PROFILE" },
@@ -349,7 +406,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`templates/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`templates/changes/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

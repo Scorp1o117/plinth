@@ -39,7 +39,7 @@ profile = {"build": "/opt/demo", "model": "/data/model.gguf", "port": 9300,
 print(author("preview", {"package": package, "profile": profile}))
 ```
 
-## Local Pi entry: discover templates, adapt, preview, export, verify or cancel
+## Local Pi entry: discover templates, summarize changes, adapt, preview, export, verify or cancel
 
 `pi_author.py` is the local JSON entry for a caller such as Pi. It starts from
 the fixed Firefly template, applies only public overrides (`id`, `version`,
@@ -92,6 +92,19 @@ tool never opens any build, model or executable path while describing.
 ```sh
 printf '%s' '{"overrides":{"id":"demo-engine","version":"1.0.0","name":"Demo Engine","executable":"bin/demo","args":["-m","{model}","--port","{port}"],"formats":["gguf"]}}' |
 python3 -IBS tools/engine-package/pi_author.py describe
+```
+
+`changes` takes the same optional `overrides` and returns a compact read-only
+summary of the adapted public package against the template. `changed_fields`
+contains only allowed public field names (`id`, `version`, `name`, `executable`,
+`args`, `formats`); `format_additions` and `format_removals` list declared format
+deltas. It never returns field values, local/private settings, paths or
+commands, writes nothing, and does not alter `describe` or `export` output. Use
+it before export to confirm what changed.
+
+```sh
+printf '%s' '{"overrides":{"name":"Demo Engine","formats":["gguf","sherpa_onnx"]}}' |
+python3 -IBS tools/engine-package/pi_author.py changes
 ```
 
 `pec` takes the same optional `overrides` and returns the copyable public PEC
@@ -201,11 +214,14 @@ pi -e ./tools/engine-package/pi/plinth-author-extension.js
 ```
 
 It registers one `plinth_author` tool with the `describe`, `templates`,
-`preview`, `pec`, `export`, `verify` and `cancel` actions, mapping them to the
-existing `pi_author.py` entry. `templates` accepts only `action:"templates"`
-and returns each listed template's ready-to-use `overrides`, declared and
-previewable formats and required `profile_fields`; it reads only the bundled
-template source, writes nothing and never executes an engine. It uses
+`changes`, `preview`, `pec`, `export`, `verify` and `cancel` actions, mapping
+them to the existing `pi_author.py` entry. `templates` accepts only
+`action:"templates"` and returns each listed template's ready-to-use
+`overrides`, declared and previewable formats and required `profile_fields`;
+it reads only the bundled template source, writes nothing and never executes an
+engine. `changes` accepts only `action` plus optional `overrides` and returns
+only `changed_fields`, `format_additions` and `format_removals`, never values,
+paths, commands or private settings. It uses
 Node `child_process.spawn` with `shell: false`, fixed `-IBS` Python flags, a
 fixed platform interpreter (`python` on Windows, `python3` elsewhere), the
 fixed `../pi_author.py` script path resolved from the extension module itself,
