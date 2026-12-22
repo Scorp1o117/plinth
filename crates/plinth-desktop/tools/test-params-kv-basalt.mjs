@@ -195,21 +195,59 @@ test('the notes the backend sends are drawn in the interface language', async ()
   }
 });
 
-test('KV evidence copy distinguishes Plinth-verified v0.7.1 from upstream v0.10.0 and other builds in both languages', () => {
+test('KV evidence copy separates the checked v0.7.1 guide/build from upstream v0.10.0 and other builds in both languages', () => {
+  const keys = [
+    'params.kv_note.unmeasured', 'params.kv_note.unmeasured_v010', 'params.kv_note.unmeasured_other',
+    'params.kv_note.no_batch_kernels', 'params.kv_note.no_batch_kernels_v010', 'params.kv_note.no_batch_kernels_other',
+    'params.kv_note.one_card', 'params.kv_note.one_card_v010', 'params.kv_note.one_card_other',
+    'params.kv_note.more_than_one_card', 'params.kv_note.more_than_one_card_v010', 'params.kv_note.more_than_one_card_other',
+    'params.kv_note.cards_unknown', 'params.kv_note.cards_unknown_v010', 'params.kv_note.cards_unknown_other',
+    'params.kv_note.kv_resident_conflict', 'params.kv_note.kv_resident_conflict_v010', 'params.kv_note.kv_resident_conflict_other',
+  ];
+  const v071 = keys.filter((k) => !k.endsWith('_v010') && !k.endsWith('_other'));
+  const v010 = keys.filter((k) => k.endsWith('_v010'));
+  const other = keys.filter((k) => k.endsWith('_other'));
+  const forbidden = [
+    /verified nvfp4/i, /has verified/i, /verification covers/i, /验证过 nvfp4/, /只在 Basalt v0\.7\.1 上验证过/, /验证的 Basalt/,
+    /stays idle/i, /every other card/i, /保持空闲/, /其余显卡保持/,
+    /not changing/i, /changing behavior/i, /不改变/, /既有行为/, /这里不改变/,
+  ];
   for (const [lang, cat] of [['en', EN], ['zh-CN', ZH]]) {
     const en = lang === 'en';
-    assert.match(cat['params.kv_note.unmeasured'], en ? /verified Basalt v0\.7\.1/ : /验证过的 Basalt v0\.7\.1/);
-    assert.match(cat['params.kv_note.unmeasured_v010'], en ? /Upstream Basalt v0\.10\.0/ : /上游 Basalt v0\.10\.0/);
-    assert.match(cat['params.kv_note.unmeasured_v010'], en ? /Plinth has not tested this imported build/ : /Plinth 自己未对这次导入的构建做实测/);
-    assert.doesNotMatch(cat['params.kv_note.unmeasured_v010'], /was not measured|在该模型上未实测/);
+    for (const key of keys) {
+      assert.equal(typeof cat[key], 'string', `${lang} has ${key}`);
+      assert.ok(cat[key].length > 0, `${key} is not empty`);
+      for (const bad of forbidden) assert.doesNotMatch(cat[key], bad, `${lang} ${key} must not say ${bad}`);
+    }
+    for (const key of v071) {
+      assert.match(cat[key], en ? /Plinth checked the Basalt v0\.7\.1 guide\/build/ : /Plinth 核对过 Basalt v0\.7\.1 的指南\/构建/, `${lang} ${key}`);
+      assert.doesNotMatch(cat[key], /v0\.10\.0|Upstream|上游/, `${lang} ${key}`);
+    }
+    for (const key of v010) {
+      assert.match(cat[key], en ? /Upstream Basalt v0\.10\.0/ : /上游 Basalt v0\.10\.0/, `${lang} ${key}`);
+      assert.match(cat[key], en ? /Plinth has not tested this imported build/ : /Plinth 未实测这次导入的构建/, `${lang} ${key}`);
+    }
+    for (const key of other) {
+      assert.match(cat[key], en ? /Plinth checked only the Basalt v0\.7\.1 guide\/build/ : /Plinth 只核对过 Basalt v0\.7\.1 的指南\/构建/, `${lang} ${key}`);
+      assert.doesNotMatch(cat[key], /v0\.10\.0|Upstream|上游|peer\/split/, `${lang} ${key}`);
+      if (!key.endsWith('kv_resident_conflict_other')) assert.match(cat[key], /at load|在加载时/, `${lang} ${key} explains the request and load boundary`);
+    }
+    assert.match(cat['params.kv_note.unmeasured'], en ? /Plinth has not measured nvfp4/ : /Plinth 自身也未实测 nvfp4/);
+    assert.match(cat['params.kv_note.unmeasured_other'], en ? /has not measured nvfp4, and has no KV evidence for this build/ : /既未实测 nvfp4，也没有这个构建的 KV 证据/);
+    assert.match(cat['params.kv_note.no_batch_kernels_other'], en ? /has no evidence for this build/ : /对这个构建没有证据/);
     assert.match(cat['params.kv_note.no_batch_kernels_v010'], en ? /batch attention kernel formats/ : /批量注意力核格式/);
-    assert.match(cat['params.kv_note.one_card_v010'], /peer\/split/);
-    assert.match(cat['params.kv_note.one_card_v010'], en ? /Plinth has not verified this imported build/ : /Plinth 未验证这次导入的构建/);
-    assert.match(cat['params.kv_note.unmeasured_other'], en ? /cover Basalt v0\.7\.1 only/ : /只覆盖 Basalt v0\.7\.1/);
-    assert.match(cat['params.kv_note.unmeasured_other'], en ? /does not assume another release/ : /不把其他发行版/);
-    assert.doesNotMatch(cat['params.kv_note.unmeasured_other'], /v0\.10\.0|Upstream|上游/);
-    assert.match(cat['params.kv_note.kv_resident_conflict_v010'], en ? /current guard still writes fp16/ : /当前的保护逻辑.*改写 fp16/);
-    assert.match(cat['params.kv_note.kv_resident_conflict_v010'], en ? /not changing that guard/ : /不改变该保护逻辑/);
+    for (const key of ['params.kv_note.one_card_v010', 'params.kv_note.more_than_one_card_v010', 'params.kv_note.cards_unknown_v010']) {
+      assert.match(cat[key], /peer\/split/, `${lang} ${key} keeps the v0.10 upstream scope`);
+    }
+    for (const key of ['params.kv_note.one_card', 'params.kv_note.one_card_v010', 'params.kv_note.one_card_other']) {
+      assert.match(cat[key], en ? /does not check other GPUs/ : /不检查其余显卡/, `${lang} ${key}`);
+    }
+    for (const key of ['params.kv_note.one_card_other', 'params.kv_note.more_than_one_card_other', 'params.kv_note.cards_unknown_other']) {
+      assert.match(cat[key], en ? /makes no nvfp4 card-count claim/ : /不对这个构建的 nvfp4 显卡数量作任何说法/, `${lang} ${key}`);
+      assert.doesNotMatch(cat[key], /Plinth has verified|Plinth 只在|只在 Basalt/, `${lang} ${key}`);
+    }
+    assert.match(cat['params.kv_note.kv_resident_conflict_v010'], en ? /Plinth writes fp16 for this launch because it carries kv-resident/ : /本次启动带有 kv-resident，Plinth 为本次启动改写 fp16/);
+    assert.match(cat['params.kv_note.kv_resident_conflict_other'], en ? /writes fp16 for this launch/ : /本次启动改写为 fp16/);
   }
 });
 
