@@ -204,6 +204,10 @@ function pointerNotes(e) {
   if (previous) keys.push(previous);
   return keys;
 }
+function pointerAbnormal(e) {
+  return ['missing', 'broken'].includes(e?.active_state)
+    || ['missing', 'broken', 'same_as_active'].includes(e?.previous_state);
+}
 
 /** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
 function installedBuildsCard() {
@@ -211,7 +215,7 @@ function installedBuildsCard() {
   const rows = S.engines.map((e) => {
     const { builds, isArray, incomplete } = parseBuilds(e?.builds);
     return { e, builds, unavailable: !isArray && !!e?.installed, incomplete };
-  }).filter(({ e, builds }) => e?.installed || builds.length);
+  }).filter(({ e, builds }) => e?.installed || builds.length || pointerAbnormal(e));
   const body = rows.map(({ e, builds, unavailable, incomplete }) => {
     const roles = buildRoles(builds);
     const list = builds.map((b, i) => {

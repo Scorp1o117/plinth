@@ -226,6 +226,52 @@ test('pointer state notes are bilingual, read-only and never guess roles or reve
   i18n.setLanguage('en');
 });
 
+test('uninstalled engines still show abnormal pointer notes while absent records stay hidden', () => {
+  const abnormal = [
+    ['active missing', { active_state: 'missing', previous_state: 'absent' }, ['engines.pointer.active_missing']],
+    ['broken record', { active_state: 'broken', previous_state: 'broken' }, ['engines.pointer.active_broken', 'engines.pointer.previous_broken']],
+    ['previous missing', { active_state: 'resolved', previous_state: 'missing' }, ['engines.pointer.previous_missing']],
+    ['conflicting records', { active_state: 'resolved', previous_state: 'same_as_active' }, ['engines.pointer.previous_same_as_active']],
+  ];
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    for (const [label, states, expected] of abnormal) {
+      setup([engine('strata', 'Strata', { installed: false, builds: [], ...states })]);
+      engines.render();
+      const section = installedSection();
+      const row = engineRow(section, 'strata');
+      assert.ok(row, `${lang} ${label}: abnormal uninstalled engine remains visible`);
+      for (const key of expected) assert.ok(row.includes(t(key)), `${lang} ${label}: ${key}`);
+      assert.equal((section.match(/data-build-role=/g) || []).length, 0, 'abnormal state never invents a role');
+      assert.doesNotMatch(section, /<button|data-action=/, 'abnormal state stays read-only');
+    }
+    for (const states of [
+      { active_state: 'absent', previous_state: 'absent' },
+      {},
+    ]) {
+      setup([engine('strata', 'Strata', { installed: false, builds: [], ...states })]);
+      engines.render();
+      assert.equal(engineRow(installedSection(), 'strata'), '', `${lang}: normal uninstalled engine with absent/no record stays hidden`);
+    }
+  }
+  i18n.setLanguage('en');
+});
+
+test('missing pointer notes require a unique match among discovered builds, not disk absence', () => {
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    for (const key of ['engines.pointer.active_missing', 'engines.pointer.previous_missing']) {
+      const text = cat[key];
+      assert.ok(text, `${lang} ${key}`);
+      assert.doesNotMatch(text, /not in (this|the) library|不在库中|does not exist|不存在/i, `${lang} ${key}: no disk-absence claim`);
+      if (lang === 'en') assert.match(text, /uniquely matched to a discovered .*build/i, text);
+      else {
+        assert.match(text, /唯一匹配/, text);
+        assert.match(text, /已发现/, text);
+      }
+    }
+  }
+});
+
 test('both languages give the view and recovery paths and warn that manual removal can strand a pinned instance', () => {
   for (const [lang, parts] of [
     ['en', [
