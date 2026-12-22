@@ -165,6 +165,18 @@ Loaded together is only co-residency; actual concurrency is sending this embeddi
 active. Support and dimensions belong to the engine/model: these steps cover the local llama.cpp CPU instances above,
 not every engine or GPU, and promise no speed or autonomous orchestration.
 
+**Wrong model ID or endpoint.** `loaded:true` in `GET /v1/models` only says the instance is loaded; it does not
+guarantee that the model supports the endpoint you call. Pick the actual `id` by purpose — a chat instance for
+`/v1/chat/completions`, an embedding instance for `/v1/embeddings` — and put that id in `model`. If the gateway returns
+an explicit error, check the `model` id and endpoint against `/v1/models` and the instance's configured purpose, then
+retry the corrected pair on the same gateway. In the two measured requests that explicitly named a model ID, the
+request was not automatically forwarded to another instance; no promise is made that internal aliases or downstream
+response IDs stay unchanged. In the recorded official v0.2.0 local llama.cpp CPU checks, an embedding ID on chat
+returned HTTP 500 `server_error` and a
+chat ID on `/v1/embeddings` returned HTTP 501 `not_supported_error` — these are examples from the verified instances,
+not universal status codes; error text, retry behavior and recovery depend on the engine/model, with no automatic fix
+promised.
+
 A reasoning model (Qwen3 and the templates like it) writes its thinking before the answer. Ask for none with
 `"reasoning_effort": "none"`, or `"chat_template_kwargs": {"enable_thinking": false}`; Anthropic's `/v1/messages` takes
 `"thinking": {"type": "disabled"}`. The gateway maps them to the field the running engine reads (llama.cpp's chat template);

@@ -324,6 +324,19 @@ co-resident; actual concurrency is the overlap of the active chat streams with t
 dimensions belong to the engine/model; this was verified on the local llama.cpp CPU instances above, not every engine
 or GPU, and it makes no speed or autonomous-orchestration claim.
 
+**Mismatched model ID and endpoint (local llama.cpp instances, official v0.2.0 checks).**
+
+`loaded:true` in `GET /v1/models` only means the instance is loaded; it does not guarantee support for the endpoint you
+call. Pick the actual `id` by purpose: a chat instance for `/v1/chat/completions`, an embedding instance for
+`/v1/embeddings`. If the gateway returns an explicit error, compare the `model` you sent and the endpoint with
+`/v1/models` and the instance's configured purpose, then retry the corrected pair on the same gateway. In the two
+measured requests that explicitly named a model ID, the request was not automatically forwarded to another instance;
+no promise is made that internal aliases or downstream response IDs stay unchanged. In the recorded checks,
+`model:"embed"` on `/v1/chat/completions` returned HTTP 500 `server_error` and `model:"qwen25"` on
+`/v1/embeddings` returned HTTP 501 `not_supported_error`. Those are
+observations on the verified local llama.cpp CPU instances, not universal status codes or retry guarantees; error text
+and behavior depend on the engine/model. Retrying with the matching model/endpoint pair succeeded on the same gateway.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until
