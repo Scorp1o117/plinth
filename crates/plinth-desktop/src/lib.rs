@@ -10,6 +10,7 @@ pub mod audio_contract;
 mod custom_engine_binding_menu;
 mod custom_engine_preview;
 pub mod i18n;
+pub mod mcp_stdio;
 pub mod release;
 pub mod single_instance;
 pub mod window_fit;

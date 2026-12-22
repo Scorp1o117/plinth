@@ -51,6 +51,7 @@ replacement, duplicate and cloned confirmations, invalid shapes and
 authorization failures. `node --test tools/test-*.mjs` in
 `crates/plinth-desktop` also picks it up.
 
-No MCP server, transport, desktop IPC or live user prompt is added or tested.
-The host must still deliver its real client calls, confirmation prompts and
-revocation events to this module.
+The desktop binary now wires this contract through the opt-in stdio entry in
+`crates/plinth-desktop/src/mcp_stdio/`; see
+[`mcp-stdio.md`](mcp-stdio.md) for client configuration, the real desktop
+prompt and its cancellation/revocation behaviour.

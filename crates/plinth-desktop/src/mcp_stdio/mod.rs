@@ -1,0 +1,701 @@
+//! Minimal opt-in stdio MCP entry for the built-in `plinth_list_models` tool.
+//!
+//! The local MCP client launches this desktop binary explicitly with
+//! `--mcp-stdio`. The process opens no listener, starts no Tauri shell,
+//! gateway or engine, runs no external command and never writes settings or
+//! credentials. It reads the existing local gateway `/v1/models` snapshot and
+//! asks for publication permission and one-shot execution in a real desktop
+//! prompt that names the exact tool, arguments, model IDs and capabilities.
+
+mod host;
+#[cfg(windows)]
+mod native;
+mod snapshot;
+
+use host::{
+    candidate_public_ids, projection, snapshot_usable, validate_call, ConfirmedModelTools,
+    ConfirmResult, PrepareResult, TOOL_ARGUMENTS, TOOL_NAME,
+};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::io::{BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_PROMPT_UNITS: usize = 24_000;
+const PROFILE_LABEL: &str = "plinth-desktop";
+const SOURCE_LABEL: &str = "local-gateway";
+const PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-06-18"];
+
+pub struct Snapshot {
+    pub value: Value,
+    pub fingerprint: [u8; 32],
+}
+
+pub trait SnapshotSource: Send + Sync {
+    fn load(&self) -> Result<Snapshot, ()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAnswer {
+    Confirmed,
+    Cancelled,
+    Unavailable,
+}
+
+pub trait Presenter: Send + Sync {
+    fn confirm(&self, text: &str, live: Arc<dyn Fn() -> bool + Send + Sync>) -> PromptAnswer;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum RequestId {
+    Text(String),
+    Number(i64),
+}
+
+fn request_id(value: &Value) -> Option<RequestId> {
+    match value {
+        Value::String(text) => Some(RequestId::Text(text.clone())),
+        Value::Number(_) => host::numeric_id(value).map(RequestId::Number),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PromptKind {
+    List,
+    Call,
+}
+
+fn build_prompt(kind: PromptKind, models: &[host::ModelRow]) -> Result<String, ()> {
+    let request = match kind {
+        PromptKind::List => "tools/list",
+        PromptKind::Call => "tools/call",
+    };
+    let mut text = format!(
+        "本机 MCP 客户端请求访问 Plinth 本地工具。\r\n\
+         Local MCP client request to Plinth local tool.\r\n\
+         请求 / Request: {request}\r\n\
+         工具 / Tool: {TOOL_NAME}\r\n\
+         参数 / Arguments: {TOOL_ARGUMENTS}\r\n\
+         \r\n\
+         确认后将向此本机客户端披露以下模型名与能力（仅一次）:\r\n\
+         Confirming will disclose these model names and capabilities to this local client (once):\r\n"
+    );
+    if models.is_empty() {
+        text.push_str("（无模型名 / no model names）\r\n");
+    } else {
+        for model in models {
+            match model.input_modalities.as_deref() {
+                Some(list) if !list.is_empty() => {
+                    text.push_str(&format!("- {} — {}\r\n", model.id, list.join(", ")));
+                }
+                _ => {
+                    text.push_str(&format!("- {} — 能力未知 / capabilities unknown\r\n", model.id));
+                }
+            }
+        }
+    }
+    if text.contains('\0') || text.encode_utf16().count() > MAX_PROMPT_UNITS {
+        return Err(());
+    }
+    Ok(text)
+}
+
+struct NativePrompt;
+
+impl Presenter for NativePrompt {
+    fn confirm(&self, text: &str, live: Arc<dyn Fn() -> bool + Send + Sync>) -> PromptAnswer {
+        native::confirm(text, live)
+    }
+}
+
+fn run_stdio() -> i32 {
+    let input: Box<dyn BufRead + Send> = Box::new(BufReader::new(std::io::stdin()));
+    let output: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(Box::new(std::io::stdout())));
+    let source: Arc<dyn SnapshotSource> = Arc::new(snapshot::GatewaySnapshot::new());
+    let presenter: Arc<dyn Presenter> = Arc::new(NativePrompt);
+    serve(input, output, source, presenter)
+}
+
+fn is_stdio_mode(args: &[String]) -> bool {
+    args.len() == 1 && args[0] == "--mcp-stdio"
+}
+
+/// Handles `--mcp-stdio` before any Tauri, app-id or single-instance startup.
+pub fn maybe_run() -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.iter().any(|arg| arg == "--mcp-stdio") {
+        return None;
+    }
+    if !is_stdio_mode(&args) {
+        eprintln!("plinth --mcp-stdio takes no other arguments");
+        return Some(2);
+    }
+    Some(run_stdio())
+}
+
+pub fn serve(
+    input: Box<dyn BufRead + Send>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
+    source: Arc<dyn SnapshotSource>,
+    presenter: Arc<dyn Presenter>,
+) -> i32 {
+    let control = Arc::new(Control::default());
+    let (sender, receiver) = mpsc::channel::<Incoming>();
+    let reader_control = control.clone();
+    let reader_output = output.clone();
+    let reader = thread::spawn(move || read_loop(input, reader_output, reader_control, sender));
+    let worker_control = control.clone();
+    let worker_output = output.clone();
+    let worker = thread::spawn(move || {
+        let mut session = Session::new();
+        while let Ok(incoming) = receiver.recv() {
+            if worker_control.is_shutdown() {
+                if let Some(id) = incoming.id.as_ref() {
+                    worker_control.finish(id);
+                }
+                break;
+            }
+            let Some(id) = incoming.id else {
+                if !worker_control.is_shutdown() {
+                    let _ = write_json(&worker_output, &rpc_error(-32600, "Invalid Request", Value::Null));
+                }
+                continue;
+            };
+            let live_flag = worker_control.begin(&id);
+            let shutdown = worker_control.shutdown_flag();
+            let live: Arc<dyn Fn() -> bool + Send + Sync> =
+                Arc::new(move || !live_flag.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst));
+            session.process(&incoming.value, &live, &source, &presenter, &worker_output);
+            worker_control.finish(&id);
+        }
+    });
+    let _ = reader.join();
+    control.close();
+    let _ = worker.join();
+    0
+}
+
+struct Incoming {
+    value: Value,
+    id: Option<RequestId>,
+}
+
+enum LineRead {
+    Eof,
+    TooLong,
+    Line(Vec<u8>),
+}
+
+fn read_bounded_line(reader: &mut dyn BufRead, limit: usize) -> std::io::Result<LineRead> {
+    let mut bytes = Vec::new();
+    let mut too_long = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if too_long {
+                return Ok(LineRead::TooLong);
+            }
+            if bytes.is_empty() {
+                return Ok(LineRead::Eof);
+            }
+            return Ok(LineRead::Line(bytes));
+        }
+        let newline = available.iter().position(|b| *b == b'\n');
+        let take = newline.map_or(available.len(), |position| position + 1);
+        if !too_long {
+            if bytes.len() + take > limit {
+                too_long = true;
+            } else {
+                bytes.extend_from_slice(&available[..take]);
+            }
+        }
+        reader.consume(take);
+        if newline.is_some() {
+            if too_long {
+                return Ok(LineRead::TooLong);
+            }
+            if bytes.last() == Some(&b'\n') {
+                bytes.pop();
+            }
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+            return Ok(LineRead::Line(bytes));
+        }
+    }
+}
+
+fn read_loop(
+    mut input: Box<dyn BufRead + Send>,
+    output: Arc<Mutex<Box<dyn Write + Send>>>,
+    control: Arc<Control>,
+    sender: mpsc::Sender<Incoming>,
+) {
+    loop {
+        match read_bounded_line(&mut *input, MAX_LINE_BYTES) {
+            Ok(LineRead::Eof) => {
+                control.close();
+                break;
+            }
+            Err(_) => {
+                control.close();
+                break;
+            }
+            Ok(LineRead::TooLong) => {
+                if !control.is_shutdown() {
+                    let _ = write_json(&output, &rpc_error(-32700, "Parse error", Value::Null));
+                }
+            }
+            Ok(LineRead::Line(line)) => {
+                let Ok(text) = String::from_utf8(line) else {
+                    if !control.is_shutdown() {
+                        let _ = write_json(&output, &rpc_error(-32700, "Parse error", Value::Null));
+                    }
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let value: Value = match serde_json::from_str(trimmed) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        if !control.is_shutdown() {
+                            let _ = write_json(&output, &rpc_error(-32700, "Parse error", Value::Null));
+                        }
+                        continue;
+                    }
+                };
+                let object = value.as_object();
+                let method = value.get("method").and_then(Value::as_str);
+                if method == Some("notifications/cancelled")
+                    && !object.is_some_and(|object| object.contains_key("id"))
+                {
+                    if let Some(id) = value.pointer("/params/requestId").and_then(request_id) {
+                        control.cancel(&id);
+                    }
+                    continue;
+                }
+                let has_id = object.is_some_and(|object| object.contains_key("id"));
+                if !has_id && method.is_some() {
+                    // Other JSON-RPC notifications never receive a response.
+                    continue;
+                }
+                let id = value.get("id").and_then(request_id);
+                if let Some(id) = id.as_ref() {
+                    control.queue(id);
+                }
+                if sender.send(Incoming { value, id }).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    shutdown: Arc<AtomicBool>,
+    pending: Mutex<HashSet<RequestId>>,
+    cancelled: Mutex<HashSet<RequestId>>,
+    active: Mutex<Option<(RequestId, Arc<AtomicBool>)>>,
+}
+
+impl Control {
+    fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        self.shutdown.clone()
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    fn queue(&self, id: &RequestId) {
+        self.pending.lock().unwrap().insert(id.clone());
+    }
+
+    fn begin(&self, id: &RequestId) -> Arc<AtomicBool> {
+        self.pending.lock().unwrap().remove(id);
+        let already_cancelled = self.cancelled.lock().unwrap().remove(id);
+        let flag = Arc::new(AtomicBool::new(already_cancelled));
+        *self.active.lock().unwrap() = Some((id.clone(), flag.clone()));
+        flag
+    }
+
+    fn finish(&self, id: &RequestId) {
+        let mut active = self.active.lock().unwrap();
+        if active.as_ref().is_some_and(|(active_id, _)| active_id == id) {
+            *active = None;
+        }
+        drop(active);
+        self.pending.lock().unwrap().remove(id);
+        self.cancelled.lock().unwrap().remove(id);
+    }
+
+    fn cancel(&self, id: &RequestId) {
+        let active = self.active.lock().unwrap();
+        if let Some((active_id, flag)) = active.as_ref() {
+            if active_id == id {
+                flag.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+        drop(active);
+        if self.pending.lock().unwrap().contains(id) {
+            let mut cancelled = self.cancelled.lock().unwrap();
+            if cancelled.len() < 256 {
+                cancelled.insert(id.clone());
+            }
+        }
+    }
+
+    fn close(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Some((_, flag)) = self.active.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct Session {
+    host: ConfirmedModelTools,
+    fingerprint: Option<[u8; 32]>,
+}
+
+impl Session {
+    fn new() -> Self {
+        Self {
+            host: ConfirmedModelTools::new(),
+            fingerprint: None,
+        }
+    }
+
+    fn revoke(&mut self) {
+        self.host.revoke();
+        self.fingerprint = None;
+    }
+
+    fn process(
+        &mut self,
+        value: &Value,
+        live: &Arc<dyn Fn() -> bool + Send + Sync>,
+        source: &Arc<dyn SnapshotSource>,
+        presenter: &Arc<dyn Presenter>,
+        output: &Arc<Mutex<Box<dyn Write + Send>>>,
+    ) {
+        if !live() {
+            self.revoke();
+            return;
+        }
+        let Some(object) = value.as_object() else {
+            let _ = write_json(output, &rpc_error(-32600, "Invalid Request", Value::Null));
+            return;
+        };
+        if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+            || object.get("method").and_then(Value::as_str).is_none()
+            || !object.get("id").is_some_and(host::valid_id)
+        {
+            let _ = write_json(output, &rpc_error(-32600, "Invalid Request", Value::Null));
+            return;
+        }
+        let reply_id = object.get("id").cloned().unwrap_or(Value::Null);
+        let method = object.get("method").and_then(Value::as_str).unwrap_or_default();
+        match method {
+            "initialize" => {
+                let params = match object.get("params") {
+                    None => None,
+                    Some(value) if value.is_object() => Some(value),
+                    Some(_) => {
+                        let _ = write_json(output, &rpc_error(-32602, "Invalid params", reply_id));
+                        return;
+                    }
+                };
+                self.revoke();
+                let requested = params
+                    .and_then(|params| params.get("protocolVersion"))
+                    .and_then(Value::as_str);
+                let version = requested
+                    .filter(|version| PROTOCOL_VERSIONS.contains(version))
+                    .unwrap_or("2025-06-18");
+                let response = json!({
+                    "jsonrpc": "2.0",
+                    "id": reply_id,
+                    "result": {
+                        "protocolVersion": version,
+                        "capabilities": { "tools": { "listChanged": false } },
+                        "serverInfo": { "name": "plinth-desktop", "version": env!("CARGO_PKG_VERSION") },
+                        "instructions": "Use plinth_list_models to read locally configured model names and reported input capabilities after explicit desktop confirmation."
+                    }
+                });
+                let _ = write_json(output, &response);
+            }
+            "ping" => {
+                let _ = write_json(
+                    output,
+                    &json!({ "jsonrpc": "2.0", "id": reply_id, "result": {} }),
+                );
+            }
+            "tools/list" => {
+                if !matches!(object.get("params"), None | Some(Value::Object(_))) {
+                    let _ = write_json(output, &rpc_error(-32602, "Invalid params", reply_id));
+                    return;
+                }
+                if !live() {
+                    self.revoke();
+                    return;
+                }
+                if let Some(response) = self.list_flow(value, live, source, presenter) {
+                    if live() {
+                        let _ = write_json(output, &response);
+                    }
+                }
+            }
+            "tools/call" => {
+                if let Err(response) = validate_call(value) {
+                    let _ = write_json(output, &response);
+                    return;
+                }
+                if !live() {
+                    self.revoke();
+                    return;
+                }
+                if let Some(response) = self.call_flow(value, &reply_id, live, source, presenter) {
+                    if live() {
+                        let _ = write_json(output, &response);
+                    }
+                }
+            }
+            _ => {
+                let _ = write_json(output, &rpc_error(-32601, "Method not found", reply_id));
+            }
+        }
+    }
+
+    fn list_flow(
+        &mut self,
+        request: &Value,
+        live: &Arc<dyn Fn() -> bool + Send + Sync>,
+        source: &Arc<dyn SnapshotSource>,
+        presenter: &Arc<dyn Presenter>,
+    ) -> Option<Value> {
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        let loaded = source.load();
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        let Ok(snapshot) = loaded else {
+            self.revoke();
+            return Some(self.host.handle(request));
+        };
+        if !snapshot_usable(&snapshot.value) {
+            self.revoke();
+            return Some(self.host.handle(request));
+        }
+        if self.host.is_authorized() && self.fingerprint == Some(snapshot.fingerprint) {
+            return Some(self.host.handle(request));
+        }
+        self.revoke();
+        let Ok(generation) = self.host.begin_configuration(PROFILE_LABEL, SOURCE_LABEL) else {
+            return Some(self.host.handle(request));
+        };
+        let ids = candidate_public_ids(&snapshot.value);
+        let public_ids: HashSet<String> = ids.iter().cloned().collect();
+        let models = projection(&snapshot.value, &public_ids).models;
+        let Ok(text) = build_prompt(PromptKind::List, &models) else {
+            self.revoke();
+            return Some(self.host.handle(request));
+        };
+        let Some(approval) = self.host.accept_snapshot(&generation, snapshot.value) else {
+            self.revoke();
+            return Some(self.host.handle(request));
+        };
+        let answer = presenter.confirm(&text, live.clone());
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        if answer != PromptAnswer::Confirmed {
+            self.revoke();
+            return Some(self.host.handle(request));
+        }
+        let Ok(after) = source.load() else {
+            self.revoke();
+            return Some(self.host.handle(request));
+        };
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        if after.fingerprint != snapshot.fingerprint {
+            self.revoke();
+            return Some(self.host.handle(request));
+        }
+        if !self.host.approve_snapshot(&approval, &generation, SOURCE_LABEL, true, public_ids) {
+            self.revoke();
+            return Some(self.host.handle(request));
+        }
+        self.fingerprint = Some(snapshot.fingerprint);
+        Some(self.host.handle(request))
+    }
+
+    fn call_flow(
+        &mut self,
+        request: &Value,
+        reply_id: &Value,
+        live: &Arc<dyn Fn() -> bool + Send + Sync>,
+        source: &Arc<dyn SnapshotSource>,
+        presenter: &Arc<dyn Presenter>,
+    ) -> Option<Value> {
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        let loaded = source.load();
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        let Ok(snapshot) = loaded else {
+            self.revoke();
+            return Some(rpc_error(-32001, "Model discovery not authorized", reply_id.clone()));
+        };
+        if !snapshot_usable(&snapshot.value) {
+            self.revoke();
+            return Some(rpc_error(-32001, "Model discovery not authorized", reply_id.clone()));
+        }
+        let same = self.host.is_authorized() && self.fingerprint == Some(snapshot.fingerprint);
+        if same {
+            let Some(models) = self.host.current_models() else {
+                self.revoke();
+                return Some(rpc_error(-32001, "Model discovery not authorized", reply_id.clone()));
+            };
+            let ticket = match self.host.prepare_call(request) {
+                PrepareResult::Pending(ticket) => ticket,
+                PrepareResult::Response(response) => {
+                    if response.get("error").is_some() {
+                        self.revoke();
+                    }
+                    return Some(response);
+                }
+            };
+            let Ok(text) = build_prompt(PromptKind::Call, &models) else {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+            };
+            let answer = presenter.confirm(&text, live.clone());
+            if !live() {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return None;
+            }
+            if answer != PromptAnswer::Confirmed {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+            }
+            let Ok(after) = source.load() else {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+            };
+            if !live() {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return None;
+            }
+            if after.fingerprint != snapshot.fingerprint {
+                self.host.cancel_call(&ticket);
+                self.revoke();
+                return Some(rpc_error(-32003, "Configuration changed", reply_id.clone()));
+            }
+            return match self.host.confirm_call(&ticket) {
+                ConfirmResult::Response(response) => Some(response),
+                ConfirmResult::Rejected => {
+                    self.revoke();
+                    Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()))
+                }
+            };
+        }
+
+        self.revoke();
+        let Ok(generation) = self.host.begin_configuration(PROFILE_LABEL, SOURCE_LABEL) else {
+            return Some(rpc_error(-32001, "Model discovery not authorized", reply_id.clone()));
+        };
+        let ids = candidate_public_ids(&snapshot.value);
+        let public_ids: HashSet<String> = ids.iter().cloned().collect();
+        let models = projection(&snapshot.value, &public_ids).models;
+        let Some(approval) = self.host.accept_snapshot(&generation, snapshot.value) else {
+            self.revoke();
+            return Some(rpc_error(-32001, "Model discovery not authorized", reply_id.clone()));
+        };
+        let Ok(text) = build_prompt(PromptKind::Call, &models) else {
+            self.revoke();
+            return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+        };
+        let answer = presenter.confirm(&text, live.clone());
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        if answer != PromptAnswer::Confirmed {
+            self.revoke();
+            return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+        }
+        let Ok(after) = source.load() else {
+            self.revoke();
+            return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+        };
+        if !live() {
+            self.revoke();
+            return None;
+        }
+        if after.fingerprint != snapshot.fingerprint {
+            self.revoke();
+            return Some(rpc_error(-32003, "Configuration changed", reply_id.clone()));
+        }
+        if !self.host.approve_snapshot(&approval, &generation, SOURCE_LABEL, true, public_ids) {
+            self.revoke();
+            return Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()));
+        }
+        self.fingerprint = Some(snapshot.fingerprint);
+        match self.host.prepare_call(request) {
+            PrepareResult::Pending(ticket) => match self.host.confirm_call(&ticket) {
+                ConfirmResult::Response(response) => Some(response),
+                ConfirmResult::Rejected => {
+                    self.revoke();
+                    Some(rpc_error(-32003, "Confirmation was not granted", reply_id.clone()))
+                }
+            },
+            PrepareResult::Response(response) => {
+                if response.get("error").is_some() {
+                    self.revoke();
+                }
+                Some(response)
+            }
+        }
+    }
+}
+
+fn rpc_error(code: i32, message: &str, id: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+fn write_json(output: &Arc<Mutex<Box<dyn Write + Send>>>, value: &Value) -> bool {
+    let Ok(mut output) = output.lock() else { return false };
+    let ok = serde_json::to_writer(&mut *output, value).is_ok()
+        && output.write_all(b"\n").is_ok()
+        && output.flush().is_ok();
+    ok
+}
+
+#[cfg(test)]
+mod tests;

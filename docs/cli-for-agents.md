@@ -5,7 +5,7 @@ contract: what every command prints, how it fails, what it may write, and which 
 program `plinth.exe`; on Linux it is `plinth`, installed by the `.deb` as `/usr/bin/plinth`. Both are the same
 command with the same flags and the same `--json` shapes.
 
-- **No MCP server.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs.
+- **No MCP server in the CLI.** The CLI is the interface; the gateway it starts speaks the OpenAI and Anthropic HTTP APIs. The desktop app has one opt-in stdio entry for `plinth_list_models` (`plinth-desktop.exe --mcp-stdio`, see [mcp-stdio.md](mcp-stdio.md)); it opens no port and starts no CLI server.
 - **Only two commands read stdin, and only when explicitly requested or confirming.** `plinth library remove` asks
   `[y/N]` on a terminal unless `--yes` is given; with no terminal it refuses (exit 2) instead of prompting. `plinth engine preview --stdin FORMAT` reads one custom engine description from bounded non-interactive standard input (at most 16 KiB); without `--stdin`, or on an interactive terminal, it exits usage without reading or waiting. Every other
   command never reads stdin: a command that would need confirmation has a flag instead (the guarded commands have `--dry-run`).
