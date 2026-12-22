@@ -33,6 +33,8 @@ use std::{
 };
 use tauri::AppHandle;
 
+mod roles;
+
 pub const Q4: [EngineId; 4] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer];
 
 pub fn is_q4(engine: &str) -> bool {
@@ -145,7 +147,14 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
     }).collect();
     found.extend(rejected.into_iter().filter(|r| !r.root.starts_with(root) && !already_imported_from(&installed, r)).map(|r| super::engine::rejected_json(&r)));
     let lib = EngLibrary::new(root);
-    let builds_json: Vec<Value> = installed.iter().map(selected_build_entry_json).collect();
+    let pointer = if installed.is_empty() { None } else { plinth_engines::active::read(&lib, id) };
+    let folders: Vec<String> = installed.iter().map(plinth_engines::active::dir_name).collect();
+    let folder_refs: Vec<&str> = folders.iter().map(String::as_str).collect();
+    let role_rows = roles::flags(
+        &folder_refs,
+        pointer.as_ref().map(|p| (p.active.as_str(), p.previous.as_deref())),
+    );
+    let builds_json: Vec<Value> = installed.iter().zip(role_rows).map(|(b, role)| engine_list_build_entry_json(b, role)).collect();
     // A shared control bundle alone is not a downloadable engine (#307).
     let plan = if id == EngineId::Ninfer {
         install_plan_for(&lib, id, facts).ok()
@@ -518,6 +527,13 @@ fn installed_for(a: &dyn EngineAdapter, facts: &HardwareFacts) -> Vec<InstalledB
     // A build that runs here is listed even when the catalog would install another one: the CUDA 12.4 build on an RTX 50 runs
     // through the driver's JIT, so it is not hidden from the person who has it (the plan says so).
     a.installed().into_iter().filter(|b| wanted.is_none() || install::usable_build(a.id(), facts, b.build.backend)).collect()
+}
+
+fn engine_list_build_entry_json(b: &InstalledBuild, role: roles::Roles) -> Value {
+    json!({
+        "engine": b.build.engine.as_str(), "version": b.build.version, "backend": b.build.backend.as_str(),
+        "value": b.build.dir_name(), "active": role.active, "previous": role.previous,
+    })
 }
 
 fn selected_build_entry_json(b: &InstalledBuild) -> Value {
