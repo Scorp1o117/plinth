@@ -173,6 +173,18 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
+test('the official-import missing-parts summary separates running a pack from converting a GGUF', () => {
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    const text = cat['official.missing_parts'];
+    assert.match(text, lang === 'en' ? /Missing parts:/ : /缺少的部分：/, `${lang} names the missing parts without calling the build unusable`);
+    assert.match(text, lang === 'en' ? /existing \.basalt pack runs as it is/ : /已有 \.basalt 包可以照原样运行/, `${lang} says an existing pack still runs`);
+    assert.match(text, lang === 'en' ? /needs no Python or converter/ : /不需要 Python 或转换器/, `${lang} says running a pack needs neither Python nor converter`);
+    assert.match(text, lang === 'en' ? /only needed to convert a GGUF/ : /只用于把 GGUF 转换成包/, `${lang} says those parts are only for GGUF conversion`);
+    assert.doesNotMatch(text, /Not yet usable|还不能用/, `${lang} does not call the build unusable`);
+    assert.doesNotMatch(text, /basalt-converter-071/, `${lang} does not recommend the v0.7.1 converter for an imported build`);
+  }
+});
+
 test('the current-engine hero does not call a failed start “in use”', () => {
   setup();
   S.instance = { state: 'error', engine: 'strata' };

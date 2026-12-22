@@ -433,7 +433,7 @@ fn run_inner(plan: &Plan, shards: &[PathBuf], dir: &Path, out_dir: &Path, vocab_
 /// The shipped draft vocabulary as int32 ids (what `convert.qwen4_draft_vocab` makes of it), after the file is checked against
 /// the hash of the Basalt source it comes from.
 pub fn draft_vocab(txt: &Path) -> Result<Vec<u8>> {
-    let bytes = std::fs::read(txt).map_err(|e| Error::Unsupported(format!("The Basalt converter folder has no draft vocabulary ({}: {e}). Install the converter component again: plinth engine install --engine basalt --only basalt-converter-071.", txt.display())))?;
+    let bytes = std::fs::read(txt).map_err(|e| Error::Unsupported(format!("The Basalt converter folder has no draft vocabulary ({}: {e}). Put the draft vocabulary file that comes with this build's converter release in the converter folder.", txt.display())))?;
     let sha = plinth_core::hash::sha256_bytes(&bytes);
     if sha != DRAFT_VOCAB_TXT_SHA256 {
         return Err(Error::Unsupported(format!("{} is not the draft vocabulary of Basalt {BUILD} (SHA-256 {sha}).", txt.display())));
@@ -768,6 +768,7 @@ mod tests {
         std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\njob.chunks(\"mtp/dense\", c)\njob.bytes(\"mtp/experts.layout\", x)\n").unwrap();
         let e = mtp_converter_can_draft(t.path()).unwrap_err().to_string();
         assert!(e.contains("--draft-vocab") && e.contains("did not convert anything"), "{e}");
+        assert!(!e.contains("basalt-converter-071") && e.contains("this build's own release") && e.contains("basalt_mtp") && e.contains("auto"), "{e}");
         // a converter whose sections are not the ones the engine reads is not taken on the version's word either
         pinned(t.path());
         std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\nap.add_argument(\"--draft-vocab\", metavar=\"FILE\")\njob.chunks(\"draft/dense\", c)\n").unwrap();
@@ -891,5 +892,10 @@ mod tests {
         assert!(format!("{err}").contains("is not the draft vocabulary"), "{err}");
         assert!(!dir.path().join(DIR_NAME).exists());
         assert_eq!(remove_side_files(dir.path()).unwrap(), 0);
+        // A missing vocabulary file names the converter folder and this build's release, never the pinned v0.7.1 component.
+        let missing = dir.path().join("no-such-vocab.txt");
+        let err = draft_vocab(&missing).unwrap_err().to_string();
+        assert!(err.contains("converter folder has no draft vocabulary") && err.contains("this build's converter release"), "{err}");
+        assert!(!err.contains("basalt-converter-071"), "{err}");
     }
 }

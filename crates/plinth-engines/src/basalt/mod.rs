@@ -370,7 +370,7 @@ pub fn mtp_converter_can_draft(conv: &Path) -> Result<()> {
         return Ok(());
     }
     Err(Error::Unsupported(format!(
-        "The Basalt converter in {} cannot write the MTP drafter this model asks for ({} is missing), so Plinth did not convert anything. Install the pinned converter (`plinth engine install --engine basalt --only basalt-converter-071`), or set `basalt_mtp` back to \"auto\" in the model's plinth.model.json to make the pack without one.",
+        "The Basalt converter in {} cannot write the MTP drafter this model asks for ({} is missing), so Plinth did not convert anything. Use a converter from this build's own release that supports the drafter, or set `basalt_mtp` back to \"auto\" in the model's plinth.model.json to make the pack without one.",
         conv.display(),
         missing.join(", ")
     )))
@@ -1206,6 +1206,35 @@ pub fn missing_cuda_runtime(build: &InstalledBuild) -> Vec<String> {
     engine_build::missing_runtime_dlls(build, &CUDA_DLLS)
 }
 
+/// The missing-converter error for a conversion. Only the pinned v0.7.1 build can use Plinth's `basalt-converter-071`
+/// component; any other build, such as v0.10.0 or v0.7.2/v0.7.3, needs a converter from its own release. Running an
+/// existing `.basalt` pack needs no converter either way.
+fn missing_converter_error(build_version: &str) -> Error {
+    if build_version == crate::assets::BASALT_RELEASE_VERSION {
+        Error::Unsupported(format!(
+            "The Basalt {build_version} build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs. An existing .basalt pack runs as it is and needs no converter. Install the pinned converter with `plinth engine install --engine basalt --only basalt-converter-071`, then import the build folder again with --converter."
+        ))
+    } else {
+        Error::Unsupported(format!(
+            "The Basalt {build_version} build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs. An existing .basalt pack runs as it is and needs no converter. To convert with this build, import the build folder again with --converter pointing to a converter folder from its own release; Plinth's pinned converter is only for Basalt v0.7.1 and is not a converter for this build."
+        ))
+    }
+}
+
+/// The error for a build from v0.7.0 on that was given the v0.6.2 converter, whose packs it refuses. The pinned
+/// converter component is only the replacement for v0.7.1; other builds need a converter from their own release.
+fn v062_converter_error(build_version: &str) -> Error {
+    if build_version == crate::assets::BASALT_RELEASE_VERSION {
+        Error::Unsupported(format!(
+            "Basalt {build_version} still has the converter of v0.6.2, and the packs it makes are refused by {build_version} (\"the layer count is not whole groups of 4\"), so Plinth does not convert with it. Install the {build_version} converter first: plinth engine install --engine basalt --only basalt-converter-071, then put it in the build's converter folder."
+        ))
+    } else {
+        Error::Unsupported(format!(
+            "Basalt {build_version} still has the converter of v0.6.2, and the packs it makes are refused by {build_version} (\"the layer count is not whole groups of 4\"), so Plinth does not convert with it. Use a converter folder from Basalt {build_version}'s own release instead: import the build folder again with --converter pointing to it. Plinth's pinned converter is only for Basalt v0.7.1 and is not a converter for this build."
+        ))
+    }
+}
+
 /// What a Basalt build's folder does not have, as plan warnings and never as a refusal (issue #124). Python and the converter are
 /// inputs of a *conversion* only, and the CUDA libraries are only needed when the engine's loader does not find the DLLs
 /// elsewhere; an official release zip carries none of the three. The pinned parts install with one command, and a start that cannot
@@ -1227,20 +1256,32 @@ fn missing_part_warnings(build: &InstalledBuild) -> Vec<String> {
     let (py, conv) = (has("python"), has("converter_dir"));
     if !py || !conv {
         let lacking = match (py, conv) {
-            (false, false) => "a Python interpreter and a converter folder",
-            (false, true) => "a Python interpreter",
-            _ => "a converter folder",
+            (false, false) => "Python interpreter or converter folder",
+            (false, true) => "Python interpreter",
+            _ => "converter folder",
         };
-        let parts = match (py, conv) {
-            (false, false) => "`plinth engine install --engine basalt --only strata-control` (the Python) and `--only basalt-converter-071` (the converter)",
-            (false, true) => "`plinth engine install --engine basalt --only strata-control` (the Python)",
-            _ => "`plinth engine install --engine basalt --only basalt-converter-071` (the converter)",
-        };
-        out.push(format!(
-            "Basalt {} records no {lacking}, so Plinth cannot convert a GGUF file into a .basalt pack with this build; a native .basalt pack runs as it is. Install the pinned part{} with {parts}, then import this folder again (or give it with --python / --converter).",
-            build.build.version,
-            if py == conv { "s" } else { "" }
-        ));
+        let mut text = format!(
+            "Basalt {} records no {lacking}, so Plinth cannot convert a GGUF file into a .basalt pack with this build. An existing .basalt pack runs as it is and needs no conversion, Python or converter.",
+            build.build.version
+        );
+        if build.build.version == crate::assets::BASALT_RELEASE_VERSION {
+            let parts = match (py, conv) {
+                (false, false) => "`plinth engine install --engine basalt --only strata-control` (the Python) and `--only basalt-converter-071` (the converter)",
+                (false, true) => "`plinth engine install --engine basalt --only strata-control` (the Python)",
+                _ => "`plinth engine install --engine basalt --only basalt-converter-071` (the converter)",
+            };
+            text.push_str(&format!(
+                " To convert a GGUF with this build, install the pinned part{} with {parts}, then import this folder again (or give it with --python / --converter).",
+                if py == conv { "s" } else { "" }
+            ));
+        } else {
+            text.push_str(match (py, conv) {
+                (false, false) => " To convert a GGUF with this build, it needs a converter folder from its own release (an official release zip carries none) and a Python interpreter: install the Python with `plinth engine install --engine basalt --only strata-control`, then import this folder again with --python and --converter pointing to a matching converter folder. Plinth's pinned converter is only for Basalt v0.7.1 and is not a converter for this build.",
+                (false, true) => " To convert a GGUF with this build, install the Python with `plinth engine install --engine basalt --only strata-control`, then import this folder again with --python.",
+                _ => " To convert a GGUF with this build, import this folder again with --converter pointing to a converter folder from its own release. Plinth has no pinned converter for this build; its pinned converter is only for Basalt v0.7.1.",
+            });
+        }
+        out.push(text);
     }
     out
 }
@@ -1363,14 +1404,10 @@ impl BasaltAdapter {
         let (adapter, rq, mtp_plan, _) = pack_decisions(&build.build.version, model)?;
         let requant_on = !rq.is_empty();
         let mtp_on = mtp_plan.is_some();
-        let conv = build.components.get("converter_dir").ok_or_else(|| {
-            Error::Unsupported(
-                "The Basalt build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs (a native .basalt pack needs no converter). Install the pinned converter with `plinth engine install --engine basalt --only basalt-converter-071`, then import the build folder again with --converter.".into(),
-            )
-        })?;
+        let conv = build.components.get("converter_dir").ok_or_else(|| missing_converter_error(&build.build.version))?;
         let python = build.components.get("python").ok_or_else(|| {
             Error::Unsupported(
-                "The Basalt build records no Python interpreter, so Plinth cannot run the converter that makes a .basalt pack from a GGUF (a native .basalt pack needs no Python). Install the pinned Python with `plinth engine install --engine basalt --only strata-control`, then import the build folder again with --python.".into(),
+                "The Basalt build records no Python interpreter, so Plinth cannot run the converter that makes a .basalt pack from a GGUF. An existing .basalt pack runs as it is and needs no Python or converter. Install the pinned Python with `plinth engine install --engine basalt --only strata-control`, then import the build folder again with --python.".into(),
             )
         })?;
         let conv_s = conv.to_string_lossy().into_owned();
@@ -1628,17 +1665,10 @@ impl BasaltAdapter {
     /// [`pack_inputs_with`] with the shard identities given. A model-less lookup asks once per accepted variant of the verified file
     /// set ([`qwen4::gguf_source_variants`]: shard 1 has two digests); everything else in the identity is the same.
     fn pack_inputs_from(&self, build: &InstalledBuild, code: &CodeDigests, mut sources: Vec<SourceInput>, model: Option<&ModelFiles>, projector: Option<&Path>) -> Result<Inputs> {
-        let conv = build.components.get("converter_dir").ok_or_else(|| {
-            Error::Unsupported(
-                "The Basalt build records no converter folder, so Plinth cannot convert a GGUF into the .basalt pack it runs (a native .basalt pack needs no converter). Install the pinned converter with `plinth engine install --engine basalt --only basalt-converter-071`, then import the build folder again with --converter.".into(),
-            )
-        })?;
+        let conv = build.components.get("converter_dir").ok_or_else(|| missing_converter_error(&build.build.version))?;
         // the converter of v0.6.2 makes the pack that v0.7.0 refuses; a v0.7.0 build with it gets no conversion
         if !has_parallel_key(&build.build.version) && sha256_file(&conv.join("convert.py")).is_ok_and(|(s, _)| s == V062_CONVERT_PY_SHA256) {
-            return Err(Error::Unsupported(format!(
-                "Basalt {} still has the converter of v0.6.2, and the packs it makes are refused by {} (\"the layer count is not whole groups of 4\"), so Plinth does not convert with it. Install the {} converter first: plinth engine install --engine basalt --only basalt-converter-071, then put it in the build's converter folder.",
-                build.build.version, build.build.version, build.build.version
-            )));
+            return Err(v062_converter_error(&build.build.version));
         }
         for f in CONVERTER_FILES {
             let (sha, _) = sha256_file(&conv.join(f)).map_err(|e| Error::Unsupported(format!("could not hash {}: {e}", conv.join(f).display())))?;
@@ -5287,10 +5317,13 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         for k in ["python", "converter_dir", "runtime_dir"] {
             assert!(!b.components.contains_key(k), "{k}: {:?}", b.components);
         }
-        // the hint to install the pinned parts stays, as warnings the plan shows
+        // the CUDA hint stays; the converter/Python warning distinguishes running a pack from converting a GGUF and
+        // does not send an imported v0.7.2 build to the pinned v0.7.1 converter
         let w = missing_part_warnings(&b).join("\n");
         assert!(w.contains("cudart64_13.dll") && w.contains("--only basalt-cuda"), "{w}");
-        assert!(w.contains("converter") && w.contains("--only basalt-converter-071"), "{w}");
+        assert!(!w.contains("basalt-converter-071"), "an imported v0.7.2 build is not told to install the v0.7.1 converter: {w}");
+        assert!(w.contains("existing .basalt pack runs as it is") && w.contains("needs no conversion, Python or converter"), "{w}");
+        assert!(w.contains("converter folder from its own release") && w.contains("only for Basalt v0.7.1"), "{w}");
         assert!(w.contains("Python") && w.contains("--only strata-control"), "{w}");
         // the imported build keeps the release zip's layout: the serve tree is beside `bin/`, at the path the engine reads it
         // from (and where the release's own identity check looked), not linked into `bin/`
@@ -5299,6 +5332,69 @@ b\n#[cfg(test)]\nmod tests {}"), source_digest("a\nb"));
         }
         assert!(!b.root.join("bin").join("serve").exists(), "the serve tree belongs beside bin/, not inside it");
         assert!(!b.root.join("bin").join("tools").exists() && !b.root.join("bin").join("data").exists(), "tools and data belong beside bin/ too");
+    }
+
+    /// The pinned v0.7.1 converter hint is only valid for a v0.7.1 build; other imported builds (v0.10.0, v0.7.2)
+    /// get accurate guidance: an existing .basalt pack runs as it is, while converting a GGUF needs a converter from
+    /// the build's own release, and the pinned v0.7.1 converter is not offered for them.
+    #[test]
+    fn converter_guidance_is_kept_for_v0_7_1_and_not_recommended_for_other_imported_builds() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let ad = BasaltAdapter::new(lib.clone());
+        let exe = t.path().join("basalt.exe");
+        std::fs::write(&exe, b"basalt").unwrap();
+        let py = t.path().join("python.exe");
+        std::fs::write(&py, b"py").unwrap();
+        let conv = t.path().join("converter");
+        std::fs::create_dir_all(&conv).unwrap();
+        let make = |version: &str, components: BTreeMap<String, PathBuf>| InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: version.into(), backend: Backend::Cuda13 },
+            root: t.path().to_path_buf(),
+            bin_dir: t.path().to_path_buf(),
+            server_exe: exe.clone(),
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components,
+        };
+        // Missing both Python and converter: v0.7.1 keeps the pinned-component instructions.
+        let w71 = missing_part_warnings(&make("v0.7.1", BTreeMap::new())).join("\n");
+        assert!(w71.contains("existing .basalt pack runs as it is") && w71.contains("needs no conversion, Python or converter"), "{w71}");
+        assert!(w71.contains("plinth engine install --engine basalt --only strata-control") && w71.contains("--only basalt-converter-071"), "{w71}");
+        // v0.10.0 (and any other imported build): no pinned-converter recommendation; own-release converter is required.
+        for version in ["v0.10.0", "v0.7.2"] {
+            let w = missing_part_warnings(&make(version, BTreeMap::new())).join("\n");
+            assert!(w.contains(version) && w.contains("existing .basalt pack runs as it is") && w.contains("needs no conversion, Python or converter"), "{version}: {w}");
+            assert!(!w.contains("basalt-converter-071"), "{version}: {w}");
+            assert!(w.contains("converter folder from its own release") && w.contains("only for Basalt v0.7.1"), "{version}: {w}");
+            assert!(w.contains("--only strata-control"), "{version}: {w}");
+            // Missing only the converter: still no pinned hint, and the existing-pack distinction stays.
+            let only_conv = make(version, BTreeMap::from([("python".to_string(), py.clone())]));
+            let wc = missing_part_warnings(&only_conv).join("\n");
+            assert!(!wc.contains("basalt-converter-071") && wc.contains("existing .basalt pack runs as it is") && wc.contains("converter folder from its own release"), "{version}: {wc}");
+            // Missing only Python: the shared Python component guidance stays valid without a converter hint.
+            let only_py = make(version, BTreeMap::from([("converter_dir".to_string(), conv.clone())]));
+            let wp = missing_part_warnings(&only_py).join("\n");
+            assert!(!wp.contains("basalt-converter-071") && wp.contains("existing .basalt pack runs as it is") && wp.contains("--only strata-control"), "{version}: {wp}");
+        }
+        // The conversion paths (pack identity lookup and the build job) use the same version-aware guidance.
+        let e71 = ad.pack_inputs(&make("v0.7.1", BTreeMap::new())).unwrap_err().to_string();
+        assert!(e71.contains("existing .basalt pack runs as it is") && e71.contains("--only basalt-converter-071") && e71.contains("--converter"), "{e71}");
+        let e10 = ad.pack_inputs(&make("v0.10.0", BTreeMap::new())).unwrap_err().to_string();
+        assert!(e10.contains("v0.10.0") && e10.contains("existing .basalt pack runs as it is") && e10.contains("converter folder from its own release"), "{e10}");
+        assert!(!e10.contains("basalt-converter-071") && !e10.contains("--only basalt-converter-071"), "{e10}");
+        let model = fake_qwen4exp_gguf(t.path(), 40, Some(4), Some(0), "qwen4exp");
+        let j71 = ad.pack_job(&make("v0.7.1", BTreeMap::new()), &model, None).unwrap_err().to_string();
+        assert!(j71.contains("existing .basalt pack runs as it is") && j71.contains("--only basalt-converter-071") && j71.contains("--converter"), "{j71}");
+        let j10 = ad.pack_job(&make("v0.10.0", BTreeMap::new()), &model, None).unwrap_err().to_string();
+        assert!(j10.contains("v0.10.0") && j10.contains("existing .basalt pack runs as it is") && j10.contains("converter folder from its own release"), "{j10}");
+        assert!(!j10.contains("basalt-converter-071") && !j10.contains("--only basalt-converter-071"), "{j10}");
+        // The v0.6.2-converter refusal keeps the v0.7.1 replacement hint and sends other builds to their own release.
+        let old71 = v062_converter_error("v0.7.1").to_string();
+        assert!(old71.contains("basalt-converter-071") && old71.contains("put it in the build's converter folder"), "{old71}");
+        let old10 = v062_converter_error("v0.10.0").to_string();
+        assert!(old10.contains("v0.10.0") && old10.contains("converter folder from Basalt v0.10.0's own release"), "{old10}");
+        assert!(!old10.contains("basalt-converter-071"), "{old10}");
     }
 
     /// The build's serve tree keeps the source folder's own relative path: `<build>/serve` and `<build>/tools` for an official
