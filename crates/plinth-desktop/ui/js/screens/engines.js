@@ -1,7 +1,7 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
 import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
-import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
+import { S, selectedCard, setCurrent, instanceBusy, notify, refresh, parseBuilds, buildRoles } from '../store.js';
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import * as official from '../official.js';
@@ -183,38 +183,13 @@ function engineFolders() {
   </div>`;
 }
 
-/** Installed build entries from the existing read-only engine list: only complete version/backend pairs are shown. */
-function reportedBuilds(e) {
-  if (!Array.isArray(e?.builds)) return { builds: [], unavailable: !!e?.installed, incomplete: false };
-  const builds = [];
-  let incomplete = false;
-  for (const b of e.builds) {
-    const version = typeof b?.version === 'string' ? b.version.trim() : '';
-    const backend = typeof b?.backend === 'string' ? b.backend.trim() : '';
-    if (!b || typeof b !== 'object' || !version || !backend) { incomplete = true; continue; }
-    builds.push({ version, backend, value: typeof b.value === 'string' ? b.value : '', active: b.active, previous: b.previous });
-  }
-  return { builds, unavailable: false, incomplete };
-}
-
-/** Only an exact, unique boolean true is a reliable role; missing, conflicting or other values never mark a row. */
-function buildRoles(builds) {
-  const one = (key) => {
-    const values = builds.map((b) => b[key]);
-    if (!values.every((v) => v === undefined || typeof v === 'boolean')) return -1;
-    const hits = values.map((v, i) => (v === true ? i : -1)).filter((i) => i >= 0);
-    return hits.length === 1 ? hits[0] : -1;
-  };
-  let active = one('active');
-  let previous = one('previous');
-  if (active >= 0 && active === previous) { active = -1; previous = -1; }
-  return { active, previous };
-}
-
 /** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
 function installedBuildsCard() {
   if (!(S.engines || []).length) return '';
-  const rows = S.engines.map((e) => ({ e, ...reportedBuilds(e) })).filter(({ e, builds }) => e?.installed || builds.length);
+  const rows = S.engines.map((e) => {
+    const { builds, isArray, incomplete } = parseBuilds(e?.builds);
+    return { e, builds, unavailable: !isArray && !!e?.installed, incomplete };
+  }).filter(({ e, builds }) => e?.installed || builds.length);
   const body = rows.map(({ e, builds, unavailable, incomplete }) => {
     const roles = buildRoles(builds);
     const list = builds.map((b, i) => {

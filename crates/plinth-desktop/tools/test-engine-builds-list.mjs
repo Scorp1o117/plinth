@@ -147,6 +147,7 @@ test('empty and unavailable build lists stay explicit, with no fabricated rows',
   setup([
     engine('strata', 'Strata', { builds: [] }),
     engine('llama_cpp', 'llama.cpp'),
+    engine('polystrata', 'PolyStrata', { builds: {} }),
     engine('basalt', 'Basalt', { installed: false, builds: [] }),
   ]);
   engines.render();
@@ -154,6 +155,7 @@ test('empty and unavailable build lists stay explicit, with no fabricated rows',
   assert.equal((section.match(/<li /g) || []).length, 0, 'empty lists create no version rows');
   assert.ok(engineRow(section, 'strata').includes(t('engines.installed_builds_none')));
   assert.ok(engineRow(section, 'llama_cpp').includes(t('engines.installed_builds_unavailable')));
+  assert.ok(engineRow(section, 'polystrata').includes(t('engines.installed_builds_unavailable')), 'a non-array builds value is treated as unavailable');
   assert.equal(engineRow(section, 'basalt'), '', 'an uninstalled engine with no builds is not listed as installed');
   assert.doesNotMatch(section, /· cuda13|· cpu|· hip_rdna4/, 'no build text is invented');
 });

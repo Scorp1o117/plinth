@@ -328,6 +328,44 @@ let currentWrite = 0;
 let currentWrites = Promise.resolve();
 let currentPending = 0;
 
+/** The builds list only when it is actually an array; non-array values from engine_list are ignored. */
+export const buildsArray = (value) => (Array.isArray(value) ? value : []);
+
+/** Parse the read-only engine_list builds value without trusting its JavaScript type. */
+export const parseBuilds = (value) => {
+  if (!Array.isArray(value)) return { builds: [], isArray: false, incomplete: false };
+  const builds = [];
+  let incomplete = false;
+  for (const b of buildsArray(value)) {
+    const version = typeof b?.version === 'string' ? b.version.trim() : '';
+    const backend = typeof b?.backend === 'string' ? b.backend.trim() : '';
+    if (!b || typeof b !== 'object' || !version || !backend) { incomplete = true; continue; }
+    builds.push({
+      version,
+      backend,
+      value: typeof b.value === 'string' ? b.value : '',
+      active: b.active,
+      previous: b.previous,
+    });
+  }
+  return { builds, isArray: true, incomplete };
+};
+
+/** Only an exact, unique boolean true is a reliable role; missing, conflicting or other values never mark a row. */
+export const buildRoles = (builds) => {
+  if (builds.some((b) => b?.active === true && b?.previous === true)) return { active: -1, previous: -1 };
+  const one = (key) => {
+    const values = builds.map((b) => b[key]);
+    if (!values.every((v) => v === undefined || typeof v === 'boolean')) return -1;
+    const hits = values.map((v, i) => (v === true ? i : -1)).filter((i) => i >= 0);
+    return hits.length === 1 ? hits[0] : -1;
+  };
+  const active = one('active');
+  const previous = one('previous');
+  if (active >= 0 && active === previous) return { active: -1, previous: -1 };
+  return { active, previous };
+};
+
 /** A build selection's comparable identity: a BuildRef object, a stored `version-backend` string, or empty for active. */
 export const buildKeyOf = (b) => {
   if (!b) return '';

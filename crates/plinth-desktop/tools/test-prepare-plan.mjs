@@ -691,6 +691,46 @@ test('Prepare marks a build active only from an explicit unique boolean flag, ne
   assert.doesNotMatch(prepareEl.innerHTML, / \(active\)/, 'a non-boolean active value is not treated as reliable');
 });
 
+test('Prepare marks no active build when one entry claims both active and previous', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = (req) => ({ ...planFor(req), selected_build: { version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' } });
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13', active: true, previous: true },
+    { version: '86', backend: 'cuda13', value: '86-cuda13' },
+  ] }];
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /120a · cuda13/, 'the contradictory build stays listed');
+  assert.doesNotMatch(prepareEl.innerHTML, /120a · cuda13 \(active\)/, 'a build claiming both active and previous is not labelled active');
+  assert.doesNotMatch(prepareEl.innerHTML, / \(active\)/, 'no build is labelled active from the contradictory entry');
+});
+
+test('Prepare survives a non-array builds list while keeping selection and cache invalidation behavior', async () => {
+  reset('ninfer');
+  planDelay = 0;
+  planMode = (req) => ({ ...planFor(req), selected_build: { version: req.build ? req.build.split('-')[0] : '120a', backend: 'cuda13' } });
+  const cur = { repo, file: 'm.gguf', engine: 'ninfer' };
+  S.engines = [
+    { id: 'llama_cpp', name: 'llama.cpp', installed: true, builds: {} },
+    { id: 'ninfer', name: 'NInfer', installed: true, builds: {} },
+  ];
+  const keyBefore = prepare.planKeyOf(cur);
+  await prepare.render();
+  assert.doesNotMatch(prepareEl.innerHTML, /id="build"/, 'a non-array builds list does not crash or show options');
+  assert.equal(planCalls.length, 1, 'the page still makes one plan for the current model');
+  S.engines = [{ id: 'ninfer', name: 'NInfer', installed: true, builds: [
+    { version: '120a', backend: 'cuda13', value: '120a-cuda13' },
+    { version: '86', backend: 'cuda13', value: '86-cuda13' },
+  ] }];
+  const keyAfter = prepare.planKeyOf(cur);
+  assert.notEqual(keyAfter, keyBefore, 'a changed valid builds list still invalidates the plan cache key');
+  prepare.invalidatePlan();
+  planCalls.length = 0;
+  await prepare.render();
+  assert.match(prepareEl.innerHTML, /id="build"/, 'normal build choices remain available');
+  assert.match(prepareEl.innerHTML, /86 · cuda13/, 'the valid build is still rendered as an option');
+});
+
 test('redirecting a Hub selection to its local import preserves the explicit build', async () => {
   reset('ninfer');
   planDelay = 0;
