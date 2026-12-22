@@ -1868,6 +1868,7 @@
   "msg.inst_running": "Running; the unified API is ready",
   "msg.inst_stopping": "Stopping…",
   "msg.instance_alias_conflict": "The name {alias} is already used by instance {other}; choose a different name.",
+  "msg.instance_alias_conflict.incomplete": "The requested name conflicts with an existing instance. Check the instance names and model aliases in the instances list, then choose a different name.",
   "msg.instance_busy": "Instance {alias} is busy and its queue is full; try again in a few seconds.",
   "msg.instance_failed": "Instance {alias} failed: {detail}",
   "msg.instance_invalid": "This instance definition is not valid: {detail}",
