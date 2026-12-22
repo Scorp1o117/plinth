@@ -380,3 +380,41 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
     bridge.event.listen = listen;
   }
 });
+
+test('Strata RC/final desktop can_update gates the Update button and keeps latest distinct from verified (#554)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const base = {
+    id: 'strata', installed: true, installed_backend: 'hip_rdna4', support: 'automatic', control_repair: false,
+    trust: 'github_official', download_bytes: 10_000_000, problem: null, previous: { version: '0.1.85' },
+  };
+  const row = (card, id = 'strata') => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    // RC -> trusted final: backend can_update=true renders the Update button.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89-rc.1', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: '0.1.89', update_available: true, can_update: true, blocked: null }] };
+    let r = row(engUpdCard());
+    assert.ok(r.includes('data-action="engupd-update"') && r.includes('data-can-update="true"'), r);
+    assert.ok(r.includes(t('engupd.action.update', { version: '0.1.89', size: '10 MB' })), r);
+    assert.ok(r.includes('0.1.89') && !r.includes(t('engupd.blocked.ahead')), r);
+    // Final -> candidate RC: backend blocked=ahead/can_update=false renders no Update button.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89', latest_version: '0.1.89-rc.1', upstream_version: '0.1.89-rc.1', verified_version: '0.1.89-rc.1', update_available: false, can_update: false, blocked: 'ahead' }] };
+    r = row(engUpdCard());
+    assert.ok(!r.includes('data-action="engupd-update"') && r.includes('data-can-update="false"'), r);
+    assert.ok(r.includes(t('engupd.badge.ahead')) && r.includes(t('engupd.blocked.ahead')), r);
+    // Same-version companion repair still shows the repair action.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: '0.1.89', update_available: true, can_update: true, control_repair: true, blocked: null }] };
+    r = row(engUpdCard());
+    assert.ok(r.includes('data-action="engupd-update"') && r.includes('data-control-repair="true"'), r);
+    assert.ok(r.includes(t('engupd.action.repair_nosize', { version: '0.1.89' })), r);
+    // Unknown version, offline cache and untrusted latest stay blocked with no Update button.
+    for (const [blocked, trusted, verified] of [['unknown_version', 'github_official', '0.1.89'], ['offline', 'github_official', '0.1.89'], ['mirror_only', 'mirror_only', null]]) {
+      S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89-rc.1', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: verified, update_available: true, can_update: false, blocked, trust: trusted }] };
+      r = row(engUpdCard());
+      assert.ok(!r.includes('data-action="engupd-update"') && r.includes('data-can-update="false"'), `${blocked}: ${r}`);
+      assert.ok(r.includes(t(`engupd.blocked.${blocked}`)), `${blocked}: ${r}`);
+      if (!verified) assert.ok(!r.includes(t('engupd.verified', { version: '0.1.89' })), `untrusted latest is not shown as verified: ${r}`);
+    }
+  }
+});
