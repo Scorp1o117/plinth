@@ -19,7 +19,7 @@ class PiExtensionOffline(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("offline simulation (no Pi runtime, no plugin load): ok",
                       result.stdout)
-        self.assertIn("27 rejected requests and abort/refusal paths passed",
+        self.assertIn("29 rejected requests and abort/refusal paths passed",
                       result.stdout)
         self.assertIn("templates:", result.stdout)
         self.assertIn("preview_formats_usable", result.stdout)

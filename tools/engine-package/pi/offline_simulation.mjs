@@ -269,6 +269,14 @@ try {
       action: "preview", overrides: adapter,
       profile: { ...profile, env: { PATH: sentinelDir } },
     }, "unexpected field"],
+    ["profile format", {
+      action: "preview", overrides: adapter,
+      profile: { ...profile, format: "PRIVATE-FORMAT-PROFILE" },
+    }, "local author tool refused the request"],
+    ["override format", {
+      action: "preview", overrides: { ...adapter, formats: ["PRIVATE-FORMAT-OVERRIDE"] },
+      profile,
+    }, "local author tool refused the request"],
     ["pec profile", {
       action: "pec", overrides: adapter, profile,
     }, "unexpected field"],
@@ -319,7 +327,7 @@ try {
     const result = await tool.execute(name, params);
     assert.equal(result.isError, true, name);
     assert.equal(result.details.error, expected, name);
-    assert.ok(!result.content[0].text.includes("PRIVATE"), name);
+    assert.ok(!JSON.stringify(result).includes("PRIVATE"), name);
   }
 
   const refused = await tool.execute("refused-1", {

@@ -381,6 +381,49 @@ class PiAuthor(unittest.TestCase):
             self.assertEqual(list(cwd.iterdir()), [])
             self.assertEqual(engine.read_bytes(), b"inert data")
 
+    def test_invalid_formats_rejected_without_echo_or_side_effects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            keep = directory / "keep.txt"
+            keep.write_bytes(b"inert keep")
+            initial_files = {str(p.relative_to(directory)): p.read_bytes()
+                             for p in directory.rglob("*") if p.is_file()}
+            initial_dirs = sorted(str(p.relative_to(directory))
+                                  for p in directory.rglob("*") if p.is_dir())
+            cases = [
+                ("profile format",
+                 {"overrides": ADAPTER,
+                  "profile": dict(PARAMS, format="PRIVATE-FORMAT-PROFILE")},
+                 "unknown PEC format"),
+                ("override format",
+                 {"overrides": dict(ADAPTER, formats=["PRIVATE-FORMAT-OVERRIDE"]),
+                  "profile": PARAMS},
+                 "invalid or duplicate PEC format"),
+            ]
+            for label, request, expected in cases:
+                with self.subTest(label=label):
+                    result = subprocess.run(
+                        [sys.executable, "-I", "-B", str(TOOL), "preview"],
+                        input=json.dumps(request).encode(), capture_output=True,
+                        cwd=cwd, check=False)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, b"")
+                    stderr = result.stderr.decode("utf-8")
+                    self.assertEqual(stderr.splitlines(), [expected])
+                    self.assertNotIn("PRIVATE", stderr)
+                    self.assertEqual(list(cwd.iterdir()), [])
+                    self.assertEqual(keep.read_bytes(), b"inert keep")
+                    self.assertEqual(
+                        {str(p.relative_to(directory)): p.read_bytes()
+                         for p in directory.rglob("*") if p.is_file()},
+                        initial_files)
+                    self.assertEqual(
+                        sorted(str(p.relative_to(directory))
+                               for p in directory.rglob("*") if p.is_dir()),
+                        initial_dirs)
+
     def test_invalid_or_mismatched_requests_are_not_cancel(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
