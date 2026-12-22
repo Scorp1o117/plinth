@@ -313,6 +313,10 @@ button.upd-badge:active { transform: scale(var(--motion-press-scale)); transitio
 .ms-auto { display: grid; gap: var(--space-4); }
 .own-set { display: grid; gap: var(--space-8); }
 .remote-safety { display: flex; align-items: flex-start; gap: var(--space-8); }
+.font-field .input-row { flex-wrap: wrap; }
+.font-field .input { flex: 1 1 16rem; width: auto; min-width: 0; }
+.font-preview { display: grid; gap: var(--space-4); min-width: 0; padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-chip); color: var(--color-ink); overflow-wrap: anywhere; }
+.font-preview .hint, .font-preview .mono { color: var(--color-secondary); overflow-wrap: anywhere; }
 
 /* ---- 监控 (monitor) ---- */
 .mon-card .t-num { overflow-wrap: anywhere; }
