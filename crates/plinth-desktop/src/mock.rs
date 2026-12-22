@@ -238,6 +238,7 @@ impl Mock {
             "data_dir_env": std::env::var_os("PLINTH_DATA_DIR").is_some(),
             "endpoints": ["https://hf-mirror.com", "https://huggingface.co"],
             "modelscope_endpoints": [],
+            "external_services": [],
             "github_mirrors": ["https://gh-proxy.com"],
             "source_order": "huggingface_only",
             // Where the order above came from (0.1.8 network check): the demo starts on the build's defaults.

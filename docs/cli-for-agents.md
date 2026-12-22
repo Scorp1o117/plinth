@@ -187,6 +187,9 @@ format of its own and carries `"schema": 2` (it is printed as it is, on stdout, 
 | `instance start\|stop\|restart ALIAS [--wait-secs N]` | the row, plus `ready_ms` and `operation`; a restart also carries `stop` and `start` | nothing (the gateway owns the run folders) | waits for the publish gate (`start`, `restart`) or the cleanup (`stop`) | exit 3 nothing answers at the gateway (it says so plainly: the gateway process owns the instances), 1 the start failed, 2 a check refused, 5 cancelled |
 | `instance logs ALIAS [--lines N]` | `{alias,lines,run_dir,tail,source}` (`source` `gateway` or `disk`) | nothing | no | with a gateway: the current run's tail, read by the gateway; without one: the record's `last_run.run_dir` on disk and a note that nothing is running |
 | `instance migrate [--no-hash]` | `{created,alias,state,backup_dir,notes,reason,written_by}` | `instances/default.json` and, first, the copies in `instances/backup-<stamp>/` | hashes the model once unless `--no-hash` | idempotent (the presence of `default.json` is the whole test); nothing to migrate is exit 0 with `reason` set |
+| `service list [--settings FILE]` | `{kind:"external_services",services:[{kind:"external",protocol,baseUrl,modelsUrl,local_instance:false}],count,settings}` | nothing | no | explicitly registered external inference service addresses only (not local instances; use `instance list` for those). Readers never contact or probe the addresses |
+| `service add --protocol openai\|ollama BASE_URL [--settings FILE]` | `{kind:"external_service",service,added,count,settings}` | `external_services` in `settings.json` (protocol and canonical `baseUrl` only) | no | explicit protocol and http(s) API base; all trailing slashes are stripped once, a bare origin gets `/v1` or `/api`, middle path segments stay as given, and the same canonical pair is idempotent. Metadata only: no networking, probing, forwarding, routing, local instance or key collection. `--settings` (or `PLINTH_SETTINGS`) names another settings file; exit 64 for an invalid protocol/address, without echoing the input |
+| `service remove --protocol openai\|ollama BASE_URL [--settings FILE]` | `{kind:"external_service",service,removed:true,count,settings}` | removes one `external_services` entry from `settings.json` | no | canonical protocol/address must match; nothing is stopped or contacted; exit 3 when no registration matches |
 | `models mtp-check [M] [--hash]` | `{models:[{path,state,...}]}` | nothing; `--hash` reads a candidate once and records its SHA-256 | a 12.9-40.5 GB read with `--hash` (the pinned tiers' shards), otherwise seconds | `state`: `old`, `up_to_date`, `unknown` (no digest yet) or `not_ours`; the pinned table holds the 11 verified tiers (9 UD, 2 GSQ-RCO, pinned to their repository HEADs); without `M` it searches the library's model folders, including a model imported from another volume (its folder holds the manifest and `plinth.import.json`, its bytes stay where the user keeps them, and `path` is that file) |
 | `models mtp-upgrade M [--in-place]` | `{dry_run,plan}` | nothing (the plan); with `--yes` the patch download and the patched shard | minutes | downloads the patch (charged to `PLINTH_MAX_NEW_BYTES`), verifies it and the result, and replaces the shard atomically (or patches in place with a journal; `--in-place` is refused for a file with more than one hard link - a model linked to the content store - which may only take the safe route; the upgrade holds the model's lock file - named after the file's volume and file number, in the user's local app-data `Plinth\locks`, so the same file through another library still has one lock; a lock file nobody holds is removed by the sweep on the next start, and a held one is never touched - and a model that is loading or running refuses it and it refuses a start, in this CLI and in the app); without `--yes` nothing is written |
 | `autoload show / set` | `{timeout_secs,idle_unload_minutes,allow_remote}` | `autoload.json` (KBs) | no | |
@@ -287,6 +290,22 @@ routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issue
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until
 the next gateway start; `start`, `stop`, `restart` then answer "nothing is running" (exit 3) instead of starting an
 engine themselves, and `logs` reads the last run's folder.
+
+**External inference services: explicit address registration only.**
+
+`plinth service` records the addresses of external inference services you name yourself; it does not discover, contact,
+probe, forward to, start or route them, and it does not read or collect a key. These entries are not local Plinth
+instances (those remain `plinth instance list`): the desktop shows the same list in Settings -> Network under
+"External inference services", and the CLI and app share the same `settings.json` (`--settings` or `PLINTH_SETTINGS`
+selects another file).
+
+    plinth service add --protocol openai https://api.example.invalid/v1 --json
+    plinth service add --protocol ollama http://127.0.0.1:11434 --json
+    plinth service list --json                         # kind: external; local_instance: false
+    plinth service remove --protocol ollama http://127.0.0.1:11434 --json
+
+Each `--json` service row carries `protocol`, canonical `baseUrl` and the derived `modelsUrl`; nothing fetches that
+`modelsUrl` at registration or list time. `--protocol` is required and is never inferred from the address.
 
 **Probe this PC.**
 

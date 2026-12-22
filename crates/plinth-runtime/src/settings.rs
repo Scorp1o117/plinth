@@ -276,6 +276,92 @@ pub fn default_gateway_url() -> String {
     format!("http://127.0.0.1:{}", configured_gateway_port())
 }
 
+pub const SERVICE_PROTOCOL_ERROR: &str = "Unsupported service protocol";
+pub const SERVICE_URL_ERROR: &str = "Invalid service base URL";
+
+/// One explicitly registered external inference service: only its protocol and canonical API base live in
+/// `settings.json`. Registration is metadata only: it never contacts, probes, forwards to or collects a key for it,
+/// and it is never a local Plinth instance.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExternalService {
+    pub protocol: String,
+    pub base_url: String,
+}
+
+/// The public service description shared with the desktop's `describeService`: protocol, canonical API base and the
+/// derived model-list address. The list address is derived only; nothing requests it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceDescription {
+    pub protocol: String,
+    pub base_url: String,
+    pub models_url: String,
+}
+
+impl ExternalService {
+    pub fn description(&self) -> std::result::Result<ServiceDescription, &'static str> {
+        describe_service(&self.protocol, &self.base_url)
+    }
+}
+
+fn is_js_space_or_control(c: char) -> bool {
+    matches!(c, '\u{0000}'..='\u{001f}' | '\u{007f}'..='\u{009f}') || c.is_whitespace() || c == '\u{feff}'
+}
+
+/// Describe one explicit HTTP(S) API base exactly like the desktop's `ui/js/service-discovery.mjs` `describeService`.
+/// Only metadata is computed: no network, probing, model-list request, routing or key handling happens here.
+pub fn describe_service(protocol: &str, base_url: &str) -> std::result::Result<ServiceDescription, &'static str> {
+    let list_suffix = match protocol {
+        "openai" => "/models",
+        "ollama" => "/tags",
+        _ => return Err(SERVICE_PROTOCOL_ERROR),
+    };
+    let rest = if base_url.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("https://")) {
+        &base_url[8..]
+    } else if base_url.get(..7).is_some_and(|p| p.eq_ignore_ascii_case("http://")) {
+        &base_url[7..]
+    } else {
+        return Err(SERVICE_URL_ERROR);
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return Err(SERVICE_URL_ERROR);
+    }
+    if base_url.chars().any(|c| matches!(c, '\\' | '?' | '#') || is_js_space_or_control(c)) {
+        return Err(SERVICE_URL_ERROR);
+    }
+    if rest.split('/').next().unwrap_or("").contains('@') {
+        return Err(SERVICE_URL_ERROR);
+    }
+    for segment in rest.split('/').skip(1) {
+        let lower = segment.to_ascii_lowercase();
+        if matches!(lower.as_str(), "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e") {
+            return Err(SERVICE_URL_ERROR);
+        }
+    }
+    let mut url = reqwest::Url::parse(base_url).map_err(|_| SERVICE_URL_ERROR)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(SERVICE_URL_ERROR);
+    }
+    if url.path().chars().all(|c| c == '/') {
+        url.set_path(if protocol == "openai" { "/v1" } else { "/api" });
+    }
+    let serialized = url.as_str();
+    // One stable normalization: strip every trailing slash at once, preserving middle path segments.
+    let base = serialized.trim_end_matches('/');
+    Ok(ServiceDescription {
+        protocol: protocol.to_string(),
+        base_url: base.to_string(),
+        models_url: format!("{base}{list_suffix}"),
+    })
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -347,6 +433,10 @@ pub struct Settings {
     /// MTP notices the user put away with "Not now": the SHA-256 of the shard whose notice stays hidden until the user asks again
     /// (the model card's "Check for an MTP update" removes it). Compared without case.
     pub mtp_not_now: Vec<String>,
+    /// External inference services the person explicitly registered by protocol and API base. Addresses only: these
+    /// are not local instances, and registering, listing or removing them never contacts, probes, forwards to or
+    /// collects a key for them. Empty by default; files from older builds load without this field.
+    pub external_services: Vec<ExternalService>,
 }
 
 impl Default for Settings {
@@ -377,6 +467,7 @@ impl Default for Settings {
             conversion_private_mib: 0,
             engine_ready_timeout_secs: 0,
             mtp_not_now: vec![],
+            external_services: vec![],
         }
     }
 }
@@ -407,11 +498,37 @@ impl fmt::Debug for Settings {
             .field("conversion_private_mib", &self.conversion_private_mib)
             .field("engine_ready_timeout_secs", &self.engine_ready_timeout_secs)
             .field("mtp_not_now", &self.mtp_not_now)
+            .field("external_services", &self.external_services)
             .finish()
     }
 }
 
 impl Settings {
+    /// Register one external inference service by explicit protocol and API base. Returns the canonical
+    /// description and whether it was newly added; an identical protocol and address is idempotent. Metadata only.
+    pub fn add_external_service(&mut self, protocol: &str, base_url: &str) -> std::result::Result<(ServiceDescription, bool), &'static str> {
+        let desc = describe_service(protocol, base_url)?;
+        if self.external_services.iter().any(|s| s.protocol == desc.protocol && s.base_url == desc.base_url) {
+            return Ok((desc, false));
+        }
+        self.external_services.push(ExternalService { protocol: desc.protocol.clone(), base_url: desc.base_url.clone() });
+        Ok((desc, true))
+    }
+
+    /// Remove one explicit external inference service registration. Returns its description when it was present;
+    /// an invalid protocol or address is refused, and an absent registration changes nothing.
+    pub fn remove_external_service(&mut self, protocol: &str, base_url: &str) -> std::result::Result<Option<ServiceDescription>, &'static str> {
+        let desc = describe_service(protocol, base_url)?;
+        let before = self.external_services.len();
+        self.external_services.retain(|s| !(s.protocol == desc.protocol && s.base_url == desc.base_url));
+        Ok((self.external_services.len() != before).then_some(desc))
+    }
+
+    /// Every registered external service with its derived model-list address. Registration never requests that list.
+    pub fn external_service_descriptions(&self) -> Vec<ServiceDescription> {
+        self.external_services.iter().filter_map(|s| s.description().ok()).collect()
+    }
+
     /// Add a library root to the folders the person knows, unless it is there already (compared as [`dir_key`]: one
     /// folder, however it is spelled). Returns whether it was added. The active root is not changed.
     pub fn add_library_root(&mut self, root: &Path) -> bool {
@@ -471,6 +588,14 @@ impl Settings {
                 )));
             }
         }
+        let mut services: Vec<ExternalService> = Vec::new();
+        for service in std::mem::take(&mut self.external_services) {
+            let desc = service.description().map_err(|msg| Error::Settings(format!("external service: {msg}")))?;
+            if !services.iter().any(|s| s.protocol == desc.protocol && s.base_url == desc.base_url) {
+                services.push(ExternalService { protocol: desc.protocol, base_url: desc.base_url });
+            }
+        }
+        self.external_services = services;
         let mut eps = Vec::new();
         for e in &self.endpoints {
             let e = e.trim().trim_end_matches('/').to_string();
@@ -2336,6 +2461,121 @@ mod tests {
         std::fs::write(data.join("desktop-ui.json"), "invalid JSON").unwrap();
         assert!(add_engine_scan_dir(&data, &a).is_err());
         assert_eq!(std::fs::read_to_string(data.join("desktop-ui.json")).unwrap(), "invalid JSON");
+    }
+
+    /// The Rust description used by the CLI and settings must agree with the desktop's `describeService` on the
+    /// shared cases, including every rejected form and without echoing an input into the error.
+    #[test]
+    fn external_service_description_matches_the_desktop_shared_cases() {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../../plinth-desktop/tools/service-url-cases.json")).unwrap();
+        for case in cases {
+            let protocol = case["protocol"].as_str().unwrap();
+            let base = case["baseUrl"].as_str().unwrap();
+            let expected = &case["expected"];
+            match describe_service(protocol, base) {
+                Ok(desc) => {
+                    assert!(!expected.is_null(), "{protocol} {base:?} unexpectedly valid: {desc:?}");
+                    assert_eq!(serde_json::to_value(&desc).unwrap(), *expected, "{protocol} {base:?}");
+                }
+                Err(msg) => {
+                    assert!(expected.is_null(), "{protocol} {base:?} unexpectedly invalid: {msg}");
+                    assert!(base.is_empty() || !msg.contains(base), "the error does not echo input: {msg}");
+                }
+            }
+        }
+    }
+
+    /// External service registrations are metadata in settings.json: canonical, idempotent, inspectable, and
+    /// separate from local instances. Nothing contacts, probes or collects a key, and older files still load.
+    #[test]
+    fn external_service_registrations_are_canonical_metadata_only() {
+        let mut s = Settings::default();
+        assert!(s.external_services.is_empty());
+        let (desc, added) = s.add_external_service("openai", "http://127.0.0.1:9080/").unwrap();
+        assert!(added);
+        assert_eq!(desc.base_url, "http://127.0.0.1:9080/v1");
+        assert_eq!(desc.models_url, "http://127.0.0.1:9080/v1/models");
+        let (same, added) = s.add_external_service("openai", "http://127.0.0.1:9080/v1").unwrap();
+        assert!(!added, "the same canonical protocol and address is idempotent");
+        assert_eq!(same, desc);
+        assert_eq!(s.external_services.len(), 1);
+        let (_, added) = s.add_external_service("ollama", "http://127.0.0.1:9080").unwrap();
+        assert!(added, "the same origin may expose both protocols separately");
+        assert_eq!(s.external_services.len(), 2);
+        assert_eq!(s.remove_external_service("openai", "http://127.0.0.1:9080/v1").unwrap(), Some(desc));
+        assert_eq!(s.remove_external_service("openai", "http://127.0.0.1:9080/v1").unwrap(), None);
+        assert_eq!(s.external_services.len(), 1);
+        for (protocol, base) in [
+            ("auto", "http://127.0.0.1:9080"),
+            ("openai", "https://api.example.invalid/?key=fake"),
+            ("openai", "https://user:pass@api.example.invalid/v1"),
+            ("ollama", "https://api.example.invalid/a/../v1"),
+        ] {
+            assert!(s.add_external_service(protocol, base).is_err(), "{protocol} {base:?}");
+        }
+        assert_eq!(s.external_services.len(), 1, "refused adds change nothing");
+
+        // Multiple trailing slashes normalize once, stay stable, keep middle path segments and cannot register twice.
+        let mut stable = Settings::default();
+        let raw = "https://api.example.invalid//tenant//v1///";
+        let (desc, added) = stable.add_external_service("openai", raw).unwrap();
+        assert!(added);
+        assert_eq!(desc.base_url, "https://api.example.invalid//tenant//v1");
+        assert_eq!(desc.models_url, "https://api.example.invalid//tenant//v1/models");
+        for spelling in [raw, "https://api.example.invalid//tenant//v1/", "https://api.example.invalid//tenant//v1//"] {
+            let (again, added) = stable.add_external_service("openai", spelling).unwrap();
+            assert!(!added, "{spelling} is the same registration");
+            assert_eq!(again, desc, "{spelling} does not drift");
+            assert_eq!(describe_service(&again.protocol, &again.base_url).unwrap(), desc, "the canonical form is a fixed point");
+        }
+        assert_eq!(stable.external_services.len(), 1);
+        let (origin, added) = stable.add_external_service("ollama", "https://api.example.invalid///").unwrap();
+        assert!(added);
+        assert_eq!(origin.base_url, "https://api.example.invalid/api");
+        assert_eq!(stable.external_service_descriptions(), vec![desc, origin]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"schema":1,"language":"en","gateway_port":17999,"external_services":[{"protocol":"openai","baseUrl":"https://api.example.invalid/tenant/v1///"},{"protocol":"openai","baseUrl":"https://api.example.invalid/tenant/v1/"}]}"#,
+        )
+        .unwrap();
+        let store = SettingsStore::at(&path);
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.language, "en");
+        assert_eq!(loaded.gateway_port, 17999);
+        assert_eq!(
+            loaded.external_services,
+            vec![ExternalService { protocol: "openai".into(), base_url: "https://api.example.invalid/tenant/v1".into() }]
+        );
+        let mut updated = loaded;
+        updated.add_external_service("ollama", "https://api.example.invalid///").unwrap();
+        let listed = updated.external_service_descriptions();
+        store.save(&updated).unwrap();
+        let reloaded = SettingsStore::at(&path).load().unwrap();
+        assert_eq!(reloaded.external_services, updated.external_services, "save/reload keeps the canonical registrations");
+        assert_eq!(reloaded.external_service_descriptions(), listed, "list output is consistent after reload");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["language"], "en");
+        assert_eq!(saved["gateway_port"], 17999);
+        assert_eq!(saved["external_services"], serde_json::json!([
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid/api" }
+        ]));
+        assert!(!dir.path().join("instances").exists(), "registration touches no local instance");
+
+        // An older file has no field; a key-like extra field is refused and its value never appears in the error.
+        std::fs::write(&path, r#"{"language":"zh-CN"}"#).unwrap();
+        assert!(SettingsStore::at(&path).load().unwrap().external_services.is_empty());
+        std::fs::write(
+            &path,
+            r#"{"external_services":[{"protocol":"openai","baseUrl":"https://api.example.invalid/v1","apiKey":"synthetic-key-534"}]}"#,
+        )
+        .unwrap();
+        let err = SettingsStore::at(&path).load().unwrap_err().to_string();
+        assert!(!err.contains("synthetic-key-534"), "a key-like field's value is not echoed: {err}");
     }
 
 }

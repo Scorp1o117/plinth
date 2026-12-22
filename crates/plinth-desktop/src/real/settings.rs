@@ -138,6 +138,9 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("source_order".into(), json!(s.source_order.as_str()));
     out.insert("source_plan".into(), json!(s.source_plan().iter().map(|e| json!({ "kind": e.kind.as_str(), "endpoint": e.endpoint })).collect::<Vec<_>>()));
     out.insert("modelscope_token_set".into(), json!(s.modelscope_token.is_some()));
+    // Explicit external inference service registrations: protocol, canonical base and derived list address. These
+    // are metadata only (never local instances, never contacted or given a key), so returning them reveals nothing.
+    out.insert("external_services".into(), json!(s.external_service_descriptions()));
     out.insert("chat".into(), json!(s.chat));
     // The unified API's own settings: reading them back is what keeps the "no thinking by default" switch checked after
     // a save (issue #211). No secret lives here, so the whole object is safe to return.
@@ -263,6 +266,12 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 };
                 net_changed = true;
                 source_changed = true;
+            }
+            // Explicit external inference service addresses: protocol plus canonical API base only. Parsed strictly
+            // (no extra key-like fields) and validated by Settings::validate; no network, probing or key handling.
+            "external_services" => {
+                s.external_services = serde_json::from_value::<Vec<plinth_runtime::settings::ExternalService>>(v.clone())
+                    .map_err(|_| err(Code::SettingsInvalid, &[("detail", json!("external_services must be a list of {protocol, baseUrl} entries"))]))?;
             }
             "smart_source" => s.smart_source = v.as_bool().ok_or_else(|| err(Code::SettingsBadFormat, &[]))?,
             // Which sources a download may use, in which order (issue #80). Anything unrecognised is
@@ -947,5 +956,59 @@ mod tests {
         assert!(saved["current_model"].get("revision").is_none(), "the old main revision cannot describe the new main choice: {saved}");
         let stored = stored_ui(&app);
         assert!(stored["current_model"].get("revision").is_none(), "desktop-ui.json too: {stored}");
+    }
+
+    /// External inference service registration is explicit metadata in settings.json: canonical descriptions come
+    /// back, duplicate protocol/address pairs collapse, unknown/key-like fields and malformed addresses are refused
+    /// without echo, and no local instance, route, request or credential is created.
+    #[tokio::test]
+    async fn external_services_registration_is_canonical_metadata_only() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = get(&app).await;
+        assert_eq!(before["external_services"], json!([]));
+
+        let saved = set(&app, json!({ "external_services": [
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9///" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api///" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1///" },
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1/" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api/" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1//" }
+        ] })).await.expect("external services save without contacting them");
+        assert_eq!(saved["external_services"], json!([
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1", "modelsUrl": "http://127.0.0.1:9/v1/models" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api", "modelsUrl": "https://api.example.invalid//tenant//api/tags" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1", "modelsUrl": "https://api.example.invalid/tenant/v1/models" }
+        ]));
+        let stored = app.store.load().expect("settings reload");
+        assert_eq!(stored.external_services, vec![
+            plinth_runtime::settings::ExternalService { protocol: "openai".into(), base_url: "http://127.0.0.1:9/v1".into() },
+            plinth_runtime::settings::ExternalService { protocol: "ollama".into(), base_url: "https://api.example.invalid//tenant//api".into() },
+            plinth_runtime::settings::ExternalService { protocol: "openai".into(), base_url: "https://api.example.invalid/tenant/v1".into() },
+        ]);
+        assert_eq!(json!(stored.external_service_descriptions()), saved["external_services"], "list output matches after reload");
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(d.path().join("settings.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["external_services"], json!([
+            { "protocol": "openai", "baseUrl": "http://127.0.0.1:9/v1" },
+            { "protocol": "ollama", "baseUrl": "https://api.example.invalid//tenant//api" },
+            { "protocol": "openai", "baseUrl": "https://api.example.invalid/tenant/v1" }
+        ]));
+        assert!(!d.path().join("lib").join("instances").exists(), "no local instance was created");
+
+        let synthetic = "synthetic-service-key-534";
+        for bad in [
+            json!([{ "protocol": "auto", "baseUrl": "https://api.example.invalid" }]),
+            json!([{ "protocol": "openai", "baseUrl": "https://api.example.invalid/?key=x" }]),
+            json!([{ "protocol": "openai", "baseUrl": "https://user:pass@api.example.invalid/v1" }]),
+            json!([{ "protocol": "openai", "baseUrl": "https://api.example.invalid/a/../v1" }]),
+            json!([{ "protocol": "openai", "baseUrl": "https://api.example.invalid/v1", "apiKey": synthetic }]),
+        ] {
+            let refused = set(&app, json!({ "external_services": bad })).await.expect_err("bad registration is refused");
+            assert!(!refused.contains(synthetic), "a key-like field's value is never echoed: {refused}");
+            assert_eq!(get(&app).await["external_services"], saved["external_services"], "a refused patch keeps the earlier registrations");
+        }
     }
 }
