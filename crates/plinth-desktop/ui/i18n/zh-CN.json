@@ -1197,6 +1197,7 @@
   "instances.next_unreadable": "这个文件会原样保留。修好 instances 文件夹里的记录（或用 plinth instance 命令行重写一份），再重新读取列表",
   "instances.no_run_dir": "还没有运行目录",
   "instances.port": "端口 {port}",
+  "instances.process_id": "启动的进程 PID：{pid}",
   "instances.reload": "重新读取列表",
   "instances.restart": "重启",
   "instances.restarted": "{alias} 已重启",

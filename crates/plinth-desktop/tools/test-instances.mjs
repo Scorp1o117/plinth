@@ -515,3 +515,62 @@ test('the migration note explains where a `default` instance came from', () => {
   const out = html();
   assert.ok(out.includes('C:/lib/instances/backup-20261211'), 'the folder the 0.1.x files were copied to');
 });
+
+test('running instances show their own launch pid, invalid or non-running pids hide, and refresh follows new rows', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const answerWith = (instances) => async (cmd) => (cmd === 'instances_list'
+    ? { schema: 1, instances, library: 'C:/lib', routing: false, refused: null, migration: null }
+    : real(cmd));
+  const runningRow = (alias, pid) => ({ ...CODER, alias, pid, definition: { ...CODER.definition, alias } });
+  const otherState = (alias, state, pid) => ({ ...runningRow(alias, pid), state });
+  const stoppedRow = (alias, pid) => ({ ...WRITER, alias, pid, definition: { ...WRITER.definition, alias } });
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      const alpha = runningRow('alpha', 1111);
+      const beta = runningRow('beta', 2222);
+      globalThis.window.__TAURI__.core.invoke = answerWith([alpha, beta]);
+      await store.loadInstances();
+      let out = html();
+      let rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 2, `${lang}: two running rows`);
+      assert.ok(rows[0].includes(esc(t('instances.process_id', { pid: 1111 }))), `${lang}: alpha shows its own pid`);
+      assert.ok(rows[1].includes(esc(t('instances.process_id', { pid: 2222 }))), `${lang}: beta shows its own pid`);
+      assert.ok(!rows[0].includes('2222') && !rows[1].includes('1111'), `${lang}: pids are not mixed between rows`);
+      // Refresh from instances_list: stopped keeps a stale pid but hides it; restarted gets the new pid;
+      // non-running states and invalid PIDs never show the label.
+      const refreshed = [
+        stoppedRow('alpha', 1111),
+        runningRow('beta', 5555),
+        otherState('starting', 'starting', 6666),
+        otherState('stopping', 'stopping', 7777),
+        otherState('failed', 'failed', 8888),
+        runningRow('zero', 0),
+        runningRow('negative', -12),
+        runningRow('fraction', 12.5),
+        runningRow('text', '4444'),
+        runningRow('missing', null),
+        runningRow('huge', Number.MAX_SAFE_INTEGER + 2),
+      ];
+      globalThis.window.__TAURI__.core.invoke = answerWith(refreshed);
+      await store.loadInstances();
+      out = html();
+      rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, refreshed.length, `${lang}: refreshed row count`);
+      assert.ok(!rows[0].includes('ins-pid') && !rows[0].includes('1111'), `${lang}: stopped hides stale pid`);
+      assert.ok(rows[1].includes(esc(t('instances.process_id', { pid: 5555 }))), `${lang}: refresh shows the new pid`);
+      assert.ok(!rows[1].includes('2222'), `${lang}: the old pid is gone after refresh`);
+      for (const row of rows.slice(2)) {
+        assert.ok(!row.includes('ins-pid'), `${lang}: non-running or invalid pid has no label`);
+        assert.ok(!row.includes('Launched process PID:') && !row.includes('启动的进程 PID：'), `${lang}: no pid label text leaks`);
+      }
+      // A later refresh where everything stopped removes all PID labels.
+      globalThis.window.__TAURI__.core.invoke = answerWith([stoppedRow('alpha', 1111), stoppedRow('beta', 5555)]);
+      await store.loadInstances();
+      assert.ok(!html().includes('ins-pid'), `${lang}: stopped refresh removes every pid label`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
