@@ -1441,6 +1441,107 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Cap on direct top-level entries inspected for the optional preview count signal.
+const PREVIEW_TOP_LEVEL_ENTRY_LIMIT: usize = 64;
+
+fn preview_entry_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn preview_plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !preview_entry_is_link_or_reparse(&meta) && meta.is_dir())
+}
+
+fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
+    let components: Vec<std::path::Component<'_>> = relative.components().collect();
+    if components.len() != 3 {
+        return None;
+    }
+    if !matches!(components[0], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    if !matches!(components[1], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("local")) {
+        return None;
+    }
+    let std::path::Component::Normal(model_name) = components[2] else {
+        return None;
+    };
+    #[cfg(windows)]
+    {
+        let name = model_name.to_string_lossy();
+        if name.ends_with(['.', ' ']) {
+            return None;
+        }
+    }
+    Some(model_name)
+}
+
+/// Read-only bounded count of direct top-level regular files for the optional
+/// `local_model_top_level` preview signal. `requested` is the original selected path before
+/// canonicalization (canonicalization would otherwise hide target/intermediate junctions or
+/// symlinks); `src` is the already-canonical preview source; `root` is the configured library
+/// root. The signal is emitted only when the original path is lexically and canonically exactly
+/// `<root>/models/local/<model>`, every component from the library root through the target is a
+/// plain directory (no reparse point/symlink/escape), enumeration is complete within the entry
+/// cap, no top-level link/reparse point is present, and at least one top-level regular file exists.
+/// Subdirectories (including revision and nested companion folders) are skipped without being
+/// entered; top-level companion files are ordinary files and are counted. No content is
+/// opened/hashed, no names or paths are returned, and no model count or registration inference is
+/// made.
+fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path) -> Option<usize> {
+    let raw_models = root.join("models");
+    let raw_local = raw_models.join("local");
+    preview_exact_local_model_name(requested.strip_prefix(root).ok()?)?;
+    for path in [root, raw_models.as_path(), raw_local.as_path(), requested, src] {
+        if !preview_plain_directory(path) {
+            return None;
+        }
+    }
+    let canonical_root = plinth_runtime::library::canonical_import_source(root).ok()?;
+    preview_exact_local_model_name(src.strip_prefix(&canonical_root).ok()?)?;
+    if plinth_runtime::library::canonical_import_source(requested).ok()?.as_path() != src {
+        return None;
+    }
+    let rd = std::fs::read_dir(src).ok()?;
+    let mut entries_seen = 0usize;
+    let mut file_count = 0usize;
+    for entry in rd {
+        if entries_seen >= PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            return None;
+        }
+        let entry = entry.ok()?;
+        entries_seen += 1;
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if preview_entry_is_link_or_reparse(&meta) {
+            return None;
+        }
+        if meta.is_dir() {
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+            return None;
+        }
+        file_count += 1;
+    }
+    (file_count > 0).then_some(file_count)
+}
+
 /// Whether the already-canonical preview source is inside the existing library root. Read-only:
 /// uses the runtime's canonical source helper for the root (canonicalize + strip verbatim + is a
 /// folder), matching `Library::import_source` without creating a missing root. Missing or
@@ -1503,6 +1604,11 @@ pub async fn import_folder_with_shared(
     let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
     let same = same_volume(&src, &root);
     let source_inside_library = !confirm && preview_source_inside_library(&src, &root);
+    let local_model_top_level = if source_inside_library {
+        preview_local_model_top_level_count(&requested, &src, &root)
+    } else {
+        None
+    };
     // A guess is only worth showing for one model, when the Hub knows it (quick lookup, a few seconds at most).
     let mut guess: Option<String> = None;
     if scan.candidates.len() == 1 {
@@ -1532,6 +1638,9 @@ pub async fn import_folder_with_shared(
     });
     if source_inside_library {
         result["source_inside_library"] = json!(true);
+    }
+    if let Some(file_count) = local_model_top_level {
+        result["local_model_top_level"] = json!({"status": "unconfirmed", "file_count": file_count});
     }
     if !confirm {
         return Ok(result);
@@ -3374,6 +3483,105 @@ mod tests {
         assert!(!preview_source_inside_library(&sibling_src, &file_root), "a non-folder root is indeterminate");
         assert!(!preview_source_inside_library(&sibling_src, Path::new("")), "an empty root is indeterminate");
         assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[test]
+    fn preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let selected = root.join("models").join("local").join("Model");
+        write(&selected.join("Model-00001-of-00002.gguf"), b"direct");
+        write(&selected.join("mmproj-F16.gguf"), b"top-level companion");
+        write(&selected.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&selected.join("MTP").join("model-MTP.gguf"), b"nested draft");
+        write(&selected.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let src = plinth_runtime::library::canonical_import_source(&selected).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&selected, &src, &root), Some(2), "top-level companion is an ordinary file; subdirs are skipped");
+
+        // Only top-level companion files still count as ordinary files, without inferring models.
+        let top_only = root.join("models").join("local").join("TopOnly");
+        write(&top_only.join("mmproj-F16.gguf"), b"companion");
+        write(&top_only.join("config.json"), b"{}");
+        write(&top_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        let top_only_src = plinth_runtime::library::canonical_import_source(&top_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&top_only, &top_only_src, &root), Some(2));
+
+        // Only companion subdirectories (zero top-level ordinary files) fall back.
+        let subdir_only = root.join("models").join("local").join("SubdirOnly");
+        write(&subdir_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&subdir_only.join("MTP").join("model-MTP.gguf"), b"draft");
+        let subdir_src = plinth_runtime::library::canonical_import_source(&subdir_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&subdir_only, &subdir_src, &root), None);
+
+        // Non-target/deeper locations fall back.
+        for wrong in [selected.join("imported"), selected.join("tokenizer"), root.join("models").join("local")] {
+            let wrong_src = plinth_runtime::library::canonical_import_source(&wrong).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&wrong, &wrong_src, &root), None, "{wrong:?}");
+        }
+
+        // Lexical `..` escapes are rejected even when canonicalization resolves to the target.
+        let escape_requested = root.join("models").join("local").join("..").join("local").join("Model");
+        let escape_src = plinth_runtime::library::canonical_import_source(&escape_requested).unwrap();
+        assert_eq!(escape_src, src);
+        assert_eq!(preview_local_model_top_level_count(&escape_requested, &escape_src, &root), None, "lexical escape falls back");
+
+        // Exactly 64 top-level entries are accepted; the 65th entry falls back as truncated.
+        let exact = root.join("models").join("local").join("Exact64");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&exact.join(format!("f{i:03}.bin")), b"x");
+        }
+        let exact_src = plinth_runtime::library::canonical_import_source(&exact).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&exact, &exact_src, &root), Some(PREVIEW_TOP_LEVEL_ENTRY_LIMIT));
+        let over = root.join("models").join("local").join("Over64");
+        for i in 0..=PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&over.join(format!("g{i:03}.bin")), b"x");
+        }
+        let over_src = plinth_runtime::library::canonical_import_source(&over).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&over, &over_src, &root), None);
+
+        // Missing root is indeterminate and is not created.
+        let missing = d.path().join("missing-library");
+        let missing_requested = missing.join("models").join("local").join("Model");
+        assert_eq!(preview_local_model_top_level_count(&missing_requested, &src, &missing), None);
+        assert!(!missing.exists());
+
+        // Original-path reparse points are rejected even when canonical src/root paths are exact.
+        #[cfg(windows)]
+        {
+            let real_target = root.join("models").join("local").join("RealModel");
+            write(&real_target.join("direct.gguf"), b"direct");
+            let target_link = root.join("models").join("local").join("TargetLink");
+            let target_junction = test_junction(&target_link, &real_target);
+            let target_src = plinth_runtime::library::canonical_import_source(&target_link).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&target_link, &target_src, &root), None, "target reparse point falls back after canonicalization");
+            drop(target_junction);
+            assert!(std::fs::symlink_metadata(&target_link).is_err());
+            assert!(real_target.join("direct.gguf").is_file());
+
+            let alt_root = d.path().join("alt-library");
+            let real_local = alt_root.join("real-local");
+            write(&real_local.join("Model").join("direct.gguf"), b"direct");
+            std::fs::create_dir_all(alt_root.join("models")).unwrap();
+            let local_link = alt_root.join("models").join("local");
+            let local_junction = test_junction(&local_link, &real_local);
+            let intermediate_requested = local_link.join("Model");
+            let intermediate_src = plinth_runtime::library::canonical_import_source(&intermediate_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&intermediate_requested, &intermediate_src, &alt_root), None, "intermediate reparse point falls back");
+            drop(local_junction);
+            assert!(std::fs::symlink_metadata(&local_link).is_err());
+            assert!(real_local.join("Model").join("direct.gguf").is_file());
+
+            let real_root = d.path().join("real-root");
+            write(&real_root.join("models").join("local").join("Model").join("direct.gguf"), b"direct");
+            let root_link = d.path().join("root-link");
+            let root_junction = test_junction(&root_link, &real_root);
+            let root_requested = root_link.join("models").join("local").join("Model");
+            let root_src = plinth_runtime::library::canonical_import_source(&root_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&root_requested, &root_src, &root_link), None, "root reparse point falls back even when canonical paths match");
+            drop(root_junction);
+            assert!(std::fs::symlink_metadata(&root_link).is_err());
+            assert!(real_root.join("models").join("local").join("Model").join("direct.gguf").is_file());
+        }
     }
 
     #[test]

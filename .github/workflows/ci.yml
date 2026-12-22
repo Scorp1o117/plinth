@@ -246,6 +246,7 @@ jobs:
             'preview_inside_library_uses_component_containment_and_never_creates_the_root',
             'desktop_preview_reports_confirmed_inside_library_sources_read_only',
             'desktop_preview_reports_inside_through_existing_library_root_junction',
+            'preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories',
           ]
           execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'
