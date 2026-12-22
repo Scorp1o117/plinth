@@ -15,6 +15,7 @@ REQUIRED = (
     "PrivateCatalogTest.test_compare_update_and_rollback_preserves_both_profiles",
     "PrivateCatalogTest.test_compare_does_not_infer_origin_from_name_or_digest",
     "PrivateCatalogTest.test_submit_preview_and_confirmation_keep_explicit_source_and_version",
+    "PrivateCatalogTest.test_restart_withdraw_and_reject_both_old_confirmations",
 )
 if os.name == "posix":
     REQUIRED += (
