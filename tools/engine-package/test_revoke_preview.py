@@ -261,6 +261,55 @@ class RevokePreviewTests(unittest.TestCase):
                 os.chmod(db, db_mode)
             self.assertEqual(self._snapshot(root), before_full)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX traversal permission check")
+    def test_revoke_preview_rejects_unsearchable_profile_posix(self):
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("POSIX permission check requires a non-root user")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile = root / "PRIVATE-profile"
+            empty = root / "PRIVATE-empty"
+            profile.mkdir()
+            empty.mkdir()
+            engine = root / "PRIVATE-engine"
+            engine.write_bytes(b"PRIVATE inert")
+            self._bind(profile, engine)
+
+            normal_empty = self._run(empty, "revoke-preview")
+            self.assertEqual(normal_empty.returncode, 0, normal_empty.stderr)
+            self.assertEqual(json.loads(normal_empty.stdout),
+                             {"bound": False, "sha256": DIGEST,
+                              "writes_nothing": True, "impact": IMPACT})
+            self.assertEqual(list(empty.iterdir()), [])
+
+            before = self._snapshot(root)
+            profile_mode = profile.stat().st_mode & 0o777
+            empty_mode = empty.stat().st_mode & 0o777
+            os.chmod(profile, 0o600)
+            try:
+                proc = self._run(profile, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [GENERIC.encode()])
+            finally:
+                os.chmod(profile, profile_mode)
+            self.assertEqual(self._snapshot(root), before)
+
+            os.chmod(empty, 0o600)
+            try:
+                proc = self._run(empty, "revoke-preview")
+                self._rejected(proc, root)
+                self.assertEqual(proc.stderr.splitlines(), [GENERIC.encode()])
+            finally:
+                os.chmod(empty, empty_mode)
+            self.assertEqual(self._snapshot(root), before)
+
+            still = self._run(profile, "revoke-preview")
+            self.assertEqual(still.returncode, 0, still.stderr)
+            self.assertEqual(json.loads(still.stdout),
+                             {"bound": True, "sha256": DIGEST,
+                              "writes_nothing": True, "impact": IMPACT})
+            self.assertEqual(self._snapshot(root), before)
+
 
 if __name__ == "__main__":
     unittest.main()

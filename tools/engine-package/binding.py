@@ -300,8 +300,16 @@ REVOKE_IMPACT = (
 
 def revoke_preview(profile, expected):
     db = location(profile)
-    if not os.path.lexists(db.parent):
-        author.require(not os.path.lexists(db.parent.parent / db.name), CONFLICT)
+
+    def missing(path):
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return True
+        return False
+
+    if missing(db.parent):
+        author.require(missing(db.parent.parent / db.name), CONFLICT)
         active = False
     else:
         with database(db, "check") as conn:
