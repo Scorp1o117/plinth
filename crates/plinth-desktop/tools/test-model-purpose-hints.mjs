@@ -1,7 +1,8 @@
 // Synthetic targeted regression for the OCR / image-generation purpose hints on Prepare: the library row's
 // explicit GGUF architecture (or the card's architecture before the file is on disk) must reach the Prepare
-// page in both languages, and an unknown or shared architecture must show no purpose claim. The hints are
-// display-only: the ordinary plan and start choices stay offered.
+// page exactly once in both languages, while the plan is still loading and after it loads, and an unknown or
+// shared architecture or the ambiguous-download page must show no purpose claim. The hints are display-only:
+// the ordinary plan and start choices stay offered.
 // Run: node --test tools/test-model-purpose-hints.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -16,7 +17,12 @@ const el = {
   querySelectorAll: () => [], querySelector: () => null, setAttribute() {}, closest: () => null,
 };
 let currentPlan = null;
-const bridge = async (cmd) => (cmd === 'prepare_plan' ? currentPlan : {});
+let planHold = null;
+const bridge = async (cmd) => {
+  if (cmd !== 'prepare_plan') return {};
+  if (planHold) await planHold;
+  return currentPlan;
+};
 globalThis.window = {
   addEventListener() {},
   matchMedia: () => ({ matches: false }),
@@ -41,6 +47,7 @@ const store = await import('../ui/js/store.js');
 const { S } = store;
 const LANGS = ['zh-CN', 'en'];
 const re = (text) => new RegExp(String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+const countOf = (html, text) => String(html).split(String(text)).length - 1;
 
 const plan = (file) => ({
   repo: `local/${file.name}`, file: file.name, engine: 'llama_cpp', ok: true, problems: [],
@@ -61,12 +68,13 @@ function setSelection(file) {
   S.enginesRev = 0;
   S.instance = { state: 'stopped' };
   S.hw = { volumes: [] };
-  S.downloads.clear(); S.run = null; S.planRead = null;
+  S.downloads.clear(); S.ambiguousTasks = []; S.run = null; S.planRead = null;
   S.library = [{
     id: `local/${file.name}`, repo: `local/${file.name}`, name: file.name, path: 'D:\\Plinth\\models\\local\\x',
     files: [{ ...file, id: `local/${file.name}/imported/${file.name}` }],
   }];
   currentPlan = plan(file);
+  planHold = null;
   el.innerHTML = '';
 }
 
@@ -88,7 +96,7 @@ test('the Prepare page shows the OCR and image purpose hints from an explicit GG
   }
 });
 
-test('an OCR or image library row reaches Prepare without adding a refusal or changing the offered action', async () => {
+test('an OCR or image library row renders exactly one purpose notice, before and after the plan loads', async () => {
   for (const [lang, arch, title, hint, id] of [
     ['zh-CN', 'paddleocr', 'assets.file_role_ocr', 'prepare.role_ocr_hint', 'model-purpose-ocr'],
     ['en', 'paddleocr', 'assets.file_role_ocr', 'prepare.role_ocr_hint', 'model-purpose-ocr'],
@@ -98,20 +106,51 @@ test('an OCR or image library row reaches Prepare without adding a refusal or ch
     I.setLanguage(lang);
     const file = { name: 'model.gguf', kind: 'model', gguf_arch: arch, size_gb: 1, size_bytes: 1, verdict: { level: 'slow' } };
     setSelection(file);
-    await prepare.render();
-    assert.match(el.innerHTML, new RegExp(id));
-    assert.match(el.innerHTML, re(I.t(title)), `${lang} ${arch}`);
-    assert.match(el.innerHTML, re(I.t(hint)), `${lang} ${arch}`);
-    assert.match(el.innerHTML, /data-action="prep-run"/, `${lang} ${arch}: the ordinary action stays`);
+    let release;
+    planHold = new Promise((resolve) => { release = resolve; });
+    const pending = prepare.render();
+    const loading = el.innerHTML;
+    const hintText = I.t(hint);
+    const titleText = I.t(title);
+    assert.match(loading, /data-action="prep-run"/, `${lang} ${arch}: the loading page is drawn`);
+    assert.equal(countOf(loading, `id="${id}"`), 1, `${lang} ${arch}: exactly one purpose id while the plan has not loaded`);
+    assert.equal(countOf(loading, hintText), 1, `${lang} ${arch}: one hint text while the plan has not loaded`);
+    assert.equal(countOf(loading, 'id="model-purpose-'), 1, `${lang} ${arch}: no duplicate purpose id while loading`);
+    release();
+    planHold = null;
+    await pending;
+    const loaded = el.innerHTML;
+    assert.equal(countOf(loaded, `id="${id}"`), 1, `${lang} ${arch}: exactly one purpose id after the plan loads`);
+    assert.equal(countOf(loaded, hintText), 1, `${lang} ${arch}: one hint text after the plan loads`);
+    assert.equal(countOf(loaded, 'model-purpose-'), 1, `${lang} ${arch}: exactly one purpose notice after loading`);
+    assert.equal(countOf(loaded, titleText), 1, `${lang} ${arch}: one role title after loading`);
+    assert.match(loaded, /data-action="prep-run"/, `${lang} ${arch}: the ordinary action stays`);
   }
 });
 
-test('an unknown library row keeps the ordinary Prepare page with no purpose claim', async () => {
+test('an unknown or shared architecture renders no purpose claim and keeps the ordinary action', async () => {
   for (const lang of LANGS) {
     I.setLanguage(lang);
-    setSelection({ name: 'model.gguf', kind: 'model', gguf_arch: 'future-arch', size_gb: 1, size_bytes: 1, verdict: { level: 'slow' } });
+    for (const arch of ['future-arch', 'deepseek2-ocr', 'qwen2', 'glm4', 'lumina2']) {
+      setSelection({ name: 'model.gguf', kind: 'model', gguf_arch: arch, size_gb: 1, size_bytes: 1, verdict: { level: 'slow' } });
+      await prepare.render();
+      assert.equal(countOf(el.innerHTML, 'id="model-purpose-'), 0, `${lang} ${arch}: no purpose id`);
+      assert.equal(countOf(el.innerHTML, 'model-purpose-'), 0, `${lang} ${arch}: no purpose notice`);
+      assert.match(el.innerHTML, /data-action="prep-run"/, `${lang} ${arch}: the ordinary action stays`);
+    }
+  }
+});
+
+test('the ambiguous-downloads page renders no purpose notice', async () => {
+  for (const lang of LANGS) {
+    I.setLanguage(lang);
+    setSelection({ name: 'model.gguf', kind: 'model', gguf_arch: 'paddleocr', size_gb: 1, size_bytes: 1, verdict: { level: 'slow' } });
+    S.ambiguousTasks = ['task-a', 'task-b'];
+    S.downloads.set('task-a', {});
+    S.downloads.set('task-b', {});
     await prepare.render();
-    assert.doesNotMatch(el.innerHTML, /model-purpose-/);
-    assert.match(el.innerHTML, /data-action="prep-run"/);
+    assert.match(el.innerHTML, re(I.t('prepare.multiple_tasks')));
+    assert.equal(countOf(el.innerHTML, 'id="model-purpose-'), 0, `${lang}: no purpose id on the ambiguous page`);
+    assert.equal(countOf(el.innerHTML, 'model-purpose-'), 0, `${lang}: no purpose notice on the ambiguous page`);
   }
 });

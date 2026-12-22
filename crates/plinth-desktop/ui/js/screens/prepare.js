@@ -322,7 +322,7 @@ function fileSourceLine(plan, d) {
   return th('prepare.file_fallback_line', { source, from_source: sourceName(d.fallback.from), reason: fallbackText(d.fallback.reason) });
 }
 
-export function planHtml(plan, roleFile = null) {
+export function planHtml(plan) {
   if (!plan) return '';
   // The links of the plan's own files (issue #80): model file first, companions after it, on the source
   // the plan chose. Built from what the plan already carries (repo, revision, downloads, source order),
@@ -355,7 +355,6 @@ export function planHtml(plan, roleFile = null) {
   <p class="t-meta">${th('prepare.current_source_line', { source: raw(esc(srcName)), endpoint: raw(esc(src?.endpoint || '')) })}${hfLinks.length ? ` ${t('prepare.modelscope_new_fallback')}` : ''}${hfLinks.length ? ` ${th('prepare.fallback_line', { source: raw(esc(fbName)) })}` : ''}</p>
   ${Array.isArray(plan.source_notes) && plan.source_notes.length ? `<p class="t-meta">${plan.source_notes.map((n) => esc(th('prepare.source_note_line', { from: sourceName(n.from), to: sourceName(n.to), reason: fallbackText(n.reason) }))).join(' · ')}</p>` : ''}` : ''}
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
-  ${purposeNotice(roleFile)}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
   ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
@@ -611,7 +610,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
       ${strataPackageBlock(plan)}
       ${S.planRead ? planReadBlock(S.planRead) : ''}
       ${!plan && P.loading ? planLoadingBlock() : ''}
-      ${planHtml(plan, roleFile)}
+      ${planHtml(plan)}
     </section>
   </div>
   <section class="card" aria-labelledby="h-steps"><header><h2 class="t-card" id="h-steps">${t('prepare.what_each_step_does')}</h2></header>${stepNotes(run)}</section>`;
