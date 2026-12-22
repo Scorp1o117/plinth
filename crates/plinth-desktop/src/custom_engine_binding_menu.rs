@@ -14,6 +14,10 @@
 //! and the owner token is compared by Arc identity on window destruction, so a late result from
 //! an old same-label window can never attach to or mutate the new window. Modal dialogs run on a
 //! blocking worker without holding the registry or session lock.
+//! `WindowSession` holds the read-only binding session together with the in-memory session
+//! registration holder for each main-window incarnation; retiring that incarnation clears both
+//! and advances the registration revocation watermark. Read-only confirmation still never stages
+//! or registers anything, and no registration entry is exposed yet.
 
 use std::io::Read;
 use std::path::Path;
@@ -25,6 +29,7 @@ use plinth_engines::contract::custom_binding_host::{
     HostBindingError, HostBindingOffer, HostBindingSession, HostBindingSummary, HostWindow,
     SelectionTicket,
 };
+use plinth_engines::contract::custom_binding_registration::SessionBindingRegistration;
 use plinth_engines::contract::ModelFormat;
 use plinth_runtime::cache_guard::open_local_cache_content;
 
@@ -249,6 +254,41 @@ impl<T> LifecycleCore<T> {
     }
 }
 
+/// Per-window-incarnation host state: the existing read-only binding session and the
+/// in-memory registration holder that future native registration can use directly. Both are
+/// created for the exact main-window generation and are torn down together when that window
+/// incarnation is destroyed or replaced. No registration entry exists yet and the existing
+/// read-only confirmation flow never stages or registers anything.
+pub(crate) struct WindowSession {
+    generation: u64,
+    pub(crate) host: HostBindingSession,
+    pub(crate) registration: SessionBindingRegistration,
+}
+
+impl WindowSession {
+    pub(crate) fn new(generation: u64) -> Self {
+        Self {
+            generation,
+            host: HostBindingSession::new("main"),
+            registration: SessionBindingRegistration::new("main"),
+        }
+    }
+
+    pub(crate) fn host_window(&self) -> HostWindow {
+        HostWindow::new("main", self.generation)
+    }
+
+    /// Host window destroyed/replaced: cancel any pending read-only selection/plan and clear
+    /// any staged/registered binding for this incarnation, advancing the revocation watermark
+    /// so older confirmations and offers cannot be reused. This is memory-only cleanup; it
+    /// does not authorize, persist or execute anything.
+    pub(crate) fn retire(&mut self) {
+        let window = self.host_window();
+        let _ = self.host.cancel(&window);
+        let _ = self.registration.destroy(&window);
+    }
+}
+
 #[cfg(not(test))]
 mod desktop {
     use super::*;
@@ -260,9 +300,8 @@ mod desktop {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
     struct HostOwner<R: Runtime> {
-        generation: u64,
         window: Window<R>,
-        session: Mutex<HostBindingSession>,
+        session: Mutex<WindowSession>,
         busy: AtomicBool,
     }
 
@@ -283,17 +322,15 @@ mod desktop {
         ) -> (OwnerToken, Arc<HostOwner<R>>, Option<Arc<HostOwner<R>>>) {
             let mut core = lock(&self.lifecycle);
             core.open(|token| HostOwner {
-                generation: token.generation(),
                 window,
-                session: Mutex::new(HostBindingSession::new("main")),
+                session: Mutex::new(WindowSession::new(token.generation())),
                 busy: AtomicBool::new(false),
             })
         }
 
         fn retire(&self, old: Arc<HostOwner<R>>) {
-            let host_window = HostWindow::new("main", old.generation);
             let mut session = lock(&old.session);
-            let _ = session.cancel(&host_window);
+            session.retire();
         }
 
         fn detach(&self, token: &OwnerToken) {
@@ -330,13 +367,13 @@ mod desktop {
         owner: &HostOwner<R>,
         action: impl FnOnce(&mut HostBindingSession) -> T,
     ) -> T {
-        let mut session = lock(&owner.session);
-        action(&mut session)
+        let mut state = lock(&owner.session);
+        action(&mut state.host)
     }
 
     fn invalidate_session<R: Runtime>(owner: &HostOwner<R>, host_window: &HostWindow) {
-        let mut session = lock(&owner.session);
-        let _ = session.invalidate(host_window);
+        let mut state = lock(&owner.session);
+        let _ = state.host.invalidate(host_window);
     }
 
     fn format_label(format: ModelFormat) -> String {
@@ -662,6 +699,10 @@ pub(crate) use desktop::{plugin, start_from_menu, tray_submenu};
 #[cfg(test)]
 mod tests {
     use super::*;
+    use plinth_engines::contract::custom_binding_host::ConfirmedHostBinding;
+    use plinth_engines::contract::custom_binding_registration::{
+        RegistrationConsent, SessionRegistrationError,
+    };
 
     const PEC: &str = r#"{"schema":1,"contract":"plinth.engine/v1","engine_id":"host-menu-fixture","executable":"bin/PRIVATE-REL-EXEC","args":["--model","{model}","--port","{port}"],"formats":["gguf"]}"#;
 
@@ -694,6 +735,17 @@ mod tests {
         HostWindow::new("main", 1)
     }
 
+    fn confirmation(
+        host: &mut HostBindingSession,
+        window: &HostWindow,
+        fixture: &Fixture,
+    ) -> ConfirmedHostBinding {
+        let ticket = begin_from_pec(host, window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer = complete_from_executable(host, window, ticket, &fixture.exe).unwrap();
+        host.confirm_binding(window, offer.handle, PEC, ModelFormat::Gguf)
+            .unwrap()
+    }
+
     #[test]
     fn lifecycle_core_tracks_generation_and_same_label_reopen() {
         let mut core: LifecycleCore<u64> = LifecycleCore::new();
@@ -723,6 +775,218 @@ mod tests {
         assert_eq!(*o3, 30u64);
         assert!(old.is_none());
         assert!(!core.is_current(&t1) && core.is_current(&t3));
+    }
+
+    #[test]
+    fn window_session_read_only_confirmation_never_registers_and_retire_clears_pending() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+        let ticket =
+            begin_from_pec(&mut state.host, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let offer =
+            complete_from_executable(&mut state.host, &window, ticket, &fixture.exe).unwrap();
+        let confirmed = confirm_from_pec(
+            &mut state.host,
+            &window,
+            offer.handle,
+            ModelFormat::Gguf,
+            &fixture.pec,
+        )
+        .unwrap();
+        assert_eq!(confirmed, offer.summary);
+        assert!(!confirmed.registered);
+        assert_eq!(
+            state.registration.registered(&window).unwrap(),
+            None,
+            "read-only confirmation must not stage or register a session binding"
+        );
+        assert!(state.host.offer(&window).is_none());
+
+        // A pending read-only plan is cleared when the window incarnation is retired.
+        let ticket =
+            begin_from_pec(&mut state.host, &window, ModelFormat::Gguf, &fixture.pec).unwrap();
+        let _offer =
+            complete_from_executable(&mut state.host, &window, ticket, &fixture.exe).unwrap();
+        assert!(state.host.offer(&window).is_some());
+        state.retire();
+        assert!(state.host.offer(&window).is_none());
+        assert_eq!(
+            state.registration.registered(&window),
+            Err(SessionRegistrationError::WindowDestroyed)
+        );
+    }
+
+    #[test]
+    fn window_session_destroy_clears_active_registration_and_expires_old_confirmations() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut state = WindowSession::new(1);
+        let window = state.host_window();
+        let confirmed = confirmation(&mut state.host, &window, &fixture);
+        let staged = state.registration.prepare(confirmed).unwrap();
+        let registered = state
+            .registration
+            .register(&window, staged, RegistrationConsent::Explicit)
+            .unwrap();
+        assert!(registered.registered);
+        assert!(registered.trust_external);
+        assert!(!registered.persistent);
+        assert!(!registered.authorized);
+        assert!(!registered.executed);
+        assert!(!registered.started);
+        assert!(!registered.loadable);
+
+        let pre_destroy = confirmation(&mut state.host, &window, &fixture);
+        state.retire();
+        assert_eq!(
+            state.registration.registered(&window),
+            Err(SessionRegistrationError::WindowDestroyed)
+        );
+        assert_eq!(
+            state.registration.prepare(pre_destroy),
+            Err(SessionRegistrationError::ExpiredConfirmation)
+        );
+        assert_eq!(
+            state
+                .registration
+                .register(&window, staged, RegistrationConsent::Explicit),
+            Err(SessionRegistrationError::WindowDestroyed)
+        );
+        assert_eq!(
+            state.registration.cancel(&window, staged),
+            Err(SessionRegistrationError::WindowDestroyed)
+        );
+        state.retire();
+    }
+
+    #[test]
+    fn same_label_reopen_fresh_window_session_and_late_callbacks_are_isolated() {
+        let fixture = Fixture::new(PEC, b"inert-executable");
+        let mut core: LifecycleCore<std::sync::Mutex<WindowSession>> = LifecycleCore::new();
+        let (token1, owner1, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        assert!(replaced.is_none());
+        let old_window;
+        let old_offer;
+        let old_confirmation;
+        {
+            let mut state = owner1.lock().unwrap();
+            old_window = state.host_window();
+            assert_eq!(old_window.generation(), 1);
+            let old_confirm = confirmation(&mut state.host, &old_window, &fixture);
+            old_confirmation = confirmation(&mut state.host, &old_window, &fixture);
+            old_offer = state.registration.prepare(old_confirm).unwrap();
+            assert_eq!(state.registration.registered(&old_window).unwrap(), None);
+        }
+
+        // The replacement same-label webview attaches before an old Destroyed callback;
+        // the registry retires the replaced owner exactly as HostRegistry::attach does.
+        let (token2, owner2, replaced) = core.open(|token| {
+            std::sync::Mutex::new(WindowSession::new(token.generation()))
+        });
+        let old = replaced.expect("same-label reopen returns the replaced owner");
+        old.lock().unwrap().retire();
+        assert!(!core.is_current(&token1));
+        assert!(core.is_current(&token2));
+        assert!(core.close(&token1).is_none());
+        assert!(core.is_current(&token2));
+
+        {
+            let mut old_state = owner1.lock().unwrap();
+            assert_eq!(
+                old_state.registration.registered(&old_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(
+                old_state.registration.register(
+                    &old_window,
+                    old_offer,
+                    RegistrationConsent::Explicit
+                ),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(
+                old_state.registration.cancel(&old_window, old_offer),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(
+                old_state.registration.prepare(old_confirmation),
+                Err(SessionRegistrationError::ExpiredConfirmation)
+            );
+            old_state.retire();
+        }
+
+        let new_window;
+        {
+            let mut state = owner2.lock().unwrap();
+            new_window = state.host_window();
+            assert_eq!(new_window.generation(), 2);
+            assert_eq!(state.registration.registered(&new_window).unwrap(), None);
+            let fresh = confirmation(&mut state.host, &new_window, &fixture);
+            let staged = state.registration.prepare(fresh).unwrap();
+            assert_eq!(
+                state.registration.register(
+                    &new_window,
+                    old_offer,
+                    RegistrationConsent::Explicit
+                ),
+                Err(SessionRegistrationError::WrongSession)
+            );
+            assert_eq!(
+                state.registration.cancel(&new_window, old_offer),
+                Err(SessionRegistrationError::WrongSession)
+            );
+            assert_eq!(
+                state.registration.revoke(&old_window),
+                Err(SessionRegistrationError::StaleWindow)
+            );
+            let registered = state
+                .registration
+                .register(&new_window, staged, RegistrationConsent::Explicit)
+                .unwrap();
+            assert!(registered.registered);
+        }
+
+        // Late old-generation callbacks after the new window has registered cannot reach it.
+        {
+            let mut old_state = owner1.lock().unwrap();
+            assert_eq!(
+                old_state.registration.register(
+                    &old_window,
+                    old_offer,
+                    RegistrationConsent::Explicit
+                ),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(
+                old_state.registration.cancel(&old_window, old_offer),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(
+                old_state.registration.revoke(&old_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+            assert_eq!(old_state.registration.destroy(&old_window), Ok(()));
+        }
+        let still_registered = owner2
+            .lock()
+            .unwrap()
+            .registration
+            .registered(&new_window)
+            .unwrap()
+            .expect("new generation keeps its registration");
+        assert!(still_registered.registered);
+
+        let closed = core.close(&token2).expect("current window owner closes");
+        {
+            let mut closed_state = closed.lock().unwrap();
+            closed_state.retire();
+            assert_eq!(
+                closed_state.registration.registered(&new_window),
+                Err(SessionRegistrationError::WindowDestroyed)
+            );
+        }
     }
 
     #[test]
