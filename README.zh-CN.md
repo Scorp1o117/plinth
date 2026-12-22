@@ -174,6 +174,18 @@ ID 且都 `loaded:true`——请求时从那里选择对应实例 ID——显式
 自动改投 `beta`；`beta`/`beta-chat` 继续应答。读取同一个文件并不表示它们共用内存或零额外资源：它们是两个独立引擎
 进程/端口，各有自己的内存与上下文开销。这仅覆盖官方 v0.2.0 本地 llama.cpp CPU，不保证 GPU 或其他引擎。
 
+**正常重启网关。** 用非默认库时，每条 `plinth instance` 命令都要带同一个 `--library <目录>`（或设置
+`PLINTH_LIBRARY`）；`plinth stop` 不读库，而是用 `--url` 指向同一个网关。先正常停止每个实例，再停止网关：
+`plinth instance stop alpha --library <目录>`、`plinth instance stop beta --library <目录>`、
+`plinth stop --url http://127.0.0.1:<网关端口>`。然后在终端前台运行
+`plinth serve --instances --library <目录> --listen 127.0.0.1:<网关端口>`，后续命令另开终端执行。手动启动任何
+实例之前先看 `/v1/models`：同库重启后定义和别名仍然列出，`alpha`、`alpha-chat`、`beta`、`beta-chat` 全部
+`loaded:false`；点名这些 ID 的请求返回 503 `instance_not_running`，alias 分别对应 `alpha` 或 `beta`，不会被
+路由到另一个实例。然后只启动一个实例：`plinth instance start alpha --library <目录>`。在记录的官方 v0.2.0
+本地 llama.cpp CPU 检查中，`alpha`/`alpha-chat` 变为 `loaded:true` 并能应答，而 `beta`/`beta-chat` 仍为
+`loaded:false`、`beta` 仍停止（请求返回 503、alias `beta`）。这仅覆盖上面的“先停全部实例、再停网关、同库重启”
+正常情况，不代表运行中重启网关、崩溃恢复或其他引擎的自动行为。
+
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。

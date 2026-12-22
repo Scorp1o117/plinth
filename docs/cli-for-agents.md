@@ -349,6 +349,19 @@ answered 200 with model `beta-chat`. The same file does not mean shared memory o
 engine processes/ports with their own memory/context footprint. This was observed on the official v0.2.0 local
 llama.cpp CPU instances above, not a GPU or all-engine guarantee.
 
+**Restarting the gateway normally (local llama.cpp CPU, official v0.2.0 check).** For a non-default library, pass the
+same `--library <dir>` (or set `PLINTH_LIBRARY`) to every `plinth instance` command; `plinth stop` uses the gateway URL
+instead. Stop each instance normally, then stop the gateway: `plinth instance stop alpha --library <dir>`,
+`plinth instance stop beta --library <dir>`, `plinth stop --url http://127.0.0.1:<gateway-port>`. Start
+`plinth serve --instances --library <dir> --listen 127.0.0.1:<gateway-port>` in the foreground and run the next
+commands in another terminal. Before manually starting any instance, the same library still lists the definitions
+and aliases; `/v1/models` shows `alpha`, `alpha-chat`, `beta`, `beta-chat` all `loaded:false`, and requests naming any
+of them return 503 `instance_not_running` with alias `alpha` or `beta` and are not routed to the other instance. Then
+explicitly start only one: `plinth instance start alpha --library <dir>`. In the recorded check,
+`alpha`/`alpha-chat` became `loaded:true` and answered, while `beta`/`beta-chat` stayed `loaded:false` and `beta`
+stayed stopped (503 with alias `beta`). This covers only the normal stop-all-instances-then-gateway restart above, not
+restarting a gateway while instances run, crash recovery, or other engines' automatic behavior.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until
