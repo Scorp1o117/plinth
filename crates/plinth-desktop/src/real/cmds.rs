@@ -1040,7 +1040,26 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
-// Credential-only commands. Keep the API key out of settings patches, events and logs.
+// A window label and the current window handle are not proof of the originating WebView. The lifecycle-bound
+// HostTurns API requires a host-owned Window token that an IPC argument cannot provide, so these commands fail closed.
+#[tauri::command]
+pub async fn byok_prepare_turn(window: tauri::WebviewWindow, req: super::byok::Draft) -> R<String> {
+    let _ = (window, req);
+    Err(super::byok::CALLER_UNVERIFIED.into())
+}
+
+#[tauri::command]
+pub async fn byok_cancel_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<bool> {
+    let _ = (window, req);
+    Err(super::byok::CALLER_UNVERIFIED.into())
+}
+
+#[tauri::command]
+pub async fn byok_review_turn(window: tauri::WebviewWindow, req: super::byok::Ticket) -> R<String> {
+    let _ = (window, req);
+    Err(super::byok::CALLER_UNVERIFIED.into())
+}
+
 #[tauri::command]
 pub async fn byok_get() -> R<Option<super::byok::Profile>> {
     super::byok::current().map_err(String::from)

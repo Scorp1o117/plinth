@@ -3,7 +3,31 @@ use super::super::{remove, save, KeyRef, Save, INVALID};
 use super::*;
 use plinth_runtime::secrets::MemorySecrets;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Condvar;
 use std::net::{TcpListener, TcpStream};
+
+// Compatibility adapter for the original #424 callback fixtures only.
+impl Turn<'_> {
+    fn send<Wait>(
+        self,
+        confirm: impl FnOnce(&str, &str, &str) -> bool,
+        post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
+    ) -> Result<String>
+    where
+        Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
+    {
+        let decision = || confirm(&self.endpoint, &self.target.model, &self.text);
+        drop(self.current()?);
+        if Instant::now() >= self.expires {
+            return Err(STALE);
+        }
+        if !decision() {
+            return Err(CANCELLED);
+        }
+        self.send_verified(|doc| Some(doc.units.clone()), post_once)
+    }
+}
 
 const KEY: &str = "synthetic-turn-530-only";
 const TEXT: &str = "  本次文本\nonly  ";
@@ -295,4 +319,1119 @@ fn registered_and_short_active_secrets_never_reach_answers_or_errors() {
         );
         assert!(matches!(late, Err(STALE)));
     });
+}
+
+#[test]
+fn desktop_ticket_binds_one_native_question_and_reports_handoff() {
+    use super::super::{Draft, Ticket};
+    assert!(serde_json::from_value::<Draft>(json!({
+        "keyRef": "x", "text": TEXT, "baseUrl": "https://other.invalid"
+    })).is_err());
+    assert!(serde_json::from_value::<Ticket>(json!({"id":"x", "confirmed":true})).is_err());
+    fixture(|session, target, _| {
+        let bridge = Bridge { session, slot: Mutex::default() };
+        let draft = |key_ref: String| Draft { key_ref, text: TEXT.into() };
+        assert_eq!(bridge.stage(draft(target.key_ref.clone()), "http".into()), Err(FAILED));
+        let req = Save {
+            base_url: "https://example.invalid/team/v1".into(),
+            model: target.model,
+            api_key: KEY.into(),
+            previous_ref: Some(target.key_ref),
+        };
+        let profile = session.locked(|store| save(store, req, "b".repeat(43))).unwrap();
+        let stage = |id: &str| bridge.stage(draft(profile.key_ref.clone()), id.into()).unwrap();
+        let abandoned = stage("abandoned");
+        bridge.expire(&abandoned);
+        assert!(bridge.take(&abandoned).is_err());
+        let first = stage("first");
+        bridge.expire(&abandoned);
+        let turn = bridge.take(&first).unwrap();
+        assert!(bridge.take(&first).is_err());
+        assert_eq!(turn.send(|url, model, text| {
+            assert_eq!((url, model, text), ("https://example.invalid/team/v1/chat/completions", "Model-A", TEXT));
+            assert!(!bridge.cancel(&first).unwrap());
+            true
+        }, never), Err(CANCELLED));
+        let next = stage("next");
+        assert!(bridge.cancel(&first).unwrap());
+        let turn = bridge.take(&next).unwrap();
+        assert_eq!(turn.send(|_, _, _| true, |_, _, _| Ok(|| {
+            assert!(bridge.cancel(&next).unwrap());
+            Ok((200, answer("late").into_bytes()))
+        })), Err(CANCELLED));
+        let last = stage("last");
+        let turn = bridge.take(&last).unwrap();
+        session.locked(|store| remove(store, KeyRef { key_ref: profile.key_ref.clone() })).unwrap();
+        assert_eq!(turn.send(|_, _, _| true, never), Err(STALE));
+    });
+}
+
+#[test]
+fn clipped_prompt_must_not_authorize_hidden_tail() {
+    use super::super::Draft;
+    fixture(|session, target, _| {
+        let profile = session.locked(|store| save(store, Save {
+            base_url: "https://synthetic.invalid/v1".into(), model: target.model,
+            api_key: KEY.into(), previous_ref: Some(target.key_ref),
+        }, "b".repeat(43))).unwrap();
+        let bridge = Bridge { session, slot: Mutex::default() };
+        let text = "演示😼\n".repeat(16000) + "SYNTHETIC-HIDDEN-END";
+        let prepare = |id: &str| {
+            let id = bridge.stage(Draft {
+                key_ref: profile.key_ref.clone(),
+                text: text.clone(),
+            }, id.into()).unwrap();
+            let turn = bridge.take(&id).unwrap();
+            assert!(bridge.take(&id).is_err());
+            turn
+        };
+        // Keep the original fault injection size independent of the current layout.
+        let url = "https://synthetic.invalid/v1/chat/completions";
+        let model = "Model-A";
+        let old = format!("POST {url}\n模型 / Model: {model:?}\n单条文本 / Only this text: {text:?}\n\n交接后无法撤回。Once handed off, this cannot be recalled.");
+        let legacy = confirmation::Document { units: old.encode_utf16().collect() };
+        assert_eq!(legacy.units.len(), 96169);
+        assert!(!legacy.matches(&legacy.units[..4096]));
+        assert!(legacy.matches(&legacy.units));
+        assert_eq!(prepare("clip").send_verified(|doc| {
+            assert!(doc.units.len() > 4096);
+            Some(doc.units[..4096].to_vec())
+        }, never), Err(CANCELLED));
+        assert_eq!(prepare("tail").send_verified(|doc| {
+            let mut data = doc.units.clone();
+            let pos = data.iter().rposition(|&u| u == b'H' as u16).unwrap();
+            data[pos] = b'X' as u16;
+            Some(data)
+        }, never), Err(CANCELLED));
+        assert_eq!(prepare("refuse").send_verified(|_| None, never), Err(CANCELLED));
+        assert_eq!(prepare("cancel").send_verified(|doc| {
+            assert!(!bridge.cancel("cancel").unwrap());
+            Some(doc.units.clone())
+        }, never), Err(CANCELLED));
+        let mut expired = prepare("expiry");
+        expired.expires = Instant::now();
+        assert_eq!(expired.send_verified(|_| panic!("expired"), never), Err(STALE));
+        let result = prepare("full").send_verified(|doc| {
+            let visible = String::from_utf16(&doc.units).unwrap();
+            assert!(visible.starts_with(&format!("POST {url}\r\n")));
+            assert!(visible.contains(model) && visible.contains("SYNTHETIC-HIDDEN-END"));
+            Some(doc.units.clone())
+        }, |endpoint, _, bytes| {
+            assert_eq!(endpoint, url);
+            let body: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(body["messages"], json!([{"role":"user","content":text}]));
+            Ok(|| Ok((200, answer("ok").into_bytes())))
+        });
+        assert_eq!(result, Ok("ok".into()));
+        assert_eq!(prepare("late").send_verified(|doc| Some(doc.units.clone()), |_, _, _| Ok(|| {
+            assert!(bridge.cancel("late").unwrap());
+            Ok((200, answer("late").into_bytes()))
+        })), Err(CANCELLED));
+        assert_eq!(prepare("revoked").send_verified(|doc| {
+            session.locked(|store| remove(store, KeyRef { key_ref: profile.key_ref.clone() })).unwrap();
+            Some(doc.units.clone())
+        }, never), Err(STALE));
+    });
+}
+
+#[test]
+fn confirmation_keeps_line_endings_and_unicode_distinct() {
+    let display = |text: &str| confirmation::Document::new("https://synthetic.invalid", "模型", text);
+    assert!(display("before\0after").is_none());
+    let inputs = ["\n", "\r\n", "\r", "\\n", "\\r\n", "e\u{301}", "é", "🙃\n尾", "尾\u{202e}"];
+    for (i, text) in inputs.iter().enumerate() {
+        let doc = display(text).unwrap();
+        assert!(!doc.units.contains(&0));
+        let rendered = String::from_utf16(&doc.units).unwrap();
+        assert!(!rendered.replace("\r\n", "").contains(['\n','\r','\u{202e}']));
+        for other in &inputs[..i] {
+            assert!(!doc.matches(&display(other).unwrap().units));
+        }
+    }
+}
+
+// Supply the complete expected UTF-16 control
+// readback independently of Document::new and inspect the real serialized bytes
+// at the transport boundary, without opening an HTTPS connection.
+#[test]
+fn confirmed_snapshot_matches_the_only_wire_message() {
+    use super::super::Draft;
+
+    fixture(|session, initial, _| {
+        let bridge = Bridge {
+            session,
+            slot: Mutex::default(),
+        };
+        let url = "https://synthetic.invalid/team/%E7%94%B2/v1/chat/completions";
+        let model = "模型/甲-\"A\"";
+        let long = "多字节😼".repeat(12000);
+        let text = format!("  首行\r\n\n制表\t与字面\\n、\"引号\"\r末段\n{long}尾甲  \n");
+        // CR is quoted, LF becomes a control line break. Neither transformation
+        // belongs in the outgoing JSON string.
+        let receipt: Vec<u16> = format!(
+            "POST {url}\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n\
+             {}首行\\r\r\n\r\n制表\\t与字面\\\\n、\\\"引号\\\"\\r末段\r\n{long}尾甲  \r\n\r\n--- 全文结束 / END ---",
+            "  "
+        )
+        .encode_utf16()
+        .collect();
+        let replace = |previous_ref: String, id: char, base: &str, name: &str| {
+            let req = Save {
+                base_url: base.into(),
+                model: name.into(),
+                api_key: KEY.into(),
+                previous_ref: Some(previous_ref),
+            };
+            session
+                .locked(|store| save(store, req, id.to_string().repeat(43)))
+                .unwrap()
+        };
+        let prepare = |profile: &Profile, ticket: &str, content: &str| {
+            let draft = Draft {
+                key_ref: profile.key_ref.clone(),
+                text: content.into(),
+            };
+            let id = bridge.stage(draft, ticket.into()).unwrap();
+            bridge.take(&id).unwrap()
+        };
+        let base = "https://SYNTHETIC.invalid:443/team/甲/v1/";
+        let profile = replace(initial.key_ref, 'b', base, model);
+        let approve = |doc: &confirmation::Document| {
+            assert!(
+                doc.units == receipt,
+                "unexpected destination, model or message in the control"
+            );
+            Some(receipt.clone())
+        };
+        let check_post = |endpoint: &str, key: &str, bytes: &[u8]| {
+            assert_eq!(endpoint, url);
+            assert!(key == KEY);
+            let body: Value = serde_json::from_slice(bytes).unwrap();
+            assert!(
+                body == json!({
+                    "model": model, "stream": false,
+                    "messages": [{"role": "user", "content": text}]
+                }),
+                "confirmed message and serialized body differ"
+            );
+        };
+        let sent = prepare(&profile, "send", &text).send_verified(approve, |endpoint, key, bytes| {
+            check_post(endpoint, key, bytes);
+            Ok(|| Ok((200, answer("ok").into_bytes())))
+        });
+        assert_eq!(sent, Ok("ok".into()));
+        assert!(bridge.take("send").is_err());
+
+        // An otherwise identical receipt cannot authorize even one changed field.
+        let replay = |_: &confirmation::Document| Some(receipt.clone());
+        let changed = prepare(&profile, "tail", &text.replace("尾甲", "尾乙"));
+        assert_eq!(changed.send_verified(replay, never), Err(CANCELLED));
+        let other = replace(profile.key_ref, 'c', base, "模型/乙-\"A\"");
+        assert_eq!(
+            prepare(&other, "model", &text).send_verified(replay, never),
+            Err(CANCELLED)
+        );
+        let other = replace(other.key_ref, 'd', "https://synthetic.invalid/team/乙/v1/", model);
+        assert_eq!(
+            prepare(&other, "url", &text).send_verified(replay, never),
+            Err(CANCELLED)
+        );
+
+        let current = replace(other.key_ref, 'e', base, model);
+        let cancelled = prepare(&current, "cancel", &text).send_verified(
+            |doc| {
+                let readback = approve(doc);
+                assert!(!bridge.cancel("cancel").unwrap());
+                readback
+            },
+            never,
+        );
+        assert_eq!(cancelled, Err(CANCELLED));
+        // Even a rebind with identical public fields retires the old response.
+        let mut rebound = None;
+        let late = prepare(&current, "late", &text).send_verified(approve, |endpoint, key, bytes| {
+            check_post(endpoint, key, bytes);
+            Ok(|| {
+                rebound = Some(replace(current.key_ref, 'f', base, model));
+                Ok((200, answer("must not surface").into_bytes()))
+            })
+        });
+        assert_eq!(late, Err(STALE));
+        let active = rebound.unwrap();
+        let revoked = prepare(&active, "revoke", &text).send_verified(
+            |doc| {
+                let readback = approve(doc);
+                session
+                    .locked(|store| {
+                        remove(
+                            store,
+                            KeyRef {
+                                key_ref: active.key_ref,
+                            },
+                        )
+                    })
+                    .unwrap();
+                readback
+            },
+            never,
+        );
+        assert_eq!(revoked, Err(STALE));
+    });
+}
+
+fn lifecycle_session() -> (tempfile::TempDir, Arc<Session>, Profile) {
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/turn-lifecycle").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://synthetic.invalid/v1".into(),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    (dir, session, profile)
+}
+
+fn turn_draft(profile: &Profile) -> super::super::Draft {
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }
+}
+
+fn approve_units(_: usize, doc: &[u16], live: Live) -> Option<Vec<u16>> {
+    assert!(live());
+    Some(doc.to_vec())
+}
+
+fn approve_listing(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec<u16>> {
+    assert!(live());
+    Some(doc.to_vec())
+}
+
+#[test]
+fn host_turns_require_verified_owner_token() {
+    type HostPresenter = fn(usize, &[u16], Live) -> Option<Vec<u16>>;
+    fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<HostTurns<HostPresenter>>();
+    assert_send_sync::<Arc<HostTurns<HostPresenter>>>();
+
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!main.owner.same(&forged));
+    assert!(host.stage(&forged, turn_draft(&profile), "forged-stage".into()).is_err());
+    assert!(host.review_with(&forged, "any", never).is_err());
+    assert!(host.cancel(&forged, "any").is_err());
+    assert!(host.close(&forged).is_err());
+    assert_eq!(*session.generation.borrow(), 0);
+    host.stage(&main.owner, turn_draft(&profile), "owner-only".into()).unwrap();
+    assert_eq!(
+        host.review_with(&main.owner, "owner-only", |_, _, _| Ok(|| Ok((200, answer("ok").into_bytes())))),
+        Ok("ok".into())
+    );
+    assert_unauthorized_stage_does_not_change_existing_turn();
+}
+
+#[test]
+fn host_turns_same_label_replacement_revokes_old_ticket() {
+    let (_old_dir, old_session, old_profile) = lifecycle_session();
+    let (_new_dir, new_session, new_profile) = lifecycle_session();
+    let mut current = None;
+    let old_main = Main::attach(&mut current, "main", "main", 42, || old_session.clone()).unwrap();
+    let old_host = HostTurns::new(old_main.clone(), approve_units);
+    old_host.stage(&old_main.owner, turn_draft(&old_profile), "old".into()).unwrap();
+    let old_generation = *old_session.generation.borrow();
+    let new_generation = *new_session.generation.borrow();
+
+    let new_main = Main::attach(&mut current, "main", "main", 42, || new_session.clone()).unwrap();
+    assert!(old_main.owner.destroyed());
+    assert!(!new_main.owner.destroyed());
+    assert_eq!(*old_session.generation.borrow(), old_generation + 1);
+    assert_eq!(*new_session.generation.borrow(), new_generation);
+    let new_host = HostTurns::new(new_main.clone(), approve_units);
+
+    assert!(old_host.review_with(&old_main.owner, "old", never).is_err());
+    assert!(old_host.cancel(&old_main.owner, "old").is_err());
+    assert!(old_host.stage(&old_main.owner, turn_draft(&old_profile), "again".into()).is_err());
+    assert!(new_host.review_with(&new_main.owner, "old", never).is_err());
+    assert!(new_host.cancel(&new_main.owner, "old").is_err());
+    assert!(new_host.stage(&old_main.owner, turn_draft(&new_profile), "cross".into()).is_err());
+    assert!(old_host.stage(&new_main.owner, turn_draft(&old_profile), "cross".into()).is_err());
+    new_host.stage(&new_main.owner, turn_draft(&new_profile), "new".into()).unwrap();
+    assert!(old_host.review_with(&old_main.owner, "new", never).is_err());
+
+    let generation = *new_session.generation.borrow();
+    old_host.destroy();
+    old_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation);
+    assert_eq!(
+        new_host.review_with(&new_main.owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    let generation = *new_session.generation.borrow();
+    new_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation + 1);
+    new_main.destroy();
+    assert_eq!(*new_session.generation.borrow(), generation + 1);
+}
+
+#[test]
+fn host_turns_tray_hide_cancel_close_and_destroy() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+
+    // Hiding to the tray does not destroy the WebView: no lifecycle destroy happens and the ticket stays usable.
+    host.stage(&owner, turn_draft(&profile), "tray".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!owner.destroyed());
+    assert_eq!(
+        host.review_with(&owner, "tray", |_, _, _| Ok(|| Ok((200, answer("tray-ok").into_bytes())))),
+        Ok("tray-ok".into())
+    );
+    assert_eq!(*session.generation.borrow(), generation);
+
+    host.stage(&owner, turn_draft(&profile), "cancel".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!host.cancel(&owner, "cancel").unwrap());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(host.review_with(&owner, "cancel", never).is_err());
+    assert!(host.cancel(&owner, "cancel").is_err());
+
+    host.stage(&owner, turn_draft(&profile), "close".into()).unwrap();
+    let generation = *session.generation.borrow();
+    host.close(&owner).unwrap();
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(!owner.destroyed());
+    assert!(host.stage(&owner, turn_draft(&profile), "after-close".into()).is_err());
+    assert!(host.review_with(&owner, "close", never).is_err());
+    assert!(host.cancel(&owner, "close").is_err());
+    assert!(host.close(&owner).is_err());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let main2 = Main::attach(&mut None, "main", "main", 42, || session2.clone()).unwrap();
+    let host2 = HostTurns::new(main2.clone(), approve_units);
+    host2.stage(&main2.owner, turn_draft(&profile2), "destroyed".into()).unwrap();
+    let generation = *session2.generation.borrow();
+    main2.destroy();
+    assert!(main2.owner.destroyed());
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    assert!(host2.review_with(&main2.owner, "destroyed", never).is_err());
+    assert!(host2.stage(&main2.owner, turn_draft(&profile2), "again".into()).is_err());
+    assert!(host2.cancel(&main2.owner, "destroyed").is_err());
+}
+
+#[test]
+fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presenter_main = main.clone();
+    let host = HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
+        assert!(live());
+        presenter_main.destroy();
+        assert!(!live());
+        Some(doc.to_vec())
+    });
+    host.stage(&owner, turn_draft(&profile), "confirm".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "confirm", never), Err(CANCELLED));
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(host.cancel(&owner, "confirm").is_err());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let main2 = Main::attach(&mut None, "main", "main", 42, || session2.clone()).unwrap();
+    let host2 = HostTurns::new(main2.clone(), approve_units);
+    host2.stage(&main2.owner, turn_draft(&profile2), "late".into()).unwrap();
+    let waiter_main = main2.clone();
+    let result = host2.review_with(&main2.owner, "late", move |_, _, _| {
+        Ok(move || {
+            waiter_main.destroy();
+            Ok((200, answer("late-reply").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert!(main2.owner.destroyed());
+
+    let (_dir3, session3, profile3) = lifecycle_session();
+    let main3 = Main::attach(&mut None, "main", "main", 42, || session3.clone()).unwrap();
+    let host3 = Arc::new(HostTurns::new(main3.clone(), approve_units));
+    host3.stage(&main3.owner, turn_draft(&profile3), "cancel-late".into()).unwrap();
+    let owner3 = main3.owner.clone();
+    let cancel_host = host3.clone();
+    let result = host3.review_with(&main3.owner, "cancel-late", move |_, _, _| {
+        Ok(move || {
+            assert!(cancel_host.cancel(&owner3, "cancel-late").unwrap());
+            Ok((200, answer("late-cancel").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert_failed_replacement_blocks_old_confirmation();
+}
+
+#[test]
+fn host_turns_and_listing_tickets_are_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let mut turn_current = None;
+    let turn_main = Main::attach(&mut turn_current, "main", "main", 42, || turn_session.clone()).unwrap();
+    assert!(!listing_main.owner.same(&turn_main.owner));
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let turn = HostTurns::new(turn_main.clone(), approve_units);
+
+    listing.stage(&listing_profile.key_ref, "list-ticket".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-ticket".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+
+    assert!(turn.review_with(&turn_main.owner, "list-ticket", never).is_err());
+    assert!(listing.cancel("turn-ticket").is_err());
+    assert!(!turn.cancel(&turn_main.owner, "turn-ticket").unwrap());
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+
+    listing.cancel("list-ticket").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+
+    listing.stage(&listing_profile.key_ref, "list-2".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-2".into()).unwrap();
+    let listing_before = *listing_session.generation.borrow();
+    let turn_before = *turn_session.generation.borrow();
+    assert_eq!(
+        turn.review_with(&turn_main.owner, "turn-2", |_, _, _| Ok(|| Ok((200, answer("turn-only").into_bytes())))),
+        Ok("turn-only".into())
+    );
+    assert_eq!(*listing_session.generation.borrow(), listing_before);
+    assert_eq!(*turn_session.generation.borrow(), turn_before);
+    listing.cancel("list-2").unwrap();
+
+    listing.stage(&listing_profile.key_ref, "list-3".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "turn-3".into()).unwrap();
+    let listing_before = *listing_session.generation.borrow();
+    let turn_before = *turn_session.generation.borrow();
+    turn_main.destroy();
+    assert_eq!(*turn_session.generation.borrow(), turn_before + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_before);
+    listing.cancel("list-3").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_before + 1);
+    assert!(turn.review_with(&turn_main.owner, "turn-3", never).is_err());
+    assert_failed_replacement_keeps_listing_isolated();
+}
+
+const SUMMARY: &str = "  本地摘要：仅这一段。\n第二行稍长  ";
+const HISTORY: &str = "HISTORY-MUST-NOT-APPEAR";
+const DRAFT: &str = "UNSENT-DRAFT-MUST-NOT-APPEAR";
+
+fn summary_draft(profile: &Profile, text: &str) -> super::super::Draft {
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: text.into() }
+}
+
+#[test]
+fn host_turns_native_presenter_binds_one_selected_summary_and_owner() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let p_calls = calls.clone();
+    let p_seen = seen.clone();
+    let presenter = move |owner: usize, units: &[u16], live: Live| {
+        p_calls.fetch_add(1, Ordering::SeqCst);
+        let p_seen = p_seen.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let rendered = String::from_utf16(&doc.units).unwrap();
+            assert!(!rendered.contains(KEY));
+            *p_seen.lock().unwrap() = vec![rendered];
+            Some(doc.units.clone())
+        })
+    };
+    let host = HostTurns::new(main.clone(), presenter);
+    let _native_typed: HostTurns<fn(usize, &[u16], Live) -> Option<Vec<u16>>> = HostTurns::new_native(main.clone());
+    let never_show = |_: usize, _: &confirmation::Document, _: Live| -> Option<Vec<u16>> { panic!("dialog opened") };
+    assert!(presenter::confirm_with(42, &[b'x' as u16], Arc::new(|| false), never_show).is_none());
+    assert!(presenter::confirm_with(0, &[b'x' as u16], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::confirm_with(42, &[], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::confirm_with(42, &[0], Arc::new(|| true), never_show).is_none());
+    assert!(presenter::native(0, &[b'x' as u16], Arc::new(|| false)).is_none());
+    assert!(presenter::native(42, &[b'x' as u16], Arc::new(|| false)).is_none());
+
+    let forged = Window::main("main", 42).unwrap();
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "summary".into()).unwrap();
+    let before = *session.generation.borrow();
+    assert!(host.review_with(&forged, "summary", never).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(*session.generation.borrow(), before);
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let post_calls = posts.clone();
+    let post_bodies = bodies.clone();
+    let result = host.review_with(&owner, "summary", move |endpoint, key, body| {
+        assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+        assert_eq!(key, KEY);
+        post_calls.fetch_add(1, Ordering::SeqCst);
+        post_bodies.lock().unwrap().push(body.to_vec());
+        Ok(|| Ok((200, answer("synthetic-ok").into_bytes())))
+    });
+    assert_eq!(result, Ok("synthetic-ok".into()));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    let docs = seen.lock().unwrap();
+    assert_eq!(docs.len(), 1);
+    let expected = "POST https://synthetic.invalid/v1/chat/completions\r\n模型 / Model: \"Model-A\"\r\n单条文本 / Only this text:\r\n  本地摘要：仅这一段。\r\n第二行稍长  \r\n--- 全文结束 / END ---";
+    assert_eq!(docs[0], expected);
+    assert!(!docs[0].contains(HISTORY) && !docs[0].contains(DRAFT) && !docs[0].contains(KEY));
+    drop(docs);
+    let body: Value = serde_json::from_slice(&bodies.lock().unwrap()[0]).unwrap();
+    assert_eq!(body, json!({
+        "model": "Model-A", "stream": false,
+        "messages": [{"role": "user", "content": SUMMARY}]
+    }));
+    assert_eq!(host.review_with(&owner, "summary", never), Err(STALE));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn host_turns_native_presenter_rejects_cancel_tamper_and_window_loss() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let mode = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let destroy_main = main.clone();
+    let m = mode.clone();
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let mode = m.load(Ordering::SeqCst);
+        let destroy_main = destroy_main.clone();
+        presenter::confirm_with(owner, units, live, move |_owner, doc, live| match mode {
+            0 => None,
+            1 => {
+                let mut tampered = doc.units.clone();
+                tampered[0] = b'X' as u16;
+                Some(tampered)
+            }
+            2 => {
+                destroy_main.destroy();
+                assert!(!live());
+                Some(doc.units.clone())
+            }
+            _ => panic!("unexpected mode"),
+        })
+    });
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "cancel".into()).unwrap();
+    mode.store(0, Ordering::SeqCst);
+    assert_eq!(host.review_with(&owner, "cancel", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "tamper".into()).unwrap();
+    mode.store(1, Ordering::SeqCst);
+    assert_eq!(host.review_with(&owner, "tamper", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "destroy".into()).unwrap();
+    mode.store(2, Ordering::SeqCst);
+    let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "destroy", never), Err(CANCELLED));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert!(main.owner.destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(host.review_with(&owner, "destroy", never), Err(STALE));
+    assert!(host.stage(&owner, summary_draft(&profile, SUMMARY), "after".into()).is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn host_turns_native_presenter_rejects_receipt_for_another_summary() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let receipt = Arc::new(Mutex::new(None::<Vec<u16>>));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let r = receipt.clone();
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        let old = r.lock().unwrap().clone();
+        let r2 = r.clone();
+        presenter::confirm_with(owner, units, live, move |_owner, doc, live| {
+            assert!(live());
+            if let Some(old) = old {
+                Some(old)
+            } else {
+                *r2.lock().unwrap() = Some(doc.units.clone());
+                Some(doc.units.clone())
+            }
+        })
+    });
+    host.stage(&owner, summary_draft(&profile, "第一份摘要 / SUMMARY-A"), "first".into()).unwrap();
+    let posts = Arc::new(AtomicUsize::new(0));
+    let p = posts.clone();
+    let result = host.review_with(&owner, "first", move |_, _, body| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert!(String::from_utf8_lossy(body).contains("SUMMARY-A"));
+        Ok(|| Ok((200, answer("first-ok").into_bytes())))
+    });
+    assert_eq!(result, Ok("first-ok".into()));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+
+    host.stage(&owner, summary_draft(&profile, "第二份摘要 / SUMMARY-B"), "second".into()).unwrap();
+    assert_eq!(host.review_with(&owner, "second", never), Err(CANCELLED));
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*session.generation.borrow(), 2);
+}
+
+#[test]
+fn host_turns_native_presenter_discards_late_reply_after_window_loss() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = calls.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        c.fetch_add(1, Ordering::SeqCst);
+        presenter::confirm_with(owner, units, live, |_owner, doc, live| {
+            assert!(live());
+            Some(doc.units.clone())
+        })
+    });
+    host.stage(&owner, summary_draft(&profile, SUMMARY), "late".into()).unwrap();
+    let destroy = main.clone();
+    let generation = *session.generation.borrow();
+    let result = host.review_with(&owner, "late", move |_, _, _| {
+        Ok(move || {
+            destroy.destroy();
+            Ok((200, answer("late-reply-must-not-surface").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert!(main.owner.destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(host.cancel(&owner, "late").is_err());
+}
+
+fn wiring_gate() -> Arc<(Mutex<(bool, bool)>, Condvar)> {
+    Arc::new((Mutex::new((false, false)), Condvar::new()))
+}
+
+fn wiring_enter(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    state.0 = true;
+    gate.1.notify_all();
+}
+
+fn wiring_wait_release(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    while !state.1 {
+        state = gate.1.wait(state).unwrap();
+    }
+}
+
+fn wiring_release(gate: &(Mutex<(bool, bool)>, Condvar)) {
+    let mut state = gate.0.lock().unwrap();
+    state.1 = true;
+    gate.1.notify_all();
+}
+
+fn wiring_wait_entered(gate: &(Mutex<(bool, bool)>, Condvar), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut state = gate.0.lock().unwrap();
+    while !state.0 {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { return false; };
+        let (next, _) = gate.1.wait_timeout(state, left).unwrap();
+        state = next;
+    }
+    true
+}
+
+#[test]
+fn host_turns_wiring_attach_reuses_owner_and_replaces_old() {
+    let (_dir, old_session, old_profile) = lifecycle_session();
+    let (_new_dir, new_session, new_profile) = lifecycle_session();
+    let host = TurnHost::new_with(approve_units);
+    let old = host.attach("main", "main", 42, || old_session.clone()).unwrap();
+    let current = host.current().unwrap();
+    assert!(old.owner().same(&current.owner()));
+    assert!(Arc::ptr_eq(&old.main_shared(), &current.main_shared()));
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!old.owner().same(&forged));
+
+    old.stage(turn_draft(&old_profile), "old".into()).unwrap();
+    let old_generation = *old_session.generation.borrow();
+    let old_main = old.main_shared();
+    let new = host.attach("main", "main", 42, || new_session.clone()).unwrap();
+    assert!(old.owner().destroyed());
+    assert!(!new.owner().destroyed());
+    assert!(!old.owner().same(&new.owner()));
+    assert_eq!(*old_session.generation.borrow(), old_generation + 1);
+    assert_eq!(*new_session.generation.borrow(), 0);
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+    assert!(old.stage(turn_draft(&old_profile), "again".into()).is_err());
+    assert!(old.cancel("old").is_err());
+    assert!(new.review_with("old", never).is_err());
+
+    // An old Destroyed callback carries only its own Main; it never removes or
+    // revokes the replacement, and repeated callbacks stay idempotent.
+    host.destroy(&old_main);
+    assert!(host.current().is_some());
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+    assert_eq!(*new_session.generation.borrow(), 0);
+    new.stage(turn_draft(&new_profile), "new".into()).unwrap();
+    assert_eq!(
+        new.review_with("new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+
+    // A wrong webview label never replaces the current host instance.
+    assert!(host.attach("aux", "main", 42, || new_session.clone()).is_err());
+    assert!(host.current().unwrap().owner().same(&new.owner()));
+
+    // The production constructor wires the native presenter to the same Main.
+    let native = TurnHost::new_native();
+    let (_native_dir, native_session, native_profile) = lifecycle_session();
+    let native_instance = native.attach("main", "main", 42, || native_session.clone()).unwrap();
+    assert!(!native_instance.owner().destroyed());
+    native_instance.stage(turn_draft(&native_profile), "native-ticket".into()).unwrap();
+    let generation = *native_session.generation.borrow();
+    assert!(!native_instance.cancel("native-ticket").unwrap());
+    assert_eq!(*native_session.generation.borrow(), generation + 1);
+    let generation = *native_session.generation.borrow();
+    native.destroy(&native_instance.main_shared());
+    assert!(native.current().is_none());
+    assert_eq!(*native_session.generation.borrow(), generation + 1);
+}
+
+#[test]
+fn host_turns_wiring_cancel_close_destroy_and_reopen() {
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(approve_units);
+    let first = host.attach("main", "main", 42, || session.clone()).unwrap();
+    first.stage(turn_draft(&profile), "cancel".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert!(!first.cancel("cancel").unwrap());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(first.cancel("cancel").is_err());
+    // Cancelling one ticket leaves the same trusted instance usable for another.
+    first.stage(turn_draft(&profile), "alive".into()).unwrap();
+    assert_eq!(
+        first.review_with("alive", |_, _, _| Ok(|| Ok((200, answer("still-ok").into_bytes())))),
+        Ok("still-ok".into())
+    );
+
+    // Explicit close invalidates/closes the holder without destroying the owner;
+    // the next attach replaces it cleanly.
+    first.stage(turn_draft(&profile), "close".into()).unwrap();
+    let generation = *session.generation.borrow();
+    first.close().unwrap();
+    assert!(!first.owner().destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert!(first.stage(turn_draft(&profile), "after-close".into()).is_err());
+    assert!(first.cancel("close").is_err());
+    assert!(first.close().is_err());
+    assert!(host.current().is_some());
+
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let second = host.attach("main", "main", 42, || session2.clone()).unwrap();
+    assert!(first.owner().destroyed());
+    assert!(!second.owner().destroyed());
+    assert!(host.current().unwrap().owner().same(&second.owner()));
+    let second_main = second.main_shared();
+    let generation = *session2.generation.borrow();
+    host.destroy(&second_main);
+    assert!(host.current().is_none());
+    assert!(second.owner().destroyed());
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    host.destroy(&second_main);
+    assert_eq!(*session2.generation.borrow(), generation + 1);
+    assert!(second.stage(turn_draft(&profile2), "dead".into()).is_err());
+
+    // Reopen on the same label/HWND with a fresh Session/HostTurns.
+    let (_dir3, session3, profile3) = lifecycle_session();
+    let third = host.attach("main", "main", 42, || session3.clone()).unwrap();
+    assert!(!third.owner().destroyed());
+    assert!(!first.owner().same(&third.owner()));
+    assert!(!second.owner().same(&third.owner()));
+    assert!(host.current().unwrap().owner().same(&third.owner()));
+    assert!(second.stage(turn_draft(&profile2), "old-token".into()).is_err());
+    third.stage(turn_draft(&profile3), "reopened".into()).unwrap();
+    let generation = *session3.generation.borrow();
+    assert_eq!(
+        third.review_with("reopened", |_, _, _| Ok(|| Ok((200, answer("reopened-ok").into_bytes())))),
+        Ok("reopened-ok".into())
+    );
+    assert_eq!(*session3.generation.borrow(), generation);
+}
+
+#[test]
+fn host_turns_wiring_keeps_listing_lifecycle_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let host = TurnHost::new_with(approve_units);
+    let turn = host.attach("main", "main", 42, || turn_session.clone()).unwrap();
+    listing.stage(&listing_profile.key_ref, "listing".into()).unwrap();
+    turn.stage(turn_draft(&turn_profile), "turn".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+
+    turn.cancel("turn").unwrap();
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+
+    let (_turn2_dir, turn2_session, turn2_profile) = lifecycle_session();
+    let turn2 = host.attach("main", "main", 42, || turn2_session.clone()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+    listing.cancel("listing").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    assert_eq!(*turn2_session.generation.borrow(), 0);
+
+    // Listing replacement/destroy never clears or revokes the turn host state.
+    let (_listing2_dir, listing2_session, _) = lifecycle_session();
+    let listing2_main = Main::attach(&mut listing_current, "main", "main", 42, || listing2_session.clone()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 2);
+    assert!(host.current().unwrap().owner().same(&turn2.owner()));
+    turn2.stage(turn_draft(&turn2_profile), "turn2".into()).unwrap();
+    let turn2_generation = *turn2_session.generation.borrow();
+    assert_eq!(
+        turn2.review_with("turn2", |_, _, _| Ok(|| Ok((200, answer("turn2-ok").into_bytes())))),
+        Ok("turn2-ok".into())
+    );
+    assert_eq!(*turn2_session.generation.borrow(), turn2_generation);
+    assert_eq!(*listing2_session.generation.borrow(), 0);
+
+    // Destroying the turn owner never revokes the listing owner/session.
+    host.destroy(&turn2.main_shared());
+    assert!(host.current().is_none());
+    assert_eq!(*listing2_session.generation.borrow(), 0);
+    assert!(!listing2_main.owner.destroyed());
+    let listing2 = super::https::models::tickets::HostTickets::new(listing2_main, approve_listing);
+    listing2.stage(&listing_profile.key_ref, "listing2".into()).unwrap();
+    let listing2_generation = *listing2_session.generation.borrow();
+    listing2.cancel("listing2").unwrap();
+    assert_eq!(*listing2_session.generation.borrow(), listing2_generation + 1);
+}
+
+#[test]
+fn host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it() {
+    let (_dir, session, profile) = lifecycle_session();
+    let gate = wiring_gate();
+    let presenter = {
+        let gate = gate.clone();
+        move |_: usize, doc: &[u16], _: Live| {
+            wiring_enter(&gate);
+            wiring_wait_release(&gate);
+            Some(doc.to_vec())
+        }
+    };
+    let host = Arc::new(TurnHost::new_with(presenter));
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    instance.stage(turn_draft(&profile), "modal".into()).unwrap();
+    let generation = *session.generation.borrow();
+    let main = instance.main_shared();
+    let review_instance = instance.clone();
+    let mut review_thread = Some(std::thread::spawn(move || review_instance.review_with("modal", never)));
+    assert!(wiring_wait_entered(&gate, Duration::from_secs(2)), "presenter did not start");
+
+    // The host state remains readable while the modal presenter is blocked.
+    let probe_host = host.clone();
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let probe_thread = std::thread::spawn(move || {
+        let _ = probe_tx.send(probe_host.current().is_some());
+    });
+    if !probe_rx.recv_timeout(Duration::from_secs(2)).unwrap_or(false) {
+        wiring_release(&gate);
+        if let Some(thread) = review_thread.take() {
+            let _ = thread.join();
+        }
+        let _ = probe_thread.join();
+        panic!("host state lock was held across the modal presenter");
+    }
+    probe_thread.join().unwrap();
+
+    // Destroying the owner/current host does not wait for the modal presenter;
+    // the live predicate flips and its late acceptance is rejected.
+    let destroy_host = host.clone();
+    let destroy_main = main.clone();
+    let (destroy_tx, destroy_rx) = std::sync::mpsc::channel();
+    let mut destroy_thread = Some(std::thread::spawn(move || {
+        destroy_host.destroy(&destroy_main);
+        let _ = destroy_tx.send(());
+    }));
+    if destroy_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        wiring_release(&gate);
+        if let Some(thread) = review_thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = destroy_thread.take() {
+            let _ = thread.join();
+        }
+        panic!("destroy waited for the modal presenter");
+    }
+    destroy_thread.take().unwrap().join().unwrap();
+    assert!(host.current().is_none());
+    assert!(instance.owner().destroyed());
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    wiring_release(&gate);
+    let review_result = review_thread.take().unwrap().join().unwrap();
+    assert_eq!(review_result, Err(CANCELLED));
+    assert!(host.current().is_none());
+
+    // Reopen after the modal was cancelled; the released gate lets the fake
+    // presenter approve immediately, without any real dialog.
+    let (_dir2, session2, profile2) = lifecycle_session();
+    let reopened = host.attach("main", "main", 42, || session2.clone()).unwrap();
+    reopened.stage(turn_draft(&profile2), "reopened".into()).unwrap();
+    assert_eq!(
+        reopened.review_with("reopened", |_, _, _| Ok(|| Ok((200, answer("after-modal").into_bytes())))),
+        Ok("after-modal".into())
+    );
+}
+
+fn assert_failed_replacement_blocks_old_confirmation() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let entered = Arc::new(std::sync::Barrier::new(2));
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let live_slot: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let presenter_entered = entered.clone();
+    let presenter_release = release.clone();
+    let presenter_live = live_slot.clone();
+    let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
+        if confirmations.fetch_add(1, Ordering::SeqCst) == 0 {
+            *presenter_live.lock().unwrap() = Some(live);
+            presenter_entered.wait();
+            presenter_release.wait();
+        } else {
+            assert!(live());
+        }
+        Some(doc.to_vec())
+    }));
+    host.stage(&owner, turn_draft(&profile), "old".into()).unwrap();
+    let old_generation = *session.generation.borrow();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_review = posted.clone();
+    let host_review = host.clone();
+    let owner_review = owner.clone();
+    std::thread::scope(|scope| {
+        let review = scope.spawn(move || {
+            host_review.review_with(&owner_review, "old", move |_, _, _| {
+                let posted = posted_review;
+                Ok(move || {
+                    posted.fetch_add(1, Ordering::SeqCst);
+                    Ok((200, answer("old-must-not-send").into_bytes()))
+                })
+            })
+        });
+        entered.wait();
+        let live = live_slot.lock().unwrap().clone().expect("old confirmation did not expose live");
+        assert!(live());
+        session.store.fail_reads.store(true, Ordering::SeqCst);
+        let failed = host.stage(&owner, turn_draft(&profile), "failed".into());
+        session.store.fail_reads.store(false, Ordering::SeqCst);
+        let live_after_failure = live();
+        let generation_after_failure = *session.generation.borrow();
+        let old_unaddressable = host.cancel(&owner, "old").is_err();
+        release.wait();
+        let review_result = review.join().unwrap();
+        assert_eq!(failed, Err(STORE));
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "invalidated confirmation must not send");
+        assert_eq!(review_result, Err(CANCELLED));
+        assert!(!live_after_failure, "failed replacement must revoke the old confirmation");
+        assert_eq!(generation_after_failure, old_generation + 1);
+        assert!(old_unaddressable, "failed replacement must leave the old ticket unaddressable");
+    });
+    // Recovery: the same host can still prepare and send one new confirmation normally.
+    host.stage(&owner, turn_draft(&profile), "new".into()).unwrap();
+    let generation = *session.generation.borrow();
+    assert_eq!(
+        host.review_with(&owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    assert_eq!(*session.generation.borrow(), generation);
+    assert!(host.cancel(&owner, "old").is_err());
+    assert!(host.cancel(&owner, "new").is_err());
+}
+
+fn assert_unauthorized_stage_does_not_change_existing_turn() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    host.stage(&main.owner, turn_draft(&profile), "kept".into()).unwrap();
+    let generation = *session.generation.borrow();
+    let forged = Window::main("main", 42).unwrap();
+    assert!(!main.owner.same(&forged));
+    assert_eq!(host.stage(&forged, turn_draft(&profile), "forged".into()), Err(STALE));
+    assert_eq!(host.close(&forged), Err(STALE));
+    assert_eq!(host.cancel(&forged, "kept"), Err(STALE));
+    assert_eq!(host.review_with(&forged, "kept", never), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation);
+    assert!(!main.owner.destroyed());
+    assert_eq!(
+        host.review_with(&main.owner, "kept", |_, _, _| Ok(|| Ok((200, answer("kept-ok").into_bytes())))),
+        Ok("kept-ok".into())
+    );
+}
+
+fn assert_failed_replacement_keeps_listing_isolated() {
+    let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
+    let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
+    let mut listing_current = None;
+    let listing_main = Main::attach(&mut listing_current, "main", "main", 42, || listing_session.clone()).unwrap();
+    let mut turn_current = None;
+    let turn_main = Main::attach(&mut turn_current, "main", "main", 42, || turn_session.clone()).unwrap();
+    let listing = super::https::models::tickets::HostTickets::new(listing_main.clone(), approve_listing);
+    let turn = HostTurns::new(turn_main.clone(), approve_units);
+    listing.stage(&listing_profile.key_ref, "list".into()).unwrap();
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "old".into()).unwrap();
+    let listing_generation = *listing_session.generation.borrow();
+    let turn_generation = *turn_session.generation.borrow();
+    turn_session.store.fail_reads.store(true, Ordering::SeqCst);
+    let failed = turn.stage(&turn_main.owner, turn_draft(&turn_profile), "failed".into());
+    turn_session.store.fail_reads.store(false, Ordering::SeqCst);
+    assert_eq!(failed, Err(STORE));
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 1);
+    assert_eq!(*listing_session.generation.borrow(), listing_generation);
+    assert!(turn.cancel(&turn_main.owner, "old").is_err());
+    listing.cancel("list").unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 1);
+    listing.stage(&listing_profile.key_ref, "list-new".into()).unwrap();
+    assert_eq!(*listing_session.generation.borrow(), listing_generation + 2);
+    turn.stage(&turn_main.owner, turn_draft(&turn_profile), "new".into()).unwrap();
+    assert_eq!(
+        turn.review_with(&turn_main.owner, "new", |_, _, _| Ok(|| Ok((200, answer("new-ok").into_bytes())))),
+        Ok("new-ok".into())
+    );
+    assert_eq!(*turn_session.generation.borrow(), turn_generation + 2);
+}
+
+#[test]
+fn host_turns_failed_replacement_revokes_old_confirmation_without_send() {
+    assert_failed_replacement_blocks_old_confirmation();
+}
+
+#[test]
+fn host_turns_unauthorized_and_listing_isolation_with_failed_replacement() {
+    assert_unauthorized_stage_does_not_change_existing_turn();
+    assert_failed_replacement_keeps_listing_isolated();
 }

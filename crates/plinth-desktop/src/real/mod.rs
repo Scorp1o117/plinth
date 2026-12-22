@@ -199,7 +199,9 @@ pub fn run() {
     #[cfg(not(test))]
     let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
     #[cfg(all(windows, not(test)))]
-    let builder = builder.plugin(byok::listing_lifecycle());
+    let builder = builder
+        .plugin(byok::listing_lifecycle())
+        .plugin(byok::turn_lifecycle());
     let built = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -275,6 +277,9 @@ pub fn run() {
             cmds::gateway_status,
             cmds::byok_get,
             cmds::byok_check_target,
+            cmds::byok_prepare_turn,
+            cmds::byok_review_turn,
+            cmds::byok_cancel_turn,
             cmds::byok_save,
             cmds::byok_delete,
             cmds::settings_get,

@@ -23,7 +23,7 @@ fn builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(60))
 }
 
-fn destination(endpoint: &str) -> Result<Url> {
+pub(super) fn destination(endpoint: &str) -> Result<Url> {
     let url = Url::parse(endpoint).map_err(|_| FAILED)?;
     if url.scheme() != "https"
         || url.host().is_none()
@@ -56,19 +56,19 @@ async fn receive(mut response: Response, expected: &Url) -> Result<(u16, Vec<u8>
 }
 
 impl Turn<'_> {
-    pub(super) fn send_https(self, confirm: impl FnOnce(&str, &str, &str) -> bool) -> Result<String> {
+    pub(super) fn send_https(self, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
         let client = builder().build().map_err(|_| FAILED)?;
         self.dispatch(client, confirm)
     }
 
-    fn dispatch(self, client: Client, confirm: impl FnOnce(&str, &str, &str) -> bool) -> Result<String> {
+    fn dispatch(self, client: Client, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
         let expected = destination(&self.endpoint)?;
         let mut cancelled = self.session.generation.subscribe();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
-        self.send(confirm, move |endpoint, key, body| {
+        self.send_verified(confirm, move |endpoint, key, body| {
             if endpoint != expected.as_str() {
                 return Err(FAILED);
             }
@@ -129,3 +129,6 @@ mod tests {
         assert!(destination("https://example.invalid:9443/proxy/v1/chat/completions").is_ok());
     }
 }
+
+#[cfg(test)]
+mod wire_tls;

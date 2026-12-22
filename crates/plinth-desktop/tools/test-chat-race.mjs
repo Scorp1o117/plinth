@@ -505,3 +505,936 @@ test('offline BYOK selection sends only the reference and never dispatches the l
     document.querySelector = orig;
   }
 });
+
+test('navigation keeps an unsent BYOK draft only for the same profile in this window', async () => {
+  reset();
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-nav', baseUrl: 'https://example.invalid/custom/v1', model: 'M' };
+  const seen = [];
+  let saved = profile;
+  let check = () => profile;
+  let box, button, html, prepare, review, handed = false;
+  let release, releaseCheck;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args.req]);
+    if (cmd === 'byok_get') return saved;
+    if (cmd === 'byok_check_target') return check();
+    if (cmd === 'byok_prepare_turn') return prepare();
+    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_cancel_turn') return handed;
+    throw new Error('unexpected bridge call');
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    const unsent = '  parked\nunsent  ';
+    type(unsent);
+    chat.destroy();
+    assert.equal(chat.draftText(), 'local draft');
+    await actions['chat-byok']();
+    assert.equal(box.value, unsent, 'leaving Chat keeps the unsent draft for the same verified profile');
+    assert.equal(JSON.stringify(seen).includes('parked'), false);
+    assert.equal(seen.some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn'), false);
+
+    // An explicit return to local chat still clears the external preview text.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+
+    // A profile save/delete notification drops the parked draft even while Chat is away.
+    type(unsent);
+    chat.destroy();
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    byokChanges.dispatchEvent(new Event('change'));
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+
+    // Revocation drops it, and a different saved profile without an event drops it for good.
+    type(unsent);
+    chat.destroy();
+    saved = null;
+    await actions['chat-byok']();
+    assert.equal(box, null);
+    saved = profile;
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+    type(unsent);
+    chat.destroy();
+    saved = { ...profile, keyRef: 'ref-nav-other' };
+    check = () => saved;
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+    actions['chat-local']();
+    saved = profile;
+    check = () => profile;
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+
+    // A changed target on recheck while away does not come back after the original returns.
+    type(unsent);
+    check = () => ({ ...profile, model: 'other' });
+    await actions['chat-byok']();
+    assert.equal(box, null);
+    check = () => profile;
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+    chat.destroy();
+    check = () => ({ ...profile, model: 'other' });
+    await actions['chat-byok']();
+    assert.equal(box, null);
+    check = () => profile;
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+
+    // Clearing the conversation discards the parked draft as before.
+    type(unsent);
+    clearChat();
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+
+    // Replies and in-flight review text are never retained as unsent drafts.
+    prepare = () => 'reply-ticket';
+    review = () => '<answer>';
+    type('sent text');
+    button.click();
+    await settle();
+    assert.match(html, /&lt;answer&gt;/);
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+    prepare = () => 'pending-ticket';
+    review = () => new Promise(resolve => { release = resolve; });
+    type('in flight');
+    button.click();
+    await settle();
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(box.value, '');
+    assert.ok(seen.some(([cmd, req]) => cmd === 'byok_cancel_turn' && req.id === 'pending-ticket'));
+    release('late answer');
+    await settle();
+    assert.doesNotMatch(html, /late answer/);
+
+    // A late preview callback cannot restore an older parked draft over a fresh one.
+    prepare = () => 'ticket';
+    review = () => '<reply>';
+    chat.destroy();
+    await actions['chat-byok']();
+    type('old parked');
+    chat.destroy();
+    check = () => new Promise(resolve => { releaseCheck = resolve; });
+    const pending = actions['chat-byok']();
+    await settle();
+    actions['chat-local']();
+    check = () => profile;
+    await actions['chat-byok']();
+    type('fresh draft');
+    releaseCheck(profile);
+    await pending;
+    assert.equal(box.value, 'fresh draft');
+  } finally {
+    actions['chat-local']();
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
+
+function byokTurnFixture() {
+  reset();
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-sent', baseUrl: 'https://example.invalid/custom/v1', model: 'M' };
+  const seen = [];
+  let saved = () => profile;
+  let check = () => profile;
+  let prepare = () => 'ticket';
+  let review = () => '<reply>';
+  let cancel = () => false;
+  let box, button, html;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args?.req]);
+    if (cmd === 'byok_get') return saved();
+    if (cmd === 'byok_check_target') return check();
+    if (cmd === 'byok_prepare_turn') return prepare();
+    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_cancel_turn') return cancel();
+    throw new Error(`unexpected bridge call ${cmd}`);
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  return {
+    profile, seen, settle, type,
+    get box() { return box; }, get button() { return button; }, get html() { return html; },
+    setSaved(fn) { saved = fn; }, setCheck(fn) { check = fn; }, setPrepare(fn) { prepare = fn; }, setReview(fn) { review = fn; }, setCancel(fn) { cancel = fn; },
+    restore() { window.__TAURI__.core.invoke = invoke; document.querySelector = original; },
+  };
+}
+
+test('BYOK possibly-sent text keeps its warning across navigation and is never auto-retried', async () => {
+  const f = byokTurnFixture();
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    const onlyPreview = (before, label) => {
+      assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+    };
+
+    // Stop after handoff: keep the warning and text, ignore a late answer, and preserve both across repeated navigation.
+    let release;
+    f.setPrepare(() => 'ticket-stop');
+    f.setReview(() => new Promise(resolve => { release = resolve; }));
+    f.setCancel(() => true);
+    f.type('  stop after handoff  ');
+    f.button.click();
+    await f.settle();
+    assert.ok(f.seen.some(([cmd, req]) => cmd === 'byok_review_turn' && req.id === 'ticket-stop'));
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    assert.equal(f.box.value, '  stop after handoff  ');
+    release('<late answer>');
+    await f.settle();
+    assert.equal(f.html.includes('late answer'), false);
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    let before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '  stop after handoff  ');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'stop warning survives navigation');
+    assert.equal(f.html.includes('late answer'), false);
+    onlyPreview(before, 'navigation after stop');
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '  stop after handoff  ');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'stop warning survives repeated navigation');
+    onlyPreview(before, 'repeated navigation after stop');
+
+    // Stop sent but cancel result not returned yet: navigation must keep the conservative warning,
+    // and the late cancel/review callbacks must not clear or overwrite a fresh draft.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    let releaseCancel, releasePendingReview;
+    f.setPrepare(() => 'ticket-cancel-pending');
+    f.setReview(() => new Promise(resolve => { releasePendingReview = resolve; }));
+    f.setCancel(() => new Promise(resolve => { releaseCancel = resolve; }));
+    f.type('stop pending cancel');
+    f.button.click();
+    await f.settle();
+    f.button.click();
+    await f.settle();
+    assert.equal(typeof releaseCancel, 'function');
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'stop pending cancel');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'pending cancel keeps conservative warning across navigation');
+    f.type('fresh during pending cancel');
+    assert.equal(f.box.value, 'fresh during pending cancel');
+    releaseCancel(false);
+    await f.settle();
+    assert.equal(f.box.value, 'fresh during pending cancel', 'late cancel callback must not clear new draft');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'late cancel callback must not reclassify the draft');
+    assert.equal(f.html.includes('chat.turn_cancelled'), false);
+    releasePendingReview('<late pending cancel reply>');
+    await f.settle();
+    assert.equal(f.box.value, 'fresh during pending cancel');
+    assert.equal(f.html.includes('late pending cancel reply'), false);
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    assert.equal(f.html.includes('chat.turn_cancelled'), false);
+
+    // A reply that fails after handoff is possibly sent and keeps its own warning.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.setPrepare(() => 'ticket-discard');
+    f.setReview(() => { throw 'byok_after_handoff'; });
+    f.type('after handoff failure');
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_discarded'));
+    assert.equal(f.box.value, 'after handoff failure');
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'after handoff failure');
+    assert.ok(f.html.includes('chat.turn_discarded'), 'post-handoff failure warning survives navigation');
+    onlyPreview(before, 'navigation after post-handoff failure');
+
+    // An unknown cancel result is conservatively possibly sent.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    let releaseUnknown;
+    f.setPrepare(() => 'ticket-unknown');
+    f.setReview(() => new Promise(resolve => { releaseUnknown = resolve; }));
+    f.setCancel(() => { throw new Error('cancel result unknown'); });
+    f.type('cancel result unknown');
+    f.button.click();
+    await f.settle();
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'cancel result unknown');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'unknown cancel warning survives navigation');
+    onlyPreview(before, 'navigation after unknown cancel');
+    releaseUnknown('<late unknown reply>');
+    await f.settle();
+    assert.equal(f.html.includes('late unknown reply'), false);
+    assert.ok(f.html.includes('chat.turn_stopped'));
+
+    // A generic unknown failure is not turned into an unsent draft either.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.setPrepare(() => 'ticket-generic');
+    f.setReview(() => { throw new Error('unknown failure'); });
+    f.type('generic failure');
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_failed'));
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'generic failure');
+    assert.ok(f.html.includes('chat.turn_failed'), 'unknown failure warning survives navigation');
+    onlyPreview(before, 'navigation after generic failure');
+
+    // Editing after a possibly-sent warning protects the edited text and keeps the warning.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    let releaseEdit;
+    f.setPrepare(() => 'ticket-edit');
+    f.setReview(() => new Promise(resolve => { releaseEdit = resolve; }));
+    f.setCancel(() => true);
+    f.type('possibly sent original');
+    f.button.click();
+    await f.settle();
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    f.type('edited new draft');
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'edited new draft');
+    assert.ok(f.html.includes('chat.turn_stopped'), 'edited caution text keeps its warning');
+    onlyPreview(before, 'navigation after editing caution text');
+    releaseEdit('<late edit answer>');
+    await f.settle();
+    assert.equal(f.html.includes('late edit answer'), false);
+  } finally {
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('BYOK pre-send cancel stays an unsent draft while caution text obeys clear and revocation', async () => {
+  const f = byokTurnFixture();
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    const onlyPreview = (before, label) => {
+      assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+    };
+
+    // Cancel resolved before handoff: restored as an ordinary unsent draft.
+    let release;
+    f.setPrepare(() => 'ticket-cancel');
+    f.setReview(() => new Promise(resolve => { release = resolve; }));
+    f.setCancel(() => false);
+    f.type('cancelled before send');
+    f.button.click();
+    await f.settle();
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_cancelled'));
+    assert.equal(f.box.value, 'cancelled before send');
+    release('<late cancelled reply>');
+    await f.settle();
+    assert.equal(f.html.includes('late cancelled reply'), false);
+    let before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'cancelled before send');
+    assert.equal(f.html.includes('chat.turn_cancelled'), false);
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    assert.equal(f.html.includes('chat.turn_discarded'), false);
+    onlyPreview(before, 'navigation after pre-send cancel');
+    assert.equal(chat.draftText(), 'local draft');
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'cancelled before send');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    onlyPreview(before, 'repeated navigation after pre-send cancel');
+
+    // Review rejecting before handoff is also definitely unsent.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.setPrepare(() => 'ticket-review-cancel');
+    f.setReview(() => { throw 'byok_cancelled'; });
+    f.type('review cancelled');
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_cancelled'));
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'review cancelled');
+    assert.equal(f.html.includes('chat.turn_cancelled'), false);
+    onlyPreview(before, 'navigation after review cancel');
+
+    const makeStopped = async text => {
+      actions['chat-local']();
+      await actions['chat-byok']();
+      let resolveReview;
+      f.setPrepare(() => 'ticket-caution');
+      f.setReview(() => new Promise(resolve => { resolveReview = resolve; }));
+      f.setCancel(() => true);
+      f.type(text);
+      f.button.click();
+      await f.settle();
+      f.button.click();
+      await f.settle();
+      assert.ok(f.html.includes('chat.turn_stopped'));
+      chat.destroy();
+      return resolveReview;
+    };
+
+    // Profile save/delete notification drops parked caution text even while Chat is away.
+    let resolve = await makeStopped('revoked caution');
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    byokChanges.dispatchEvent(new Event('change'));
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    resolve('<late revoked>');
+    await f.settle();
+    assert.equal(f.html.includes('late revoked'), false);
+
+    // Target recheck mismatch drops parked caution and does not restore it when the profile returns.
+    resolve = await makeStopped('mismatch caution');
+    f.setCheck(() => ({ ...f.profile, model: 'other' }));
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    f.setCheck(() => f.profile);
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    resolve('<late mismatch>');
+    await f.settle();
+    assert.equal(f.html.includes('late mismatch'), false);
+
+    // clearChat still discards parked caution text.
+    resolve = await makeStopped('cleared caution');
+    clearChat();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    resolve('<late cleared>');
+    await f.settle();
+
+    // Explicit return to local chat discards restored caution text.
+    resolve = await makeStopped('explicit discard');
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'explicit discard');
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    actions['chat-local']();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    resolve('<late discarded>');
+    await f.settle();
+  } finally {
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('temporary preview failure keeps the same-profile draft hidden until verification succeeds', async () => {
+  const f = byokTurnFixture();
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    const draft = '  hidden through store outage  ';
+    f.type(draft);
+    chat.destroy();
+    const onlyPreview = (before, label) => {
+      assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+      assert.equal(JSON.stringify(f.seen.slice(before)).includes(draft), false, label);
+    };
+
+    // Consecutive explicit availability failures from lookup and check keep the parked draft hidden.
+    f.setSaved(() => { throw 'byok_store'; });
+    let before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    assert.equal(f.html.includes('id="byok-text"'), false);
+    assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get']);
+    assert.equal(JSON.stringify(f.seen).includes(draft), false);
+    f.setSaved(() => f.profile);
+    f.setCheck(() => { throw 'byok_store'; });
+    before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    f.setCheck(() => { throw 'byok_unavailable'; });
+    before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+
+    // Exact same-profile verification restores the draft; nothing is sent or put in IPC.
+    f.setCheck(() => f.profile);
+    before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box.value, draft);
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    onlyPreview(before, 'restore after store outage');
+
+    // Editing the restored draft remains protected across another navigation.
+    f.type('edited after outage');
+    before = f.seen.length;
+    chat.destroy();
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'edited after outage');
+    onlyPreview(before, 'edited draft after outage');
+
+    // A verified recheck that hits a temporary outage also hides and later restores the same draft.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.type('recheck survives outage');
+    f.setCheck(() => { throw 'byok_store'; });
+    let recheckSeen = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    assert.equal(f.html.includes('id="byok-text"'), false);
+    assert.equal(f.seen.slice(recheckSeen).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chat_send'), false);
+    f.setCheck(() => f.profile);
+    recheckSeen = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'recheck survives outage');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    assert.equal(JSON.stringify(f.seen.slice(recheckSeen)).includes('recheck survives outage'), false);
+
+    // A possibly-sent warning and text are restored together only after same-profile verification.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    let release;
+    f.setPrepare(() => 'ticket-outage');
+    f.setReview(() => new Promise(resolve => { release = resolve; }));
+    f.setCancel(() => true);
+    f.type('possibly sent before outage');
+    f.button.click();
+    await f.settle();
+    f.button.click();
+    await f.settle();
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    chat.destroy();
+    f.setSaved(() => { throw 'byok_store'; });
+    before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get']);
+    release('<late during outage>');
+    await f.settle();
+    assert.equal(f.html.includes('late during outage'), false);
+    f.setSaved(() => f.profile);
+    before = f.seen.length;
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'possibly sent before outage');
+    assert.ok(f.html.includes('chat.turn_stopped'));
+    assert.equal(f.html.includes('late during outage'), false);
+    onlyPreview(before, 'restore caution after outage');
+
+    // A late failure callback cannot overwrite a freshly edited draft.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.type('older parked failure');
+    chat.destroy();
+    let releaseCheck;
+    f.setCheck(() => new Promise((resolve, reject) => { releaseCheck = { resolve, reject }; }));
+    const pendingFail = actions['chat-byok']();
+    await f.settle();
+    chat.destroy();
+    f.setCheck(() => f.profile);
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'older parked failure');
+    f.type('fresh after late failure');
+    releaseCheck.reject('byok_store');
+    await pendingFail;
+    assert.equal(f.box.value, 'fresh after late failure');
+    assert.equal(f.html.includes('chat.target_failed'), false);
+
+    // A late success callback cannot overwrite a newer draft either.
+    actions['chat-local']();
+    await actions['chat-byok']();
+    f.type('older parked success');
+    chat.destroy();
+    let releaseSuccess;
+    f.setCheck(() => new Promise(resolve => { releaseSuccess = resolve; }));
+    const pendingSuccess = actions['chat-byok']();
+    await f.settle();
+    chat.destroy();
+    f.setCheck(() => f.profile);
+    await actions['chat-byok']();
+    assert.equal(f.box.value, 'older parked success');
+    f.type('fresh after late success');
+    releaseSuccess(f.profile);
+    await pendingSuccess;
+    assert.equal(f.box.value, 'fresh after late success');
+    assert.equal(f.html.includes('chat.target_failed'), false);
+  } finally {
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('confirmed missing, stale, target change, repair and explicit clears discard a hidden draft', async () => {
+  const f = byokTurnFixture();
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    const park = async text => {
+      actions['chat-local']();
+      f.setSaved(() => f.profile);
+      f.setCheck(() => f.profile);
+      await actions['chat-byok']();
+      f.type(text);
+      chat.destroy();
+      f.setSaved(() => { throw 'byok_store'; });
+      await actions['chat-byok']();
+      assert.equal(f.box, null);
+      assert.equal(f.html.includes('id="byok-text"'), false);
+      f.setSaved(() => f.profile);
+      f.setCheck(() => f.profile);
+    };
+    const previewEmpty = async label => {
+      await actions['chat-byok']();
+      assert.equal(f.box.value, '', label);
+      assert.equal(f.html.includes('chat.turn_stopped'), false, label);
+      assert.equal(f.html.includes('chat.target_failed'), false, label);
+    };
+
+    await park('drop by explicit return');
+    actions['chat-local']();
+    f.setSaved(() => f.profile);
+    f.setCheck(() => f.profile);
+    await previewEmpty('explicit return');
+
+    await park('drop by clearChat');
+    clearChat();
+    f.setSaved(() => f.profile);
+    f.setCheck(() => f.profile);
+    await previewEmpty('clearChat');
+    assert.equal(chat.draftText(), '');
+
+    await park('drop by profile change event');
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    byokChanges.dispatchEvent(new Event('change'));
+    f.setSaved(() => f.profile);
+    f.setCheck(() => f.profile);
+    await previewEmpty('byokChanges');
+
+    await park('drop by missing profile');
+    f.setSaved(() => null);
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    f.setSaved(() => f.profile);
+    f.setCheck(() => f.profile);
+    await previewEmpty('missing');
+
+    await park('drop by stale profile');
+    f.setCheck(() => { throw 'byok_stale'; });
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    f.setCheck(() => f.profile);
+    await previewEmpty('stale');
+
+    await park('drop by check mismatch');
+    f.setCheck(() => ({ ...f.profile, model: 'other' }));
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    f.setCheck(() => f.profile);
+    await previewEmpty('mismatch');
+
+    await park('drop by changed saved target');
+    const changed = { ...f.profile, keyRef: 'ref-new' };
+    f.setSaved(() => changed);
+    f.setCheck(() => changed);
+    await actions['chat-byok']();
+    assert.equal(f.box.value, '');
+    assert.equal(f.html.includes('chat.turn_stopped'), false);
+    actions['chat-local']();
+    f.setSaved(() => f.profile);
+    f.setCheck(() => f.profile);
+    await previewEmpty('changed target');
+
+    await park('drop by repair error');
+    f.setCheck(() => { throw 'byok_dot_segment'; });
+    await actions['chat-byok']();
+    assert.equal(f.box, null);
+    f.setCheck(() => f.profile);
+    await previewEmpty('repair');
+
+    assert.equal(JSON.stringify(f.seen).includes('drop by'), false);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  } finally {
+    chat.destroy();
+    f.restore();
+  }
+});
+
+test('BYOK review and stop clicks isolate drafts, tickets, failed and late replies', async () => {
+  reset();
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref', baseUrl: 'https://example.invalid/custom/v1', model: 'M' };
+  const seen = [];
+  let check = () => profile;
+  let box, button, html, prepare, review, handed = false;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args.req]);
+    if (cmd === 'byok_get') return profile;
+    if (cmd === 'byok_check_target') return check();
+    if (cmd === 'byok_prepare_turn') return prepare();
+    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_cancel_turn') return handed;
+    throw new Error('unexpected bridge call');
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  try {
+    S.chat.messages = [{ role: 'user', content: 'local history' }];
+    S.chat.attachments = [{ name: 'private.txt', kind: 'text', text: 'private' }];
+    chat.onInput({ target: { id: 'chat-in', value: 'local draft' } });
+    await actions['chat-byok']();
+    assert.match(html, /example\.invalid\/custom\/v1\/chat\/completions/);
+    assert.equal(box.value, '');
+    const draft = '  保留\nunsent  ';
+    type(draft);
+    const before = seen.length;
+    await actions['chat-byok']();
+    assert.equal(box.value, draft);
+    assert.deepEqual(seen.slice(before), [['byok_check_target', { keyRef: 'ref' }]]);
+    let release;
+    prepare = () => new Promise(resolve => { release = resolve; });
+    type('cancel first');
+    button.click();
+    box.dispatchEvent(new Event('input'));
+    release('edited');
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'edited' }]);
+    type('cancel first');
+    button.click();
+    button.click();
+    release('old');
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'old' }]);
+    assert.ok(!seen.some(([cmd]) => cmd === 'byok_review_turn'));
+    prepare = () => 'ticket';
+    review = () => '<reply>';
+    const text = '  文本\n<only>  ';
+    type(text);
+    button.click();
+    await settle();
+    assert.deepEqual(seen.slice(-2), [
+      ['byok_prepare_turn', { keyRef: 'ref', text }], ['byok_review_turn', { id: 'ticket' }],
+    ]);
+    assert.match(html, /&lt;reply&gt;/);
+    assert.equal(box.value, '');
+    review = () => { throw 'private diagnostic'; };
+    type('new text');
+    button.click();
+    await settle();
+    assert.doesNotMatch(html, /private diagnostic/);
+    assert.equal(box.value, 'new text');
+    review = () => new Promise(resolve => { release = resolve; });
+    handed = true;
+    button.click();
+    await settle();
+    button.click();
+    await settle();
+    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'ticket' }]);
+    release('late answer');
+    await settle();
+    assert.doesNotMatch(html, /late answer/);
+    button.click();
+    await settle();
+    actions['chat-local']();
+    release('wrong session');
+    await settle();
+    assert.doesNotMatch(html, /wrong session/);
+    await actions['chat-byok']();
+    type('in progress');
+    button.click();
+    await settle();
+    await actions['chat-byok']();
+    assert.ok(seen.slice(-2).some(([cmd, req]) => cmd === 'byok_cancel_turn' && req.id === 'ticket'));
+    release('retired answer');
+    await settle();
+    assert.doesNotMatch(html, /retired answer/);
+    assert.equal(box.value, '');
+
+    const rechecks = seen.length;
+    for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
+      type(draft);
+      check = () => ({ ...profile, ...change });
+      await actions['chat-byok']();
+      assert.equal(box, null);
+      check = () => profile;
+      await actions['chat-byok']();
+      assert.equal(box.value, '');
+    }
+    const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')));
+    for (const invalidate of [() => byokChanges.dispatchEvent(new Event('change')), actions['chat-local']]) {
+      type(draft);
+      check = () => new Promise(resolve => { release = resolve; });
+      const pending = actions['chat-byok']();
+      invalidate();
+      check = () => profile;
+      await actions['chat-byok']();
+      type('fresh');
+      release(profile);
+      await pending;
+      assert.equal(box.value, 'fresh');
+    }
+    assert.ok(seen.slice(rechecks).every(([cmd]) => ['byok_get', 'byok_check_target'].includes(cmd)));
+    assert.ok(!JSON.stringify(seen).includes('unsent'));
+    actions['chat-local']();
+    profile.baseUrl = 'http://127.0.0.1:12345/v1';
+    await actions['chat-byok']();
+    assert.equal(button, null);
+    actions['chat-local']();
+    assert.equal(chat.draftText(), 'local draft');
+    assert.equal(S.chat.messages[0].content, 'local history');
+    assert.equal(S.chat.attachments[0].text, 'private');
+    assert.doesNotMatch(JSON.stringify(seen), /local history|private|local draft|chat_send/);
+  } finally {
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});
+
+test('byok_caller_unverified shows the explicit not-sent error in both languages and keeps the draft', async () => {
+  reset();
+  chat.destroy();
+  S.instance = { state: 'stopped' };
+  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
+  const profile = { keyRef: 'ref-unverified', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let html, box, button, failAt = null;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set(value) {
+      html = value;
+      box = value.includes('id="byok-text"') ? new EventTarget() : null;
+      button = value.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    seen.push([cmd, args?.req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') {
+      if (failAt === 'prepare') throw 'byok_caller_unverified';
+      return 'ticket-unverified';
+    }
+    if (cmd === 'byok_review_turn') {
+      if (failAt === 'review') throw 'byok_caller_unverified';
+      return 'unreviewed-reply';
+    }
+    if (cmd === 'byok_cancel_turn') return false;
+    throw new Error(`unexpected bridge call ${cmd}`);
+  };
+  const type = value => { box.value = value; box.dispatchEvent(new Event('input')); };
+  const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+  const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+  const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  const localDraft = 'LOCAL-DRAFT-MUST-STAY';
+  const draft = '  BYOK-DRAFT-MUST-STAY\n第二行  ';
+  try {
+    S.chat = {
+      messages: [{ role: 'user', content: 'local history', done: true }],
+      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+    };
+    chat.onInput({ target: { id: 'chat-in', value: localDraft } });
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      await actions['chat-local']();
+      await actions['chat-byok']();
+      for (const stage of ['prepare', 'review']) {
+        failAt = stage;
+        type(draft);
+        const before = seen.length;
+        button.click();
+        await settle();
+        await settle();
+        const expected = (lang === 'en' ? en : zh)['chat.turn_unverified'];
+        assert.equal(html.includes(expected), true, `${lang}/${stage}: explicit unverified error must be shown`);
+        assert.match(html, lang === 'en' ? /Not sent/ : /未发送/);
+        assert.equal(html.includes((lang === 'en' ? en : zh)['chat.turn_failed']), false, `${lang}/${stage}: must not use the generic failure text`);
+        assert.equal(box.value, draft, `${lang}/${stage}: BYOK draft must remain`);
+        assert.equal(chat.draftText(), localDraft, `${lang}/${stage}: local draft must remain`);
+        assert.deepEqual(seen.slice(before)[0], ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft }]);
+        assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+        assert.equal(seen.some(([cmd]) => cmd === 'byok_cancel_turn'), false);
+        if (stage === 'prepare') assert.equal(seen.slice(before).some(([cmd]) => cmd === 'byok_review_turn'), false);
+        else assert.deepEqual(seen.slice(-1), [['byok_review_turn', { id: 'ticket-unverified' }]]);
+        assert.equal(html.includes('unreviewed-reply'), false);
+      }
+    }
+  } finally {
+    i18n.setLanguage('en');
+    chat.destroy();
+    window.__TAURI__.core.invoke = invoke;
+    document.querySelector = original;
+  }
+});

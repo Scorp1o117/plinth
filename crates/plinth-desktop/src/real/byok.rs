@@ -1,6 +1,6 @@
 //! One optional OpenAI-compatible profile for desktop Chat and Agent.
 //! The whole binding lives in one credential. Neither settings file can redirect a saved key.
-//! There is no command to reveal a key, select a provider or send a request.
+//! Chat can request a native confirmation but cannot choose a URL or read a key.
 use super::diag;
 use plinth_runtime::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
@@ -9,7 +9,11 @@ use serde::{Deserialize, Serialize};
 mod gate;
 
 #[cfg(all(windows, not(test)))]
-pub(super) use turn::listing_lifecycle;
+pub(super) use turn::{listing_lifecycle, turn_lifecycle};
+
+/// The IPC layer exposes only a label and the current window handle, which do not identify the originating WebView.
+/// Until the host can pass a verified per-instance caller token, BYOK turn commands fail closed before any ticket.
+pub(crate) const CALLER_UNVERIFIED: &str = "byok_caller_unverified";
 
 const SLOT: &str = "byok_openai_v1";
 const STORE: &str = "byok_store";
@@ -216,7 +220,18 @@ pub fn delete(req: KeyRef) -> Result<()> {
 #[cfg(test)]
 mod tests;
 
-// Private until the confirmation UI owns a per-window session. No IPC registration.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Draft {
+    key_ref: String,
+    text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ticket {
+    pub id: String,
+}
+
 #[cfg(windows)]
-#[allow(dead_code)]
-mod turn;
+pub mod turn;

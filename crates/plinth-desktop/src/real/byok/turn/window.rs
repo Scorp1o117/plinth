@@ -79,9 +79,9 @@ impl Main {
 // No invoke handler. Keep the identity in the host callback, not in a lookup
 // by label or HWND. Hiding in the tray does not destroy a WebView.
 #[cfg(not(test))]
-pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+fn lifecycle<R: tauri::Runtime>(name: &'static str) -> tauri::plugin::TauriPlugin<R> {
     let mut current = None;
-    tauri::plugin::Builder::<R>::new("byok-list-lifecycle")
+    tauri::plugin::Builder::<R>::new(name)
         .on_webview_ready(move |view| {
             if view.label() != "main" {
                 return;
@@ -98,6 +98,44 @@ pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlug
                 window.on_window_event(move |event| {
                     if matches!(event, tauri::WindowEvent::Destroyed) {
                         main.destroy();
+                    }
+                });
+            }
+        })
+        .build()
+}
+
+#[cfg(not(test))]
+pub(crate) fn listing_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    lifecycle("byok-list-lifecycle")
+}
+
+// A separate Main/Session for BYOK turns: replacing or destroying the listing
+// owner never cancels a turn ticket by sharing its generation, and vice versa.
+// The same lifecycle Main is stored in HostTurns::new_native via TurnHost.
+#[cfg(not(test))]
+pub(crate) fn turn_lifecycle<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
+    let host = Arc::new(super::TurnHost::new_native());
+    let setup_host = host.clone();
+    let ready_host = host.clone();
+    tauri::plugin::Builder::<R>::new("byok-turn-lifecycle")
+        .setup(move |app, _| {
+            use tauri::Manager as _;
+            let _ = app.manage(setup_host);
+            Ok(())
+        })
+        .on_webview_ready(move |view| {
+            if view.label() != "main" {
+                return;
+            }
+            let window = view.window();
+            let hwnd = window.hwnd().map(|h| h.0 as usize).unwrap_or(0);
+            if let Ok(instance) = ready_host.attach(view.label(), window.label(), hwnd, || Arc::new(Session::new())) {
+                let main = instance.main_shared();
+                let destroy_host = ready_host.clone();
+                window.on_window_event(move |event| {
+                    if matches!(event, tauri::WindowEvent::Destroyed) {
+                        destroy_host.destroy(&main);
                     }
                 });
             }

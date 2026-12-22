@@ -35,7 +35,10 @@ export function chatTarget(api) {
       } catch (error) {
         if (state !== pending) return;
         const repair = ['byok_dot_segment', 'byok_url_chars', 'byok_url_prefix'].includes(error?.raw);
-        state = { kind: repair ? 'repair' : 'failed' };
+        // Explicit availability errors from the local credential store are retryable; they
+        // are not a confirmed missing, stale, changed or invalid profile.
+        const unavailable = error?.raw === 'byok_store' || error?.raw === 'byok_unavailable';
+        state = { kind: repair ? 'repair' : unavailable ? 'unavailable' : 'failed' };
       }
     },
   };
