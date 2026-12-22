@@ -504,9 +504,9 @@ const MISSING_SHARD_LIMITS = { candidates: 8, files: 256, total: 64, groups: 2, 
  * Name-only missing shard part numbers for standard canonical `-NNNNN-of-NNNNN.gguf` sequences in
  * already-returned preview candidates. This only says which parts the preview did not list, never
  * that files are absent on disk. Returns null when the metadata is insufficient or ambiguous, a
- * non-canonical shard-like name is present, duplicate part entries or directory prefixes conflict,
- * or output/computation limits would be exceeded; the caller then keeps the existing generic shard
- * advice.
+ * non-canonical shard-like or backslash-path name is present, duplicate part entries or
+ * case-sensitive directory prefixes conflict, or output/computation limits would be exceeded; the
+ * caller then keeps the existing generic shard advice.
  */
 function mixedWeightsMissingShards(candidates) {
   if (!Array.isArray(candidates) || !candidates.length || candidates.length > MISSING_SHARD_LIMITS.candidates) return null;
@@ -533,6 +533,7 @@ function mixedWeightsMissingShards(candidates) {
       if (f.kind !== 'model') continue;
       const base = fileBase(f);
       if (!base || !/\.gguf$/i.test(base) || /lora/i.test(base)) continue;
+      if (f.name.includes('\\')) return null;
       const m = STANDARD_SHARD_NAME.exec(base);
       if (!m) {
         // Renamed/uppercase/non-standard shard-like names make the omitted-part list unreliable.
@@ -544,7 +545,7 @@ function mixedWeightsMissingShards(candidates) {
       const total = Number(m[3]);
       if (!baseName || baseName.length > MISSING_SHARD_LIMITS.base || total < 2 || total > MISSING_SHARD_LIMITS.total || part < 1 || part > total) return null;
       const slash = f.name.lastIndexOf('/');
-      const dir = slash >= 0 ? f.name.slice(0, slash).toLowerCase() : '';
+      const dir = slash >= 0 ? f.name.slice(0, slash) : '';
       const key = baseName.toLowerCase();
       let g = groups.get(key);
       if (!g) {

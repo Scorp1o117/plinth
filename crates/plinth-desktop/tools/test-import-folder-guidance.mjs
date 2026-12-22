@@ -477,3 +477,31 @@ test('mixed_weights incremental boundaries fall back on duplicate canonical entr
     }
   }
 });
+
+test('mixed_weights pre-review keeps case-sensitive relative directory prefixes separate', async () => {
+  for (const lang of languages) {
+    const c = withFiles('local/MixedFlat', [
+      ['A/M-00001-of-00003.gguf'],
+      ['a/M-00003-of-00003.gguf'],
+      ['Other.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', c);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')));
+    assert.equal(missingHintLine(), undefined, `${lang}: A/ and a/ must not combine into one shard sequence`);
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
+
+test('mixed_weights pre-review does not display backslash path-like names', async () => {
+  for (const lang of languages) {
+    const c = withFiles('local/MixedFlat', [
+      ['folder\\secret\\Model-00001-of-00003.gguf'],
+      ['Other.gguf'],
+    ]);
+    await scan(lang, 'mixed_weights', c);
+    assert.ok(hintLine()?.includes(t('models.import_mixed_weights_shards')));
+    assert.equal(missingHintLine(), undefined, `${lang}: backslash path-like name must fall back instead of leaking a path`);
+    assert.ok(!view.innerHTML.includes('secret') && !view.innerHTML.includes('folder\\secret'), 'backslash path text is not displayed');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+  }
+});
