@@ -2857,14 +2857,17 @@ fn wait_worker_result(
     log_path: &Path,
 ) -> (std::process::ExitStatus, String) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
-    while !result_path.exists() {
+    let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
-            let log = fs::read_to_string(log_path).unwrap_or_default();
-            panic!(
-                "worker exited with {status:?} before writing {}; log:\n{}",
-                result_path.display(),
-                log
-            );
+            if !result_path.exists() {
+                let log = fs::read_to_string(log_path).unwrap_or_default();
+                panic!(
+                    "worker exited with {status:?} before writing {}; log:\n{}",
+                    result_path.display(),
+                    log
+                );
+            }
+            break status;
         }
         if std::time::Instant::now() >= deadline {
             let log = fs::read_to_string(log_path).unwrap_or_default();
@@ -2877,9 +2880,8 @@ fn wait_worker_result(
             );
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
-    }
+    };
     let text = fs::read_to_string(result_path).unwrap();
-    let status = child.wait().unwrap();
     (status, text)
 }
 
