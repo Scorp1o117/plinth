@@ -134,6 +134,15 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 `plinth serve --instances` 打印的基地址；也可以用 `/i/<别名>/v1/...` 按路径固定实例。桌面端仍只运行工作区里的一个
 模型；完整步骤见 [`docs/cli-for-agents.md`](docs/cli-for-agents.md) 的 Instances 一节。
 
+**两个客户端同时请求。** 从 `GET /v1/models` 读取每个实例实际可路由的 id（实例的 `alias`，以及可选的 `model_alias`），
+把它填进各自客户端的 `model` 字段——例如 [`docs/cli-for-agents.md`](docs/cli-for-agents.md) 的配方里，一个客户端填
+`agent`，另一个填 `translate`。请求带 `"stream":true` 时两条流可以同时进行。中途中断或关闭其中一个客户端只会取消那一个
+请求：另一条流仍会以 `data: [DONE]` 正常结束，两个实例在 `/v1/models` 中仍是 `loaded:true`、在
+`plinth instance list --json` 中仍是 `running`，被中断的别名也能再次应答。停止整个实例是另一件事：
+`plinth instance stop <别名>` 会把它的 id 置为 `loaded:false`，点名它的请求返回 503 `instance_not_running`，另一个实例
+保持运行；需要时用 `plinth instance start <别名>` 单独启动它。不要用 `plinth stop` 取消单个请求——它会停掉整个网关。
+流式命令与恢复检查见 `docs/cli-for-agents.md`；这些步骤针对上面的本地 llama.cpp 实例，不代表所有引擎。
+
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 
 局域网访问仍然默认关闭，现在只有一个开关，而且**默认不需要密钥**：这是负责人为 0.1.7 定的方向——在自己的局域网里管理和调用 Plinth 应该像打开一个网址一样简单。这是有意为之的便利模式，不是遗漏，应用在开关旁边会明确写出来。
