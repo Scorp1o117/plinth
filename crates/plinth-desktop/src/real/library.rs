@@ -1441,6 +1441,16 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Whether the already-canonical preview source is inside the existing library root. Read-only:
+/// uses the runtime's canonical source helper for the root (canonicalize + strip verbatim + is a
+/// folder), matching `Library::import_source` without creating a missing root. Missing or
+/// unresolvable roots are indeterminate and keep the ordinary preview; confirmation still
+/// re-validates through the runtime's own containment check.
+fn preview_source_inside_library(src: &Path, root: &Path) -> bool {
+    let Ok(root) = plinth_runtime::library::canonical_import_source(root) else { return false };
+    src.starts_with(&root)
+}
+
 /// Import a folder the user already has. `confirm = false` scans only; `only` names the candidates to import (their
 /// ids, as the scan returned them), and an empty `only` imports every candidate — every one starts ticked. `replace` is
 /// the person's answer to a conflict: the model already in the library has other files, and they chose to replace it
@@ -1492,6 +1502,7 @@ pub async fn import_folder_with_shared(
     let root = app.library_root().await;
     let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
     let same = same_volume(&src, &root);
+    let source_inside_library = !confirm && preview_source_inside_library(&src, &root);
     // A guess is only worth showing for one model, when the Hub knows it (quick lookup, a few seconds at most).
     let mut guess: Option<String> = None;
     if scan.candidates.len() == 1 {
@@ -1519,6 +1530,9 @@ pub async fn import_folder_with_shared(
         "files": first.files.iter().map(|f| { let p = src.join(first.rel.replace('/', std::path::MAIN_SEPARATOR_STR)).join(f.replace('/', std::path::MAIN_SEPARATOR_STR)); json!({ "name": f, "size_gb": gb(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)) }) }).collect::<Vec<_>>(),
         "note": Coded::new(if same { Code::LibNoteSameDisk } else { Code::LibNoteOtherDisk }).to_json(),
     });
+    if source_inside_library {
+        result["source_inside_library"] = json!(true);
+    }
     if !confirm {
         return Ok(result);
     }
@@ -3332,6 +3346,37 @@ mod tests {
     }
 
     #[test]
+    fn preview_inside_library_uses_component_containment_and_never_creates_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        write(&root.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"shard");
+        let root_src = plinth_runtime::library::canonical_import_source(&root).unwrap();
+        assert!(preview_source_inside_library(&root_src, &root), "the library root itself is inside");
+        let inside = root.join("models/local/Model/imported");
+        let inside_src = plinth_runtime::library::canonical_import_source(&inside).unwrap();
+        assert!(preview_source_inside_library(&inside_src, &root), "a folder below the root is inside");
+        assert!(preview_source_inside_library(&inside_src, &root.join("models").join("..")), "root canonicalization matches runtime");
+
+        let root_text = root_src.to_string_lossy().into_owned();
+        let sibling = d.path().join("library-sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_src = plinth_runtime::library::canonical_import_source(&sibling).unwrap();
+        assert!(sibling_src.to_string_lossy().as_ref().starts_with(root_text.as_str()), "fixture shares the root's textual path prefix");
+        assert!(!preview_source_inside_library(&sibling_src, &root), "same-prefix sibling is not a contained component");
+
+        let missing = d.path().join("missing-library");
+        assert!(!missing.exists());
+        assert!(!preview_source_inside_library(&sibling_src, &missing), "a missing root is indeterminate");
+        assert!(!missing.exists(), "a missing library root must not be created");
+
+        let file_root = d.path().join("library-file");
+        write(&file_root, b"not a folder");
+        assert!(!preview_source_inside_library(&sibling_src, &file_root), "a non-folder root is indeterminate");
+        assert!(!preview_source_inside_library(&sibling_src, Path::new("")), "an empty root is indeterminate");
+        assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[test]
     fn import_folder_guidance_leaves_an_existing_mixed_folder_import_available() {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let d = tempfile::tempdir().unwrap();
@@ -4807,6 +4852,38 @@ mod tests {
         out
     }
 
+    /// Mirrors the runtime library tests' private junction fixture/cleanup: create with `mklink /J`,
+    /// remove only the link with `remove_dir` (never recursive delete), and do that on Drop so a
+    /// failed assertion cannot leave the link behind or touch the target.
+    #[cfg(windows)]
+    struct TestJunction {
+        link: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for TestJunction {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.link);
+        }
+    }
+
+    #[cfg(windows)]
+    fn test_junction(link: &Path, target: &Path) -> TestJunction {
+        use std::process::Command;
+        let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let ok = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(win(link))
+            .arg(win(target))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "this test needs a real directory junction");
+        TestJunction { link: link.to_path_buf() }
+    }
+
     #[cfg(windows)]
     fn desktop_import_rig(recovery: DesktopRecoveryCase, active_b: bool) -> DesktopImportRig {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
@@ -4911,6 +4988,19 @@ mod tests {
             true,
             vec![],
             replace,
+            vec![],
+        ).await
+    }
+
+    #[cfg(windows)]
+    async fn preview_desktop_import(rig: &DesktopImportRig, path: &Path) -> Result<Value, String> {
+        import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            path.to_string_lossy().into_owned(),
+            false,
+            vec![],
+            false,
             vec![],
         ).await
     }
@@ -5159,5 +5249,76 @@ mod tests {
         assert!(rig.library_b.join("models").join(&projector_id).join("imported/mmproj-F16.gguf").is_file());
         assert_eq!(std::fs::read(target.join("A/Model-Q4_K_M.gguf")).unwrap(), structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
         let _ = std::fs::remove_dir(&link);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_preview_reports_confirmed_inside_library_sources_read_only() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let root = temp.join("synthetic library root").join("Lib");
+        write(&root.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"root shard");
+        write(&root.join("models/local/Model/imported/Model-00002-of-00002.gguf"), b"root shard");
+        let inside = root.join("inside source").join("Model");
+        write(&inside.join("Model-00001-of-00003.gguf"), b"inside shard");
+        write(&inside.join("Model-00003-of-00003.gguf"), b"inside shard");
+        let sibling = temp.join("synthetic library root").join("Lib-sibling").join("outside source").join("Model");
+        write(&sibling.join("Model.gguf"), b"outside model");
+
+        rig.app.settings.lock().unwrap().active_library = Some(root.clone());
+        let root_preview = preview_desktop_import(&rig, &root).await.unwrap();
+        assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
+        let inside_preview = preview_desktop_import(&rig, &inside).await.unwrap();
+        assert_eq!(inside_preview["source_inside_library"], json!(true), "{inside_preview}");
+        let sibling_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(sibling_preview.get("source_inside_library").is_none(), "same-prefix sibling stays ordinary preview: {sibling_preview}");
+
+        let missing = temp.join("missing library root").join("Lib");
+        rig.app.settings.lock().unwrap().active_library = Some(missing.clone());
+        let missing_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(missing_preview.get("source_inside_library").is_none(), "missing root stays ordinary preview: {missing_preview}");
+        assert!(!missing.exists(), "preview must not create a missing library root");
+
+        let file_root = temp.join("root-file");
+        write(&file_root, b"not a folder");
+        rig.app.settings.lock().unwrap().active_library = Some(file_root.clone());
+        let file_root_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(file_root_preview.get("source_inside_library").is_none(), "non-folder root stays ordinary preview: {file_root_preview}");
+        assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_preview_reports_inside_through_existing_library_root_junction() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let target = temp.join("junction target root").join("Lib");
+        write(&target.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"root shard");
+        write(&target.join("models/local/Model/imported/Model-00002-of-00002.gguf"), b"root shard");
+        let inside = target.join("inside source").join("Model");
+        write(&inside.join("Model-00001-of-00002.gguf"), b"inside shard");
+        write(&inside.join("Model-00002-of-00002.gguf"), b"inside shard");
+        let sibling = temp.join("junction target root").join("Lib-sibling").join("outside source").join("Model");
+        write(&sibling.join("Model.gguf"), b"outside model");
+        let link = temp.join("library root link");
+        let junction = test_junction(&link, &target);
+
+        rig.app.settings.lock().unwrap().active_library = Some(link.clone());
+        let before = snapshot_tree(&target);
+        let root_preview = preview_desktop_import(&rig, &target).await.unwrap();
+        assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
+        let link_root_preview = preview_desktop_import(&rig, &link).await.unwrap();
+        assert_eq!(link_root_preview["source_inside_library"], json!(true), "{link_root_preview}");
+        let via_link = link.join("inside source").join("Model");
+        let inside_preview = preview_desktop_import(&rig, &via_link).await.unwrap();
+        assert_eq!(inside_preview["source_inside_library"], json!(true), "{inside_preview}");
+        let sibling_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(sibling_preview.get("source_inside_library").is_none(), "same-prefix sibling stays ordinary preview: {sibling_preview}");
+        assert_eq!(snapshot_tree(&target), before, "junction-root previews must be read-only");
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the junction link remains present during preview");
+
+        drop(junction);
+        assert!(std::fs::symlink_metadata(&link).is_err(), "safe cleanup removes only the link");
+        assert_eq!(snapshot_tree(&target), before, "the junction target survives cleanup untouched");
     }
 }
