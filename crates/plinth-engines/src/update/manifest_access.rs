@@ -119,6 +119,73 @@ async fn both_orders_share_one_verified_load() {
 }
 
 #[tokio::test]
+async fn configured_mirror_resolves_a_signed_llama_target_when_github_is_unavailable() {
+    use crate::types::Backend;
+    use axum::http::StatusCode;
+
+    let official_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let official_address = official_listener.local_addr().unwrap();
+    let mirror_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mirror_address = mirror_listener.local_addr().unwrap();
+    let official_requests = Arc::new(Mutex::new(Vec::new()));
+    let mirror_requests = Arc::new(Mutex::new(Vec::new()));
+
+    let seen = official_requests.clone();
+    let official_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        seen.lock().unwrap().push(format!("{} {}", req.method(), req.uri()));
+        async move { (StatusCode::SERVICE_UNAVAILABLE, Vec::new()) }
+    });
+    let seen = mirror_requests.clone();
+    let mirror_app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        seen.lock().unwrap().push(format!("{} {}", req.method(), req.uri()));
+        let path = req.uri().path();
+        let file = if path.ends_with(ASSET_PATH) {
+            Some("engine-manifest.json")
+        } else if path.ends_with(&format!("{ASSET_PATH}.minisig")) {
+            Some("engine-manifest.json.minisig")
+        } else {
+            None
+        };
+        async move {
+            match file {
+                Some(file) => (StatusCode::OK, fixture(file)),
+                None => (StatusCode::SERVICE_UNAVAILABLE, Vec::new()),
+            }
+        }
+    });
+    let official_server = tokio::spawn(async move { axum::serve(official_listener, official_app).await.unwrap() });
+    let mirror_server = tokio::spawn(async move { axum::serve(mirror_listener, mirror_app).await.unwrap() });
+
+    tokio::task::spawn_blocking(move || {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::new(tmp.path());
+        let mirrors = [format!("http://{mirror_address}")];
+        let gh = GithubClient::new(&lib, &mirrors, None).unwrap().for_manifest_test(official_address);
+        let u = Updater::new(lib, &mirrors, None).unwrap().with_github(gh);
+        use_fixture_key(&u);
+
+        // Neither the official API nor the mirrored release feed can name a release. The signed list
+        // still supplies a complete target, and the signature is read from that same mirror.
+        let target = u.resolve_llama(None, Backend::Cpu, true).unwrap();
+        assert_eq!(target.build_tag, "b12971");
+        assert!(target.assets.iter().all(|a| a.trust.is_trusted()));
+        assert!(target.metadata_via.contains("127.0.0.1"));
+        assert_eq!(u.trusted_manifest().unwrap().sequence(), 7);
+    })
+    .await
+    .unwrap();
+    official_server.abort();
+    mirror_server.abort();
+
+    let official = official_requests.lock().unwrap();
+    assert!(official.contains(&format!("GET /{ASSET_PATH}")));
+    assert!(!official.iter().any(|r| r.ends_with(".minisig")), "an unavailable document has no signature request: {official:?}");
+    let mirror = mirror_requests.lock().unwrap();
+    assert!(mirror.contains(&format!("GET /http://{official_address}/{ASSET_PATH}")));
+    assert!(mirror.contains(&format!("GET /http://{official_address}/{ASSET_PATH}.minisig")));
+}
+
+#[tokio::test]
 async fn refresh_keeps_rotation_and_replay_state_without_reusing_stale_success() {
     exercise(&["rotation.json", "signed-by-other-key.json", "engine-manifest.json"], |u| {
         use_fixture_key(&u);
