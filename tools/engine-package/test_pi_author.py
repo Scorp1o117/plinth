@@ -292,6 +292,123 @@ class PiAuthor(unittest.TestCase):
             cli(TOOL, "export", data=b" " * (16 * 1024 + 1), invalid=True, cwd=cwd)
             self.assertEqual(list(cwd.iterdir()), [])
 
+    def test_cli_interop_changes_export_market_submit_fetch_browse_pec_verify(self):
+        root = TOOL.resolve().parents[2]
+        market = root / "scripts/plugin_market/private_catalog.py"
+        browse = root / "scripts/plugin_market/browse.py"
+        interop = {
+            "id": "cli-interop", "version": "2.4.6",
+            "name": "Synthetic CLI 互通", "executable": "bin/合成-cli",
+            "args": ["-m", "{model}", "--port", "{port}", "--bind", "{loopback}"],
+            "formats": ["gguf", "sherpa_onnx"],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cwd = directory / "cwd"
+            cwd.mkdir()
+            catalog_dir = directory / "private catalog"
+
+            def run(script, *args, data=b"", timeout=30):
+                return subprocess.run(
+                    [sys.executable, "-IBS", str(script), *map(str, args)],
+                    input=data, capture_output=True, timeout=timeout, cwd=cwd)
+
+            changes = json.loads(cli(TOOL, "changes",
+                                     data={"overrides": interop}, cwd=cwd))
+            self.assertEqual(changes["action"], "changes")
+            self.assertEqual(changes["changed_fields"],
+                             ["id", "version", "name", "executable", "args", "formats"])
+            self.assertEqual(changes["format_additions"], ["sherpa_onnx"])
+            self.assertEqual(changes["format_removals"], ["strata_pack"])
+            changes_text = json.dumps(changes, ensure_ascii=False)
+            for value in ("cli-interop", "2.4.6", "Synthetic CLI", "bin/", "PRIVATE"):
+                self.assertNotIn(value, changes_text)
+
+            exported = json.loads(cli(TOOL, "export",
+                                      data={"overrides": interop}, cwd=cwd))
+            raw = exported["text"].encode("utf-8")
+            self.assertEqual(exported["action"], "export")
+            self.assertEqual(exported["bytes"], len(raw))
+            self.assertLessEqual(len(raw), 16 * 1024)
+            self.assertFalse(raw.endswith(b"\n"))
+            package = json.loads(raw)
+            self.assertEqual(list(package), ["id", "version", "name", "kind",
+                                              "schemaVersion", "engine"])
+            self.assertEqual((package["id"], package["version"], package["name"]),
+                             (interop["id"], interop["version"], interop["name"]))
+            engine = package["engine"]
+            self.assertEqual((engine["engine_id"], engine["executable"],
+                              engine["args"], engine["formats"]),
+                             (interop["id"], interop["executable"],
+                              interop["args"], interop["formats"]))
+            for forbidden in ("local", "profile", "PRIVATE", str(directory)):
+                self.assertNotIn(forbidden, raw.decode("utf-8"))
+            self.assertEqual(list(cwd.iterdir()), [])
+
+            self.assertEqual(run(market, catalog_dir, "init").returncode, 0)
+            digest = sha256(raw).hexdigest()
+            submitted = run(market, catalog_dir, "submit", "alice", digest, data=raw)
+            self.assertEqual(submitted.returncode, 0, submitted.stderr)
+            share = json.loads(submitted.stdout)["share"]
+            self.assertEqual(share, "alice/cli-interop@2.4.6")
+            fetched_proc = run(market, catalog_dir, "fetch", share)
+            self.assertEqual(fetched_proc.returncode, 0, fetched_proc.stderr)
+            fetched = fetched_proc.stdout
+            self.assertEqual(fetched, raw)
+
+            browse_pec = run(browse, catalog_dir, "--pec", "--query", "cli-interop",
+                             data=b"1\n")
+            self.assertEqual(browse_pec.returncode, 0, browse_pec.stderr)
+            market_pec = browse_pec.stdout
+            self.assertIn(share.encode(), browse_pec.stderr)
+            self.assertFalse(market_pec.endswith(b"\n"))
+            self.assertLessEqual(len(market_pec), 16 * 1024)
+            self.assertEqual(list(json.loads(market_pec)),
+                             ["schema", "contract", "engine_id", "executable",
+                              "args", "formats"])
+            for forbidden in (str(directory), "PRIVATE", "local", "profile"):
+                self.assertNotIn(forbidden, market_pec.decode("utf-8"))
+            author_pec = cli(AUTHOR, "pec", data=fetched, cwd=cwd)
+            self.assertEqual(market_pec, author_pec)
+
+            verify_request = json.dumps({"package_text": fetched.decode("utf-8")},
+                                        ensure_ascii=False,
+                                        separators=(",", ":")).encode("utf-8")
+            verified = json.loads(cli(TOOL, "verify", data=verify_request, cwd=cwd))
+            self.assertEqual((verified["action"], verified["writes_nothing"],
+                              verified["authorized"], verified["executed"]),
+                             ("verify", True, False, False))
+            self.assertEqual(verified["text"].encode("utf-8"), market_pec)
+            self.assertEqual(verified["bytes"], len(market_pec))
+            self.assertEqual(list(json.loads(verified["text"])),
+                             ["schema", "contract", "engine_id", "executable",
+                              "args", "formats"])
+
+            # PEC must not be fed back as verify package_text.
+            pec_request = json.dumps({"package_text": market_pec.decode("utf-8")},
+                                     ensure_ascii=False,
+                                     separators=(",", ":")).encode("utf-8")
+            pec_misuse = subprocess.run(
+                [sys.executable, "-I", "-B", str(TOOL), "verify"],
+                input=pec_request, capture_output=True, cwd=cwd, check=False)
+            self.assertEqual(pec_misuse.returncode, 2)
+            self.assertEqual(pec_misuse.stdout, b"")
+            stderr = pec_misuse.stderr.decode("utf-8")
+            self.assertEqual(stderr.splitlines(), ["missing or unexpected fields"])
+            self.assertNotIn("PRIVATE", stderr)
+            self.assertNotIn("Traceback", stderr)
+
+            # Public package bytes are not a browse selection; selection stays
+            # a number/share line, and no export/received path is assumed.
+            raw_selection = run(browse, catalog_dir, "--pec", data=raw + b"\n")
+            self.assertNotEqual(raw_selection.returncode, 0)
+            self.assertEqual(raw_selection.stdout, b"")
+            self.assertIn(b"unavailable:", raw_selection.stderr)
+            self.assertNotIn(b"Traceback", raw_selection.stderr)
+            self.assertEqual(list(cwd.iterdir()), [])
+            self.assertEqual(sorted(entry.name for entry in directory.iterdir()),
+                             ["cwd", "private catalog"])
+
     def test_verify_public_package_text_returns_desktop_pec_and_rejects_untrusted(self):
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)
