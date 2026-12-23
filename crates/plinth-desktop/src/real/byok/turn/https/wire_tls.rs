@@ -165,7 +165,7 @@ fn receive_one_truncated_200(
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {declared}\r\n\r\n{full_body}"
     );
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
-    assert!(response.ends_with(full_body.as_bytes()));
+    assert!(response.ends_with(full_body));
     tls.write_all(response.as_bytes()).expect("truncated HTTP 200 response must be written completely");
     tls.flush().expect("truncated HTTP 200 response must flush before disconnect");
     drop(tls);
