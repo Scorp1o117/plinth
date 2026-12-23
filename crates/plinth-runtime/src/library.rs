@@ -12,7 +12,7 @@
 pub mod binding_recovery;
 mod import;
 pub mod settings_lock;
-pub use import::{canonical_import_source, is_projector_file, is_weight_file, replacement_ids_at, scan_import, scan_import_with_projectors, shard_of, ImportCandidate, ImportScan, ModelFormat, UnavailableProjector, SCAN_MAX_DEPTH, SCAN_MAX_FILES};
+pub use import::{canonical_import_source, is_projector_file, is_weight_file, replacement_ids_at, scan_import, scan_import_with_projectors, shard_of, ImportCandidate, ImportScan, ModelFormat, StandardSplitNotListed, UnavailableProjector, SCAN_MAX_DEPTH, SCAN_MAX_FILES};
 
 use std::{collections::{HashMap, HashSet}, fs};
 use std::path::{Path, PathBuf};

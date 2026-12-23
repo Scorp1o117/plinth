@@ -1311,6 +1311,7 @@
   "models.import_mixed_weights_independent": "这个文件夹可能包含多个独立 GGUF 文件，但仅凭预览无法排除它是命名不规范的分片模型。如果它们是独立模型，请把一个独立模型单独放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起，让每个模型分别导入；如果它们是同一模型的分片，请保留完整分片和配套文件。也可以按当前预览继续导入，或返回后分别为每个模型选择文件夹。",
   "models.import_mixed_weights_missing_group": "{base}：第 {parts, list} 片（共 {total} 片）",
   "models.import_mixed_weights_missing_shards": "这个导入项的预览未列出：{groups}。这不表示磁盘上一定缺少文件；导入前请确认完整分片位于这个文件夹，仍可按当前预览导入。",
+  "models.import_single_group_not_listed": "本次扫描未列出：第 {parts, list} 片（共 {total} 片）。这不表示磁盘上缺少文件；导入前请检查该文件夹。仍可按当前预览继续。",
   "models.import_mixed_weights_shards": "这个文件夹里的文件名可能表示分片，或包含配套文件，因此无法确认它们是独立 GGUF 模型。请把同一模型的完整分片和配套文件放在一起；缺少分片时先补齐缺片，再把不同模型分到各自的文件夹。也可以按当前预览继续导入，或返回调整文件夹。",
   "models.import_multiple_folders": "只想导入一个模型？在当前预览里只勾选对应的导入项。",
   "models.import_receipt_unticked": "只导入了已勾选的条目；未勾选的条目没有加入模型库：{n} 个",
