@@ -7,6 +7,7 @@ import unittest
 
 REQUIRED = (
     "PrivateCatalogTest.test_confirm_update_withdraw_and_explicit_rollback",
+    "PrivateCatalogTest.test_update_rollback_preview_scope_and_two_profile_isolation",
     "PrivateCatalogTest.test_same_name_from_another_catalog_cannot_replace_a_binding",
     "PrivateCatalogTest.test_init_retries_after_transient_storage_failure",
     "PrivateCatalogTest.test_init_cannot_replace_empty_competing_directory",
