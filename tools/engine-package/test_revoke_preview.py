@@ -364,6 +364,58 @@ class RevokePreviewTests(unittest.TestCase):
             for value in (str(root), profile.name, engine.name, "PRIVATE"):
                 self.assertNotIn(value.encode(), replaced_check.stderr)
 
+    def test_revoke_preview_two_profiles_sharing_selected_file_is_read_only(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            profile_a = root / "PRIVATE-profile-a"
+            profile_b = root / "PRIVATE-profile-b"
+            profile_a.mkdir()
+            profile_b.mkdir()
+            shared = root / "PRIVATE-shared-engine"
+            shared_bytes = b"PRIVATE inert shared selection"
+            shared.write_bytes(shared_bytes)
+            shared_info = shared.stat()
+            self._bind(profile_a, shared)
+            self._bind(profile_b, shared)
+            before = self._snapshot(root)
+            expected = {"bound": True, "sha256": DIGEST, "writes_nothing": True,
+                        "impact": IMPACT}
+
+            for profile, other in ((profile_a, profile_b), (profile_b, profile_a)):
+                proc = self._run(profile, "revoke-preview")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                payload = json.loads(proc.stdout)
+                self.assertEqual(payload, expected)
+                self.assertEqual(set(payload),
+                                 {"bound", "sha256", "writes_nothing", "impact"})
+                self.assertIn("other profiles", payload["impact"])
+                self.assertIn("selected file", payload["impact"])
+                self.assertIn("not an uninstall", payload["impact"])
+                for value in (str(root), str(profile), str(other), str(shared),
+                              profile.name, other.name, shared.name, "PRIVATE"):
+                    self.assertNotIn(value.encode(), proc.stdout)
+                for forbidden_key in (b'"profile"', b'"local"', b'"path"',
+                                      b'"confirmation"', b'"token"',
+                                      b'"start_confirmation"', b'"source"',
+                                      b'"author"', b'"verified"', b'"trust"',
+                                      b'"support"'):
+                    self.assertNotIn(forbidden_key, proc.stdout)
+                self.assertEqual(self._snapshot(root), before)
+
+            for profile in (profile_a, profile_b):
+                check = self._run(profile, "check", shared)
+                self.assertEqual(check.returncode, 0, check.stderr)
+                self.assertEqual(json.loads(check.stdout), {
+                    "bound": True, "id": "firefly-demo", "version": "1.0.0",
+                    "sha256": DIGEST, "trust": "external", "support": "unknown"})
+            self.assertEqual(self._snapshot(root), before)
+            after_info = shared.stat()
+            self.assertEqual((after_info.st_dev, after_info.st_ino, after_info.st_size,
+                              after_info.st_mtime_ns),
+                             (shared_info.st_dev, shared_info.st_ino, shared_info.st_size,
+                              shared_info.st_mtime_ns))
+            self.assertEqual(shared.read_bytes(), shared_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()
