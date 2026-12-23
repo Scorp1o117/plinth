@@ -1148,11 +1148,11 @@ impl Updater {
             Err(e) => return unknown(plain_error(&e)),
         };
         let Some(entry) = entries.iter().find(|e| e.name.ends_with("/tools/model_file.py") || e.name == "tools/model_file.py") else { return unknown("the release has no tools/model_file.py".into()) };
-        let release_version = match self.gh.remote_zip_read(&file.url, entry).ok().and_then(|b| crate::basalt::format_version_in(&String::from_utf8_lossy(&b))) {
+        let release_formats = match self.gh.remote_zip_read(&file.url, entry).ok().and_then(|b| crate::basalt::format_versions_in(&String::from_utf8_lossy(&b))) {
             Some(v) => v,
             None => return unknown("the format version in the release's model_file.py cannot be read".into()),
         };
-        pack_compat(pack_version, release_version)
+        pack_compat(pack_version, release_formats)
     }
 
     // ---- the update --------------------------------------------------------------------------
@@ -2259,7 +2259,7 @@ impl Updater {
                 }
                 let fresh = ad.pack_status(staged).is_ok_and(|(_, s)| s.usable());
                 let pack_v = crate::basalt::pack_format_version(&pack);
-                let build_v = crate::basalt::build_format_version(staged);
+                let build_v = crate::basalt::build_format_versions(staged);
                 Some(match (fresh, pack_v, build_v) {
                     (true, Some(p), Some(b)) => pack_compat(p, b),
                     _ => DerivedCompat::new(CompatStatus::Unknown, "pack", "Could not tell from the pack's header and the new build's tools whether your converted Basalt pack keeps working; a model keeps using the old build."),
@@ -2618,14 +2618,38 @@ fn force_smoke_failure(opts: &UpdateOptions, report: &mut SmokeReport) {
 const CONVERSION_TOOLS: &[&str] = &["qwen4_split_gguf.py", "iq_pack.py", "strata_tokenizer.py"];
 const POLY_CUDA_DLLS: [&str; 3] = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"];
 
-pub(crate) fn pack_compat(pack: u32, release: u32) -> DerivedCompat {
-    if pack == release {
-        DerivedCompat::new(CompatStatus::Compatible, "pack", format!("Your converted Basalt pack is format version {pack}, the version the new Basalt writes and reads, so it keeps working."))
+pub(crate) fn pack_compat(pack: u32, formats: crate::basalt::FormatVersions) -> DerivedCompat {
+    let declared = match formats.legacy {
+        Some(legacy) => format!("VERSION = {}, LEGACY_VERSION = {legacy}", formats.writes),
+        None => format!("VERSION = {}", formats.writes),
+    };
+    let supported = crate::basalt::pack_meta::VERSION;
+    if formats.reads_single_file(pack) {
+        DerivedCompat::new(CompatStatus::Compatible, "pack", format!("Your converted Basalt pack is format version {pack} (single file), and the new Basalt's tools/model_file.py declares it reads that format ({declared}), so it keeps working."))
+    } else if pack > supported {
+        // v0.10's VERSION = 3 container is written in parts. Plinth's converted-pack path only verifies and uses the
+        // single-file container version 2; do not claim a newer multi-part pack is supported even when the engine reads it.
+        let read = if formats.reads(pack) {
+            format!("the new Basalt's tools/model_file.py declares it reads that format ({declared}), but format version {pack} packs are written in parts")
+        } else {
+            format!("format version {pack} packs are written in parts, and the new Basalt's tools/model_file.py declares {declared}, which does not include format version {pack}")
+        };
+        DerivedCompat::new(
+            CompatStatus::NeedsConversion,
+            "pack",
+            format!("Your converted Basalt pack is format version {pack}: {read}. Plinth only supports single-file format version {supported} packs and cannot verify or use format version {pack} packs in parts. A single-file format version {supported} pack would have to be converted (about 37 GB, which takes about an hour). Plinth never does that by itself: a model keeps using the old build until you convert."),
+        )
+    } else if formats.reads(pack) {
+        DerivedCompat::new(
+            CompatStatus::NeedsConversion,
+            "pack",
+            format!("Your converted Basalt pack is format version {pack}, which the new Basalt's tools/model_file.py declares it reads ({declared}), but Plinth only verifies and uses single-file format version {supported} converted packs and cannot verify or use format version {pack} here. A single-file format version {supported} pack would have to be converted (about 37 GB, which takes about an hour). Plinth never does that by itself: a model keeps using the old build until you convert."),
+        )
     } else {
         DerivedCompat::new(
             CompatStatus::NeedsConversion,
             "pack",
-            format!("Your converted Basalt pack is format version {pack}, and the new Basalt uses version {release}. The pack (about 37 GB) would have to be converted again, which takes about an hour. Plinth never does that by itself: a model keeps using the old build until you convert."),
+            format!("Your converted Basalt pack is format version {pack}, and the new Basalt's tools/model_file.py declares {declared}; it does not declare that it reads format version {pack}. The pack (about 37 GB) would have to be converted again, which takes about an hour. Plinth never does that by itself: a model keeps using the old build until you convert."),
         )
     }
 }
@@ -2912,9 +2936,56 @@ mod tests {
     }
 
     #[test]
+    fn v010_single_file_v2_pack_keeps_working_and_conflicts_are_reported() {
+        let only_two = crate::basalt::format_versions_in("MAGIC = b\"BASALTMF\"\nVERSION = 2\n").unwrap();
+        let v010 = crate::basalt::format_versions_in("MAGIC = b\"BASALTMF\"\nVERSION = 3\nLEGACY_VERSION = 2\n").unwrap();
+        let only_three = crate::basalt::format_versions_in("VERSION = 3\n").unwrap();
+        assert_eq!((v010.writes, v010.legacy), (3, Some(2)));
+        assert!(v010.reads(2) && v010.reads(3));
+        assert!(v010.reads_single_file(2) && !v010.reads_single_file(3), "v3 multi-part packs are not claimed as supported");
+        assert_eq!(pack_compat(2, only_two).status, CompatStatus::Compatible);
+        // v0.10's single-file v2 pack is read through its declared LEGACY_VERSION = 2, not because of its version string.
+        let ok = pack_compat(2, v010);
+        assert_eq!(ok.status, CompatStatus::Compatible);
+        assert!(ok.detail.contains("format version 2") && ok.detail.contains("LEGACY_VERSION = 2") && !ok.detail.contains("converted again"), "{}", ok.detail);
+        // v3-only (no legacy declaration) must not be blanket-relaxed to read v2.
+        let c = pack_compat(2, only_three);
+        assert_eq!(c.status, CompatStatus::NeedsConversion);
+        assert_eq!(c.conversion_bytes, Some(36_880_329_671));
+        assert_eq!(c.conversion_minutes, Some(60));
+        assert!(c.detail.contains("does not declare") && c.detail.contains("never does that by itself"), "{}", c.detail);
+        // Declared-readable v3 packs are written in parts; Plinth's single-file path must not claim them as compatible.
+        let parts = pack_compat(3, v010);
+        assert_eq!(parts.status, CompatStatus::NeedsConversion);
+        assert!(parts.detail.contains("parts") && parts.detail.contains("single-file"), "{}", parts.detail);
+        let parts_old = pack_compat(3, only_two);
+        assert_eq!(parts_old.status, CompatStatus::NeedsConversion);
+        assert!(parts_old.detail.contains("parts") && parts_old.detail.contains("single-file"), "{}", parts_old.detail);
+        // Conflicting/unusable declarations are unknown rather than guessed from a version or filename.
+        assert!(crate::basalt::format_versions_in("VERSION = 3\nLEGACY_VERSION = 3\n").is_none());
+        assert!(crate::basalt::format_versions_in("VERSION = 3\nVERSION = 2\nLEGACY_VERSION = 2\n").is_none());
+        assert!(crate::basalt::format_versions_in("VERSION = 3\nLEGACY_VERSION = 2\nLEGACY_VERSION = 1\n").is_none());
+        assert!(crate::basalt::format_versions_in("VERSION = 3\nLEGACY_VERSION = oops\n").is_none());
+        assert!(crate::basalt::format_versions_in("VERSION = 2\nLEGACY_VERSION = 3\n").is_none());
+        assert!(crate::basalt::format_versions_in("MAGIC = b\"BASALTMF\"\n").is_none());
+        // The real v0.10 file has trailing comments on both declarations; they are comments, not extra values.
+        let commented = crate::basalt::format_versions_in(
+            "VERSION = 3                                    # what a writer writes for a pack in parts\nLEGACY_VERSION = 2                             # what a writer writes for a pack of one file\n",
+        );
+        assert_eq!(commented, Some(v010));
+        // A declared older format that is not the single-file container Plinth verifies is not called undeclared.
+        let legacy_one = crate::basalt::format_versions_in("VERSION = 2\nLEGACY_VERSION = 1\n").unwrap();
+        let older = pack_compat(1, legacy_one);
+        assert_eq!(older.status, CompatStatus::NeedsConversion);
+        assert!(older.detail.contains("declares it reads") && older.detail.contains("cannot verify") && !older.detail.contains("does not declare"), "{}", older.detail);
+    }
+
+    #[test]
     fn a_pack_of_the_same_format_version_keeps_working_and_another_does_not() {
-        assert_eq!(pack_compat(2, 2).status, CompatStatus::Compatible);
-        let c = pack_compat(2, 3);
+        let two = crate::basalt::format_versions_in("VERSION = 2\n").unwrap();
+        let three = crate::basalt::format_versions_in("VERSION = 3\n").unwrap();
+        assert_eq!(pack_compat(2, two).status, CompatStatus::Compatible);
+        let c = pack_compat(2, three);
         assert_eq!(c.status, CompatStatus::NeedsConversion);
         assert_eq!(c.conversion_bytes, Some(36_880_329_671));
         assert_eq!(c.conversion_minutes, Some(60));
