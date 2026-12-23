@@ -173,6 +173,7 @@ jobs:
               'real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_summary_reaches_private_tls_body_once',
               'real::byok::turn::https::wire_tls::controlled_tls_failures_count_connections_posts_and_never_retry',
+              'real::byok::turn::https::wire_tls::edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries',
             ])
             .concat([
               'host_turns_require_verified_owner_token',
