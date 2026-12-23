@@ -184,6 +184,59 @@ fn stale_finish_and_stale_cancel_cannot_affect_reused_request() {
 }
 
 #[test]
+fn cancel_before_write_does_not_write_response() {
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    struct CaptureWrite {
+        written: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl Write for CaptureWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut w = self.written.lock().unwrap();
+            *w = Some(buf.to_vec());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let control = Arc::new(Control::default());
+    let id = RequestId::Text("cancel-before-write".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let token = control.begin(&id);
+    assert!(!token.load(Ordering::SeqCst));
+
+    // Cancel before publish_response: the response must not be written.
+    control.cancel(&id);
+    assert!(token.load(Ordering::SeqCst));
+
+    let written = Arc::new(Mutex::new(None));
+    let writer: Box<dyn Write + Send> = Box::new(CaptureWrite { written: written.clone() });
+    let output = Arc::new(Mutex::new(writer));
+
+    publish_response(
+        control.as_ref(),
+        &id,
+        &token,
+        &output,
+        &json!({ "jsonrpc": "2.0", "id": "cancel-before-write", "result": {} }),
+    );
+
+    // Response must not have been written because the token was cancelled.
+    assert!(
+        written.lock().unwrap().is_none(),
+        "cancel before write must not write response"
+    );
+    // Active slot must still be retired.
+    assert!(control.state.lock().unwrap().active.is_none());
+}
+
+#[test]
 fn response_publication_retires_before_writer_observes_same_id_reuse() {
     use std::io::{self, Write};
     use std::sync::atomic::Ordering;
@@ -229,13 +282,237 @@ fn response_publication_retires_before_writer_observes_same_id_reuse() {
         &output,
         &json!({ "jsonrpc": "2.0", "id": "publish-reuse", "result": {} }),
     );
+    // The request is retired before the writer observes the response bytes, so
+    // a same-id request arriving mid-write is admitted (not rejected as active
+    // duplicate).
     assert_eq!(
         *seen.lock().unwrap(),
         Some(true),
-        "a same-id request arriving while the response is written must be admitted, not seen as active duplicate"
+        "a same-id request arriving while the response is written must be admitted"
     );
     assert!(control.state.lock().unwrap().active.is_none());
     assert!(control.state.lock().unwrap().pending.remove(&id).is_some());
+}
+
+#[test]
+fn cancel_or_close_while_waiting_for_output_lock_suppresses_response() {
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    struct Capture {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for close_instead_of_cancel in [false, true] {
+        let control = Arc::new(Control::default());
+        let id = RequestId::Text("output-lock-held".into());
+        assert!(matches!(control.queue(&id), Admission::Admitted));
+        let token = control.begin(&id);
+        assert!(!token.load(Ordering::SeqCst));
+        let bytes = Arc::new(Mutex::new(Vec::new()));
+        let writer: Box<dyn Write + Send> = Box::new(Capture { bytes: bytes.clone() });
+        let output = Arc::new(Mutex::new(writer));
+
+        // Hold the output lock: publish_response must wait before retiring
+        // active or writing the response.
+        let guard = output.lock().unwrap();
+        let worker = {
+            let control = control.clone();
+            let id = id.clone();
+            let token = token.clone();
+            let output = output.clone();
+            std::thread::spawn(move || {
+                publish_response(
+                    control.as_ref(),
+                    &id,
+                    &token,
+                    &output,
+                    &json!({ "jsonrpc": "2.0", "id": "output-lock-held", "result": {} }),
+                );
+            })
+        };
+
+        // While the output lock is occupied and writing has not started,
+        // cancel/close still reaches the active token and same-id enqueue is
+        // still rejected as a duplicate.
+        if close_instead_of_cancel {
+            control.close();
+        } else {
+            control.cancel(&id);
+        }
+        assert!(token.load(Ordering::SeqCst));
+        assert!(matches!(control.queue(&id), Admission::Duplicate));
+        assert!(bytes.lock().unwrap().is_empty());
+
+        drop(guard);
+        worker.join().expect("publish worker");
+        assert!(
+            bytes.lock().unwrap().is_empty(),
+            "cancel/close while waiting for the output lock must suppress the response"
+        );
+        assert!(control.state.lock().unwrap().active.is_none());
+        assert!(!control.state.lock().unwrap().pending.contains_key(&id));
+        if !close_instead_of_cancel {
+            // After suppression the id is reusable and gets a fresh flag; the
+            // old cancel must not leak into the new request.
+            assert!(matches!(control.queue(&id), Admission::Admitted));
+            let fresh = control.begin(&id);
+            assert!(!fresh.load(Ordering::SeqCst));
+            assert!(!Arc::ptr_eq(&token, &fresh));
+            control.finish(&id, &fresh);
+        }
+    }
+}
+
+#[test]
+fn same_id_enqueue_while_waiting_for_output_lock_is_duplicate_then_reusable_after_publish() {
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    struct Capture {
+        bytes: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let control = Arc::new(Control::default());
+    let id = RequestId::Text("output-lock-reuse".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let token = control.begin(&id);
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let writer: Box<dyn Write + Send> = Box::new(Capture { bytes: bytes.clone() });
+    let output = Arc::new(Mutex::new(writer));
+
+    let guard = output.lock().unwrap();
+    let worker = {
+        let control = control.clone();
+        let id = id.clone();
+        let token = token.clone();
+        let output = output.clone();
+        std::thread::spawn(move || {
+            publish_response(
+                control.as_ref(),
+                &id,
+                &token,
+                &output,
+                &json!({ "jsonrpc": "2.0", "id": "output-lock-reuse", "result": {} }),
+            );
+        })
+    };
+
+    // The response has not started writing while the output lock is held, so
+    // the original request is still truly active and duplicate admission is
+    // rejected.
+    assert!(matches!(control.queue(&id), Admission::Duplicate));
+    drop(guard);
+    worker.join().expect("publish worker");
+
+    assert!(!bytes.lock().unwrap().is_empty());
+    assert!(control.state.lock().unwrap().active.is_none());
+    // Observing the published response guarantees the id is reusable.
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let fresh = control.begin(&id);
+    assert!(!fresh.load(Ordering::SeqCst));
+    assert!(!Arc::ptr_eq(&token, &fresh));
+    control.finish(&id, &fresh);
+}
+
+#[test]
+fn cancel_during_first_write_is_after_linearization_and_does_not_poison_reuse() {
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    struct CancelOnWrite {
+        control: Arc<Control>,
+        id: RequestId,
+        token: Arc<AtomicBool>,
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fired: Arc<Mutex<bool>>,
+    }
+
+    impl Write for CancelOnWrite {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut fired = self.fired.lock().unwrap();
+            if !*fired {
+                *fired = true;
+                // A cancellation arriving at/after the first non-revocable
+                // write is past the linearization point: retirement already
+                // happened, so this targets no active request.
+                assert!(!self.token.load(Ordering::SeqCst));
+                self.control.cancel(&self.id);
+                assert!(!self.token.load(Ordering::SeqCst));
+            }
+            drop(fired);
+            self.bytes.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let control = Arc::new(Control::default());
+    let id = RequestId::Text("cancel-during-write".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let token = control.begin(&id);
+    let bytes = Arc::new(Mutex::new(Vec::new()));
+    let fired = Arc::new(Mutex::new(false));
+    let writer: Box<dyn Write + Send> = Box::new(CancelOnWrite {
+        control: control.clone(),
+        id: id.clone(),
+        token: token.clone(),
+        bytes: bytes.clone(),
+        fired: fired.clone(),
+    });
+    let output = Arc::new(Mutex::new(writer));
+
+    publish_response(
+        control.as_ref(),
+        &id,
+        &token,
+        &output,
+        &json!({ "jsonrpc": "2.0", "id": "cancel-during-write", "result": {} }),
+    );
+    assert!(*fired.lock().unwrap());
+    assert!(
+        !bytes.lock().unwrap().is_empty(),
+        "cancel at/after the first write does not retract the response"
+    );
+    assert!(!token.load(Ordering::SeqCst));
+    assert!(control.state.lock().unwrap().active.is_none());
+
+    // A stale cancel after publication is a no-op; the id is reusable with a
+    // fresh token and the old cancellation must not leak into it.
+    control.cancel(&id);
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let fresh = control.begin(&id);
+    assert!(!fresh.load(Ordering::SeqCst));
+    assert!(!Arc::ptr_eq(&token, &fresh));
+    control.finish(&id, &fresh);
 }
 
 

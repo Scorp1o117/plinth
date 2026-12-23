@@ -382,6 +382,22 @@ impl Control {
         }
     }
 
+    // Called with the output lock held. The state lock is taken only for this
+    // short retire + final cancel/close check and is never held across writes.
+    // Returns true only when this exact request is still active and neither the
+    // request token nor shutdown has been set while waiting for the output lock.
+    fn retire_for_publish(&self, id: &RequestId, token: &Arc<AtomicBool>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        let matches = state.active.as_ref().is_some_and(|(active_id, flag)| {
+            active_id == id && Arc::ptr_eq(flag, token)
+        });
+        if !matches {
+            return false;
+        }
+        state.active = None;
+        !token.load(Ordering::SeqCst) && !self.shutdown.load(Ordering::SeqCst)
+    }
+
     fn cancel(&self, id: &RequestId) {
         let state = self.state.lock().unwrap();
         if let Some((active_id, flag)) = state.active.as_ref() {
@@ -727,11 +743,31 @@ fn publish_response(
     output: &Arc<Mutex<Box<dyn Write + Send>>>,
     response: &Value,
 ) {
-    // Retire the request before the response becomes observable, so an id
-    // reused immediately after receiving it is never rejected as active.
-    control.finish(id, token);
-    if !token.load(Ordering::SeqCst) && !control.is_shutdown() {
-        let _ = write_json(output, response);
+    // Serialize outside any lock: serialization is not output I/O.
+    let bytes = match serde_json::to_vec(response) {
+        Ok(mut bytes) => {
+            bytes.push(b'\n');
+            bytes
+        }
+        Err(_) => {
+            control.finish(id, token);
+            return;
+        }
+    };
+    // 1. Acquire the output lock first. While waiting for it, active is still
+    //    set, so cancel/close can still set the token/shutdown and a same-id
+    //    request is still rejected as an active duplicate.
+    let Ok(mut out) = output.lock() else {
+        control.finish(id, token);
+        return;
+    };
+    // 2. Atomically retire active and take the final cancel/close decision
+    //    under the short state lock (never held across the write). If cancel
+    //    or close arrived while waiting for the output lock, the response is
+    //    suppressed and the request is still retired.
+    if control.retire_for_publish(id, token) {
+        // 3. First non-revocable write; only the output lock is held here.
+        let _ = out.write_all(&bytes).and_then(|_| out.flush());
     }
 }
 
