@@ -172,6 +172,35 @@ fn receive_one_truncated_200(
     size
 }
 
+
+fn receive_one_counted_checked(
+    listener: &TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    original: &str,
+    reply: &str,
+    counts: &Counts,
+) -> usize {
+    let _: serde_json::Value =
+        serde_json::from_str(reply).expect("synthetic 200 reply must be valid JSON");
+    let (mut tls, size) = receive_one_request(listener, cfg, original, counts);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+        reply.len()
+    );
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(reply));
+    tls.write_all(response.as_bytes())
+        .expect("synthetic 200 response must be written completely");
+    tls.flush()
+        .expect("synthetic 200 response must flush before waiting for EOF");
+    // No second request on this attempt's connection, including pipelined bytes.
+    assert!(match tls.read(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+    });
+    size
+}
+
 fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original: &str) {
     let counts = Counts::default();
     let size = receive_one_counted(
@@ -400,6 +429,23 @@ fn edited_lf_unicode_confirmation(addr: std::net::SocketAddr) -> Vec<u16> {
     expected.encode_utf16().collect()
 }
 
+
+fn reconfirmed_lf_unicode_summary() -> String {
+    let filler = "重发行𠮷\n".repeat(6000);
+    format!("  二次确认摘要：首行中文😼\n第二行𠮷多字节 edited  \n{filler}末尾空格  END-EDITED-LF-RESEND-4202  ")
+}
+
+fn reconfirmed_lf_unicode_confirmation(addr: std::net::SocketAddr) -> Vec<u16> {
+    let mut expected = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n  二次确认摘要：首行中文😼\r\n第二行𠮷多字节 edited  "
+    );
+    for _ in 0..6000 {
+        expected.push_str("\r\n重发行𠮷");
+    }
+    expected.push_str("\r\n末尾空格  END-EDITED-LF-RESEND-4202  \r\n--- 全文结束 / END ---");
+    expected.encode_utf16().collect()
+}
+
 #[test]
 fn edited_lf_unicode_summary_reaches_private_tls_body_once() {
     let (ca, cfg) = super::models::tickets::wire_tls::identity();
@@ -618,6 +664,219 @@ fn edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reu
     assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
     assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
     eprintln!("edited LF/Unicode request body fully read, HTTP 200 Content-Length exceeded actual valid JSON body: uncertain result, one POST, old ticket denied, no retry");
+}
+
+
+#[test]
+fn edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once() {
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/edited-summary-tls-manual-resend").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let first = edited_lf_unicode_summary();
+    let edited = reconfirmed_lf_unicode_summary();
+    assert!(!first.contains('\r'), "first text must use normalized LF only");
+    assert!(!edited.contains('\r'), "edited text must use normalized LF only");
+    assert_ne!(first, edited, "second attempt must carry a genuinely changed body");
+    assert!(edited.as_bytes().len() > 65536);
+    assert_eq!(edited.matches('\n').count(), 6002);
+    assert_eq!(edited.matches("END-EDITED-LF-RESEND-4202").count(), 1);
+    assert!(!edited.contains("END-EDITED-LF-4101"));
+    let expected_first_units = Arc::new(edited_lf_unicode_confirmation(addr));
+    let expected_second_units = Arc::new(reconfirmed_lf_unicode_confirmation(addr));
+    let expected_first_display = String::from_utf16(expected_first_units.as_slice()).unwrap();
+    let expected_second_display = String::from_utf16(expected_second_units.as_slice()).unwrap();
+    assert_ne!(expected_first_display, expected_second_display);
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presented = Arc::new(AtomicUsize::new(0));
+    let confirmations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let expected_first_presenter = expected_first_units.clone();
+    let expected_second_presenter = expected_second_units.clone();
+    let presented_presenter = presented.clone();
+    let confirmations_presenter = confirmations.clone();
+    let events_presenter = events.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected_first = expected_first_presenter.clone();
+        let expected_second = expected_second_presenter.clone();
+        let presented = presented_presenter.clone();
+        let confirmations = confirmations_presenter.clone();
+        let events = events_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let is_first = doc.units.as_slice() == expected_first.as_slice();
+            let is_second = doc.units.as_slice() == expected_second.as_slice();
+            assert!(is_first || is_second, "confirmation snapshot must match the selected first or edited text exactly");
+            assert!(!(is_first && is_second), "first and edited confirmation snapshots must stay distinct");
+            confirmations.lock().unwrap().push(String::from_utf16(&doc.units).unwrap());
+            presented.fetch_add(1, Ordering::SeqCst);
+            events.lock().unwrap().push(if is_first { "confirm-first" } else { "confirm-edited" });
+            Some(doc.units.clone())
+        })
+    });
+
+    // Attempt 1: complete first body is read, then the synthetic TLS peer disconnects without
+    // writing any HTTP response -> uncertain byok_after_handoff result, exactly one confirmation.
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: first.clone() },
+        "ticket-first".into(),
+    ).unwrap();
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+    let first_counts = Arc::new(Counts::default());
+    let first_result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let first_text = first.clone();
+        let server_counts = first_counts.clone();
+        let server_events = events.clone();
+        let server = scope.spawn(move || {
+            let size = receive_one_body_then_disconnect(server_listener, server_cfg, &first_text, &server_counts);
+            assert!(size > 65536);
+            server_events.lock().unwrap().push("first-disconnect");
+        });
+        let reply = host.review(&owner, "ticket-first");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(first_result, Err("byok_after_handoff"));
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(confirmations.lock().unwrap().len(), 1);
+    assert_eq!(confirmations.lock().unwrap()[0], expected_first_display);
+    events.lock().unwrap().push("first-uncertain-returned");
+    no_connections(&listener);
+
+    // Old ticket is consumed and cannot be replayed before any new staging.
+    assert!(host.review(&owner, "ticket-first").is_err());
+    assert!(host.cancel(&owner, "ticket-first").is_err());
+    no_connections(&listener);
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+    events.lock().unwrap().push("old-ticket-after-first-rejected");
+
+    // User edits the body and explicitly stages a new preview/ticket. Staging alone must not
+    // confirm or send anything; old ticket access must neither consume nor alter the new slot.
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: edited.clone() },
+        "ticket-edited".into(),
+    ).unwrap();
+    no_connections(&listener);
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(confirmations.lock().unwrap().len(), 1);
+    assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+    events.lock().unwrap().push("edited-staged");
+    assert!(host.review(&owner, "ticket-first").is_err());
+    assert!(host.cancel(&owner, "ticket-first").is_err());
+    no_connections(&listener);
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(confirmations.lock().unwrap().len(), 1);
+    events.lock().unwrap().push("old-ticket-after-restage-rejected");
+
+    // Attempt 2: explicit review of the new ticket confirms only the edited body and gets a
+    // strict successful HTTP 200 reply; the first body is never resent. The server publishes
+    // readiness immediately before review and receives that readiness before confirmation, so
+    // a stale-redelivery regression (e.g. automatically resending the first body after success)
+    // surfaces as a wrong per-attempt bytes/order assertion instead of relying only on totals.
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let second_counts = Arc::new(Counts::default());
+    let second_ready = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let second_reply = r#"{"choices":[{"message":{"role":"assistant","content":"second-reconfirmed-ok"}}]}"#;
+    let second_result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let edited_text = edited.clone();
+        let server_counts = second_counts.clone();
+        let server_events = events.clone();
+        let waiter_ready = second_ready.clone();
+        let server = scope.spawn(move || {
+            {
+                let (lock, cv) = &*waiter_ready;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let size = receive_one_counted_checked(
+                server_listener,
+                server_cfg,
+                &edited_text,
+                second_reply,
+                &server_counts,
+            );
+            assert!(size > 65536);
+            server_events.lock().unwrap().push("second-200");
+        });
+        {
+            let (lock, cv) = &*second_ready;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+        }
+        let reply = host.review(&owner, "ticket-edited");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(second_result, Ok("second-reconfirmed-ok".into()));
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    let confirmed = confirmations.lock().unwrap().clone();
+    assert_eq!(confirmed.len(), 2);
+    assert_eq!(confirmed[0], expected_first_display);
+    assert_eq!(confirmed[1], expected_second_display);
+    assert_ne!(confirmed[0], confirmed[1]);
+    assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(second_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(second_counts.posts.load(Ordering::SeqCst), 1);
+    events.lock().unwrap().push("second-success-returned");
+    no_connections(&listener);
+
+    // After success neither the old ticket nor the consumed new ticket can trigger another send.
+    assert!(host.review(&owner, "ticket-edited").is_err());
+    assert!(host.cancel(&owner, "ticket-edited").is_err());
+    assert!(host.review(&owner, "ticket-first").is_err());
+    assert!(host.cancel(&owner, "ticket-first").is_err());
+    no_connections(&listener);
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(second_counts.connections.load(Ordering::SeqCst), 1);
+    events.lock().unwrap().push("post-success-replay-rejected");
+
+    assert_eq!(
+        events.lock().unwrap().clone(),
+        vec![
+            "confirm-first",
+            "first-disconnect",
+            "first-uncertain-returned",
+            "old-ticket-after-first-rejected",
+            "edited-staged",
+            "old-ticket-after-restage-rejected",
+            "confirm-edited",
+            "second-200",
+            "second-success-returned",
+            "post-success-replay-rejected",
+        ]
+    );
+    eprintln!("uncertain first attempt then explicit edited reconfirmation: per-attempt bytes, confirmations, order and old-ticket denial verified without background resend");
 }
 
 #[test]
