@@ -606,6 +606,17 @@ function mixedWeightsMissingShards(candidates) {
   return found;
 }
 
+/** Local import preview only: the folder scan has file names/sizes but no pack manifest, so keep the explicit
+ *  missing-file evidence from the backend without asserting a family or that those files are required companions. */
+const STRATA_PREVIEW_UNCERTAIN = new Set(['import_strata_companions', 'strata_shape_unsupported']);
+function importPreviewWarningText(candidate, warning) {
+  if (candidate.format === 'strata' && warning && STRATA_PREVIEW_UNCERTAIN.has(warning.code)) {
+    const missing = String(warning.params?.missing || warning.params?.files || '').trim();
+    if (missing) return t('models.import_strata_unconfirmed_companions', { missing });
+  }
+  return msgText(warning);
+}
+
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
@@ -659,7 +670,7 @@ function importHtml() {
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
-      <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
+      <ul class="items imp-cands">${candidateRows(i.candidates, sel, importPreviewWarningText)}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}

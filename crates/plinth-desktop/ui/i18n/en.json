@@ -1318,7 +1318,7 @@
   "models.import_storage_referenced": "Used in place: {size}. Keep the original folder where it is for these files.",
   "models.import_storage_refreshed": "The existing library entry was refreshed, not added again.",
   "models.import_storage_unknown": "File placement was not reported. Keep the original folder where it is.",
-  "models.import_strata_unknown_companions": "This Strata package can be imported as it is. The folder preview cannot confirm which companion files it needs and does not guess the model family. Check the pack's own repository instructions before trying to run it; nothing was changed or started.",
+  "models.import_strata_unconfirmed_companions": "This Strata package can be imported as it is, but the folder preview did not find these files: {missing}. The folder scan reads no pack manifest, so it cannot confirm the model family or whether these files are the right companions. Nothing was changed, and importing does not verify that the model can run.",
   "models.kind_basalt": "Basalt pack",
   "models.kind_gguf": "GGUF",
   "models.kind_safetensors": "Safetensors",

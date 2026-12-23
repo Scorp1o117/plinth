@@ -1,8 +1,9 @@
-// Issue #389 local import-preview neutral wording candidate (frontend-only targeted regression).
+// Issue #389 local import-preview warning review candidate (frontend-only, preview call site only).
 //
-// The folder scan has names, sizes and formats only: no Strata manifest content. A preview warning therefore
-// must stay neutral, never name a family (Inkling 2 or otherwise) from a filename, and never imply that Qwen4
-// PLE or tokenizer files are the missing companions. Importing stays allowed as it is.
+// The folder scan has names, sizes and formats only: no Strata manifest content. At the import preview call site,
+// uncertain companion warnings therefore keep the explicit missing-file evidence from the scan, but do not guess a
+// family from a file name, do not state that those files are required companions for any family, and do not promise
+// that importing makes the model runnable. Other warnings (such as a sidecar-only folder with no model) stay as-is.
 //
 // Run only this file: node --test tools/test-389-import-preview-neutral.mjs
 import assert from 'node:assert/strict';
@@ -16,87 +17,136 @@ const ui = path.join(here, '..', 'ui');
 const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
 const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
 
-// Minimal DOM stubs before importing the real UI helpers (same pattern as other focused UI tests).
-const fakeEl = () => ({
-  classList: { add() {}, remove() {}, contains: () => false, toggle() {} },
-  style: { setProperty() {} }, dataset: {}, children: [], offsetWidth: 0, innerHTML: '', textContent: '',
-  append() {}, remove() {}, animate: () => ({ finished: Promise.resolve() }),
-  addEventListener() {}, setAttribute() {}, getAttribute: () => null, removeAttribute() {},
-  querySelector: () => null, querySelectorAll: () => [], closest: () => null, contains: () => false,
-  focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
-});
-globalThis.window = globalThis;
-globalThis.matchMedia = () => ({ matches: false });
-globalThis.addEventListener = () => {};
-globalThis.requestAnimationFrame = () => 1;
-globalThis.cancelAnimationFrame = () => {};
-globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
-globalThis.HTMLDialogElement = class {};
-globalThis.document = {
-  documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
+// Minimal DOM/Tauri stubs before loading the Models screen and its helpers (same pattern as test-import-folder-guidance).
+const input = { value: '' };
+const view = { innerHTML: '', querySelectorAll: () => [], querySelector: () => null };
+const toasts = { append() {}, children: [] };
+const requests = [];
+let preview;
+globalThis.window = {
   addEventListener() {},
-  querySelector: () => null, querySelectorAll: () => [], createElement: fakeEl, body: fakeEl(),
-  getElementById: () => null,
+  matchMedia: () => ({ matches: true }),
+  __TAURI__: {
+    event: { listen: async () => () => {} },
+    core: {
+      invoke: async (command, { req } = {}) => {
+        if (command === 'catalog_starters') return { tier: 16, picks: [] };
+        if (command === 'hub_call') return { status: 200, body: { data: [] } };
+        if (command === 'library_list') return [];
+        if (command === 'library_import_folder') {
+          requests.push(req);
+          return { ...preview, path: req.path, added: req.confirm };
+        }
+        if (command === 'engine_list') return [];
+        throw new Error(`unexpected command in focused test: ${command}`);
+      },
+    },
+  },
 };
-globalThis.location = { hash: '#/models/downloaded' };
+const elements = { '#imp-path': input, '[data-view=models]': view, '#toasts': toasts };
+globalThis.document = {
+  addEventListener() {},
+  querySelector: (sel) => elements[sel] ?? null,
+  querySelectorAll: () => [],
+  createElement: () => ({ remove() {} }),
+  documentElement: { dataset: {}, style: { setProperty() {} } },
+};
+globalThis.location = { hash: '#/models/find' };
 
+const { render, actions } = await import('../ui/js/screens/models.js');
 const i18n = await import('../ui/js/i18n.js');
-i18n.setCatalogs({ en, 'zh-CN': zh });
-const { escHtml, msgText, setLanguage, t } = i18n;
+const { escHtml, msgText, setCatalogs, setLanguage, t } = i18n;
 const { candidateRows } = await import('../ui/js/util.js');
+setCatalogs({ en, 'zh-CN': zh });
 
+const NEUTRAL_KEY = 'models.import_strata_unconfirmed_companions';
 const QWEN_FILES = 'Qwen4-35B-A3B-PLE-Q4.gguf, tokenizer/chat_template.jinja, tokenizer/generation_config.json, tokenizer/tokenizer.json, tokenizer/tokenizer_config.json';
-const NEUTRAL_KEY = 'models.import_strata_unknown_companions';
+const SHAPE_MISSING = 'Qwen4-35B-A3B-PLE-Q4.gguf / Qwen4-35B-A3B-PLE-Q8_0.gguf';
 
-test('catalog: the neutral Strata import warning exists in both languages without parameters or family/Qwen4 claims', () => {
+const scanPreview = async (lang, ...candidates) => {
+  requests.length = 0;
+  setLanguage(lang);
+  preview = { candidates, folder_hint: null };
+  input.value = 'C:\\synthetic-fixture';
+  render();
+  await actions['imp-scan']();
+  assert.deepEqual(requests, [{ path: input.value, confirm: false, only: [], replace: false }]);
+  return view.innerHTML;
+};
+
+test('catalog: neutral warning names explicit missing files, has no family/Qwen4 claims, and does not promise runnable', () => {
   for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
     const text = cat[NEUTRAL_KEY];
     assert.equal(typeof text, 'string', `${lang}: key exists`);
-    assert.ok(text.length > 40, `${lang}: wording is present`);
-    assert.doesNotMatch(text, /\{[^}]+\}/, `${lang}: no parameters to leak a filename/shape/Qwen4 file list`);
-    assert.doesNotMatch(text, /Inkling|Qwen4|\bPLE\b|tokenizer\//i, `${lang}: no guessed family or Qwen4 companion names`);
+    assert.match(text, /\{missing\}/, `${lang}: carries the explicit missing-file parameter`);
+    assert.doesNotMatch(text, /Inkling|Qwen4|\bPLE\b|tokenizer\//i, `${lang}: template names no guessed family or Qwen4 companion`);
     assert.match(text, /Strata/, `${lang}: names the pack format`);
-    if (lang === 'en') assert.doesNotMatch(text, /[\u3400-\u9fff]/, 'en: no CJK');
-    else assert.doesNotMatch(text, /。$/, 'zh-CN: no trailing full stop');
+    if (lang === 'en') {
+      assert.doesNotMatch(text, /[\u3400-\u9fff]/, 'en: no CJK');
+      assert.match(text, /importing does not verify that the model can run/i, 'en: no promise of runnability');
+    } else {
+      assert.doesNotMatch(text, /。$/u, 'zh-CN: no trailing full stop');
+      assert.match(text, /导入也不代表已验证可以运行/, 'zh-CN: no promise of runnability');
+    }
   }
+  assert.ok(!('models.import_strata_unknown_companions' in en) && !('models.import_strata_unknown_companions' in zh));
 });
 
-test('local import preview: Strata missing-companion warnings render the neutral text, never a family guess or Qwen4 files', () => {
+test('import preview: both uncertain Strata warnings keep explicit missing-file facts but never claim a family or required Qwen4 companions', async () => {
   const candidate = {
-    id: 'local/renamed-pack', folder: 'renamed-pack', rel: 'renamed-pack', format: 'strata', family: '',
-    files: ['model.strata'], file_count: 1, size_gb: 0.001,
+    id: 'local/renamed-pack', rel: 'renamed-pack', folder: 'renamed-pack', format: 'strata', family: '',
+    file_count: 1, size_gb: 0.001, files: ['model.strata'],
     warnings: [
       { code: 'import_strata_companions', params: { folder: 'C:/synthetic/renamed-pack', files: QWEN_FILES } },
-      // The backend may carry a filename-derived shape/missing list; the preview must not repeat it as fact.
-      { code: 'strata_shape_unsupported', params: { shape: 'Inkling 2', file: 'model.strata', missing: QWEN_FILES } },
+      // shape is only a filename-derived hint from the backend: the preview must not repeat it as fact.
+      { code: 'strata_shape_unsupported', params: { shape: 'Inkling 2', file: 'model.strata', missing: SHAPE_MISSING } },
     ],
   };
   for (const lang of ['en', 'zh-CN']) {
-    setLanguage(lang);
-    const html = candidateRows([candidate], [candidate.id]);
-    const neutral = escHtml(t(NEUTRAL_KEY));
-    assert.equal(html.split(neutral).length - 1, 2, `${lang}: both uncertain Strata warnings use the neutral text`);
-    assert.match(html, /data-imp="local\/renamed-pack" checked/, `${lang}: the candidate stays selectable for import`);
-    for (const forbidden of ['Inkling', 'Qwen4', 'PLE', 'tokenizer/', 'chat_template.jinja']) {
-      assert.ok(!html.includes(forbidden), `${lang}: preview warning must not mention ${forbidden}: ${html}`);
-    }
-    assert.ok(html.includes(escHtml(candidate.id)), `${lang}: row identity remains visible`);
+    const html = await scanPreview(lang, candidate);
+    assert.match(html, /data-imp="local\/renamed-pack" checked/, `${lang}: candidate stays selectable for import`);
+    // Both explicit missing lists remain visible (no evidence is covered up).
+    const first = escHtml(t(NEUTRAL_KEY, { missing: QWEN_FILES }));
+    const second = escHtml(t(NEUTRAL_KEY, { missing: SHAPE_MISSING }));
+    assert.equal(html.split(first).length - 1, 1, `${lang}: first warning renders the neutral text with its missing list`);
+    assert.equal(html.split(second).length - 1, 1, `${lang}: second warning renders the neutral text with its missing list`);
+    assert.ok(html.includes('Qwen4-35B-A3B-PLE-Q4.gguf'), `${lang}: explicit missing file names are not hidden`);
+    assert.ok(html.includes('tokenizer/tokenizer.json'), `${lang}: missing file list preserved`);
+    // No unnamed evidence claim from the filename hint, and no claim that the pack needs these files to run.
+    assert.doesNotMatch(html, /Inkling/, `${lang}: shape hint must not become a family claim`);
+    assert.doesNotMatch(html, /Strata requires Qwen4|Qwen4 companion|缺少 Qwen4 所需的配套文件|cannot run until these files are added|要先把这些文件加到|才能运行/i,
+      `${lang}: neutral wording must not assert the missing files are required Qwen4 companions`);
+    assert.match(html, lang === 'en' ? /importing does not verify that the model can run/i : /导入也不代表已验证可以运行/,
+      `${lang}: import does not promise the model can run`);
   }
   setLanguage('en');
 });
 
-test('local import preview: the neutral mapping is scoped to the two uncertain Strata warnings', () => {
-  const sidecar = {
-    format: 'strata', id: 'local/MTP', folder: 'MTP', rel: 'MTP', family: '',
-    files: ['MTP/draft.strata'], file_count: 1, size_gb: 0.001,
-    warnings: [{ code: 'import_strata_sidecar_only', params: { folder: 'C:/synthetic/MTP', files: 'draft.strata' } }],
+test('shared helper: candidateRows keeps its existing warning wording by default for any other caller', async () => {
+  const warning = { code: 'import_strata_companions', params: { folder: 'C:/synthetic/renamed-pack', files: QWEN_FILES } };
+  const candidate = {
+    id: 'local/renamed-pack', rel: 'renamed-pack', folder: 'renamed-pack', format: 'strata', family: '',
+    file_count: 1, size_gb: 0.001, files: ['model.strata'], warnings: [warning],
   };
   for (const lang of ['en', 'zh-CN']) {
     setLanguage(lang);
-    const html = candidateRows([sidecar], [sidecar.id]);
-    const expected = escHtml(msgText(sidecar.warnings[0]));
-    assert.ok(html.includes(expected), `${lang}: sidecar-only explanation is preserved`);
-    assert.ok(!html.includes(escHtml(t(NEUTRAL_KEY))), `${lang}: sidecar-only is not replaced`);
+    const html = candidateRows([candidate], [candidate.id]);
+    assert.ok(html.includes(escHtml(msgText(warning))), `${lang}: default candidateRows uses msgText`);
+    assert.ok(!html.includes(escHtml(t(NEUTRAL_KEY, { missing: QWEN_FILES }))), `${lang}: default caller gets no preview override`);
+  }
+  setLanguage('en');
+});
+
+test('import preview: explicit structural sidecar-only warning is preserved unchanged', async () => {
+  const sidecar = {
+    id: 'local/MTP', rel: 'MTP', folder: 'MTP', format: 'strata', family: '',
+    file_count: 1, size_gb: 0.001, files: ['MTP/draft.strata'],
+    warnings: [{ code: 'import_strata_sidecar_only', params: { folder: 'C:/synthetic/MTP', files: 'draft.strata' } }],
+  };
+  for (const lang of ['en', 'zh-CN']) {
+    const html = await scanPreview(lang, sidecar);
+    assert.ok(html.includes(escHtml(msgText(sidecar.warnings[0]))), `${lang}: sidecar-only structural warning is preserved`);
+    assert.ok(!html.includes(escHtml(t(NEUTRAL_KEY, { missing: 'draft.strata' }))), `${lang}: sidecar-only is not neutralized`);
   }
   setLanguage('en');
 });
