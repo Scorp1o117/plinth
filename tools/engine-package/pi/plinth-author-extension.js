@@ -21,7 +21,7 @@ const PYTHON = process.platform === "win32" ? "python" : "python3";
 const MAX_REQUEST = 16 * 1024;
 const MAX_OUTPUT = 64 * 1024;
 const TIMEOUT_MS = 15000;
-const ACTIONS = ["describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel"];
+const ACTIONS = ["describe", "templates", "changes", "preview", "pec", "export", "export-preview", "verify", "cancel"];
 const OVERRIDES = ["id", "version", "name", "executable", "args", "formats"];
 const PROFILE = ["build", "format", "model", "port", "context", "gpu_layers"];
 
@@ -50,7 +50,7 @@ const PARAMETERS = {
     action: {
       type: "string",
       enum: ACTIONS,
-      description: "templates lists read-only template overrides, supported preview formats and required profile fields; changes summarizes changed public field names and declared-format additions/removals without values; describe adapts the fixed template; preview maps a local profile; pec returns copyable public PEC text; export returns copyable public package text; verify checks received public package text and returns PEC text; cancel touches nothing",
+      description: "templates lists read-only template overrides, supported preview formats and required profile fields; changes summarizes changed public field names and declared-format additions/removals without values; describe adapts the fixed template; preview maps a local profile; pec returns copyable public PEC text; export returns copyable public package text; export-preview reports the export filename, byte count and SHA-256 without writing; verify checks received public package text and returns PEC text; cancel touches nothing",
 
 
     },
@@ -118,6 +118,7 @@ function requestFor(params) {
     : params.action === "verify" ? ["action", "package_text"]
       : params.action === "describe" || params.action === "changes"
         || params.action === "pec" || params.action === "export"
+        || params.action === "export-preview"
         ? ["action", "overrides"]
         : ["action", "overrides", "profile"];
   for (const key of Object.keys(params)) {
@@ -137,7 +138,8 @@ function requestFor(params) {
   }
   const overrides = pick(params.overrides, OVERRIDES);
   if (params.action === "describe" || params.action === "changes"
-      || params.action === "pec" || params.action === "export") {
+      || params.action === "pec" || params.action === "export"
+      || params.action === "export-preview") {
     const body = JSON.stringify({ overrides });
     if (Buffer.byteLength(body, "utf8") > MAX_REQUEST) {
       throw new RequestError("request exceeds 16 KiB");
@@ -162,11 +164,24 @@ function success(output) {
   };
 }
 
+const REFUSAL = "local author tool refused the request";
+
 function failure(text) {
   return {
     isError: true,
     content: [{ type: "text", text }],
     details: { error: text },
+  };
+}
+
+function refusal(action) {
+  const recovery = action === "verify"
+    ? "keep the received package text unchanged; check it is the full six-field public package (not a PEC, path or private field), then retry verify; for saved package text over the request limit use author.py pec."
+    : "keep your draft unchanged, fix the public overrides or profile fields/formats (templates lists allowed fields and formats), then retry preview or export.";
+  return {
+    isError: true,
+    content: [{ type: "text", text: `${REFUSAL}; ${recovery}` }],
+    details: { error: REFUSAL, recovery },
   };
 }
 
@@ -227,7 +242,7 @@ function runAuthor(action, body, signal) {
     child.on("error", () => finish(failure("local author tool unavailable")));
     child.on("close", (code) => {
       if (settled) return;
-      if (code !== 0) return finish(failure("local author tool refused the request"));
+      if (code !== 0) return finish(refusal(action));
       try {
         const output = JSON.parse(Buffer.concat(stdoutChunks).toString("utf8"));
         if (!isRecord(output) || output.action !== action) throw new Error("bad output");
@@ -279,7 +294,7 @@ export default function plinthAuthorExtension(pi) {
   pi.registerTool({
     name: "plinth_author",
     label: "Plinth Author",
-    description: "List available authoring templates and supported preview formats, summarize public field and format changes, generate an adapted Plinth engine description from the fixed Firefly template (structured describe, copyable public PEC text with pec, or copyable public package text with export), verify received public package text into PEC text, preview it locally, or cancel. Only local authoring work: never imports, binds, launches, submits, installs or authorizes anything, and never reads model-selected local paths or writes files.",
+    description: "List available authoring templates and supported preview formats, summarize public field and format changes, generate an adapted Plinth engine description from the fixed Firefly template (structured describe, copyable public PEC text with pec, or copyable public package text with export), preview the export filename, byte count and SHA-256 with export-preview, verify received public package text into PEC text, preview it locally, or cancel. Only local authoring work: never imports, binds, launches, submits, installs or authorizes anything, and never reads model-selected local paths or writes files.",
     promptSnippet: "List authoring templates or formats, summarize changes, generate, preview, verify, copy or cancel a local Plinth engine author package",
     promptGuidelines: [
       "Use plinth_author only for local template listing, description generation, preview, received-package verification, copyable PEC/package text or cancel; never use it to import, bind, launch, submit, install or authorize an engine.",
@@ -287,6 +302,7 @@ export default function plinthAuthorExtension(pi) {
       "plinth_author action changes summarizes only changed allowed public field names and declared-format additions/removals from the template to the adapted package; it never returns values, private settings, paths or commands, writes nothing, and does not change describe/export output.",
       "plinth_author action pec returns only public PEC description text suitable for pasting into the Plinth Engines custom preview; it has no wrapper or local paths and is at most 16 KiB UTF-8.",
       "plinth_author action export returns only the public package envelope text byte-identical to author.py export with empty local; the user must manually save, review and submit it if desired; the tool never uploads, writes files or submits.",
+      "plinth_author action export-preview returns only the recommended public package filename (id-version.json), exact UTF-8 byte count, SHA-256 of the bytes export would return, and the validated public package; it writes no file and does not replace export, describe or verify.",
       "plinth_author action verify accepts only package_text: raw six-field public package JSON text (not a file path, command, private field or PEC description); the whole verify request including JSON envelope and escaping must be at most 16 KiB UTF-8, and it returns validated PEC description text without echoing rejected input; it never reads files, writes, installs, authorizes or executes.",
       "plinth_author preview profile.build and profile.model are display labels only and are never opened; private_profile and selected_file are not accepted.",
     ],

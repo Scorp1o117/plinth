@@ -56,8 +56,8 @@ pub const SCHEMA: u32 = 1;
 /// replaced in place (with a higher `sequence`) when a new engine version is verified.
 pub const ASSET_PATH: &str = "Scorp1o117/plinth/releases/download/engine-manifest/engine-manifest.json";
 
-/// The addresses the list is tried at, in order: each is fetched through the engine mirrors first and the official
-/// address last (see [`crate::mirrors::EngineMirrors`]), and `<url>.minisig` carries the signature.
+/// The list is tried at the official address first and then through each configured engine mirror (see
+/// [`crate::mirrors::EngineMirrors`]), and `<url>.minisig` carries the signature from that same source.
 ///
 /// `web` is the GitHub web base of the client, so a test server (and an operator who mirrors the whole repository) gets
 /// the same path on its own address, never `github.com` behind its back.
@@ -502,8 +502,8 @@ pub struct Verified {
 /// Fetches [`URLS`] in order, each through the mirrors, verifies the document and returns it.
 ///
 /// `fetch` answers one address (`Ok(text)`) or names why it could not (`Err(reason)`); [`fetch_with`] takes it so a
-/// test can answer without a network, and [`load`] hands in [`crate::update::GithubClient::get_text`], which tries
-/// every mirror and then the official address.
+/// test can answer without a network, and [`load`] tries the official address and then every configured mirror with
+/// [`crate::update::GithubClient::get_text_exact`], keeping each document and its signature on one origin.
 ///
 /// The walk stops at once on [`Problem::Signature`]. Everything else is a note and the next source is asked; when no
 /// source produced a document the `Err` carries every note, so the caller can say which sources were asked and what

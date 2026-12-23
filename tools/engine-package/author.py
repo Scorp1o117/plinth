@@ -1,5 +1,6 @@
 """Offline engine package authoring. One JSON value on stdin and stdout."""
 
+from hashlib import sha256
 import json
 import re
 import sys
@@ -131,6 +132,34 @@ def preview(package, profile):
             "support": "unknown", "trust": "external"}
 
 
+def export_package(obj):
+    # A draft has one private compartment. Never merge it into public fields.
+    fields(obj, "package local")
+    require(type(obj["local"]) is dict, "expected a local settings object")
+    validate(obj["package"])
+    return obj["package"]
+
+
+WINDOWS_RESERVED = frozenset(
+    ("CON", "PRN", "AUX", "NUL")
+    + tuple(f"COM{index}" for index in range(1, 10))
+    + tuple(f"LPT{index}" for index in range(1, 10)))
+
+
+def export_filename(package):
+    name = f"{package['id']}-{package['version']}.json"
+    if name.split(".", 1)[0].upper() in WINDOWS_RESERVED:
+        name = "engine-" + name
+    return name
+
+
+def export_preview(package):
+    raw = encode(package)
+    return {"filename": export_filename(package),
+            "bytes": len(raw), "sha256": sha256(raw).hexdigest(),
+            "package": package}
+
+
 def run(action, raw):
     if action == "template":
         with Path(__file__).with_name("firefly.json").open("rb") as sample:
@@ -142,11 +171,9 @@ def run(action, raw):
         fields(obj, "package profile")
         return preview(obj["package"], obj["profile"])
     if action == "export":
-        # A draft has one private compartment. Never merge it into public fields.
-        fields(obj, "package local")
-        require(type(obj["local"]) is dict, "expected a local settings object")
-        validate(obj["package"])
-        return obj["package"]
+        return export_package(obj)
+    if action == "export-preview":
+        return export_preview(export_package(obj))
     if action == "pec":
         return validate(obj)
     if action == "check":
@@ -158,8 +185,8 @@ def run(action, raw):
 if __name__ == "__main__":
     try:
         require(len(sys.argv) == 2 and sys.argv[1] in
-                ("template", "check", "export", "preview", "pec"),
-                "usage: author.py template|check|export|preview|pec")
+                ("template", "check", "export", "export-preview", "preview", "pec"),
+                "usage: author.py template|check|export|export-preview|preview|pec")
         mode = sys.argv[1]
         data = b"" if mode == "template" else sys.stdin.buffer.read(LIMIT + 1)
         sys.stdout.buffer.write(encode(run(mode, data)))

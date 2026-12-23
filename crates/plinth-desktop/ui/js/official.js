@@ -72,6 +72,8 @@ function html(o) {
   }
   if (o.state === 'done' && o.result) {
     const r = o.result;
+    // The shared summary stays generic; only the Basalt import adds the Basalt-specific serving/GGUF note.
+    const missingKey = (r.imported?.engine || o.engine) === 'basalt' ? 'official.missing_parts_basalt' : 'official.missing_parts';
     return `<div class="in">${head(t('official.done_title'))}
       <p class="t-item" id="official-verified">${esc(msgText(r.verified))}</p>
       <dl class="kv">
@@ -79,7 +81,7 @@ function html(o) {
         <dt>${t('official.row_files')}</dt><dd>${th('official.files_compared', { files: raw(r.files) })}</dd>
         <dt>${t('official.row_imported')}</dt><dd class="mono">${esc(r.imported?.root || r.folder)}</dd>
       </dl>
-      ${(r.missing || []).length ? `<p class="t-meta">${th('official.missing_parts', { list: (r.missing || []).join('; ') })}</p>` : ''}
+      ${(r.missing || []).length ? `<p class="t-meta">${th(missingKey, { list: (r.missing || []).join('; ') })}</p>` : ''}
       ${(r.notes || []).map((n) => `<p class="t-meta">${th('official.note', { text: n })}</p>`).join('')}
       <p class="t-item" id="official-next">${t('official.done_next')}</p>
       <div class="foot"><button class="btn btn-primary" data-action="official-close">${t('official.close')}</button></div>

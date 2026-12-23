@@ -70,8 +70,9 @@ Where the expected size and SHA-256 of an engine file come from, strongest first
 
 1. **Plinth's own pins** (`crate::assets`, `llama_cpp::catalog`) — as trusted as the binary. `ChecksumTrust::Pinned`.
 2. **The signed engine manifest** — `ChecksumTrust::SignedManifest`, as strong as a pin: the same project signs it. The
-   document is fetched through every configured mirror in order and then the official address, and cached for the life
-   of one `Updater` (four engines are checked in a row).
+   document is fetched from the official address first and then through every configured mirror in order, and cached
+   for the life of one `Updater` (four engines are checked in a row). Each document and its detached signature come
+   from the same origin.
 3. **`api.github.com`**, asked directly with the user's own token when there is one — kept as an additional source,
    never the only one. `ChecksumTrust::GithubOfficial`.
 
@@ -96,7 +97,7 @@ signed list" path.
 | **Downgrade** | the manifest cannot move an engine backwards: `check`/`update` refuse a build that is not newer than the installed one (`resolve_llama`'s `not_newer`, `offered_is_newer` for the other three). Only the compiled-in pins install a build on purpose | `tests/update.rs` (`update_to_the_same_or_older_build_…`), `update::other::tests::…` |
 | **Disagreement** | a file whose manifest checksum or size contradicts a pin, a mirrored answer, `api.github.com` or a second document is a conflict: nothing is downloaded | `update::trust::tests::a_disagreement_with_another_source_is_a_conflict_and_never_silently_resolved` |
 | **Structural failure only** | "no compatible asset" (no file for this platform/backend) is the only thing that blocks on structure; every other problem names the source and the cause | `update::tests::a_build_from_the_signed_list_is_a_whole_target_and_asks_no_api` |
-| **Mirrors** | the document is fetched like any engine file: every mirror first, one bounded attempt each, the official address last | `engine_manifest::tests::the_walk_takes_the_first_good_source_and_names_the_others`, `mirrors::tests::…` |
+| **Mirrors** | the official document is tried first, then every configured mirror with one bounded attempt each; a document and its signature stay on the same origin. Engine archives still try every mirror first and the official address last | `update::manifest_access::configured_mirror_resolves_a_signed_llama_target_when_github_is_unavailable`, `mirrors::tests::…` |
 
 ## Building and publishing a document
 

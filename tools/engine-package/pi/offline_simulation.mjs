@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -36,7 +37,7 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel"]);
+  ["describe", "templates", "changes", "preview", "pec", "export", "export-preview", "verify", "cancel"]);
 assert.equal(tool.parameters.properties.overrides.properties.formats.items.enum, undefined);
 assert.equal(tool.parameters.properties.profile.properties.format.enum, undefined);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -237,6 +238,29 @@ try {
     matches_author_export: true, keys: Object.keys(parsedExport),
   }));
 
+  const previewResult = await tool.execute(
+    "export-preview-1", { action: "export-preview", overrides: adapterUtf8 });
+  const previewListed = parseSuccess(previewResult);
+  assert.equal(previewResult.content.length, 1);
+  assert.equal(previewResult.content[0].type, "text");
+  assert.deepEqual(previewResult.details, previewListed);
+  assert.equal(previewListed.action, "export-preview");
+  assert.equal(previewListed.writes_nothing, true);
+  assert.equal(previewListed.authorized, false);
+  assert.equal(previewListed.executed, false);
+  assert.equal(previewListed.filename,
+    `${adapterUtf8.id}-${adapterUtf8.version}.json`);
+  assert.equal(previewListed.bytes, exportBytes);
+  assert.equal(previewListed.sha256,
+    createHash("sha256").update(Buffer.from(exportText, "utf8")).digest("hex"));
+  assert.deepEqual(previewListed.package, JSON.parse(exportText));
+  assert.ok(!JSON.stringify(previewResult).includes("PRIVATE"));
+  console.log("export-preview:", JSON.stringify({
+    action: previewListed.action, filename: previewListed.filename,
+    bytes: previewListed.bytes, matches_author_export: true,
+    writes_nothing: true,
+  }));
+
   const verifyResult = await tool.execute(
     "verify-1", { action: "verify", package_text: exportText });
   assert.equal(verifyResult.isError, undefined);
@@ -360,6 +384,13 @@ try {
     ["oversized export", {
       action: "export", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
     }, "request exceeds 16 KiB"],
+    ["export-preview profile", {
+      action: "export-preview", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["export-preview private", {
+      action: "export-preview", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
     ["verify profile", {
       action: "verify", package_text: exportText, profile,
     }, "unexpected field"],
@@ -385,6 +416,13 @@ try {
     assert.equal(result.isError, true, name);
     assert.equal(result.details.error, expected, name);
     assert.ok(!JSON.stringify(result).includes("PRIVATE"), name);
+    if (expected === "local author tool refused the request") {
+      assert.ok(result.content[0].text.includes("local author tool refused the request"), name);
+      assert.ok(result.content[0].text.includes(
+        name.startsWith("verify") ? "keep the received package text unchanged"
+          : "keep your draft unchanged"), name);
+      assert.ok(typeof result.details.recovery === "string" && result.details.recovery.length > 0, name);
+    }
   }
 
   const refused = await tool.execute("refused-1", {
@@ -395,6 +433,42 @@ try {
   assert.ok(!refused.content[0].text.includes("PRIVATE"));
   assert.ok(!refused.content[0].text.includes("Traceback"));
   assert.ok(!refused.content[0].text.includes("true"));
+  assert.ok(refused.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(refused.content[0].text.includes("retry preview or export"));
+  assert.ok(refused.details.recovery.includes("retry preview or export"));
+
+  const recoveryDraft = { ...adapter, name: "Draft Recovery",
+    executable: "bin/draft-recovery" };
+  const recoverySnapshot = JSON.stringify(recoveryDraft);
+  const recoveryGood = await tool.execute(
+    "recovery-good-export", { action: "export", overrides: recoveryDraft });
+  assert.equal(recoveryGood.isError, undefined);
+  const recoveryBadDraft = { ...recoveryDraft, executable: "../PRIVATE/BAD" };
+  const recoveryBadExport = await tool.execute(
+    "recovery-bad-export", { action: "export", overrides: recoveryBadDraft });
+  assert.equal(recoveryBadExport.isError, true);
+  assert.equal(recoveryBadExport.details.error, "local author tool refused the request");
+  assert.ok(recoveryBadExport.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(recoveryBadExport.details.recovery.includes("retry preview or export"));
+  assert.ok(!JSON.stringify(recoveryBadExport).includes("PRIVATE"));
+  assert.equal(JSON.stringify(recoveryDraft), recoverySnapshot);
+  const recoveryBadProfile = await tool.execute(
+    "recovery-bad-preview", { action: "preview", overrides: recoveryDraft,
+      profile: { ...profile, format: "PRIVATE-FORMAT" } });
+  assert.equal(recoveryBadProfile.isError, true);
+  assert.equal(recoveryBadProfile.details.error, "local author tool refused the request");
+  assert.ok(recoveryBadProfile.content[0].text.includes("keep your draft unchanged"));
+  assert.ok(!JSON.stringify(recoveryBadProfile).includes("PRIVATE"));
+  const recoveryRetryPreview = parseSuccess(await tool.execute(
+    "recovery-retry-preview", { action: "preview", overrides: recoveryDraft, profile }));
+  assert.equal(recoveryRetryPreview.action, "preview");
+  assert.equal(recoveryRetryPreview.package.id, recoveryDraft.id);
+  const recoveryRetryExport = await tool.execute(
+    "recovery-retry-export", { action: "export", overrides: recoveryDraft });
+  assert.equal(recoveryRetryExport.isError, undefined);
+  assert.equal(recoveryRetryExport.content[0].text, recoveryGood.content[0].text);
+  console.log("recovery:", JSON.stringify({ draft_preserved: true,
+    retry_preview: true, retry_export: true, guidance: true }));
 
   const aborted = await tool.execute(
     "abort-1", { action: "cancel" }, AbortSignal.abort());
@@ -406,7 +480,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`templates/changes/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`templates/changes/describe/preview/pec/export/export-preview/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

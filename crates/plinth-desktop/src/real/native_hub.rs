@@ -194,16 +194,39 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
                 None => format!("This is the {kind} companion of a pack, not a model. Choose the repository's main .strata pack instead."),
             }));
         }
-        for name in std::iter::once(qwen4::NATIVE_PLE.file_name()).chain(qwen4::NATIVE_TOKENIZER.iter().map(|p| p.name)) {
-            let path = if file.dir().is_empty() { name.to_string() } else { format!("{}/{name}", file.dir()) };
-            // The tokenizer files are plain (non-LFS) Hub files, so the tree carries no SHA-256 for them, unlike the
-            // weights. Accepting the size here is safe because the downloader records the hash of the bytes it
-            // received and the manifest pins it: the next launch verifies the local file against that hash. These
-            // files are small JSON/templates the engine only reads; nothing here is executed, and a different
-            // upstream revision is not silently mixed in because the pack itself is pinned to a commit.
-            let companion = report.repo_files.iter().find(|f| f.path == path && f.size > 0)
-                .ok_or_else(|| refuse(format!("Strata requires {path} beside the pack.")))?;
-            files.push(companion);
+        let required: Vec<String> = std::iter::once(qwen4::NATIVE_PLE.file_name())
+            .chain(qwen4::NATIVE_TOKENIZER.iter().map(|p| p.name))
+            .map(|name| if file.dir().is_empty() { name.to_string() } else { format!("{}/{name}", file.dir()) })
+            .collect();
+        let missing: Vec<String> = required
+            .iter()
+            .filter(|path| !report.repo_files.iter().any(|f| f.size > 0 && f.path.as_str() == path.as_str()))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            for path in &required {
+                // The tokenizer files are plain (non-LFS) Hub files, so the tree carries no SHA-256 for them, unlike the
+                // weights. Accepting the size here is safe because the downloader records the hash of the bytes it
+                // received and the manifest pins it: the next launch verifies the local file against that hash. These
+                // files are small JSON/templates the engine only reads; nothing here is executed, and a different
+                // upstream revision is not silently mixed in because the pack itself is pinned to a commit.
+                let companion = report
+                    .repo_files
+                    .iter()
+                    .find(|f| f.size > 0 && f.path.as_str() == path.as_str())
+                    .expect("all required companions were checked above");
+                files.push(companion);
+            }
+        } else if let Some(shape) = plinth_core::native::non_qwen4_pack_shape_hint(&format!("{}/{}", report.repo, file.path)) {
+            return Err(refuse(format!(
+                "Qwen4 companion {} is missing beside {}. The path or name also contains {}, which may indicate a {} Strata native pack; if it is one, this build does not support that shape, and the Qwen4 PLE table and tokenizer files do not apply to it. Nothing was downloaded.",
+                missing.join(", "),
+                file.path,
+                shape.label(),
+                shape.label()
+            )));
+        } else {
+            return Err(refuse(format!("Strata requires {} beside the pack.", missing[0])));
         }
     }
     Ok(Pack { engine: id, files })

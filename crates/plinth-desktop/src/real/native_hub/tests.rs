@@ -197,6 +197,41 @@ async fn ninfer_ngram_tables_are_refused_as_standalone_models() {
     assert!(detail.contains("optional NInfer table override"), "{detail:?}");
 }
 
+#[tokio::test]
+async fn strata_candidate_validates_companions_before_path_hints() {
+    if !loopback_isolated("strata_candidate_validates_companions_before_path_hints") { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let app = app(dir.path(), &server().await);
+    let (cached, _) = hubmap::probe_cached(&app, "test/strata").await.unwrap();
+    let mut report = (*cached).clone();
+    report.revision = REV.to_string();
+    report.repo = "Inkling/repo".into();
+    let file = |path: &str| RepoFile { path: path.into(), size: 10, sha256: Some("a".repeat(64)) };
+    let pack = file("Inkling/model.strata");
+    let mut complete = vec![pack.clone(), file(&format!("Inkling/{}", qwen4::NATIVE_PLE.file_name()))];
+    for tokenizer in qwen4::NATIVE_TOKENIZER {
+        complete.push(file(&format!("Inkling/{}", tokenizer.name)));
+    }
+    report.repo_files = complete.clone();
+    let got = candidate(&report, &pack).expect("a complete Qwen4 package stays accepted in a misleading directory");
+    assert_eq!(got.files.len(), 1 + 1 + qwen4::NATIVE_TOKENIZER.len());
+
+    report.repo_files = vec![pack.clone()];
+    let err = candidate(&report, &pack).err().expect("missing companions are refused");
+    let detail = err.params.get("detail").and_then(Value::as_str).unwrap_or("");
+    assert!(detail.contains("may indicate") && detail.contains("Inkling 2") && detail.contains(qwen4::NATIVE_PLE.file_name()), "{detail:?}");
+
+    let ambiguous = file("Inkling/Qwen4-Inkling.strata");
+    report.repo_files = vec![ambiguous.clone()];
+    let err = candidate(&report, &ambiguous).err().expect("missing companions are refused");
+    let detail = err.params.get("detail").and_then(Value::as_str).unwrap_or("");
+    assert!(detail.starts_with("Strata requires ") && !detail.contains("may indicate"), "{detail:?}");
+    report.repo_files = std::iter::once(ambiguous.clone())
+        .chain(complete.into_iter().skip(1))
+        .collect();
+    assert!(candidate(&report, &ambiguous).is_ok(), "the ambiguous name does not block a complete set");
+}
+
 fn device() -> HardwareFacts {
     HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: None, gpus: vec![GpuFacts {
         name: "RTX 5070 Ti fixture".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16 * 1024, vram_free_mib: None,

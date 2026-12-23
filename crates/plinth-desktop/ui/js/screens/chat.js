@@ -231,7 +231,9 @@ async function cancelTurn() {
 
 async function reviewTurn() {
   const profile = target.state;
-  const text = $('#byok-text')?.value;
+  // Keep the selected/edited text, not the DOM textarea value: browsers normalize CR/CRLF
+  // line endings in a textarea for display, which must not silently rewrite an untouched summary.
+  const text = external.text;
   if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
   const job = external = { text, busy: true, status: 'chat.turn_wait' };
   const same = () => job === external && target.state === profile;
@@ -251,7 +253,8 @@ async function reviewTurn() {
     external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
       : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
       : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
-      : e?.raw === 'byok_stale' ? 'chat.turn_stale' : 'chat.turn_failed' };
+      : e?.raw === 'byok_stale' ? 'chat.turn_stale'
+      : job.id == null ? 'chat.turn_not_sent' : 'chat.turn_failed' };
   }
   if (target.state === profile) render();
 }

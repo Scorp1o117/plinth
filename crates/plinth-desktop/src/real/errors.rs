@@ -71,6 +71,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         // file yourself. A companion selected as the model points at the folder that holds the pack.
         C::StrataPleMissing => &[OPEN_MODEL_FOLDER, CHOOSE_PLE, OPEN_LOGS],
         C::StrataTokenizerMissing => &[OPEN_MODEL_FOLDER, OPEN_LOGS],
+        C::StrataShapeUnsupported => &[CHOOSE_OTHER_MODEL],
         C::StrataSidecarOnly | C::StrataSidecarChosen => &[OPEN_MODEL_FOLDER, CHOOSE_OTHER_MODEL],
         C::Unsupported => &[CHOOSE_OTHER_MODEL],
         C::AlreadyRunning => &[GO_WORKSPACE],

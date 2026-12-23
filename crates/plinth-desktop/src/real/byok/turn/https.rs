@@ -10,17 +10,29 @@ pub(super) mod models;
 
 const LIMIT: usize = 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    // Set only by one loopback integration test and consumed by the next client on this thread.
+    // Hostname verification and the production root store stay untouched everywhere else.
+    pub(super) static NEXT_TURN_CA: std::cell::Cell<Option<reqwest::Certificate>> = const { std::cell::Cell::new(None) };
+}
+
 fn builder() -> reqwest::ClientBuilder {
     // Plinth's TLS setup, default certificate and hostname verification. Fresh
     // HTTP/1 connection, no system proxy, automatic retries or redirects.
-    plinth_runtime::local_peer::client_builder()
+    let client = plinth_runtime::local_peer::client_builder()
         .https_only(true)
         .http1_only()
         .pool_max_idle_per_host(0)
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(8))
         .read_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(60));
+    #[cfg(test)]
+    if let Some(ca) = NEXT_TURN_CA.with(|slot| slot.take()) {
+        return client.tls_certs_only([ca]);
+    }
+    client
 }
 
 pub(super) fn destination(endpoint: &str) -> Result<Url> {

@@ -1,7 +1,7 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
 import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
-import { S, selectedCard, setCurrent, instanceBusy, notify, refresh } from '../store.js';
+import { S, selectedCard, setCurrent, instanceBusy, notify, refresh, parseBuilds, buildRoles } from '../store.js';
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import * as official from '../official.js';
@@ -184,6 +184,75 @@ function engineFolders() {
   </div>`;
 }
 
+const POINTER_NOTES = {
+  active: {
+    absent: 'engines.pointer.active_absent',
+    broken: 'engines.pointer.active_broken',
+    missing: 'engines.pointer.active_missing',
+  },
+  previous: {
+    absent: 'engines.pointer.previous_absent',
+    broken: 'engines.pointer.previous_broken',
+    missing: 'engines.pointer.previous_missing',
+    same_as_active: 'engines.pointer.previous_same_as_active',
+  },
+};
+function pointerNotes(e) {
+  const keys = [];
+  const active = POINTER_NOTES.active[e?.active_state];
+  if (active) keys.push(active);
+  const previous = POINTER_NOTES.previous[e?.previous_state];
+  if (previous) keys.push(previous);
+  return keys;
+}
+function pointerAbnormal(e) {
+  return ['missing', 'broken'].includes(e?.active_state)
+    || ['missing', 'broken', 'same_as_active'].includes(e?.previous_state);
+}
+function prepareEntrySupported(e, builds) {
+  // Prepare's build selector exists for specialist engines with at least one selectable installed build,
+  // never for llama.cpp. The entry only navigates there; it does not choose or change anything.
+  return e?.id !== 'llama_cpp' && builds.length > 0;
+}
+
+/** Read-only installed builds, grouped by engine, from the desktop's existing engine_list data. */
+function installedBuildsCard() {
+  if (!(S.engines || []).length) return '';
+  const rows = S.engines.map((e) => {
+    const { builds, isArray, incomplete } = parseBuilds(e?.builds);
+    return { e, builds, unavailable: !isArray && !!e?.installed, incomplete };
+  }).filter(({ e, builds }) => e?.installed || builds.length || pointerAbnormal(e));
+  const body = rows.map(({ e, builds, unavailable, incomplete }) => {
+    const roles = buildRoles(builds);
+    const list = builds.map((b, i) => {
+      const role = i === roles.active ? 'active' : i === roles.previous ? 'previous' : '';
+      const badge = role ? `<span class="badge ${role === 'active' ? 'sage' : 'mist'} plain">${esc(t(role === 'active' ? 'engines.build_active' : 'engines.build_previous'))}</span>` : '';
+      return `<li data-build="${esc(b.value || `${b.version}-${b.backend}`)}"${role ? ` data-build-role="${role}"` : ''}><span class="t-item mono">${esc(`${b.version} · ${b.backend}`)}</span>${badge}</li>`;
+    }).join('');
+    const notes = [];
+    if (incomplete) notes.push(th('engines.installed_builds_incomplete'));
+    if (!builds.length && !incomplete) notes.push(th(unavailable ? 'engines.installed_builds_unavailable' : 'engines.installed_builds_none'));
+    for (const key of pointerNotes(e)) notes.push(th(key));
+    const abnormal = pointerAbnormal(e);
+    const pointerActions = abnormal ? `${prepareEntrySupported(e, builds) ? `<p class="chips eng-pointer-actions"><button class="btn btn-outline sm" type="button" data-action="goto" data-to="prepare">${ico('prepare', true)}${t('engines.pointer.open_prepare')}</button></p><p class="t-meta">${t('engines.pointer.open_prepare_hint')}</p>` : ''}<details class="eng-pointer-recovery"><summary class="t-meta">${t('engines.pointer.recovery_entry')}</summary><p class="t-meta">${th('engines.installed_builds_recover')}</p></details>` : '';
+    return `<div class="eng-installed-row" data-engine="${esc(e.id || '')}">
+      <p class="t-item">${esc(e.name || ENGINE_NAME[e.id] || e.id || t('common.unknown'))}</p>
+      ${list ? `<ul class="eng-build-list">${list}</ul>` : ''}
+      ${notes.map((note) => `<p class="t-meta">${note}</p>`).join('')}
+      ${pointerActions}
+    </div>`;
+  }).join('');
+  return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
+    <header><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
+    <div class="eng-installed">${body || `<p class="t-meta">${t('engines.installed_builds_none')}</p>`}</div>
+    <div class="eng-installed-guidance">
+      <p class="t-meta">${th('engines.installed_builds_help')}</p>
+      <p class="t-meta">${th('engines.installed_builds_manual')}</p>
+      <p class="t-meta">${th('engines.installed_builds_recover')}</p>
+    </div>
+  </section>`;
+}
+
 function currentHero() {
   const i = S.instance, cur = S.current;
   const id = i.state !== 'stopped' ? i.engine : cur?.engine;
@@ -226,6 +295,7 @@ export function render() {
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
       <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
+      ${installedBuildsCard()}
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>

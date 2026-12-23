@@ -768,6 +768,7 @@ mod tests {
         std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\njob.chunks(\"mtp/dense\", c)\njob.bytes(\"mtp/experts.layout\", x)\n").unwrap();
         let e = mtp_converter_can_draft(t.path()).unwrap_err().to_string();
         assert!(e.contains("--draft-vocab") && e.contains("did not convert anything"), "{e}");
+        assert!(!e.contains("basalt-converter-071") && e.contains("this build's own release") && e.contains("basalt_mtp") && e.contains("auto"), "{e}");
         // a converter whose sections are not the ones the engine reads is not taken on the version's word either
         pinned(t.path());
         std::fs::write(t.path().join("convert.py"), "ap.add_argument(\"--mtp-source\", metavar=\"DIR\")\nap.add_argument(\"--draft-vocab\", metavar=\"FILE\")\njob.chunks(\"draft/dense\", c)\n").unwrap();
@@ -891,5 +892,10 @@ mod tests {
         assert!(format!("{err}").contains("is not the draft vocabulary"), "{err}");
         assert!(!dir.path().join(DIR_NAME).exists());
         assert_eq!(remove_side_files(dir.path()).unwrap(), 0);
+        // The fingerprinted production source keeps its baseline bytes and message; the outer adapter rewrites the
+        // guidance for builds where the pinned v0.7.1 component does not apply.
+        let missing = dir.path().join("no-such-vocab.txt");
+        let err = draft_vocab(&missing).unwrap_err().to_string();
+        assert!(err.contains("converter folder has no draft vocabulary") && err.contains("Install the converter component again: plinth engine install --engine basalt --only basalt-converter-071."), "{err}");
     }
 }
