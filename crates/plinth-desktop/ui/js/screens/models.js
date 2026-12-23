@@ -624,6 +624,17 @@ function importHtml() {
     && !i.added && !i.error && !i.conflict
     ? th('models.import_local_model_top_level', { files: raw(topLevelSignal.file_count) })
     : null;
+  const standardSplitParts = topLevelSignal?.standard_split_parts;
+  const standardSplitHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && Number.isInteger(standardSplitParts)
+    && standardSplitParts >= 2
+    && standardSplitParts <= topLevelSignal.file_count
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level_standard_split', { parts: raw(standardSplitParts) })
+    : null;
   const missingShardGroups = hasMixedWeights && folderHint === 'models.import_mixed_weights_shards' && !i?.added && !i?.error && !i?.conflict
     ? mixedWeightsMissingShards(i?.candidates) : null;
   const missingShardHint = missingShardGroups
@@ -640,6 +651,7 @@ function importHtml() {
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
     ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}
+    ${standardSplitHint ? `<p class="t-meta" id="import-local-model-standard-split-hint" role="status">${ico('info', true)} ${standardSplitHint}</p>` : ''}
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">

@@ -1487,7 +1487,83 @@ fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
     Some(model_name)
 }
 
-/// Read-only bounded count of direct top-level regular files for the optional
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewTopLevelObservation {
+    file_count: usize,
+    /// Part count of exactly one complete, unambiguous standard split GGUF group by file name.
+    /// Only the count is retained: no file names or paths are returned, file contents are not
+    /// read or verified, and registration is never inferred.
+    standard_split_parts: Option<u32>,
+}
+
+/// Filename-only recognition of exactly one complete, unambiguous standard multi-part GGUF
+/// group. Reuses the existing standard shard parser. Returns only the part count (>= 2), never
+/// names or paths. Any other top-level weight/companion/sidecar name, multiple groups,
+/// missing/duplicate/case/total conflicts, a one-part `-00001-of-00001` name or an unsafe name
+/// falls back to None. No model content is read and no registration is inferred.
+fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
+    struct Group {
+        bases: std::collections::BTreeSet<String>,
+        totals: std::collections::BTreeSet<u32>,
+        parts: std::collections::BTreeMap<u32, usize>,
+    }
+    let mut groups: std::collections::BTreeMap<String, Group> = std::collections::BTreeMap::new();
+    let mut saw_standard = false;
+    for name in names {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
+            if parsed.total < 2 {
+                return None;
+            }
+            saw_standard = true;
+            let group = groups.entry(parsed.base.to_ascii_lowercase()).or_insert_with(|| Group {
+                bases: std::collections::BTreeSet::new(),
+                totals: std::collections::BTreeSet::new(),
+                parts: std::collections::BTreeMap::new(),
+            });
+            group.bases.insert(parsed.base);
+            group.totals.insert(parsed.total);
+            *group.parts.entry(parsed.index).or_insert(0usize) += 1;
+        } else if lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".strata")
+            || lower.ends_with(".basalt")
+            || lower.ends_with(".ninfer")
+        {
+            // Another top-level weight or companion/sidecar name (standalone GGUF, mmproj,
+            // draft/MTP, PLE, native sidecar/pack): filename-only grouping is ambiguous.
+            return None;
+        }
+    }
+    if !saw_standard || groups.len() != 1 {
+        return None;
+    }
+    let (_, group) = groups.into_iter().next()?;
+    if group.bases.len() != 1 || group.totals.len() != 1 {
+        return None;
+    }
+    let total = *group.totals.iter().next()?;
+    if total as usize > names.len() || group.parts.len() != total as usize {
+        return None;
+    }
+    for part in 1..=total {
+        match group.parts.get(&part) {
+            Some(&count) if count == 1 => {}
+            _ => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Read-only bounded observation of direct top-level regular files for the optional
 /// `local_model_top_level` preview signal. `requested` is the original selected path before
 /// canonicalization (canonicalization would otherwise hide target/intermediate junctions or
 /// symlinks); `src` is the already-canonical preview source; `root` is the configured library
@@ -1496,10 +1572,12 @@ fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
 /// plain directory (no reparse point/symlink/escape), enumeration is complete within the entry
 /// cap, no top-level link/reparse point is present, and at least one top-level regular file exists.
 /// Subdirectories (including revision and nested companion folders) are skipped without being
-/// entered; top-level companion files are ordinary files and are counted. No content is
-/// opened/hashed, no names or paths are returned, and no model count or registration inference is
-/// made.
-fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path) -> Option<usize> {
+/// entered; top-level companion files are ordinary files and are counted. `standard_split_parts`
+/// is filled only from the same traversal's direct names when there is exactly one complete,
+/// unambiguous standard split group and no other top-level weight/companion/sidecar ambiguity.
+/// No content is opened/hashed, no names or paths are returned, and no model count or registration
+/// inference is made.
+fn preview_local_model_top_level(requested: &Path, src: &Path, root: &Path) -> Option<PreviewTopLevelObservation> {
     let raw_models = root.join("models");
     let raw_local = raw_models.join("local");
     preview_exact_local_model_name(requested.strip_prefix(root).ok()?)?;
@@ -1515,7 +1593,7 @@ fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path
     }
     let rd = std::fs::read_dir(src).ok()?;
     let mut entries_seen = 0usize;
-    let mut file_count = 0usize;
+    let mut names: Vec<String> = Vec::new();
     for entry in rd {
         if entries_seen >= PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
             return None;
@@ -1537,9 +1615,19 @@ fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path
         if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
             return None;
         }
-        file_count += 1;
+        names.push(name.to_owned());
     }
-    (file_count > 0).then_some(file_count)
+    if names.is_empty() {
+        return None;
+    }
+    let standard_split_parts = preview_single_complete_standard_split(&names);
+    Some(PreviewTopLevelObservation { file_count: names.len(), standard_split_parts })
+}
+
+/// Existing read-only count view, kept for the helper's tests; it uses the same single traversal.
+#[cfg(test)]
+fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path) -> Option<usize> {
+    preview_local_model_top_level(requested, src, root).map(|observation| observation.file_count)
 }
 
 /// Whether the already-canonical preview source is inside the existing library root. Read-only:
@@ -1605,7 +1693,7 @@ pub async fn import_folder_with_shared(
     let same = same_volume(&src, &root);
     let source_inside_library = !confirm && preview_source_inside_library(&src, &root);
     let local_model_top_level = if source_inside_library {
-        preview_local_model_top_level_count(&requested, &src, &root)
+        preview_local_model_top_level(&requested, &src, &root)
     } else {
         None
     };
@@ -1639,8 +1727,12 @@ pub async fn import_folder_with_shared(
     if source_inside_library {
         result["source_inside_library"] = json!(true);
     }
-    if let Some(file_count) = local_model_top_level {
-        result["local_model_top_level"] = json!({"status": "unconfirmed", "file_count": file_count});
+    if let Some(observation) = local_model_top_level {
+        let mut signal = json!({"status": "unconfirmed", "file_count": observation.file_count});
+        if let Some(parts) = observation.standard_split_parts {
+            signal["standard_split_parts"] = json!(parts);
+        }
+        result["local_model_top_level"] = signal;
     }
     if !confirm {
         return Ok(result);

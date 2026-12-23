@@ -1299,6 +1299,7 @@
   "models.import_entries": "{n} 个导入项",
   "models.import_folder_guidance": "请选择模型库外的原始模型文件夹，把一个独立模型放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起。手动放进模型库里的文件不保证能被发现，刷新不等于登记；不建议手写 plinth.manifest.json，也不要删除或移动模型库中已有的文件。",
   "models.import_local_model_top_level": "顶层普通文件：{files} 个。登记状态：未确认。",
+  "models.import_local_model_top_level_standard_split": "文件名显示有一组完整的标准 GGUF 分片（{parts} 片）。文件内容未验证。登记状态：未确认。",
   "models.import_mixed_weights": "这个导入项里可能包含多个独立模型。建议把一个独立模型单独放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起；也可以按当前预览继续导入，或返回后分别选择文件夹。",
   "models.import_mixed_weights_independent": "这个文件夹可能包含多个独立 GGUF 文件，但仅凭预览无法排除它是命名不规范的分片模型。如果它们是独立模型，请把一个独立模型单独放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起，让每个模型分别导入；如果它们是同一模型的分片，请保留完整分片和配套文件。也可以按当前预览继续导入，或返回后分别为每个模型选择文件夹。",
   "models.import_mixed_weights_missing_group": "{base}：第 {parts, list} 片（共 {total} 片）",
