@@ -1505,3 +1505,194 @@ fn host_turns_unauthorized_and_listing_isolation_with_failed_replacement() {
     assert_unauthorized_stage_does_not_change_existing_turn();
     assert_failed_replacement_keeps_listing_isolated();
 }
+
+#[test]
+#[ignore = "requires an isolated interactive Windows desktop; synthetic MemorySecrets only"]
+fn native_dialog_shows_full_lf_unicode_snapshot_and_cancel_sends_nothing() {
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            BM_CLICK, CreateWindowExW, DestroyWindow, FindWindowW, GetDlgItem,
+            GetWindowTextLengthW, GetWindowTextW, IDCANCEL, IsWindowVisible, PostMessageW,
+            SW_SHOWNOACTIVATE, ShowWindow, WM_CLOSE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        },
+    };
+
+    if std::env::var("PLINTH_BYOK_NATIVE_DIALOG_ISOLATED")
+        .ok()
+        .as_deref()
+        != Some("1")
+    {
+        panic!(
+            "refusing to open the real Win32 confirmation dialog outside an isolated desktop; \
+             set PLINTH_BYOK_NATIVE_DIALOG_ISOLATED=1 inside a private/isolated Windows desktop"
+        );
+    }
+
+    struct CloseWindows {
+        dialog: *mut std::ffi::c_void,
+        owner: Arc<AtomicUsize>,
+    }
+    impl Drop for CloseWindows {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.dialog.is_null() {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        self.dialog,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        0,
+                        0,
+                    );
+                }
+                let owner = self.owner.load(Ordering::SeqCst) as *mut std::ffi::c_void;
+                if !owner.is_null() {
+                    let _ = windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                        owner,
+                        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                        0,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    const EDITED: &str = "  编辑后摘要：首行中文😼\n第二行𠮷多字节  \n末尾😼  ";
+    const EXPECTED: &str = "POST https://synthetic.invalid/v1/chat/completions\r\n模型 / Model: \"Model-A\"\r\n单条文本 / Only this text:\r\n  编辑后摘要：首行中文😼\r\n第二行𠮷多字节  \r\n末尾😼  \r\n--- 全文结束 / END ---";
+    const DIALOG_TITLE: &str = "Plinth · 仅发送一次？ / Send once?";
+    let expected: Vec<u16> = EXPECTED.encode_utf16().collect();
+    let snapshot = confirmation::Document::new(
+        "https://synthetic.invalid/v1/chat/completions",
+        "Model-A",
+        EDITED,
+    )
+    .unwrap();
+    assert_eq!(snapshot.units, expected, "independent expectation matches host snapshot");
+
+    let (_dir, session, profile) = lifecycle_session();
+    let owner_slot = Arc::new(AtomicUsize::new(0));
+    let post_calls = Arc::new(AtomicUsize::new(0));
+
+    let result = std::thread::scope(|scope| {
+        let mut guard = CloseWindows {
+            dialog: null_mut(),
+            owner: owner_slot.clone(),
+        };
+        let worker_owner = owner_slot.clone();
+        let worker_posts = post_calls.clone();
+        let worker = scope.spawn(move || {
+            unsafe {
+                let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+                let title: Vec<u16> = "Plinth BYOK native dialog test owner".encode_utf16().chain([0]).collect();
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    title.as_ptr(),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    80,
+                    80,
+                    480,
+                    320,
+                    null_mut(),
+                    null_mut(),
+                    GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null(),
+                );
+                assert!(!hwnd.is_null(), "owner window must be created");
+                worker_owner.store(hwnd as usize, Ordering::SeqCst);
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let main = Main::attach(&mut None, "main", "main", hwnd as usize, || session.clone()).unwrap();
+                let owner = main.owner.clone();
+                let host = HostTurns::new_native(main.clone());
+                host.stage(&owner, summary_draft(&profile, EDITED), "native-lf".into()).unwrap();
+                let result = host.review_with(
+                    &owner,
+                    "native-lf",
+                    move |_, _, _| -> Result<fn() -> Result<(u16, Vec<u8>)>> {
+                        worker_posts.fetch_add(1, Ordering::SeqCst);
+                        panic!("post_once must not be called after Cancel");
+                    },
+                );
+                host.destroy();
+                worker_owner.store(0, Ordering::SeqCst);
+                let _ = DestroyWindow(hwnd);
+                result
+            }
+        });
+
+        let dialog_title: Vec<u16> = DIALOG_TITLE.encode_utf16().chain([0]).collect();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let dialog = loop {
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), dialog_title.as_ptr()) };
+            if !hwnd.is_null() {
+                break hwnd;
+            }
+            if worker.is_finished() {
+                break null_mut();
+            }
+            assert!(Instant::now() < deadline, "native confirmation dialog did not appear");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(!dialog.is_null(), "native confirmation dialog must open");
+        guard.dialog = dialog;
+
+        let edit = unsafe { GetDlgItem(dialog, 101) };
+        let cancel = unsafe { GetDlgItem(dialog, IDCANCEL) };
+        assert!(!edit.is_null(), "native dialog must contain the body edit control");
+        assert!(!cancel.is_null(), "native dialog must contain Cancel");
+        assert_ne!(
+            unsafe { IsWindowVisible(edit) },
+            0,
+            "body edit control must be visible on the isolated desktop"
+        );
+
+        let observed = loop {
+            let len = unsafe { GetWindowTextLengthW(edit) };
+            if len > 0 {
+                let mut text = vec![0u16; len as usize + 1];
+                let copied = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), len + 1) };
+                assert_eq!(copied, len, "full body text must be readable");
+                text.truncate(len as usize);
+                if text == expected {
+                    break text;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "native dialog did not show the full edited snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(
+            observed, expected,
+            "LF/Unicode snapshot must display completely and untrimmed"
+        );
+        let shown = String::from_utf16(&observed).unwrap();
+        assert!(shown.contains("  编辑后摘要：首行中文😼\r\n第二行𠮷多字节  \r\n末尾😼  "));
+
+        // Simulate the isolated user clicking the default Cancel button before Send.
+        assert_ne!(
+            unsafe { PostMessageW(cancel, BM_CLICK, 0, 0) },
+            0,
+            "Cancel button click must queue"
+        );
+        let close_deadline = Instant::now() + Duration::from_secs(8);
+        while unsafe { FindWindowW(std::ptr::null(), dialog_title.as_ptr()) } != null_mut() {
+            assert!(
+                Instant::now() < close_deadline,
+                "native dialog did not close after Cancel"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        guard.dialog = null_mut();
+        worker.join().unwrap()
+    });
+
+    assert_eq!(result, Err(CANCELLED));
+    assert_eq!(
+        post_calls.load(Ordering::SeqCst),
+        0,
+        "Cancel before Send must never call post_once"
+    );
+}
