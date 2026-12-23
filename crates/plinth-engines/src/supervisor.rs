@@ -934,6 +934,37 @@ mod tests {
     }
 
     #[test]
+    fn env_clear_run_files_keep_the_managed_spec_and_write_only_a_disabled_batch_notice() {
+        use crate::types::{Endpoint, RUN_DIR};
+        let d = tempfile::tempdir().unwrap();
+        let spec = LaunchSpec {
+            engine: EngineId::Kvmem,
+            command: PathBuf::from(r"D:\pkg\runtime\python.exe"),
+            args: vec!["tools/polystrata/server.py".into(), "--port".into(), "1234".into()],
+            env: [("LOCALAPPDATA".to_string(), RUN_DIR.to_string())].into(),
+            env_clear: true,
+            cwd: PathBuf::from(RUN_DIR),
+            endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "kv".into() },
+            files: vec![],
+        };
+        let resolved = spec.resolve(d.path());
+        write_run_files(d.path(), &resolved).unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(d.path().join("launch.json")).unwrap()).unwrap();
+        assert_eq!(recorded["env_clear"], serde_json::json!(true));
+        assert_eq!(recorded["endpoint"]["port"], serde_json::json!(1234));
+        assert_eq!(recorded["env"]["LOCALAPPDATA"], serde_json::json!(d.path().to_string_lossy()));
+        let bat = std::fs::read_to_string(d.path().join("launch.bat")).unwrap();
+        assert!(bat.contains("clears inherited environment variables"), "{bat}");
+        assert!(bat.contains("non-executable"), "{bat}");
+        assert!(bat.contains("managed start"), "{bat}");
+        assert!(bat.lines().all(|line| line.starts_with("rem ")), "only remarks may be in the disabled batch: {bat}");
+        assert!(!bat.contains("python.exe"), "{bat}");
+        assert!(!bat.contains("LOCALAPPDATA"), "{bat}");
+        assert!(!bat.contains("--port"), "{bat}");
+    }
+
+    #[test]
     fn tail_reads_end_of_file() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path().join("stderr.log");

@@ -1747,14 +1747,16 @@ impl LaunchSpec {
         s
     }
 
-    /// A `.bat` that reproduces the launch.
+    /// A `.bat` that reproduces the launch, or a non-executable notice when the launch requires a cleared
+    /// environment: a batch file's `set` commands cannot remove inherited variables (for example `PYTHONPATH`,
+    /// `PYTHONHOME` or `CUDA_VISIBLE_DEVICES`), so no runnable reproduction is exported for those specs.
     pub fn to_bat(&self) -> String {
+        if self.env_clear {
+            return non_executable_batch_note(self.engine.label(), self.endpoint.port);
+        }
         let mut out = String::from("@echo off\r\n");
         out.push_str(&format!("rem Plinth launch: {} on port {}\r\n", self.engine.label(), self.endpoint.port));
         out.push_str(&format!("cd /d {}\r\n", quote_cmd(&self.cwd.to_string_lossy())));
-        if self.env_clear {
-            out.push_str("rem This start clears inherited environment variables; this .bat sets only the values below.\r\n");
-        }
         for (k, v) in &self.env {
             out.push_str(&format!("set \"{}={}\"\r\n", k, v.replace('%', "%%")));
         }
@@ -1762,6 +1764,17 @@ impl LaunchSpec {
         out.push_str("\r\n");
         out
     }
+}
+
+/// The only batch content written for a launch that requires a cleared environment. It contains remarks only, so
+/// running it cannot start an engine with inherited variables; Plinth's managed start still performs the real
+/// cleared-environment launch.
+pub(crate) fn non_executable_batch_note(engine: &str, port: u16) -> String {
+    format!(
+        "rem Plinth launch: {engine} on port {port}\r\n\
+         rem This start clears inherited environment variables; this .bat cannot reproduce that isolation.\r\n\
+         rem This batch is intentionally non-executable and launches no engine; use Plinth's managed start instead.\r\n"
+    )
 }
 
 /// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
@@ -2302,7 +2315,17 @@ mod tests {
         assert!(resolved.env_clear);
         assert_eq!(resolved.cwd, PathBuf::from(r"D:\lib\runs\r1"));
         assert!(resolved.args[1].contains(r"D:\lib\runs\r1"));
-        assert!(resolved.to_bat().contains("clears inherited environment variables"));
+        let bat = resolved.to_bat();
+        assert!(bat.contains("clears inherited environment variables"), "{bat}");
+        assert!(bat.contains("non-executable"), "{bat}");
+        assert!(bat.contains("managed start"), "{bat}");
+        assert!(
+            bat.lines().all(|line| line.starts_with("rem ")),
+            "an env_clear batch must only be remarks, not runnable commands: {bat}"
+        );
+        assert!(!bat.contains("python.exe"), "{bat}");
+        assert!(!bat.contains("LOCALAPPDATA"), "{bat}");
+        assert!(!bat.contains("cd /d"), "{bat}");
         let old: LaunchSpec = serde_json::from_value(serde_json::json!({
             "engine": "llama_cpp", "command": "x", "args": [], "env": {}, "cwd": "c",
             "endpoint": { "port": 1, "health_path": "/health", "alias": "a" }, "files": []
