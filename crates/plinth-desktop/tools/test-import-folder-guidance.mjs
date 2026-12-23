@@ -598,3 +598,88 @@ test('source_inside_library and mixed shard detail coexist bilingually without p
     assert.equal(missingHintLine(), undefined);
   }
 });
+
+const topLevelHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-local-model-top-level-hint" role="status">.*?<\/p>/)?.[0];
+
+test('local_model_top_level shows only top-level ordinary file count and unconfirmed bilingually', async () => {
+  for (const lang of languages) {
+    const candidates = [withFiles('local/PrivateModel', [
+      ['secret-dir/private-file.gguf'],
+      ['config.json'],
+      ['mmproj-F16.gguf'],
+    ])];
+    await scanPayload(lang, {
+      candidates,
+      folder_hint: null,
+      source_inside_library: true,
+      local_model_top_level: { status: 'unconfirmed', file_count: 3 },
+    });
+    const line = topLevelHintLine();
+    assert.ok(line, 'top-level signal hint renders');
+    const expected = t('models.import_local_model_top_level', { files: 3 });
+    assert.ok(line.includes(escHtml(expected)));
+    if (lang === 'en') {
+      assert.match(line, /Top-level regular files: 3\. Registration status: unconfirmed\./);
+      assert.doesNotMatch(line, /model count|registered model|models registered/i);
+    } else {
+      assert.match(line, /顶层普通文件：3 个。登记状态：未确认。/);
+      assert.doesNotMatch(line, /模型数|模型数量/);
+    }
+    assert.ok(!line.includes('secret-dir') && !line.includes('private-file') && !line.includes('config.json') && !line.includes('mmproj'), 'no file names in signal hint');
+    const visible = line.replace(/<[^>]+>/g, '');
+    assert.ok(!visible.includes('C:') && !visible.includes('synthetic-fixture'), 'no input path in signal hint');
+    assert.ok(!visible.includes(String.fromCharCode(47)) && !visible.includes(String.fromCharCode(92)), 'no path separators in signal hint');
+    assert.ok(insideHintLine()?.includes(escHtml(t('msg.lib_import_inside'))), 'existing #580 hint remains');
+    assert.ok(guidanceLine()?.includes(t('models.import_folder_guidance')), 'fixed guidance remains');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+    await actions['imp-add']();
+    assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/PrivateModel'], replace: false });
+    assert.equal(topLevelHintLine(), undefined, 'signal hint clears after confirm');
+
+    // Top-level companion files are ordinary files for the count; no model/registration inference is added.
+    await scanPayload(lang, {
+      candidates: [withFiles('local/M', [['mmproj-F16.gguf'], ['tokenizer.json']])],
+      folder_hint: null,
+      source_inside_library: true,
+      local_model_top_level: { status: 'unconfirmed', file_count: 2 },
+    });
+    const companion = topLevelHintLine();
+    assert.ok(companion?.includes(escHtml(t('models.import_local_model_top_level', { files: 2 }))), 'top-level companion files counted as ordinary files');
+  }
+});
+
+test('local_model_top_level falls back unchanged for absent malformed or non-target signals', async () => {
+  for (const lang of languages) {
+    const candidates = [withFiles('local/M', [['Model.gguf']])];
+    const invalid = [
+      {},
+      { source_inside_library: true },
+      { source_inside_library: true, local_model_top_level: null },
+      { source_inside_library: true, local_model_top_level: { status: 'unconfirmed' } },
+      { source_inside_library: true, local_model_top_level: { status: 'unconfirmed', file_count: 0 } },
+      { source_inside_library: true, local_model_top_level: { status: 'unconfirmed', file_count: -1 } },
+      { source_inside_library: true, local_model_top_level: { status: 'unconfirmed', file_count: 1.5 } },
+      { source_inside_library: true, local_model_top_level: { status: 'unconfirmed', file_count: '3' } },
+      { source_inside_library: true, local_model_top_level: { status: 'registered', file_count: 3 } },
+      { source_inside_library: false, local_model_top_level: { status: 'unconfirmed', file_count: 3 } },
+      { local_model_top_level: { status: 'unconfirmed', file_count: 3 } },
+      { source_inside_library: true, local_model_top_level: '{"status":"unconfirmed","file_count":3}' },
+    ];
+    for (const payload of invalid) {
+      await scanPayload(lang, { candidates, folder_hint: null, ...payload });
+      assert.equal(topLevelHintLine(), undefined, `${lang} invalid signal falls back: ${JSON.stringify(payload)}`);
+      assert.ok(guidanceLine()?.includes(t('models.import_folder_guidance')));
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+      assert.equal(!!insideHintLine(), payload.source_inside_library === true, 'existing #580 hint behavior is unchanged');
+    }
+    await scanPayload(lang, {
+      candidates,
+      folder_hint: null,
+      source_inside_library: true,
+      local_model_top_level: { status: 'unconfirmed', file_count: 3, path: 'C:/secret/Model' },
+    });
+    const line = topLevelHintLine();
+    assert.ok(line);
+    assert.ok(!line.includes('secret') && !line.includes('C:') && !line.includes('Model.gguf'), 'only count/status are rendered, never extra names/paths');
+  }
+});
