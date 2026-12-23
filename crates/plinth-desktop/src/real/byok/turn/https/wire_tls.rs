@@ -5,7 +5,7 @@ use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, CANCELLED}
 use plinth_runtime::secrets::MemorySecrets;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::io::{ErrorKind, Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,22 +14,42 @@ const KEY: &str = "synthetic-byok-loopback-only";
 const MODEL: &str = "模型/甲-\"A\"";
 const TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Default)]
+struct Counts {
+    connections: AtomicUsize,
+    posts: AtomicUsize,
+}
+
 fn no_connections(listener: &TcpListener) {
     assert_eq!(listener.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
 }
 
-fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original: &str) {
+fn accept_one(listener: &TcpListener) -> TcpStream {
     let deadline = Instant::now() + TIMEOUT;
-    let (tcp, peer) = loop {
+    loop {
         match listener.accept() {
-            Ok(pair) => break pair,
+            Ok((tcp, peer)) => {
+                assert!(peer.ip().is_loopback());
+                return tcp;
+            }
             Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(5));
             }
             Err(e) => panic!("expected one loopback connection: {:?}", e.kind()),
         }
-    };
-    assert!(peer.ip().is_loopback());
+    }
+}
+
+fn receive_one_counted(
+    listener: &TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    original: &str,
+    status: &str,
+    reply: &str,
+    counts: &Counts,
+) -> usize {
+    let tcp = accept_one(listener);
+    counts.connections.fetch_add(1, Ordering::SeqCst);
     tcp.set_nonblocking(false).unwrap();
     tcp.set_read_timeout(Some(TIMEOUT)).unwrap();
     tcp.set_write_timeout(Some(TIMEOUT)).unwrap();
@@ -62,6 +82,7 @@ fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original:
     assert!((65536..=1024 * 1024).contains(&size));
     let mut bytes = vec![0; size];
     tls.read_exact(&mut bytes).unwrap();
+    counts.posts.fetch_add(1, Ordering::SeqCst);
     let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert!(
         request
@@ -71,24 +92,45 @@ fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original:
             }),
         "unexpected request body"
     );
+    let expected_body = serde_json::to_vec(&serde_json::json!({
+        "model": MODEL, "stream": false,
+        "messages": [{"role":"user", "content": original}]
+    }))
+    .unwrap();
+    assert_eq!(bytes, expected_body, "serialized request body bytes must match confirmed summary");
     let content = request["messages"][0]["content"].as_str().unwrap();
     assert!(
         content.as_bytes() == original.as_bytes(),
         "user content UTF-8 bytes must match the confirmed summary"
     );
-    let reply = r#"{"choices":[{"message":{"role":"assistant","content":"received"}}]}"#;
-    write!(
+    let _ = write!(
         tls,
-        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
         reply.len()
-    )
-    .unwrap();
-    tls.flush().unwrap();
-    // No second request on this connection, including pipelined bytes.
-    assert!(match tls.read(&mut [0]) {
-        Ok(n) => n == 0,
-        Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
-    });
+    );
+    let _ = tls.flush();
+    if status == "200 OK" {
+        // No second request on this connection, including pipelined bytes.
+        assert!(match tls.read(&mut [0]) {
+            Ok(n) => n == 0,
+            Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+        });
+    }
+    size
+}
+
+fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original: &str) {
+    let counts = Counts::default();
+    let size = receive_one_counted(
+        listener,
+        cfg,
+        original,
+        "200 OK",
+        r#"{"choices":[{"message":{"role":"assistant","content":"received"}}]}"#,
+        &counts,
+    );
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
     eprintln!("verified one private TLS POST, {size} body bytes, exact target, model and sole user message");
 }
 
@@ -287,4 +329,179 @@ fn host_confirmed_summary_reaches_private_tls_once_and_cancel_zero() {
         "host summary confirmation: one exact POST received, {} UTF-8 bytes; cancel paths zero connections",
         summary.len()
     );
+}
+
+fn edited_lf_unicode_summary() -> String {
+    let filler = "编辑行😼\n".repeat(6000);
+    format!("  编辑后摘要：首行中文😼\n第二行𠮷多字节  \n{filler}末尾空格  END-EDITED-LF-4101  ")
+}
+
+fn edited_lf_unicode_confirmation(addr: std::net::SocketAddr) -> Vec<u16> {
+    let mut expected = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n  编辑后摘要：首行中文😼\r\n第二行𠮷多字节  "
+    );
+    for _ in 0..6000 {
+        expected.push_str("\r\n编辑行😼");
+    }
+    expected.push_str("\r\n末尾空格  END-EDITED-LF-4101  \r\n--- 全文结束 / END ---");
+    expected.encode_utf16().collect()
+}
+
+#[test]
+fn edited_lf_unicode_summary_reaches_private_tls_body_once() {
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/edited-summary-tls").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let edited = edited_lf_unicode_summary();
+    assert!(!edited.contains('\r'), "edited text must use normalized LF only");
+    assert!(edited.as_bytes().len() > 65536);
+    assert_eq!(edited.matches('\n').count(), 6002);
+    let expected_units = Arc::new(edited_lf_unicode_confirmation(addr));
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presented = Arc::new(AtomicUsize::new(0));
+    let expected_presenter = expected_units.clone();
+    let presented_presenter = presented.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected = expected_presenter.clone();
+        let presented = presented_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            assert_eq!(doc.units.as_slice(), expected.as_slice(), "confirmation snapshot must match edited LF/Unicode summary");
+            presented.fetch_add(1, Ordering::SeqCst);
+            Some(doc.units.clone())
+        })
+    });
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: edited.clone() },
+        "edited-once".into(),
+    ).unwrap();
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let original = edited.clone();
+        let server = scope.spawn(move || receive_one(server_listener, server_cfg, &original));
+        let reply = host.review(&owner, "edited-once");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(result, Ok("received".into()));
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert!(host.review(&owner, "edited-once").is_err());
+    assert!(host.cancel(&owner, "edited-once").is_err());
+    no_connections(&listener);
+}
+
+#[test]
+fn controlled_tls_failures_count_connections_posts_and_never_retry() {
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/edited-summary-tls-failure").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let edited = edited_lf_unicode_summary();
+    let expected_units = Arc::new(edited_lf_unicode_confirmation(addr));
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let expected_presenter = expected_units.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected = expected_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            assert_eq!(doc.units.as_slice(), expected.as_slice());
+            Some(doc.units.clone())
+        })
+    });
+    let stage = |id: &str| {
+        host.stage(
+            &owner,
+            Draft { key_ref: profile.key_ref.clone(), text: edited.clone() },
+            id.into(),
+        ).unwrap();
+    };
+
+    // 1. Controlled TLS handshake failure: one loopback connection opened, no POST parsed, no retry.
+    stage("tls-handshake-fail");
+    let handshake_counts = Arc::new(Counts::default());
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+    let counts_server = handshake_counts.clone();
+    let result = std::thread::scope(|scope| {
+        let server_listener = &listener;
+        let server = scope.spawn(move || {
+            let tcp = accept_one(server_listener);
+            counts_server.connections.fetch_add(1, Ordering::SeqCst);
+            drop(tcp);
+        });
+        let reply = host.review(&owner, "tls-handshake-fail");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert_eq!(handshake_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(handshake_counts.posts.load(Ordering::SeqCst), 0);
+    no_connections(&listener);
+
+    // 2. Controlled failure after TLS established and one POST parsed: one connection, one POST, no retry.
+    stage("tls-503");
+    let failure_counts = Arc::new(Counts::default());
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let counts_server = failure_counts.clone();
+    let cfg_server = cfg.clone();
+    let result = std::thread::scope(|scope| {
+        let server_listener = &listener;
+        let original = edited.clone();
+        let server = scope.spawn(move || {
+            let _ = receive_one_counted(
+                server_listener,
+                cfg_server,
+                &original,
+                "503 Service Unavailable",
+                r#"{"error":"synthetic TLS failure"}"#,
+                &counts_server,
+            );
+        });
+        let reply = host.review(&owner, "tls-503");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert_eq!(failure_counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(failure_counts.posts.load(Ordering::SeqCst), 1);
+    no_connections(&listener);
+    assert!(host.review(&owner, "tls-503").is_err());
+    assert!(host.cancel(&owner, "tls-503").is_err());
 }
