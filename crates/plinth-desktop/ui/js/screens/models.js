@@ -625,6 +625,7 @@ function importHtml() {
   const sel = i?.selected || [];
   // After confirmation the backend lists the entries it really imported; fall back to the ticks only for older responses.
   const imported = new Set(Array.isArray(i?.imported) ? i.imported.map((r) => r?.id || r?.repo).filter(Boolean) : sel);
+  const rowSelection = i?.added ? [...imported] : sel;
   const notImported = i?.added ? (i?.candidates || []).filter((c) => !imported.has(c.id)) : [];
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
@@ -672,10 +673,10 @@ function importHtml() {
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
       <div class="acts-row"><p class="t-item">${totalLabel}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
-        ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
+        ${total > 1 && !i?.added ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
-      <ul class="items imp-cands">${candidateRows(i.candidates, sel, (c, w) => importPreviewWarningText(c, w, i, imported))}</ul>
+      <ul class="items imp-cands">${candidateRows(i.candidates, rowSelection, (c, w) => importPreviewWarningText(c, w, i, imported), { readOnly: !!i?.added })}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}
@@ -960,7 +961,7 @@ export const actions = {
   async 'imp-scan'() { if (S.importing) return; M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
   'imp-toggle'(b) {
-    if (S.importing || !M.imp?.candidates) return;
+    if (S.importing || M.imp?.added || !M.imp?.candidates) return;
     const all = M.imp.candidates.map((c) => c.id);
     M.imp.selected = b.dataset.mode === 'all' ? all : [];
     if (M.imp.candidates.some((c) => c.files?.some((f) => SHARED_ROLES.some((role) => role.kind === f.kind)))) {
@@ -1031,7 +1032,7 @@ export const actions = {
  * backend refreshes the record and says so (`refreshed`), and the screen ends on a success message either way.
  */
 async function doImport(replace) {
-  if (S.importing || !M.imp?.path || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
+  if (S.importing || !M.imp?.path || M.imp.added || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
   S.importing = { pct: 0, message: null };
   if (replace) M.imp = { ...M.imp, conflict: null };
   draw();
@@ -1067,6 +1068,7 @@ async function doImport(replace) {
 export function onChange(e) {
   if (S.importing) return;
   const box = e.target;
+  if (M.imp?.added && (box?.dataset?.imp || box?.dataset?.sharedRole || box?.dataset?.sharedCompanion || box?.dataset?.sharedModel || box?.dataset?.sharedProfile)) return;
   if (box?.dataset?.sharedRole && M.imp) {
     const s = sharedState(M.imp)[box.dataset.sharedRole];
     if (s) { s.on = !!box.checked; draw(); }
@@ -1118,6 +1120,7 @@ export function onChange(e) {
 
 /** The draft profile name is kept while typing; no other field uses this input. */
 export function onInput(e) {
+  if (M.imp?.added) return;
   if (e.target?.dataset?.sharedProfile && M.imp) {
     const s = sharedState(M.imp).draft;
     if (s) s.profile = e.target.value;
