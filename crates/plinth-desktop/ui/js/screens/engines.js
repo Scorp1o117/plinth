@@ -108,7 +108,7 @@ function engineRows() {
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
         </span>
       </span>
-      ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
+      ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
       ${busy ? installProgress(e) : ''}
       ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
     </div>`;
@@ -344,7 +344,7 @@ export const actions = {
       const plan = await api.engineInstallPlan(id);
       let confirm = false;
       if (plan.confirm?.required) {
-        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: t('studio.this_step_has_a_lot') }))) return;
+        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: `${t('studio.this_step_has_a_lot')} ${t('prepare.engine_install_unpacked_note')}` }))) return;
         confirm = true;
       }
       S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };

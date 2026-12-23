@@ -53,7 +53,7 @@ function row(e, prefix) {
   const btns = buttons(e);
   return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}" data-control-repair="${repair}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
-    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${busyEngine() === e.id ? progress(prefix) : ''}</span>
+    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${e.can_update && !repair && e.download_bytes ? `<span class="t-meta eng-unpacked-note">${esc(t('engupd.confirm.unpacked_note'))}</span>` : ''}${busyEngine() === e.id ? progress(prefix) : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
 }
 
@@ -181,7 +181,8 @@ export function paintEngUpd() {
 /** Keep the static confirmation layout while rendering every dynamic value as text. */
 export function engUpdConfirmBody(e, id, model) {
   const repair = !!e.control_repair;
-  return `<p>${th(repair ? 'engupd.confirm.repair_body1' : 'engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?', version: e.latest_version, engine: engName(id) })}</p><p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th(repair ? 'engupd.confirm.repair_running' : 'engupd.confirm.running', { model })}</p>` : ''}`;
+  const unpacked = !repair && e.download_bytes ? `<p class="t-meta">${esc(t('engupd.confirm.unpacked_note'))}</p>` : '';
+  return `<p>${th(repair ? 'engupd.confirm.repair_body1' : 'engupd.confirm.body1', { size: e.download_bytes ? size(e.download_bytes) : '?', version: e.latest_version, engine: engName(id) })}</p>${unpacked}<p>${t('engupd.confirm.body2')}</p>${model !== null ? `<p>${th(repair ? 'engupd.confirm.repair_running' : 'engupd.confirm.running', { model })}</p>` : ''}`;
 }
 
 export const engUpdActions = {
