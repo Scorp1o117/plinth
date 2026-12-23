@@ -668,6 +668,28 @@ function importHtml() {
     && !i.added && !i.error && !i.conflict
     ? th('models.import_local_model_top_level_standard_split', { parts: raw(standardSplitParts) })
     : null;
+  const localRegistration = i?.local_registration;
+  const singleCandidate = Array.isArray(i?.candidates)
+    && i.candidates.length === 1
+    && !!i.candidates[0]
+    && i.candidates[0].companion_only !== true;
+  const localRegistrationStatus = i?.source_inside_library === true
+    && singleCandidate
+    && localRegistration !== null
+    && typeof localRegistration === 'object'
+    && !Array.isArray(localRegistration)
+    && localRegistration.verification === 'not_performed'
+    && (localRegistration.status === 'clue' || localRegistration.status === 'no_clue' || localRegistration.status === 'unknown')
+    ? localRegistration.status : null;
+  const localRegistrationText = !i?.added && !i?.error && !i?.conflict
+    ? (localRegistrationStatus === 'clue'
+        ? t('models.import_local_registration_clue')
+        : localRegistrationStatus === 'no_clue'
+          ? t('models.import_local_registration_no_clue')
+          : localRegistrationStatus === 'unknown'
+            ? t('models.import_local_registration_unknown')
+            : null)
+    : null;
   const missingShardGroups = hasMixedWeights && folderHint === 'models.import_mixed_weights_shards' && !i?.added && !i?.error && !i?.conflict
     ? mixedWeightsMissingShards(i?.candidates) : null;
   const missingShardHint = missingShardGroups
@@ -685,6 +707,7 @@ function importHtml() {
     ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
     ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}
     ${standardSplitHint ? `<p class="t-meta" id="import-local-model-standard-split-hint" role="status">${ico('info', true)} ${standardSplitHint}</p>` : ''}
+    ${localRegistrationText ? `<p class="t-meta" id="import-local-registration-hint" role="status">${ico('info', true)} ${esc(localRegistrationText)}</p>` : ''}
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">

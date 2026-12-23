@@ -838,3 +838,164 @@ test('standard_split_numbering_hint_is_continuity_only_bilingual_and_no_name_gat
     assert.equal(standardSplitHintLine(), undefined, 'numbering hint clears after confirm');
   }
 });
+
+const localRegistrationHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-local-registration-hint" role="status">.*?<\/p>/)?.[0];
+
+test('local_registration preview detail is bilingual read-only and never claims registered runnable allowed import', async () => {
+  const statuses = [
+    ['clue', 'models.import_local_registration_clue', 'registration_metadata_clue_unverified'],
+    ['no_clue', 'models.import_local_registration_no_clue', 'no_registration_clue_direct_filename_set_only'],
+    ['unknown', 'models.import_local_registration_unknown', 'direct_files_beside_registration_metadata'],
+  ];
+  for (const lang of languages) {
+    for (const [status, key, reason] of statuses) {
+      const candidates = [withFiles('local/PrivateModel', [
+        ['private/secret/Model-00001-of-00003.gguf'],
+        ['private/secret/Model-00003-of-00003.gguf'],
+        ['Other-Q4_K_M.gguf'],
+      ])];
+      await scanPayload(lang, {
+        candidates,
+        folder_hint: 'mixed_weights',
+        source_inside_library: true,
+        local_model_top_level: { status: 'unconfirmed', file_count: 3, standard_split_parts: 2, path: 'C:/secret/PrivateModel' },
+        local_registration: {
+          status,
+          verification: 'not_performed',
+          reason,
+          path: 'C:/secret/PrivateModel/imported/plinth.manifest.json',
+          files: ['secret.gguf'],
+          manifest_id: 'local/secret',
+          verified: true,
+        },
+      });
+      const line = localRegistrationHintLine();
+      assert.ok(line, `${lang} ${status}: read-only detail renders`);
+      assert.ok(line.includes(escHtml(t(key))), `${lang} ${status}: uses fixed catalog text`);
+      const visible = line.replace(/<[^>]+>/g, '');
+      const wording = lang === 'en' ? {
+        clue: [/only a clue/i, /has not been verified/i, /file contents were not checked/i, /cannot determine whether the model is registered, runnable, or allowed to import/i],
+        no_clue: [/this preview found no local import metadata clue/i, /it cannot determine whether the model is registered, runnable, or allowed to import/i],
+        unknown: [/could not safely check local import metadata/i, /it cannot determine whether the model is registered, runnable, or allowed to import/i],
+        forbidden: [/\bunregistered\b/i, /\bnot registered\b/i, /\bnot runnable\b/i, /\bnot allowed to import\b/i, /\bunrunnable\b/i],
+      } : {
+        clue: [/这只是本地导入元数据的线索/, /尚未核验/, /未检查文件内容/, /无法据此判断模型是否已登记、能否运行或是否允许导入/],
+        no_clue: [/本次预览在预期位置未找到本地导入元数据线索/, /无法据此判断模型是否已登记、能否运行或是否允许导入/],
+        unknown: [/本次预览无法安全核对本地导入元数据/, /无法据此判断模型是否已登记、能否运行或是否允许导入/],
+        forbidden: [/未登记/, /不能运行/, /不允许导入/, /不可运行/, /无法运行/],
+      };
+      for (const pattern of wording[status]) assert.match(visible, pattern, `${lang} ${status}: neutral wording must match ${pattern}`);
+      for (const pattern of wording.forbidden) assert.doesNotMatch(visible, pattern, `${lang} ${status}: must not assert a negative/positive verdict`);
+      for (const hidden of [
+        'secret', 'PrivateModel', 'C:/', 'plinth.manifest.json', 'secret.gguf',
+        reason, 'registration_metadata_clue_unverified',
+      ]) {
+        assert.ok(!visible.includes(hidden), `${lang} ${status}: detail must not expose ${hidden}: ${visible}`);
+      }
+      assert.ok(!visible.includes('/') && !visible.includes('\\'), 'no path separators in detail');
+      assert.ok(insideHintLine()?.includes(escHtml(t('msg.lib_import_inside'))), 'existing inside-library guidance remains');
+      assert.ok(topLevelHintLine()?.includes(escHtml(t('models.import_local_model_top_level', { files: 3 }))), 'existing top-level count hint remains');
+      assert.ok(standardSplitHintLine()?.includes(escHtml(t('models.import_local_model_top_level_standard_split', { parts: 2 }))), 'existing split hint remains');
+      assert.ok(guidanceLine()?.includes(t('models.import_folder_guidance')), 'fixed no-write guidance remains');
+      assert.ok(missingHintLine(), 'existing missing-shard hint remains beside the registration detail');
+      assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+      assert.ok(!view.innerHTML.includes('data-action="imp-local-registration"'), 'no new action is added');
+      await actions['imp-add']();
+      assert.deepEqual(requests.at(-1), { path: input.value, confirm: true, only: ['local/PrivateModel'], replace: false });
+      assert.equal(localRegistrationHintLine(), undefined, 'detail clears after confirm receipt');
+    }
+  }
+});
+
+test('local_registration detail falls back unchanged without valid fields and preserves conflict error and button behavior', async () => {
+  for (const lang of languages) {
+    const candidates = [withFiles('local/M', [['Model.gguf']])];
+    await scanPayload(lang, { candidates, folder_hint: null, source_inside_library: false });
+    const baseline = view.innerHTML;
+    await scanPayload(lang, {
+      candidates,
+      folder_hint: null,
+      source_inside_library: false,
+      local_registration: { status: 'clue', verification: 'not_performed', reason: 'registration_metadata_clue_unverified' },
+    });
+    assert.equal(localRegistrationHintLine(), undefined);
+    assert.equal(view.innerHTML, baseline, `${lang}: non-target field keeps the original preview unchanged`);
+
+    const multiCandidates = [
+      withFiles('local/A', [['A.gguf']]),
+      withFiles('local/B', [['B.gguf']]),
+    ];
+    await scanPayload(lang, { candidates: multiCandidates, folder_hint: null, source_inside_library: true });
+    const multiBaseline = view.innerHTML;
+    await scanPayload(lang, {
+      candidates: multiCandidates,
+      folder_hint: null,
+      source_inside_library: true,
+      local_registration: { status: 'clue', verification: 'not_performed', reason: 'registration_metadata_clue_unverified' },
+    });
+    assert.equal(localRegistrationHintLine(), undefined, `${lang}: multiple candidates must not show a folder-level registration clue`);
+    assert.equal(view.innerHTML, multiBaseline, `${lang}: multi-candidate preview stays unchanged without a mixed folder-level clue`);
+    const companionOnly = [{ ...withFiles('local/Only', [['M.gguf']]), companion_only: true }];
+    await scanPayload(lang, { candidates: companionOnly, folder_hint: null, source_inside_library: true });
+    const companionBaseline = view.innerHTML;
+    await scanPayload(lang, {
+      candidates: companionOnly,
+      folder_hint: null,
+      source_inside_library: true,
+      local_registration: { status: 'no_clue', verification: 'not_performed', reason: 'no_registration_clue_direct_filename_set_only' },
+    });
+    assert.equal(localRegistrationHintLine(), undefined, `${lang}: companion-only entry must not show a folder-level clue/absence`);
+    assert.equal(view.innerHTML, companionBaseline, `${lang}: companion-only preview stays unchanged`);
+
+    await scanPayload(lang, { candidates, folder_hint: null, source_inside_library: true });
+    const insideBaseline = view.innerHTML;
+    const malformed = [
+      { source_inside_library: true, local_registration: null },
+      { source_inside_library: true, local_registration: 'clue' },
+      { source_inside_library: true, local_registration: ['clue'] },
+      { source_inside_library: true, local_registration: { status: 'clue' } },
+      { source_inside_library: true, local_registration: { status: 'clue', verification: 'content_revalidated' } },
+      { source_inside_library: true, local_registration: { status: 'verified', verification: 'not_performed', reason: 'x' } },
+      { source_inside_library: true, local_registration: { status: 'registered', verification: 'not_performed', reason: 'x' } },
+    ];
+    for (const payload of malformed) {
+      await scanPayload(lang, { candidates, folder_hint: null, ...payload });
+      assert.equal(localRegistrationHintLine(), undefined, `${lang} invalid/unknown-shape field adds no detail: ${JSON.stringify(payload)}`);
+      assert.equal(view.innerHTML, insideBaseline, `${lang} invalid field keeps the original inside preview unchanged`);
+    }
+
+    await scanPayload(lang, {
+      candidates,
+      folder_hint: null,
+      source_inside_library: true,
+      local_registration: { status: 'clue', verification: 'not_performed', reason: 'registration_metadata_clue_unverified', path: 'C:/secret/plinth.manifest.json' },
+    });
+    const line = localRegistrationHintLine();
+    assert.ok(line?.includes(escHtml(t('models.import_local_registration_clue'))));
+    assert.ok(!line.includes('secret') && !line.includes('C:') && !line.includes('plinth.manifest.json'), 'extra fields are ignored, never rendered');
+    assert.match(view.innerHTML, /data-action="imp-add"(?! aria-disabled="true")/);
+
+    await scanPayload(lang, {
+      candidates,
+      folder_hint: null,
+      source_inside_library: true,
+      local_registration: { status: 'unknown', verification: 'not_performed', reason: 'direct_files_beside_registration_metadata' },
+      conflict: { what: 'Conflict title', why: 'Conflict detail' },
+    });
+    assert.equal(localRegistrationHintLine(), undefined, 'conflict layout keeps the registration detail hidden');
+    assert.match(view.innerHTML, /data-action="imp-replace"/, 'existing replacement conflict action remains');
+    assert.ok(view.innerHTML.includes('Conflict title') && view.innerHTML.includes('Conflict detail'));
+
+    requests.length = 0;
+    setLanguage(lang);
+    input.value = 'C:\\synthetic-fixture';
+    preview = { candidates, folder_hint: null, source_inside_library: true, local_registration: { status: 'clue', verification: 'not_performed', reason: 'registration_metadata_clue_unverified' } };
+    render();
+    failure = JSON.stringify({ code: 'lib_import_inside', params: {} });
+    await actions['imp-scan']();
+    assert.equal(requests.length, 1);
+    assert.equal(localRegistrationHintLine(), undefined, 'scan error layout keeps the registration detail hidden');
+    assert.match(view.innerHTML, /class="err-block" role="alert"/);
+    assert.ok(view.innerHTML.includes(escHtml(t('msg.lib_import_inside'))));
+  }
+});
