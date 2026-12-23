@@ -82,6 +82,13 @@ pub trait EngineAdapter: Send + Sync {
         self.probe_support(hw)
     }
 
+    /// Like [`probe_model`](Self::probe_model), plus the optional native-only refusal code when this same probe
+    /// produced one (the Strata native route). The default calls `probe_model` once and returns no code, so every
+    /// other engine keeps its existing answer and call count.
+    fn probe_model_with_cause(&self, model: &ModelFiles, hw: &HardwareFacts) -> (Support, Option<plinth_core::msg::Code>) {
+        (self.probe_model(model, hw), None)
+    }
+
     /// Read-only scan of the known places an existing build may live.
     fn discover_existing(&self) -> Vec<FoundBuild>;
 

@@ -23,7 +23,7 @@ use plinth_engines::{
     strata::StrataAdapter,
     EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
 };
-use plinth_core::msg::{Code, Coded, HasCode as _};
+use plinth_core::msg::{Code, Coded};
 use plinth_runtime::DownloaderConfig;
 use serde_json::{json, Value};
 use std::{
@@ -659,6 +659,16 @@ pub struct QPlan {
     pub needs_prepare: bool,
 }
 
+/// The prepare-page refusal error keeps the original Support wording and adds only a structured native cause code
+/// when the same probe already produced one (no parameters or paths are carried into the cause).
+fn unsupported_error(id: EngineId, sup: &plinth_engines::Support, cause: Option<Code>) -> UiErr {
+    let mut err = ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]);
+    if let Some(code) = cause {
+        err = err.with_cause(Coded::new(code));
+    }
+    err
+}
+
 /// The prepare plan for a Qwen4 engine. Blocking: call from `spawn_blocking`.
 pub fn plan_blocking(app: &App, root: &Path, id: EngineId, model_path: &Path, facts: &HardwareFacts, free: Option<u64>, sink: &dyn Progress) -> Result<QPlan, UiErr> {
     plan_blocking_for_model(app, root, id, model_path, None, facts, free, sink)
@@ -689,20 +699,10 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
         }
     }
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
-    let sup = a.probe_model(&model, facts);
+    let (sup, native_cause) = a.probe_model_with_cause(&model, facts);
     if sup.level == SupportLevel::Unsupported {
-        let mut err = ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]);
-        // Preserve only the structured native-refusal code for an explicit Strata native route; drop its parameters
-        // (paths and guessed companion names) and leave generic/GGUF/other-engine errors untouched.
-        if id == EngineId::Strata && strata_native {
-            if let Err(why) = plinth_engines::qwen4::native_requirement(&model) {
-                let cause = why.coded();
-                if matches!(cause.code, Code::StrataPleMissing | Code::StrataTokenizerMissing | Code::StrataShapeUnsupported | Code::StrataSidecarOnly) {
-                    err = err.with_cause(Coded::new(cause.code));
-                }
-            }
-        }
-        return Err(err);
+        let cause = if id == EngineId::Strata && strata_native { native_cause } else { None };
+        return Err(unsupported_error(id, &sup, cause));
     }
     // The native Basalt pack is a model of its own. Next to a GGUF on Basalt the plan shows an offer for it (with the proof that the
     // selected GGUF is the same weights or the plain statement that it is another model); the plan itself is always the selected
@@ -4044,5 +4044,38 @@ mod ple_step_b_desktop_tests {
         let opts = ple_options_with_model(&EngLibrary::new(&fx.root), &fx.root, &started, Some(&fx.model_id), SideInputs::for_engine(EngineId::Strata)).unwrap();
         assert_eq!(opts.ple_gguf, None);
         assert!(model_files_for_launch(&started, EngineId::Strata, None).is_err(), "ordinary missing last remains refused without PLE proof");
+    }
+}
+
+#[cfg(test)]
+mod prepare_probe_error_tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn unsupported_error_keeps_raw_reason_and_serializes_only_the_cause_code() {
+        let sup = plinth_engines::Support {
+            level: SupportLevel::Unsupported,
+            reasons: vec!["raw native refusal".into()],
+            warnings: vec!["native warning".into()],
+        };
+        let err = unsupported_error(EngineId::Strata, &sup, Some(Code::StrataPleMissing));
+        assert_eq!(err.coded.code, Code::QengUnsupported);
+        assert_eq!(err.coded.params["engine"], json!("Strata"));
+        assert_eq!(err.coded.params["reason"], json!("raw native refusal"));
+        assert_eq!(err.cause, Some(Coded::new(Code::StrataPleMissing)));
+        assert_eq!(err.next, vec![errors::SWITCH_LLAMACPP]);
+
+        let plain: Value = serde_json::from_str(&err.plain()).unwrap();
+        assert_eq!(plain["code"], "qeng_unsupported");
+        assert_eq!(plain["params"]["reason"], "raw native refusal");
+        assert_eq!(plain["cause"]["code"], "strata_ple_missing");
+        assert_eq!(plain["cause"]["params"], json!({}), "cause carries no parameters or paths");
+        assert!(plain.get("next").is_none(), "the existing plain plan error shape is unchanged");
+
+        let bare = unsupported_error(EngineId::Strata, &sup, None);
+        assert!(bare.cause.is_none());
+        assert!(serde_json::from_str::<Value>(&bare.plain()).unwrap().get("cause").is_none());
+        assert_eq!(bare.next, vec![errors::SWITCH_LLAMACPP]);
     }
 }

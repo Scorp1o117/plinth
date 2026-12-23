@@ -178,3 +178,32 @@ test('native cause without a llama.cpp action keeps the supplied actions and doe
   assert.equal(html.includes('data-action="choose-file"'), false);
   assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused' }))));
 });
+
+test('ApiError receives the real plain serialization shape and prepare.js displays the neutral cause', async () => {
+  const { ApiError } = await import('../ui/js/api.js');
+  const raw = JSON.stringify({
+    code: 'qeng_unsupported',
+    params: { engine: 'Strata', reason: RAW_REASON },
+    cause: { code: 'strata_ple_missing', params: {} },
+  });
+  const error = new ApiError(raw);
+  const obj = error.coded;
+  assert.deepEqual(obj, {
+    code: 'qeng_unsupported',
+    params: { engine: 'Strata', reason: RAW_REASON },
+    cause: { code: 'strata_ple_missing', params: {} },
+    next: [],
+  });
+  for (const lang of ['en', 'zh-CN']) {
+    setLanguage(lang);
+    const out = prepareQengError(obj);
+    assert.deepEqual(out.cause, { code: 'lib_strata_refused', params: {} });
+    const html = errorBlock(out, PLAN_ERROR_ACTIONS);
+    assert.ok(html.includes(escHtml(RAW_REASON)), `${lang}: real ApiError raw reason stays visible`);
+    assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: neutral cause shown`);
+    assert.match(html, /data-action="report-issue"/, `${lang}: report action remains`);
+    assert.doesNotMatch(html, /Switch to llama\.cpp|换用 llama\.cpp/, `${lang}: real plain shape has no next and no llama.cpp action`);
+    assert.doesNotMatch(html, /Qwen4-35B-A3B-PLE-Q4\.gguf|tokenizer\/tokenizer\.json/, `${lang}: no guessed companion files shown`);
+  }
+  setLanguage('en');
+});
