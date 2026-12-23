@@ -1910,17 +1910,19 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
+        self.probe_model_with_cause(model, hw).0
+    }
+
+    fn probe_model_with_cause(&self, model: &ModelFiles, hw: &HardwareFacts) -> (Support, Option<plinth_core::msg::Code>) {
         let base = self.probe_support(hw);
         if qwen4::is_strata_native(model.first()) {
-            match qwen4::native_requirement(model) {
-                Ok(()) => qwen4::model_support(base, qwen4::native_warnings(model)),
-                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why.to_string()], warnings: qwen4::native_warnings(model) },
-            }
+            qwen4::native_probe(model, base)
         } else {
-            match qwen4::require_gguf("Strata", model) {
+            let support = match qwen4::require_gguf("Strata", model) {
                 Ok(()) => qwen4::gguf_support(&self.library, base, model, "Strata", qwen4::gguf_warnings("Strata", model)),
                 Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
-            }
+            };
+            (support, None)
         }
     }
 
@@ -3689,6 +3691,37 @@ mod tests {
         // the plan does not refuse the model either (with no build installed it stops at that)
         let e = a.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
         assert!(!e.contains("only been verified"), "{e}");
+    }
+
+    #[test]
+    fn probe_model_with_cause_uses_one_native_probe_and_matches_probe_model() {
+        use plinth_core::msg::HasCode;
+        let t = tempfile::tempdir().unwrap();
+        let a = StrataAdapter::new(Library::new(t.path()));
+        let hw = HardwareFacts::default();
+        let pack = t.path().join("renamed.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        let m = qwen4::native_model(&pack).unwrap();
+        let expected = qwen4::native_requirement(&m).unwrap_err();
+        qwen4::NATIVE_REQUIREMENT_CALLS.with(|calls| calls.set(0));
+        let (support, cause) = a.probe_model_with_cause(&m, &hw);
+        assert_eq!(qwen4::NATIVE_REQUIREMENT_CALLS.with(|calls| calls.get()), 1, "one native_requirement probe yields both values");
+        assert_eq!(support.level, SupportLevel::Unsupported);
+        assert_eq!(cause, Some(expected.coded().code));
+        assert_eq!(support.reasons, vec![expected.to_string()], "support reason and cause code come from the same refusal");
+        assert_eq!(support, a.probe_model(&m, &hw), "existing probe_model answer is unchanged");
+        assert_eq!(support.warnings, qwen4::native_warnings(&m));
+
+        let gguf = ModelFiles {
+            name: "x".into(),
+            shards: vec![PathBuf::from("x.gguf")],
+            total_bytes: 1,
+            facts: crate::gguf::GgufFacts { architecture: Some("llama".into()), ..Default::default() },
+            companions: vec![],
+        };
+        let (gguf_support, gguf_cause) = a.probe_model_with_cause(&gguf, &hw);
+        assert_eq!(gguf_cause, None, "the GGUF route carries no native refusal code");
+        assert_eq!(gguf_support, a.probe_model(&gguf, &hw));
     }
 
     #[test]

@@ -237,6 +237,8 @@ jobs:
             'strata_unpinned_plan_reuses_ready_conversion_on_another_compatible_backend',
             'strata_unpinned_probe_failure_falls_back_to_healthy_recommended_build',
             'strata_unpinned_reuse_respects_selected_device_scope',
+            'optional_coded_cause_serializes_without_changing_cause_free_errors',
+            'unsupported_error_keeps_raw_reason_and_serializes_only_the_cause_code',
             // #453 shared-companion import recovery/conflict tests (cfg(windows))
             'desktop_replace_pending_recovery_refuses_before_library_adoption',
             'desktop_replace_retained_only_recovery_refuses_before_library_adoption',

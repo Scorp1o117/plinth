@@ -17,6 +17,11 @@ use crate::library::Library;
 use crate::model_digest;
 use crate::types::{Backend, InputIdentity, ModelFiles, PrepPlan, Support, SupportLevel};
 
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static NATIVE_REQUIREMENT_CALLS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
 pub const MODEL: &str = "Qwen4-35B-A3B";
 
 /// The GGUF architecture the three Qwen4 engines' kernels were built for. Another architecture is a warning for them (they
@@ -1600,6 +1605,8 @@ fn native_shape_unsupported(pack: &Path, shape: plinth_core::native::StrataPackS
 /// control server reads. `Err` is a coded refusal that names the missing file, every place it was looked for and the
 /// fix (issues #75 and #94), never a bare `os error 2`.
 pub fn native_requirement(model: &ModelFiles) -> crate::Result<()> {
+    #[cfg(test)]
+    NATIVE_REQUIREMENT_CALLS.with(|calls| calls.set(calls.get() + 1));
     let Some(selected) = model.shards.first() else {
         return Err(crate::Error::Unsupported("The Strata native route needs a .strata pack file, and this model has none.".into()));
     };
@@ -1631,6 +1638,20 @@ pub fn native_requirement(model: &ModelFiles) -> crate::Result<()> {
         return Err(native_tokenizer_missing(&pack, &missing));
     }
     Ok(())
+}
+
+/// One native-route probe: runs [`native_requirement`] once and returns both the existing [`Support`] answer and
+/// the native-only refusal code from that same read. Parameters are deliberately not carried here, so no paths or
+/// companion names cross this boundary; generic refusals and successes carry no code.
+pub fn native_probe(model: &ModelFiles, base: Support) -> (Support, Option<plinth_core::msg::Code>) {
+    match native_requirement(model) {
+        Ok(()) => (model_support(base, native_warnings(model)), None),
+        Err(why) => {
+            let code = why.coded().code;
+            let cause = matches!(code, plinth_core::msg::Code::StrataPleMissing | plinth_core::msg::Code::StrataTokenizerMissing | plinth_core::msg::Code::StrataShapeUnsupported | plinth_core::msg::Code::StrataSidecarOnly).then_some(code);
+            (Support { level: SupportLevel::Unsupported, reasons: vec![why.to_string()], warnings: native_warnings(model) }, cause)
+        }
+    }
 }
 
 /// Warnings for a Strata native pack outside the one verified with this engine (pack name, file
@@ -2007,6 +2028,32 @@ mod tests {
         let only = [plinth_core::native::TOKENIZER_FILES[0], plinth_core::native::TOKENIZER_FILES[1], plinth_core::native::TOKENIZER_FILES[3]].join(", ");
         assert_eq!(e.coded().params["files"], serde_json::json!(only), "{e}");
         assert!(e.to_string().starts_with(&only), "the message opens with the files that are really missing: {e}");
+    }
+
+    #[test]
+    fn native_probe_returns_support_and_refusal_code_from_one_probe() {
+        let t = tempfile::tempdir().unwrap();
+        let pack = t.path().join("renamed.strata");
+        std::fs::write(&pack, b"x").unwrap();
+        let model = ModelFiles { name: "renamed".into(), shards: vec![pack], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let base = Support { level: SupportLevel::Works, reasons: vec!["base".into()], warnings: vec![] };
+        NATIVE_REQUIREMENT_CALLS.with(|calls| calls.set(0));
+        let (support, cause) = native_probe(&model, base);
+        assert_eq!(NATIVE_REQUIREMENT_CALLS.with(|calls| calls.get()), 1, "one native_requirement read produces both values");
+        assert_eq!(cause, Some(plinth_core::msg::Code::StrataPleMissing));
+        assert_eq!(support.level, SupportLevel::Unsupported);
+        let expected = native_requirement(&model).unwrap_err();
+        assert_eq!(support.reasons, vec![expected.to_string()], "the raw reason and the coded cause come from the same refusal");
+        assert_eq!(support.warnings, native_warnings(&model));
+
+        let (_t2, main, _mtp) = native_package_fixture();
+        let model = native_model(&main).unwrap();
+        let base = Support { level: SupportLevel::Works, reasons: vec!["base".into()], warnings: vec![] };
+        NATIVE_REQUIREMENT_CALLS.with(|calls| calls.set(0));
+        let (support, cause) = native_probe(&model, base.clone());
+        assert_eq!(NATIVE_REQUIREMENT_CALLS.with(|calls| calls.get()), 1);
+        assert_eq!(cause, None, "a complete package has no refusal code");
+        assert_eq!(support, model_support(base, native_warnings(&model)));
     }
 
     #[test]
