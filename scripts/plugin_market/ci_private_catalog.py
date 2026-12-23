@@ -26,6 +26,7 @@ BROWSE_REQUIRED = (
     "BrowseTest.test_browse_select_shows_metadata_permissions_and_preview_without_writing",
     "BrowseTest.test_browse_lists_and_selects_versions_by_number_and_share_without_swap",
     "BrowseTest.test_browse_query_filters_snapshot_numbering_and_rechecks_changes",
+    "BrowseTest.test_browse_versions_search_distinguish_authors_versions_withdrawal_and_unverified",
     "BrowseTest.test_browse_compare_old_selected_version_is_read_only",
     "BrowseTest.test_browse_compare_old_withdrawn_cross_package_and_unknown_policy",
     "BrowseTest.test_browse_compare_old_rejects_changed_old_and_option_conflicts",
