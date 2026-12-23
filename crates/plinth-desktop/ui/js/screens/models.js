@@ -138,6 +138,22 @@ function projectorLine(c) {
   return n ? `<p class="t-meta">${ico('download', true)}${th(n.key, n.params)}</p>` : '';
 }
 
+// Hub card data carries the repository listing, not the pack manifest. The backend's two missing-companion
+// details are filename/listing based, so show a neutral bilingual wording with the explicit missing files;
+// structural sidecar-only, metadata and support details keep their original wording.
+const STRATA_HUB_REQUIRES = /^Strata requires (.+) beside the pack\.$/;
+const STRATA_HUB_HINTED = /^Qwen4 companion (.+) is missing beside .+\. The path or name also contains .+, which may indicate a .+ Strata native pack; if it is one, this build does not support that shape, and the Qwen4 PLE table and tokenizer files do not apply to it\. Nothing was downloaded\.$/;
+function hubNativeCardReason(reason) {
+  const p = reason?.params || {};
+  if (reason?.code === 'hub_pack_unavailable' && p.engine === 'Strata' && typeof p.detail === 'string') {
+    const simple = p.detail.match(STRATA_HUB_REQUIRES);
+    const hinted = simple ? null : p.detail.match(STRATA_HUB_HINTED);
+    const missing = simple?.[1] || hinted?.[1];
+    if (missing) return t('msg.hub_pack_unconfirmed_companions', { file: p.file || '', engine: p.engine, missing });
+  }
+  return msgText(reason);
+}
+
 function cardHtml(c) {
   const v = c.verdict, f = c.files.find((x) => x.name === c.selected_file) || c.files[c.recommended];
   const cur = S.current?.repo === c.repo;
@@ -145,7 +161,7 @@ function cardHtml(c) {
   return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
     ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
     <header><span class="fam-card">${cardFamilyIcon(c)}</span><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
-    <p class="t-meta">${f.native_engine ? esc(msgText(v.reason)) : esc(msgText(c.summary))}</p>
+    <p class="t-meta">${f.native_engine ? esc(hubNativeCardReason(v.reason)) : esc(msgText(c.summary))}</p>
     ${projectorLine(c)}
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
@@ -820,7 +836,7 @@ function detailHtml() {
   const nativePack = M.sel === rec.name ? packHtml(c) : '';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
-    <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
+    <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(hubNativeCardReason(v.reason))}</p></div>
     <h3 class="t-card">${t('models.pick_a_file')} ${hint('quant', t('models.what_is_quantization'))}</h3>
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
