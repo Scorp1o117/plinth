@@ -64,6 +64,68 @@ fn request_id_accepts_only_strings_and_safe_integers() {
     assert_eq!(request_id(&json!(9_007_199_254_740_992_i64)), None);
     assert_eq!(request_id(&json!({ "id": 1 })), None);
     assert_eq!(request_id(&json!(null)), None);
+    assert_eq!(request_id(&json!(1.5)), None);
+    assert_eq!(request_id(&json!(true)), None);
+    assert_eq!(request_id(&json!(["id"])), None);
+}
+
+#[test]
+fn active_duplicate_id_is_rejected_without_disturbing_cancel_and_is_reusable_after_finish() {
+    use std::sync::atomic::Ordering;
+
+    let control = Control::default();
+    let id = RequestId::Text("active-id".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let original = control.begin(&id);
+    assert!(!original.load(Ordering::SeqCst));
+
+    // While the first request is active, a duplicate id must be rejected under
+    // the same lock and must not create a pending entry or touch its flag.
+    assert!(matches!(control.queue(&id), Admission::Duplicate));
+    assert!(!original.load(Ordering::SeqCst));
+    assert!(!control.state.lock().unwrap().pending.contains_key(&id));
+
+    // The original cancellation path still works after the duplicate was rejected.
+    control.cancel(&id);
+    assert!(original.load(Ordering::SeqCst));
+    assert!(matches!(control.queue(&id), Admission::Duplicate));
+    control.finish(&id);
+
+    // After completion the same id is reusable and receives a fresh uncancelled
+    // flag; the earlier cancel must not leak into the new generation.
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let fresh = control.begin(&id);
+    assert!(!fresh.load(Ordering::SeqCst));
+    assert!(!std::sync::Arc::ptr_eq(&original, &fresh));
+    control.cancel(&id);
+    assert!(fresh.load(Ordering::SeqCst));
+    control.finish(&id);
+}
+
+#[test]
+fn active_duplicate_rejection_leaves_other_pending_requests_intact() {
+    use std::sync::atomic::Ordering;
+
+    let control = Control::default();
+    let active = RequestId::Text("active-id".into());
+    let other = RequestId::Number(42);
+    assert!(matches!(control.queue(&other), Admission::Admitted));
+    assert!(matches!(control.queue(&active), Admission::Admitted));
+    let active_flag = control.begin(&active);
+
+    assert!(matches!(control.queue(&active), Admission::Duplicate));
+    assert!(!control.state.lock().unwrap().pending[&other].load(Ordering::SeqCst));
+    assert!(!active_flag.load(Ordering::SeqCst));
+
+    control.cancel(&active);
+    assert!(active_flag.load(Ordering::SeqCst));
+    assert!(!control.state.lock().unwrap().pending[&other].load(Ordering::SeqCst));
+    control.cancel(&other);
+    assert!(control.state.lock().unwrap().pending[&other].load(Ordering::SeqCst));
+    control.finish(&active);
+    let other_flag = control.begin(&other);
+    assert!(other_flag.load(Ordering::SeqCst));
+    control.finish(&other);
 }
 
 #[test]

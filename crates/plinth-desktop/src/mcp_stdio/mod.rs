@@ -342,7 +342,11 @@ impl Control {
 
     fn queue(&self, id: &RequestId) -> Admission {
         let mut state = self.state.lock().unwrap();
-        if state.pending.contains_key(id) {
+        // An id already active in the confirmation flow is still in flight:
+        // reject it under this same lock instead of admitting a second entry.
+        if state.pending.contains_key(id)
+            || state.active.as_ref().is_some_and(|(active_id, _)| active_id == id)
+        {
             return Admission::Duplicate;
         }
         if state.pending.len() >= MAX_PENDING_REQUESTS {
@@ -364,6 +368,9 @@ impl Control {
 
     fn finish(&self, id: &RequestId) {
         let mut state = self.state.lock().unwrap();
+        // queue() rejects an id that is active, so no same-id pending entry can
+        // coexist here; clearing only the matching active slot leaves newer
+        // (different-id or post-finish reused-id) requests untouched.
         if state.active.as_ref().is_some_and(|(active_id, _)| active_id == id) {
             state.active = None;
         }

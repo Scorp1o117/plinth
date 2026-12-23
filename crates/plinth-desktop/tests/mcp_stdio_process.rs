@@ -623,6 +623,111 @@ fn test_real_binary_entry_with_no_gateway_fails_closed() {
     assert!(client.drain().is_empty());
 }
 
+fn test_active_duplicate_id_rejected_without_cancellation_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let mut client = Client::spawn("block", &[("PLINTH_MCP_READY", ready.clone())]);
+    initialize(&mut client);
+    client.send(tool_call(json!("hold-dup"), json!({})));
+    wait_for_file(&ready);
+
+    // Duplicate of the active id is rejected while the original prompt is open.
+    client.send(tool_call(json!("hold-dup"), json!({})));
+    let duplicate = client.recv_id(json!("hold-dup"), WAIT);
+    assert_eq!(duplicate["error"]["code"], -32600);
+    assert_eq!(duplicate["error"]["message"], "Invalid Request");
+    assert!(!duplicate.to_string().contains(MODEL_A));
+    assert!(!duplicate.to_string().contains(CANARY));
+
+    // The original active request can still be cancelled; no result may follow.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "hold-dup" }
+    }));
+    client.send(json!({ "jsonrpc": "2.0", "id": 300, "method": "ping" }));
+    let ping = client.recv_id(json!(300), WAIT);
+    assert_eq!(ping["result"], json!({}));
+    assert!(!ping.to_string().contains(MODEL_A));
+    client.close_stdin();
+    assert!(client.wait_exit().success());
+    let rest = client.drain();
+    assert!(rest.iter().all(|v| v.get("id") != Some(&json!("hold-dup"))));
+    assert!(rest.iter().all(|v| !v.to_string().contains(MODEL_A) && !v.to_string().contains(CANARY)));
+}
+
+fn test_invalid_ids_never_prompt_or_disclose() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prompts.log");
+    let mut client = Client::spawn("confirm", &[("PLINTH_MCP_PROMPT_LOG", log.clone())]);
+    initialize(&mut client);
+
+    for request in [
+        json!({ "jsonrpc": "2.0", "id": null, "method": "tools/list", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": {}, "method": "tools/list", "params": {} }),
+        json!({ "jsonrpc": "2.0", "id": 1.5, "method": "tools/list", "params": {} }),
+    ] {
+        client.send(request);
+        let response = client.next_message(WAIT);
+        assert_eq!(response["id"], Value::Null);
+        assert_eq!(response["error"]["code"], -32600);
+        assert_eq!(response["error"]["message"], "Invalid Request");
+        assert!(!response.to_string().contains(MODEL_A));
+        assert!(!response.to_string().contains(CANARY));
+    }
+
+    // A notification without an id is skipped without a response or prompt.
+    client.send(json!({ "jsonrpc": "2.0", "method": "tools/list", "params": {} }));
+    client.send(json!({ "jsonrpc": "2.0", "id": 77, "method": "ping" }));
+    let ping = client.next_message(WAIT);
+    assert_eq!(ping["id"], 77);
+    assert_eq!(ping["result"], json!({}));
+    assert!(!ping.to_string().contains(MODEL_A));
+    assert!(!ping.to_string().contains(CANARY));
+    assert!(
+        !log.exists() || std::fs::read_to_string(&log).unwrap().is_empty(),
+        "invalid-id requests must not open a prompt"
+    );
+    client.close_stdin();
+    assert!(client.wait_exit().success());
+    assert!(client.drain().iter().all(|v| !v.to_string().contains(MODEL_A) && !v.to_string().contains(CANARY)));
+}
+
+fn test_completed_id_is_reusable_without_stale_cancel() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("prompts.log");
+    let mut client = Client::spawn("confirm", &[("PLINTH_MCP_PROMPT_LOG", log.clone())]);
+    initialize(&mut client);
+    let id = json!("reuse-1");
+    client.send(json!({ "jsonrpc": "2.0", "id": id, "method": "tools/list" }));
+    let list = client.recv_id(id.clone(), WAIT);
+    assert_eq!(list["result"]["tools"][0]["name"], "plinth_list_models");
+
+    // Wait until the worker has finished the first request, then a stale cancel
+    // for that completed id must not poison the future reused id.
+    client.send(json!({ "jsonrpc": "2.0", "id": 999, "method": "ping" }));
+    assert_eq!(client.recv_id(json!(999), WAIT)["result"], json!({}));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": id }
+    }));
+
+    client.send(tool_call(id.clone(), json!({})));
+    let call = client.recv_id(id.clone(), WAIT);
+    assert_eq!(
+        call["result"]["structuredContent"],
+        json!({ "models": [
+            { "id": MODEL_A, "input_modalities": ["text", "image"] },
+            { "id": MODEL_B, "input_modalities": ["audio", "video"] }
+        ]})
+    );
+    assert!(!call.to_string().contains(CANARY));
+    client.close_stdin();
+    assert!(client.wait_exit().success());
+    assert!(client.drain().is_empty());
+}
+
 fn main() {
     if std::env::var_os("PLINTH_MCP_CHILD").is_some() {
         child_main();
@@ -634,6 +739,9 @@ fn main() {
     test_stdin_close_while_prompt_open_never_discloses();
     test_config_switch_during_prompt_never_discloses();
     test_full_queue_admitted_cancellation_never_discloses();
+    test_active_duplicate_id_rejected_without_cancellation_leak();
+    test_invalid_ids_never_prompt_or_disclose();
+    test_completed_id_is_reusable_without_stale_cancel();
     test_real_binary_entry_with_no_gateway_fails_closed();
-    println!("mcp_stdio_process: 7 scenarios passed");
+    println!("mcp_stdio_process: 10 scenarios passed");
 }
