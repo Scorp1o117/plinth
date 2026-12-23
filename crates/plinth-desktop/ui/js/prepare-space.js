@@ -44,10 +44,12 @@ export function spacePanel(plan) {
   const note = spaceNotice(s);
   const native = plan.native_download;
   const extra = (native?.engine_bytes || 0) + (native?.start_confirm?.write_bytes || 0);
+  const engineEstimate = plan.engine_install?.needed && plan.engine_install?.download_available !== false && (plan.engine_install?.size_mb || 0) > 0;
   return `<div class="prep-space" aria-live="polite">
     ${s.volumes.map((v, i) => stats(s, v, !i)).join('')}
     ${note ? `<div class="notice">${ico('warning')}<span><strong>${t('prepare_space.check')}</strong> · ${esc(note)}</span></div>` : ''}
     ${extra ? `<p class="t-meta">${t('prepare_space.start', { size: size(extra) })}</p>` : ''}
+    ${engineEstimate ? `<p class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</p>` : ''}
     <div class="split">
       <details><summary class="t-meta">${t('prepare_space.summary')}</summary>
         ${s.volumes.map(v => details(s, v)).join('')}
