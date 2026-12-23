@@ -251,7 +251,7 @@
   "chat.compact_space": "Cannot fit the summary, recent turn, draft and reply safely. Chat unchanged. Shorten the draft or start a new chat.",
   "chat.summary": "Summary",
   "chat.summary_to_byok": "Preview this summary with BYOK",
-  "chat.summary_replace_prompt": "This will replace the unsent external preview draft with the selected summary. Your local chat draft stays here.",
+  "chat.summary_replace_prompt": "This will replace the previous external preview draft with the selected summary. Your local chat draft stays here.",
   "chat.summary_replace_cancel": "Keep external draft",
   "chat.summary_replace_confirm": "Replace with summary",
   "settings.chat_address": "Chat address",

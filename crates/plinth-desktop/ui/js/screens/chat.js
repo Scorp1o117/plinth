@@ -188,9 +188,14 @@ let parked = null;
 let parkedEpoch = 0;
 // A pending summary-preview choice stays in memory only; it never holds or renders the parked draft text.
 let summaryReplace = null;
+// A summary preview protects the parked draft/status until the same target verifies or the user consumes it.
+let summaryProtected = null;
+let summaryCheck = null;
 function dropParked(redraw = false) {
   parked = null;
   parkedEpoch++;
+  summaryProtected = null;
+  summaryCheck = null;
   if (summaryReplace) {
     summaryReplace = null;
     if (redraw && local() && el() && !el().hidden) render();
@@ -211,6 +216,7 @@ function forgetTurn() {
 
 export function destroy() {
   summaryReplace = null;
+  summaryCheck = null;
   // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
   // or unknown outcome also keeps its warning across navigation.
   if (target.state.kind === 'verified') {
@@ -334,7 +340,7 @@ export function render() {
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
       <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
-      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<span>${t('chat.summary_replace_prompt')}</span><div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div>` : ''}
+      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -588,14 +594,29 @@ function summaryReplaceNeeded(text) {
 }
 
 async function previewSummary(text) {
-  dropParked();
+  const draft = parked;
+  const revision = parkedEpoch;
+  if (draft) summaryProtected = draft;
+  const job = { draft, revision, text };
+  summaryCheck = job;
   forgetTurn();
   const cleared = external;
   const pending = target.preview();
   render();
   await pending;
+  if (summaryCheck === job) summaryCheck = null;
   if (external !== cleared) return;
-  if (target.state.kind === 'verified') external.text = text;
+  if (target.state.kind === 'verified') {
+    if (draft && !sameParked(target.state, draft)) {
+      if (parkedEpoch === revision) dropParked();
+      else if (summaryProtected === draft) summaryProtected = null;
+    } else {
+      external.text = text;
+      if (draft && draft.text === text && draft.status) external.status = draft.status;
+      if (parkedEpoch === revision) dropParked();
+      else if (summaryProtected === draft) summaryProtected = null;
+    }
+  }
   if (!local() && el() && !el().hidden) render();
 }
 
@@ -613,7 +634,7 @@ export const actions = {
       } : null;
       parked = draft;
       parkedEpoch++;
-    } else if (local() || target.state.kind === 'unavailable') {
+    } else if (local() || target.state.kind === 'unavailable' || (parked && summaryProtected === parked)) {
       draft = parked;
     } else {
       dropParked();
@@ -630,7 +651,9 @@ export const actions = {
         external.text = draft.text;
         if (draft.status) external.status = draft.status;
         dropParked();
-      } else if (target.state.kind !== 'unavailable') {
+      } else if (target.state.kind === 'verified') {
+        dropParked();
+      } else if (target.state.kind !== 'unavailable' && !(draft && summaryProtected === draft)) {
         dropParked();
       }
     }
@@ -664,7 +687,12 @@ export const actions = {
     if (!summaryReplaceNeeded(m.content)) { render(); return; }
     await previewSummary(m.content);
   },
-  'chat-local'() { destroy(); dropParked(); render(); },
+  'chat-local'() {
+    const keepParked = !!parked && summaryProtected === parked;
+    destroy();
+    if (!keepParked) dropParked();
+    render();
+  },
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;
