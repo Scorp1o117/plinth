@@ -1784,13 +1784,19 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let model_files = plinth_engines::host::ResolvedInputs::model_identities(&first)?;
     let model = open_model(args.ple_gguf.as_deref())?;
     // Use the common hardware and model-family ranking unless the user picked an engine. Only Basalt reads a Basalt pack.
-    let (order, support) = engine_order(&args.lib, &model, &hw)?;
+    let human_dry_run = is_human_dry_run(args.print_only, out::json());
+    let (order, support, strata_cause) = engine_order(&args.lib, &model, &hw, human_dry_run)?;
     let engine = match explicit {
         Some(id) => id,
         None if is_basalt_pack => EngineId::Basalt,
         None => match order.first() {
             Some(first) => first.engine,
-            None => return Err(nothing_can_run(&model, &support).into()),
+            None => {
+                if let Some(note) = native_strata_dry_run_note(args.print_only, out::json(), strata_cause) {
+                    out::note(note);
+                }
+                return Err(nothing_can_run(&model, &support).into());
+            }
         },
     };
     let ad = args.lib.adapter_for(engine)?;
@@ -1814,13 +1820,21 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // set is a warning, not a refusal: the engine decides. Only a file the engine cannot be given at all stops here.
     let mut warnings: Vec<String> = Vec::new();
     if engine != EngineId::LlamaCpp {
-        let s = order.iter().find(|c| c.engine == engine).map(|c| c.support.clone()).unwrap_or_else(|| adapter.probe_model(&model, &hw));
+        let (s, explicit_cause) = explicit_engine_support(
+            order.iter().find(|c| c.engine == engine).map(|c| c.support.clone()),
+            collect_explicit_strata_cause(engine, args.print_only, out::json()),
+            || adapter.probe_model(&model, &hw),
+            || adapter.probe_model_with_cause(&model, &hw),
+        );
         warnings = s.warnings.clone();
         for w in &warnings {
             out::note(format!("warning: {w}"));
         }
         if s.level == SupportLevel::Unsupported {
-            return Err(format!("{} cannot be started on this PC with this file:\n  - {}", engine.label(), s.reasons.join("\n  - ")).into());
+            if let Some(note) = native_strata_dry_run_note(args.print_only, out::json(), explicit_cause) {
+                out::note(note);
+            }
+            return Err(cannot_start_message(engine, &s.reasons).into());
         }
     }
     let mut would_import = None;
@@ -1934,15 +1948,88 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
 
 /// The engines that can run this model on this PC, best first (see [`plinth_engines::recommend`]), and each engine's own
 /// answer about it — the second list names the refusals when nothing fits.
-fn engine_order(lib: &LibraryArgs, model: &ModelFiles, hw: &HardwareFacts) -> Res<(Vec<EngineChoice>, Vec<(EngineId, Support)>)> {
+fn is_human_dry_run(print_only: bool, json_output: bool) -> bool {
+    print_only && !json_output
+}
+
+fn collect_explicit_strata_cause(engine: EngineId, print_only: bool, json_output: bool) -> bool {
+    engine == EngineId::Strata && is_human_dry_run(print_only, json_output)
+}
+
+/// The original order probe uses `probe_model` for every non-display path. Only the human dry-run display path asks
+/// for the optional native cause, through the same single-probe implementation; probe order, adapter object and
+/// hardware/user inputs are unchanged.
+fn probe_for_order(
+    collect_cause: bool,
+    probe: impl FnOnce() -> Support,
+    probe_with_cause: impl FnOnce() -> (Support, Option<plinth_core::msg::Code>),
+) -> (Support, Option<plinth_core::msg::Code>) {
+    if collect_cause {
+        probe_with_cause()
+    } else {
+        (probe(), None)
+    }
+}
+
+/// Explicit engines keep the original lookup: when the engine is in the order its cloned Support is used without a
+/// second probe; otherwise the later fresh-adapter `probe_model` fallback is kept for every real/JSON/non-Strata path.
+/// Only the human dry-run Strata display path uses the equivalent single-probe `probe_model_with_cause` on that same
+/// fresh adapter, so the decision always uses the same Support the original code used and machine/real behavior is
+/// byte-for-byte unchanged.
+fn explicit_engine_support(
+    in_order: Option<Support>,
+    collect_display_cause: bool,
+    probe: impl FnOnce() -> Support,
+    probe_with_cause: impl FnOnce() -> (Support, Option<plinth_core::msg::Code>),
+) -> (Support, Option<plinth_core::msg::Code>) {
+    match in_order {
+        Some(support) => (support, None),
+        None if collect_display_cause => probe_with_cause(),
+        None => (probe(), None),
+    }
+}
+
+fn engine_order(lib: &LibraryArgs, model: &ModelFiles, hw: &HardwareFacts, collect_cause: bool) -> Res<(Vec<EngineChoice>, Vec<(EngineId, Support)>, Option<plinth_core::msg::Code>)> {
     let mut support = Vec::new();
+    let mut strata_cause = None;
     for id in EngineId::ALL {
-        let s = lib.adapter_for(id)?.dynamic().probe_model(model, hw);
+        let adapter = lib.adapter_for(id)?.dynamic();
+        let (s, cause) = probe_for_order(
+            collect_cause,
+            || adapter.probe_model(model, hw),
+            || adapter.probe_model_with_cause(model, hw),
+        );
+        if id == EngineId::Strata {
+            strata_cause = cause;
+        }
         support.push((id, s));
     }
     let shape = ModelShape::of(model);
     let of = |id: EngineId| support.iter().find(|(i, _)| *i == id).map(|(_, s)| s.clone()).expect("every engine was asked");
-    Ok((recommend::engine_order(hw, &shape, &of), support))
+    Ok((recommend::engine_order(hw, &shape, &of), support, strata_cause))
+}
+
+/// Exact original wording for an explicit engine that cannot start this model, preserving every reason in order.
+fn cannot_start_message(engine: EngineId, reasons: &[String]) -> String {
+    format!("{} cannot be started on this PC with this file:\n  - {}", engine.label(), reasons.join("\n  - "))
+}
+
+/// Human-only `run --dry-run` note for a Strata native pack whose companion check produced a structured native refusal
+/// code. Uses only the structured cause code from the single probe; never reads text, file names, model families or a
+/// manifest. The caller prints it only for human dry runs before the unchanged original error; JSON output, the raw error
+/// and exit codes stay untouched.
+fn native_strata_dry_run_note(print_only: bool, json_output: bool, cause: Option<plinth_core::msg::Code>) -> Option<String> {
+    if !print_only || json_output {
+        return None;
+    }
+    let code = cause?;
+    if !matches!(code, plinth_core::msg::Code::StrataPleMissing | plinth_core::msg::Code::StrataTokenizerMissing | plinth_core::msg::Code::StrataShapeUnsupported | plinth_core::msg::Code::StrataSidecarOnly) {
+        return None;
+    }
+    Some(format!(
+        "{} The original engine error is kept below unchanged. This preview does not read a pack manifest, so neither the file name nor that error confirms the model family or that any particular companion files are required.",
+        Coded::new(plinth_core::msg::Code::LibStrataRefused).english()
+    ))
 }
 
 /// Why the order is empty: what each engine that reads this kind of file answered.
@@ -2581,6 +2668,141 @@ mod tests {
         let text = nothing_can_run(&model, &[(EngineId::Strata, unsupported.clone()), (EngineId::LlamaCpp, Support { level: SupportLevel::Works, ..unsupported })]);
         assert!(text.contains("Nothing on this PC can run m") && text.contains("Strata: needs an NVIDIA graphics card"), "{text}");
         assert!(!text.contains("llama.cpp"), "an engine that is not refused is not in the list: {text}");
+    }
+
+    #[test]
+    fn cli_dry_run_native_note_is_structured_and_keeps_raw_error_and_machine_output() {
+        let model = ModelFiles { name: "renamed".into(), shards: vec![PathBuf::from("C:/synthetic/renamed/model.strata")], total_bytes: 1, facts: Default::default(), companions: Vec::new() };
+        for code in [Code::StrataPleMissing, Code::StrataTokenizerMissing, Code::StrataShapeUnsupported, Code::StrataSidecarOnly] {
+            let note = native_strata_dry_run_note(true, false, Some(code)).expect("native dry-run note");
+            assert!(note.contains("This is a pack made for the Strata engine") && note.contains("may not be the verified Qwen4-35B-A3B"), "{note}");
+            assert!(note.contains("does not read a pack manifest"), "{note}");
+            assert!(note.contains("neither the file name nor that error confirms the model family or that any particular companion files are required"), "{note}");
+            assert!(!note.contains("Qwen4-35B-A3B-PLE-Q4.gguf") && !note.contains("Put the table in"), "no guessed Qwen4 companion requirement in the note: {note}");
+            assert_eq!(native_strata_dry_run_note(true, true, Some(code)), None, "JSON/machine output gets no extra note");
+            assert_eq!(native_strata_dry_run_note(false, false, Some(code)), None, "a real run gets no preview-only note");
+        }
+        assert_eq!(native_strata_dry_run_note(true, false, None), None, "hardware-only refusal has no native companion code");
+        assert_eq!(native_strata_dry_run_note(true, false, Some(Code::StrataNoPleSource)), None, "GGUF-route code never triggers the native note");
+
+        let raw_reason = "The PLE table (Qwen4-35B-A3B-PLE-Q4.gguf or Qwen4-35B-A3B-PLE-Q8_0.gguf) is missing.";
+        let sup = Support { level: SupportLevel::Unsupported, reasons: vec![raw_reason.into()], warnings: Vec::new() };
+        let raw = nothing_can_run(&model, &[(EngineId::Strata, sup)]);
+        assert!(raw.contains("Nothing on this PC can run renamed: no engine accepts this file here."), "{raw}");
+        assert!(raw.contains(raw_reason), "the original engine wording stays intact: {raw}");
+    }
+
+    #[test]
+    fn cli_dry_run_explicit_engine_probe_lookup_keeps_original_paths_and_only_human_display_collects_cause() {
+        use std::cell::Cell;
+        assert!(is_human_dry_run(true, false));
+        assert!(!is_human_dry_run(false, false), "a real run is not the display path");
+        assert!(!is_human_dry_run(true, true), "JSON output is not the human display path");
+        assert!(collect_explicit_strata_cause(EngineId::Strata, true, false));
+        assert!(!collect_explicit_strata_cause(EngineId::Strata, false, false));
+        assert!(!collect_explicit_strata_cause(EngineId::Strata, true, true));
+        assert!(!collect_explicit_strata_cause(EngineId::Polystrata, true, false));
+
+        let order_sup = Support { level: SupportLevel::Works, reasons: vec!["order".into()], warnings: vec!["order warning".into()] };
+        let fresh_sup = Support { level: SupportLevel::Unsupported, reasons: vec!["fresh".into()], warnings: vec![] };
+        let plain = Cell::new(0);
+        let coded = Cell::new(0);
+        let (s, c) = explicit_engine_support(
+            Some(order_sup.clone()),
+            true,
+            || { plain.set(plain.get() + 1); fresh_sup.clone() },
+            || { coded.set(coded.get() + 1); (fresh_sup.clone(), Some(Code::StrataPleMissing)) },
+        );
+        assert_eq!(s, order_sup, "an in-order engine keeps the exact order Support");
+        assert_eq!(c, None);
+        assert_eq!((plain.get(), coded.get()), (0, 0), "no extra probe when the order already supplied the engine");
+
+        let plain = Cell::new(0);
+        let coded = Cell::new(0);
+        let (s, c) = explicit_engine_support(
+            None,
+            false,
+            || { plain.set(plain.get() + 1); fresh_sup.clone() },
+            || -> (Support, Option<Code>) { panic!("display probe must not run on a real/JSON/non-display path") },
+        );
+        assert_eq!(s, fresh_sup, "the original later adapter.probe_model fallback is kept");
+        assert_eq!(c, None);
+        assert_eq!((plain.get(), coded.get()), (1, 0), "original single fallback probe is used once");
+
+        let plain = Cell::new(0);
+        let coded = Cell::new(0);
+        let (s, c) = explicit_engine_support(
+            None,
+            true,
+            || -> Support { panic!("plain probe must not run on the human dry-run Strata display path") },
+            || { coded.set(coded.get() + 1); (fresh_sup.clone(), Some(Code::StrataPleMissing)) },
+        );
+        assert_eq!(s, fresh_sup, "the display path returns the same Support as probe_model");
+        assert_eq!(c, Some(Code::StrataPleMissing));
+        assert_eq!((plain.get(), coded.get()), (0, 1), "only the same fresh-adapter equivalent probe_with_cause runs");
+
+        let plain = Cell::new(0);
+        let coded = Cell::new(0);
+        let (s, c) = probe_for_order(
+            false,
+            || { plain.set(plain.get() + 1); fresh_sup.clone() },
+            || -> (Support, Option<Code>) { panic!("coded probe must not run on the non-display engine_order path") },
+        );
+        assert_eq!(s, fresh_sup);
+        assert_eq!(c, None);
+        assert_eq!((plain.get(), coded.get()), (1, 0), "real/JSON engine_order uses the original probe_model once");
+
+        let plain = Cell::new(0);
+        let coded = Cell::new(0);
+        let (s, c) = probe_for_order(
+            true,
+            || -> Support { panic!("plain probe must not run on the human dry-run engine_order path") },
+            || { coded.set(coded.get() + 1); (fresh_sup.clone(), Some(Code::StrataPleMissing)) },
+        );
+        assert_eq!(s, fresh_sup);
+        assert_eq!(c, Some(Code::StrataPleMissing));
+        assert_eq!((plain.get(), coded.get()), (0, 1), "display engine_order uses the equivalent single-probe entry once");
+    }
+
+    #[test]
+    fn cli_dry_run_automatic_selection_of_another_engine_never_uses_the_strata_cause_note() {
+        let other = Support { level: SupportLevel::Works, reasons: vec!["PolyStrata selected".into()], warnings: vec![] };
+        let strata_cause = Some(Code::StrataPleMissing);
+        assert_eq!(collect_explicit_strata_cause(EngineId::Polystrata, true, false), false);
+        let (selected, explicit_cause) = explicit_engine_support(
+            Some(other.clone()),
+            collect_explicit_strata_cause(EngineId::Polystrata, true, false),
+            || -> Support { panic!("an automatic engine chosen from the order must not run a fallback probe") },
+            || -> (Support, Option<Code>) { panic!("an automatic engine chosen from the order must not collect a Strata cause") },
+        );
+        assert_eq!(selected, other, "the selected engine's original order Support is kept");
+        assert_eq!(explicit_cause, None);
+        assert!(strata_cause.is_some(), "engine_order can still carry a Strata native cause independently");
+        assert_eq!(native_strata_dry_run_note(true, false, explicit_cause), None, "another selected engine must not show a Strata rejection note");
+        assert!(!collect_explicit_strata_cause(EngineId::Basalt, true, false), "the auto-Basalt branch also never collects a Strata note");
+    }
+
+    #[test]
+    fn cli_dry_run_all_failure_messages_keep_original_errors_and_order_for_auto_and_explicit() {
+        let model = ModelFiles { name: "renamed".into(), shards: vec![PathBuf::from("C:/synthetic/renamed/model.strata")], total_bytes: 1, facts: Default::default(), companions: Vec::new() };
+        let strata = Support { level: SupportLevel::Unsupported, reasons: vec!["Strata raw one".into(), "Strata raw two".into()], warnings: vec![] };
+        let poly = Support { level: SupportLevel::Unsupported, reasons: vec!["PolyStrata raw".into()], warnings: vec![] };
+        let llama = Support { level: SupportLevel::Works, reasons: vec!["not refused".into()], warnings: vec![] };
+        let auto = nothing_can_run(&model, &[(EngineId::Strata, strata.clone()), (EngineId::Polystrata, poly), (EngineId::LlamaCpp, llama)]);
+        assert_eq!(
+            auto,
+            "Nothing on this PC can run renamed: no engine accepts this file here.\n  - Strata: Strata raw one\n  - Strata: Strata raw two\n  - PolyStrata: PolyStrata raw",
+            "automatic all-failure message keeps the original raw reasons in their original order"
+        );
+        assert_eq!(
+            cannot_start_message(EngineId::Strata, &strata.reasons),
+            "Strata cannot be started on this PC with this file:\n  - Strata raw one\n  - Strata raw two",
+            "explicit failure message keeps the original raw reasons in their original order"
+        );
+        assert_eq!(cannot_start_message(EngineId::Basalt, &["Basalt raw".to_string()]), "Basalt cannot be started on this PC with this file:\n  - Basalt raw");
+        let note = native_strata_dry_run_note(true, false, Some(Code::StrataPleMissing)).expect("human dry-run note");
+        assert!(note.contains("original engine error is kept below unchanged"), "{note}");
+        assert!(!note.contains("Nothing on this PC can run") && !note.contains("cannot be started"), "the display note never replaces the original failure text");
     }
 
     fn run_args(gguf: PathBuf, engine: Option<&str>, library: &std::path::Path) -> RunArgs {
