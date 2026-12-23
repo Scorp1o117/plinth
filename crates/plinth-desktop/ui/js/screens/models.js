@@ -622,6 +622,32 @@ function mixedWeightsMissingShards(candidates) {
   return found;
 }
 
+/**
+ * Single-candidate name-only evidence already returned by the backend's completed scan. Accepts only
+ * one non-companion candidate and bounded unique integer part numbers; legacy absent, malformed, or
+ * multi-candidate payloads fall back to no hint. Never asserts files are missing on disk.
+ */
+function singleGroupNotListed(candidates) {
+  if (!Array.isArray(candidates) || candidates.length !== 1) return null;
+  const c = candidates[0];
+  if (!c || c.companion_only === true) return null;
+  const raw = c.not_listed_shard_parts;
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const total = raw.total;
+  const parts = raw.not_listed_parts;
+  if (!Number.isInteger(total) || total < 2 || total > MISSING_SHARD_LIMITS.total) return null;
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > MISSING_SHARD_LIMITS.parts) return null;
+  const seen = new Set();
+  const clean = [];
+  for (const part of parts) {
+    if (!Number.isInteger(part) || part < 1 || part > total || seen.has(part)) return null;
+    seen.add(part);
+    clean.push(part);
+  }
+  clean.sort((a, b) => a - b);
+  return { total, parts: clean };
+}
+
 /** Local import preview only: the folder scan has file names/sizes but no pack manifest, so keep the explicit
  *  missing-file evidence from the backend without asserting a family or that those files are required companions. */
 const STRATA_PREVIEW_UNCERTAIN = new Set(['import_strata_companions', 'strata_shape_unsupported']);
@@ -697,6 +723,10 @@ function importHtml() {
         groups: missingShardGroups.map((g) => th('models.import_mixed_weights_missing_group', { base: g.base, parts: g.parts.map(String), total: g.total })).join(t('sep.list')),
       })
     : null;
+  const notListedSignal = singleGroupNotListed(i?.candidates);
+  const notListedHint = notListedSignal && !i?.added && !i?.error && !i?.conflict
+    ? th('models.import_single_group_not_listed', { parts: notListedSignal.parts.map(String), total: notListedSignal.total })
+    : null;
   const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
   return `<section class="card" aria-labelledby="h-imp">
@@ -715,6 +745,7 @@ function importHtml() {
         ${total > 1 && !i?.added ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
+      ${notListedHint ? `<p class="t-meta" id="import-single-group-not-listed-hint" role="status">${ico('info', true)} ${notListedHint}</p>` : ''}
       <ul class="items imp-cands">${candidateRows(i.candidates, rowSelection, (c, w) => importPreviewWarningText(c, w, i, imported), { readOnly: !!i?.added })}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}

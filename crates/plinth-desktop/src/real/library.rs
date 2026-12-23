@@ -1324,17 +1324,32 @@ fn guess_from_path(p: &Path) -> Option<String> {
 
 /// What a folder holds, before anything is imported: one entry per nearest folder that holds weights (issue #39).
 /// Every candidate starts ticked; the screen sends the ones the person kept in `only`.
+fn strip_preview_only_fields(preview: &mut [Value]) {
+    for entry in preview {
+        if let Some(object) = entry.as_object_mut() {
+            object.remove("not_listed_shard_parts");
+        }
+    }
+}
+
 fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value> {
     candidates
         .iter()
         .map(|c| {
-            json!({
+            let mut v = json!({
                 "id": c.id, "rel": c.rel, "folder": c.folder, "format": c.format.as_str(), "family": c.family,
                 "file_count": c.file_count, "bytes": c.bytes, "size_gb": gb(c.bytes),
                 // What a native Strata package still lacks (issues #75, #94): the import goes ahead, the warning names the
                 // files and the folder they belong in.
                 "warnings": c.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(parts) = &c.not_listed_shard_parts {
+                v["not_listed_shard_parts"] = json!({
+                    "total": parts.total,
+                    "not_listed_parts": parts.not_listed_parts,
+                });
+            }
+            v
         })
         .collect()
 }
@@ -2236,6 +2251,9 @@ pub async fn import_folder_with_shared(
     }
     let first = &scan.candidates[0];
     let mut preview = candidates_json_at(&scan.candidates, &src);
+    if confirm {
+        strip_preview_only_fields(&mut preview);
+    }
     for entry in &mut preview[model_count..] {
         entry["companion_only"] = json!(true);
     }
@@ -6664,5 +6682,42 @@ mod tests {
         assert_eq!(snapshot_tree(&root.join("models")), models_before, "preview must not write registration or library records");
         assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "preview must not change settings");
         assert_eq!(rig.app.settings().active_library, Some(root));
+    }
+}
+
+#[cfg(test)]
+mod single_group_not_listed_preview_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn candidate(field: Option<plinth_runtime::StandardSplitNotListed>) -> plinth_runtime::ImportCandidate {
+        plinth_runtime::ImportCandidate {
+            rel: String::new(), folder: "Model".into(), id: "local/Model".into(),
+            format: plinth_runtime::ModelFormat::Gguf, family: String::new(),
+            files: vec!["Model-00001-of-00002.gguf".into(), "config.json".into()],
+            file_count: 2, bytes: 100, warnings: Vec::new(), not_listed_shard_parts: field,
+        }
+    }
+
+    #[test]
+    fn candidates_json_includes_not_listed_parts_only_when_some() {
+        let with = candidates_json(&[candidate(Some(plinth_runtime::StandardSplitNotListed {
+            total: 2, not_listed_parts: vec![2],
+        }))]);
+        assert_eq!(with[0]["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [2]}));
+        let without = candidates_json(&[candidate(None)]);
+        assert!(without[0].get("not_listed_shard_parts").is_none());
+    }
+
+    #[test]
+    fn confirm_strip_removes_preview_evidence_but_keeps_other_candidate_fields() {
+        let mut preview = vec![json!({
+            "id": "local/Model", "rel": "", "file_count": 2,
+            "not_listed_shard_parts": {"total": 2, "not_listed_parts": [2]}
+        })];
+        strip_preview_only_fields(&mut preview);
+        assert!(preview[0].get("not_listed_shard_parts").is_none());
+        assert_eq!(preview[0]["id"], json!("local/Model"));
+        assert_eq!(preview[0]["file_count"], json!(2));
     }
 }
