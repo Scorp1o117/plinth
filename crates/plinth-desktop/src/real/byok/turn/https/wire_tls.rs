@@ -154,12 +154,20 @@ fn receive_one_truncated_200(
     // Content-Length it would parse a valid answer and could display success; it must instead classify
     // the response as an uncertain post-handoff failure.
     let full_body = r#"{"choices":[{"message":{"role":"assistant","content":"truncated-200-must-not-succeed"}}]}"#;
+    let parsed: serde_json::Value = serde_json::from_str(full_body).expect("full response body must be valid JSON");
+    assert_eq!(
+        parsed,
+        serde_json::json!({"choices":[{"message":{"role":"assistant","content":"truncated-200-must-not-succeed"}}]})
+    );
     let declared = full_body.len() + 17;
-    let _ = write!(
-        tls,
+    assert!(full_body.len() < declared, "actual body must be shorter than declared Content-Length");
+    let response = format!(
         "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {declared}\r\n\r\n{full_body}"
     );
-    let _ = tls.flush();
+    assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+    assert!(response.ends_with(full_body.as_bytes()));
+    tls.write_all(response.as_bytes()).expect("truncated HTTP 200 response must be written completely");
+    tls.flush().expect("truncated HTTP 200 response must flush before disconnect");
     drop(tls);
     size
 }
