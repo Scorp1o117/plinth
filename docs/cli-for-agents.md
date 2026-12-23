@@ -599,6 +599,16 @@ The fields below are the ones to rely on; more may be added, none will be rename
   `no_build`, `already_running`, `step_cancelled`, `budget_exceeded`, `disk_full`, `all_endpoints_failed`, `io_error`,
   `invalid_request`. Their parameters are listed in `plinth-core`'s message catalog.
 
+## Engine downloads, unpacked space and freed bytes / 引擎下载量、解压占用与已释放字节
+
+For `engine install --dry-run` and `engine update --dry-run` only, `download_bytes` (on install; `info.download_bytes` on update) and the current `would_write_bytes` are the sum of the compressed package sizes to download; they do not include the unpacked engine files. In these two dry runs, `guards.needed_bytes`, `guards.disk` and `guards.budget` check only that download figure plus the reserve. A real install or update also needs extra disk space for the unpacked engine files; its flow checks unpacking space/budget as it runs and can still refuse for space, so a dry-run `ok` is not proof that the unpacked engine will fit. This caveat does not apply to the other dry runs: `engine get-pack --dry-run` reports `plan.download_bytes` and `plan.write_bytes` and guards on `plan.peak_bytes`, and `download --dry-run` reports a model file's `bytes` (and `would_write_bytes` is 0 when the file is already in the store).
+
+For freed bytes, `engine update` on llama.cpp reports `pruned[].bytes` and `reclaimed_bytes` for deleted downloaded build folders; `cache scan` reports `deletable_bytes`, `archives.bytes` and `runs.bytes`; and `cache clean` reports `deleted.archive_bytes`, `deleted.run_bytes` and `freed_bytes`. These figures are sums of the sizes of the listed or removed names (file lengths and directory file sizes), not a measurement of physical disk space recovered: deleting one name of a hard-linked file frees no disk space until the last link is removed, and these counters make no link-count adjustment.
+
+仅适用于 `engine install --dry-run` 与 `engine update --dry-run`：`download_bytes`（安装；更新为 `info.download_bytes`）和当前的 `would_write_bytes` 是待下载压缩包大小之和，不含解压后的引擎文件。在这两个 dry-run 中，`guards.needed_bytes`、`guards.disk` 与 `guards.budget` 只检查该下载量加保留空间。真实安装或更新还需要额外磁盘空间存放解压后的引擎文件；其流程会在执行过程中检查解压空间/预算，仍可能因空间不足而拒绝，因此 dry-run 的 `ok` 不能证明解压后的引擎一定放得下。本说明不适用于其他 dry-run：`engine get-pack --dry-run` 分别报告 `plan.download_bytes` 与 `plan.write_bytes`，guards 按 `plan.peak_bytes` 检查；`download --dry-run` 的 `bytes` 是模型文件大小（文件已在存储中时 `would_write_bytes` 为 0）。
+
+已释放字节方面：`engine update` 在 llama.cpp 上报告 `pruned[].bytes` 与 `reclaimed_bytes`，对应被删掉的已下载构建目录；`cache scan` 报告 `deletable_bytes`、`archives.bytes` 与 `runs.bytes`；`cache clean` 报告 `deleted.archive_bytes`、`deleted.run_bytes` 与 `freed_bytes`。这些数字是所列或所删名字的大小之和（文件长度与目录文件大小），不是实际回收物理空间的测量：文件存在硬链接时，删除其中一个名字不会释放磁盘空间，直到最后一个链接也被删除；这些计数没有按硬链接数校正。
+
 ## Safety guards
 
 These hold for every command and cannot be switched off from the command line.
