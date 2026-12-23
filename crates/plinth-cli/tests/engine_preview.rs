@@ -467,3 +467,57 @@ fn preview_rejects_no_slot_duplicate_and_sensitive_literal_templates_without_ech
     assert_eq!(before, tree(&root));
     assert!(!root.join("lib").exists(), "preview created the library");
 }
+
+/// Regression for #389/#625 at the command boundary (`plinth engine prepare`): a synthetic native Strata
+/// companion-only package is refused by `native_model` (StrataSidecarOnly) before any installed build or
+/// hardware probe is reached. The human run must print the neutral preparation-check note before the unchanged
+/// original error; the JSON run must print only the unchanged error object (no note on stderr); both exit 1.
+/// No real engine, model, library, settings or network is used; the test spawns only the built plinth binary
+/// against the temporary fixture folder.
+#[test]
+fn engine_prepare_native_strata_sidecar_only_human_note_json_clean_and_exit_code() {
+    let root = fixture("prepare-sidecar");
+    // adapter_for reads settings through this fixture profile; its lock sidecar exists before the snapshot.
+    std::fs::write(root.join("app-data").join("settings.json.lock"), b"").unwrap();
+    for dir in ["model", "app-data"] { std::fs::create_dir_all(root.join(dir)).unwrap(); }
+    let selected = root.join("model").join("Qwen4-35B-A3B-MTP-ptq-Q4.strata");
+    std::fs::write(&selected, b"synthetic companion-only Strata fixture\n").unwrap();
+    let before = tree(&root);
+    let selected_s = selected.to_string_lossy().into_owned();
+    let lib_s = root.join("lib").to_string_lossy().into_owned();
+    let model_dir_s = root.join("model").to_string_lossy().into_owned();
+    let raw = format!(
+        "{} is the MTP companion of a Strata pack, not a model: it cannot be prepared on its own, and nothing is converted. Choose the main .strata pack of the package in {} (that is the model's file; this companion is then used beside it), or import the whole folder that holds it.",
+        selected_s, model_dir_s
+    );
+    let args = ["engine", "prepare", selected_s.as_str(), "--engine", "strata", "--plan-only", "--library", lib_s.as_str()];
+
+    // Human output: the exact unchanged original error is on stderr after the neutral note; no stdout, exit 1.
+    let human = plinth(&args, b"", &root);
+    assert_eq!(human.code, 1, "{}\n{}", human.stdout, human.stderr);
+    assert!(human.stdout.is_empty(), "{}", human.stdout);
+    assert!(human.stderr.starts_with("Plinth's preparation check did not pass."), "{}", human.stderr);
+    let note = "Plinth's preparation check did not pass. This check did not verify the model family or companion relationship; check the model publisher's companion requirements first. The original error is kept below unchanged.";
+    let expected_human = format!("{note}\nerror: {raw}\n");
+    assert_eq!(human.stderr, expected_human, "human stderr keeps the neutral note and unchanged original error");
+
+    // JSON output: the untouched error object on stderr, no note, no stdout, same exit 1.
+    let json = plinth(&["engine", "prepare", selected_s.as_str(), "--engine", "strata", "--plan-only", "--library", lib_s.as_str(), "--json"], b"", &root);
+    assert_eq!(json.code, 1, "{}\n{}", json.stdout, json.stderr);
+    assert!(json.stdout.is_empty(), "{}", json.stdout);
+    assert!(!json.stderr.contains("preparation check"), "JSON output must not contain the human note: {}", json.stderr);
+    let line = json.stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap();
+    let value: Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("stderr is not JSON ({e}): {:?}", json.stderr));
+    assert_eq!(value["schema"], 1, "{value}");
+    assert_eq!(value["error"]["code"], "strata_sidecar_only", "{value}");
+    assert_eq!(value["error"]["params"]["file"], "Qwen4-35B-A3B-MTP-ptq-Q4.strata", "{value}");
+    assert_eq!(value["error"]["params"]["kind"], "MTP", "{value}");
+    assert_eq!(value["error"]["params"]["dir"].as_str(), Some(model_dir_s.as_str()), "{value}");
+    assert_eq!(value["error"]["message"].as_str(), Some(raw.as_str()), "JSON keeps the exact original message");
+    assert_eq!(json.stderr.trim_end().lines().count(), 1, "only the single JSON error line on stderr: {:?}", json.stderr);
+    // Fixture-only side effects: no library or derived files were created or changed, and the input is intact.
+    assert!(!root.join("lib").exists(), "the command must not create the library or derived files before the refusal");
+    assert!(!root.join("lib").join("derived").exists());
+    assert_eq!(before.get("model/Qwen4-35B-A3B-MTP-ptq-Q4.strata"), Some(&Some(b"synthetic companion-only Strata fixture\n".to_vec())));
+    assert_eq!(tree(&root), before, "the refusal must not change the synthetic fixture tree");
+}
