@@ -1838,6 +1838,7 @@
   "msg.hub_io": "Read or write error: {detail}",
   "msg.hub_not_found": "Could not find \"{what}\". Check the spelling, try another keyword, or paste a link from huggingface.co.",
   "msg.hub_pack_unavailable": "{file} cannot be prepared with {engine}. {detail}",
+  "msg.hub_pack_unconfirmed_companions": "{file} cannot be prepared with {engine} yet: the repository file listing does not contain {missing}. Plinth has not read the pack manifest here, so the file name does not confirm the model family or whether these files are the required companions. Nothing was downloaded.",
   "msg.hub_pack_unverified": "This pack is a candidate for {engine}. Plinth checks the files during download. Whether it runs depends on the engine's load result.",
   "msg.hub_route_not_allowed": "This route is not allowed.",
   "msg.hub_timeout": "The search source took too long to answer. Try again in a moment, or check your network.",

@@ -1838,6 +1838,7 @@
   "msg.hub_io": "读写出错：{detail}",
   "msg.hub_not_found": "没有找到“{what}”。检查拼写是否正确，也可以换一个关键词，或直接粘贴 huggingface.co 上的链接",
   "msg.hub_pack_unavailable": "{file} 无法使用 {engine} 准备。{detail}",
+  "msg.hub_pack_unconfirmed_companions": "{file} 暂时无法使用 {engine} 准备：仓库文件清单中缺少 {missing}。Plinth 在这里没有读取包清单，文件名不能确认模型族群，也不能确认这些文件就是必需的配套。没有下载任何内容",
   "msg.hub_pack_unverified": "此包可尝试使用 {engine}。Plinth 会在下载时校验文件，能否运行以引擎实际加载结果为准",
   "msg.hub_route_not_allowed": "这个接口不在允许的范围里",
   "msg.hub_timeout": "搜索来源太久没有响应，已超时。稍后再试，或检查网络",
