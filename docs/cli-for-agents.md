@@ -384,6 +384,58 @@ selects another file).
 Each `--json` service row carries `protocol`, canonical `baseUrl` and the derived `modelsUrl`; nothing fetches that
 `modelsUrl` at registration or list time. `--protocol` is required and is never inferred from the address.
 
+**Self-managed local service example: Magnitude on `/inference/v1` / 自管本机服务示例：Magnitude 的 `/inference/v1`**
+
+Suppose the person runs Magnitude on this computer themselves and its local OpenAI-compatible API base is
+`http://127.0.0.1:10100/inference/v1` (Magnitude's documented local default; see
+[Magnitude's API overview](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/docs/api/overview.mdx)).
+Registering it is only an address record, not a claim that Plinth supports, hosts, starts, stops, forwards to or
+manages Magnitude:
+
+    plinth service add --protocol openai http://127.0.0.1:10100/inference/v1 --json
+    # baseUrl:   http://127.0.0.1:10100/inference/v1
+    # modelsUrl: http://127.0.0.1:10100/inference/v1/models
+
+Registering a service is the user's own decision: this document does not run the command for you. `--protocol` is
+required and `BASE_URL` is the positional argument; `--settings FILE` or `PLINTH_SETTINGS` selects another settings
+file. A URL with a path keeps that path: `/inference/v1` is preserved (not replaced by the bare-origin default `/v1`),
+trailing slashes are removed, and `/models` is appended to derive `modelsUrl`. `plinth service add` writes only
+`{protocol, baseUrl}` under `external_services` in `settings.json`; it creates no local instance, stores no key,
+does not enable LAN or remote access, and contacts nothing. `service list --json` also reports only the stored
+protocol, canonical `baseUrl` and derived `modelsUrl` (`local_instance: false`).
+
+To use the service, a client points its OpenAI base URL directly at `http://127.0.0.1:10100/inference/v1` (Magnitude's
+documented chat path is `/inference/v1/chat/completions`), not at Plinth's gateway; Plinth's gateway does not forward
+to or route registered external services. The request's model ID comes from the service's own model list,
+`GET http://127.0.0.1:10100/inference/v1/models` (`data[].id`): Magnitude's documentation says to use the exact `id`
+from that response and that display names are not accepted, and describes its own IDs as `hf:<owner>/<repo>/<file>` or
+`local:<name>-<quant>:<hash>`
+([custom models](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/cli/src/agent-docs/topics/custom-models.md)).
+Plinth does not fetch that list or store the ID; this example has not been tested against a live service, and
+registering the address promises no compatibility, model support, memory or VRAM use, hosting, routing or forwarding.
+
+假设用户自己在这台电脑上运行 Magnitude，其本机 OpenAI 兼容 API 基址为 `http://127.0.0.1:10100/inference/v1`
+（Magnitude 文档中的本机默认地址，见 [Magnitude API 概览](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/docs/api/overview.mdx)）。
+登记它只是一条地址记录，不代表 Plinth 支持、托管、启动、停止、转发或管理 Magnitude：
+
+    plinth service add --protocol openai http://127.0.0.1:10100/inference/v1 --json
+    # baseUrl:   http://127.0.0.1:10100/inference/v1
+    # modelsUrl: http://127.0.0.1:10100/inference/v1/models
+
+是否登记该服务由用户自行决定：本文档不会代为运行该命令。`--protocol` 必填，`BASE_URL` 是位置参数；
+`--settings FILE` 或 `PLINTH_SETTINGS` 可指定另一个设置文件。带路径的地址会保留该路径：`/inference/v1` 原样保留
+（不会被裸源默认的 `/v1` 替换），尾部斜杠被去掉，再追加 `/models` 派生 `modelsUrl`。`plinth service add` 只在 `settings.json` 的
+`external_services` 下写入 `{protocol, baseUrl}`；不创建本地实例、不保存密钥、不开启局域网或远程访问，也不连接任何地址。
+`service list --json` 同样只报告已存的协议、规范 `baseUrl` 和派生的 `modelsUrl`（`local_instance: false`）。
+
+要使用该服务，客户端直接以其为 OpenAI 基址（`http://127.0.0.1:10100/inference/v1`，Magnitude 文档中的聊天路径为
+`/inference/v1/chat/completions`），而不是连接 Plinth 的网关；Plinth 网关不会转发或路由到已登记的外部服务。
+请求中的模型 ID 来自该服务自己的模型列表 `GET http://127.0.0.1:10100/inference/v1/models`（`data[].id`）：
+Magnitude 文档要求使用该响应中的精确 `id`、不接受显示名，并说明它自己的 ID 形如 `hf:<owner>/<repo>/<file>` 或
+`local:<name>-<quant>:<hash>`
+（[自定义模型](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/cli/src/agent-docs/topics/custom-models.md)）。
+Plinth 不会获取该列表，也不保存模型 ID；本例未在真实服务上实测，登记地址不承诺兼容性、模型支持、内存或显存占用、托管、路由或转发。
+
 **Probe this PC.**
 
     plinth hw --json                       # exit 0; cpu, memory, gpus[], volumes[] (free bytes per drive)
