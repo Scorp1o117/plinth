@@ -340,13 +340,15 @@ export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.to
 /* ---------- import candidates (issue #39) ---------- */
 
 /** The models a scanned folder holds, one row each: its manifest id, file count, size and format or family. Every row
- *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import. */
-export function candidateRows(cands, selected) {
+ *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import.
+ *  `warningText(candidate, warning)` lets a call site word a warning in its own context; by default every warning
+ *  keeps `msgText(warning)` so shared/future callers retain the existing wording. */
+export function candidateRows(cands, selected, warningText = (_candidate, warning) => msgText(warning)) {
   return cands.map((c) => {
     const kind = c.companion_only ? t('models.shared_role_vision') : c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
     // What a native Strata package still lacks (issues #75 and #94): the import is allowed, and the warning names the files
-    // and the folder they belong in, so it is shown on the candidate itself.
-    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(msgText(w))}</span>`).join('');
+    // and the folder they belong in, so it is shown on the candidate itself unless the call site words it differently.
+    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(warningText(c, w))}</span>`).join('');
     return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${selected.includes(c.id) ? ' checked' : ''}>
       <span class="grow"><span class="t-item mono">${esc(c.id)}</span><span class="t-meta">${th('models.candidate_meta', { files: raw(c.file_count), size: raw(fmtGb(c.size_gb)), kind })}</span>${warns}</span></label></li>`;
   }).join('');
