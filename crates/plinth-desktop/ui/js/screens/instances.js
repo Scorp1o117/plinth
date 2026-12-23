@@ -4,7 +4,7 @@
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
 import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
-import { S, loadInstances, loadInstanceLogs } from '../store.js';
+import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
 import { gatewayErrorHtml } from './logs.js';
@@ -143,9 +143,10 @@ function rowHtml(row) {
 function listHtml() {
   const i = S.instances;
   if (!i.loaded) return `<p class="t-meta">${t('common.reading')}</p>`;
-  // A list that could not be read is not an empty library: the refusal above is the whole answer, and saying "no
-  // instances yet" beside it would be two answers to one question.
-  if (!i.rows.length) return i.error ? '' : `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
+  // A failed read must not show earlier rows/actions as if they were still the current library's answer: the refusal
+  // above is the whole answer (an empty library is not shown beside it either).
+  if (i.error) return '';
+  if (!i.rows.length) return `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
     <div class="chips"><button class="btn btn-ghost sm" type="button" data-action="copy" data-copy="plinth instance list" data-done="${esc(t('common.copied'))}">${ico('copy', true)}${esc(t('instances.copy_cli'))}</button></div></div>`;
   const migrated = i.migration?.created
     ? `<p class="t-meta ins-migrated">${esc(th('instances.migrated', { alias: raw(esc(i.migration.alias || 'default')), backup: raw(esc(i.migration.backup_dir || t('common.none'))) }))}</p>`
@@ -259,25 +260,30 @@ const CALLS = { start: (a) => api.instancesStart(a), stop: (a) => api.instancesS
 
 /** One lifecycle operation, then the list read again: the row shows the state the backend reports, not the request. */
 async function operate(btn, kind) {
-  if (S.instances.busy || !CALLS[kind]) return;
+  if (S.instances.busy || !CALLS[kind] || !S.instances.loaded || S.instances.error) return;
   const alias = btn?.dataset.alias;
-  if (!alias) return;
+  if (!alias || !S.instances.rows.some((r) => r.alias === alias)) return;
+  const scope = instancesScopeToken();
   S.instances.busy = { alias, op: kind };
   S.instances.opError = null;
   render();
   try {
     await CALLS[kind](alias);
+    if (scope !== instancesScopeToken()) return;
     toast(t(DONE[kind], { alias }), kind === 'stop' ? 'stop' : 'start');
     await loadInstances();
   } catch (e) {
+    if (scope !== instancesScopeToken()) return;
     // The refusal stays on the page (with its next step) until the person acts again; the list is re-read anyway, so
     // the row shows the state the operation left behind.
     S.instances.opError = e.coded || { code: null };
     bad(null, e.coded ? e.message : t('instances.unavailable'));
     await loadInstances();
   } finally {
-    S.instances.busy = null;
-    render();
+    if (scope === instancesScopeToken()) {
+      S.instances.busy = null;
+      render();
+    }
   }
 }
 
@@ -290,9 +296,11 @@ export const actions = {
   async 'ins-logs'(b) {
     const alias = b?.dataset.alias;
     if (!alias) return;
+    const scope = instancesScopeToken();
     S.instances.logs = { alias, loading: true, tail: '', run_dir: null, error: null };
     render();
     await loadInstanceLogs(alias);
+    if (scope !== instancesScopeToken()) return;
     render();
     document.getElementById('h-inslogs')?.focus({ preventScroll: true });
   },

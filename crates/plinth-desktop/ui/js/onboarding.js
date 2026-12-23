@@ -1,7 +1,7 @@
 // The welcome dialog keeps the original network consent and migration notice.
 // After a choice, a non-modal guide shares the existing screens and their controls.
 import { $, esc, ico, toast, go } from './util.js';
-import { S, notify, refresh } from './store.js';
+import { S, notify, refresh, invalidateInstancesScope } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
 import { autoOpen, nextStep, pageStep, replied, resumeStep, steps, topicStep, transferStep } from './tutorial.js';
@@ -120,6 +120,7 @@ export const actions = {
           toast(t('onb.folder_changed'), 'success');
         }
         S.settings = r.settings;
+        if (picked.changed) invalidateInstancesScope();
         // The new folder may already hold models or engines: reload both instead of leaving the old folder's lists
         // (and a stale library error) on screen, as Settings -> Storage's path-only switch does.
         await refresh(['library', 'engines']).catch(() => {});
@@ -143,6 +144,7 @@ export const actions = {
       }
       // The folder the pick added leaves the known list again; the folder itself is not touched (issue #292).
       if (undo.forget) S.settings = await api.libraryRootForget(undo.forget);
+      invalidateInstancesScope();
       FOLDER.before = null; FOLDER.after = null; FOLDER.kept = false;
       await refresh(['library', 'engines']).catch(() => {});
       notify('refresh');

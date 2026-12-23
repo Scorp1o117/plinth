@@ -120,6 +120,42 @@ export async function loadLibrary() {
   if (await readLibrary()) notify('library');
 }
 
+const instancesScopeRoots = new WeakMap();
+let instancesScope = 0;
+
+const scopeRootOf = (i = S.instances) => instancesScopeRoots.get(i) || i.library || '';
+const setScopeRoot = (i, root) => {
+  if (root) instancesScopeRoots.set(i, root);
+  else instancesScopeRoots.delete(i);
+};
+
+/** The current library scope token: a switch or migration completion advances it, so earlier reads/actions cannot land. */
+export const instancesScopeToken = () => instancesScope;
+
+/**
+ * The active library changed: old rows, actions, logs and errors must not survive under the new library, and reads or
+ * operations started before this call must not write back. The next instances screen visit reads the new library.
+ */
+export function invalidateInstancesScope() {
+  instancesScope += 1;
+  instancesRead += 1;
+  const i = S.instances;
+  i.rows = [];
+  i.library = '';
+  i.routing = false;
+  i.routingSource = 'desktop';
+  i.refused = null;
+  i.migration = null;
+  i.loaded = false;
+  i.reading = false;
+  i.busy = null;
+  i.error = null;
+  i.opError = null;
+  i.logs = null;
+  setScopeRoot(i, S.settings?.library_root || '');
+  notify('instances');
+}
+
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
@@ -146,8 +182,13 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
   if (!known.length) return;
   const oldRoot = S.settings?.library_root;
+  const scopeBefore = scopeRootOf();
+  if (scopeBefore && oldRoot && !sameLibrary(scopeBefore, oldRoot)) invalidateInstancesScope();
   await Promise.all(known.map((p) => jobs[p]()));
-  if (oldRoot && oldRoot !== S.settings?.library_root) await syncDownloads().catch(() => {});
+  const newRoot = S.settings?.library_root;
+  const scopeAfter = scopeRootOf();
+  if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)) invalidateInstancesScope();
+  if (oldRoot && newRoot && !sameLibrary(oldRoot, newRoot)) await syncDownloads().catch(() => {});
   notify('refresh');
 }
 
@@ -161,11 +202,13 @@ let instancesRead = 0;
  */
 export async function loadInstances() {
   const i = S.instances;
+  const scope = instancesScope;
   const seq = ++instancesRead;
+  if (!instancesScopeRoots.has(i)) setScopeRoot(i, i.library || S.settings?.library_root || '');
   i.reading = true;
   try {
     const r = await api.instancesList();
-    if (seq !== instancesRead) return i;
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.rows = r?.instances || [];
     i.routing = !!r?.routing?.enabled;
     // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
@@ -175,8 +218,9 @@ export async function loadInstances() {
     i.migration = r?.migration || null;
     i.library = r?.library || '';
     i.error = null;
+    setScopeRoot(i, i.library || S.settings?.library_root || '');
   } catch (e) {
-    if (seq !== instancesRead) return i;
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.error = e?.coded || { code: null };
   }
   i.loaded = true;
@@ -189,10 +233,14 @@ export async function loadInstances() {
 export async function loadInstanceLogs(alias, lines = 0) {
   const logs = S.instances.logs;
   if (!logs || logs.alias !== alias) return null;
+  const scope = instancesScope;
+  const current = () => scope === instancesScope && S.instances.logs === logs;
   try {
     const r = await api.instanceLogs(alias, lines);
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: r?.tail || '', run_dir: r?.run_dir || null, lines: r?.lines || 0, error: null };
   } catch (e) {
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: '', run_dir: null, error: e?.coded || { code: null } };
   }
   notify('instlog');
