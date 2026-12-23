@@ -1301,7 +1301,7 @@
   "models.how_was_this_decided": "怎么判断的？",
   "models.hugging_face_will_it_run": "Hugging Face · 本机可运行判断",
   "models.import_entries": "{n} 个导入项",
-  "models.import_folder_guidance": "请选择模型库外的原始模型文件夹，把一个独立模型放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起。手动放进模型库里的文件不保证能被发现，刷新不等于登记；不建议手写 plinth.manifest.json，也不要删除或移动模型库中已有的文件。",
+  "models.import_folder_guidance": "选择文件夹后的预览是只读的。模型库内的文件夹也可以选择，但仅用于该预览：预览不会登记、移动或改动文件，也不能在此导入或收录。实际导入仍需选择模型库外的原始模型文件夹；导入会把模型加入模型库，不会移动或改写原文件。请把一个独立模型放在一个文件夹里，并把同一模型的完整分片和配套文件放在一起。手动放进模型库里的文件不保证能被发现，刷新不等于登记；不建议手写 plinth.manifest.json，也不要删除或移动模型库中已有的文件。",
   "models.import_local_model_top_level": "顶层普通文件：{files} 个。登记状态：未确认。",
   "models.import_local_model_top_level_standard_split": "文件名编号连续，显示一组标准 GGUF 分片（{parts} 片）。文件内容和模型角色未验证。登记状态：未确认。",
   "models.import_local_registration_clue": "这只是本地导入元数据的线索：元数据尚未核验，也未检查文件内容；无法据此判断模型是否已登记、能否运行或是否允许导入。",
