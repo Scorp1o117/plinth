@@ -3150,6 +3150,108 @@ mod tests {
         assert_eq!(fs::read(old2_src.join("old.gguf")).unwrap(), b"old normal");
     }
 
+    #[cfg(windows)]
+    struct FixJunctionCleanup {
+        link: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for FixJunctionCleanup {
+        fn drop(&mut self) {
+            fix_remove_dir_link(&self.link);
+        }
+    }
+
+    /// Windows actual runtime scan with a sibling directory junction beside a real second-shard
+    /// file. Reuses this module's existing ordinary-permission `fix_make_dir_link` and link-only
+    /// `fix_remove_dir_link` helper without changing either or adding a command/dependency; all
+    /// fixed synthetic names stay inside one self-created tempdir. Creation failure fails the test
+    /// (never skipped/green), the actual scan keeps the real candidate, suppresses the not-listed
+    /// hint and does not follow/count the junction, and cleanup removes only the self-created link
+    /// while preserving the target and source bytes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_sibling_keeps_real_candidate_suppresses_not_listed_and_is_not_followed() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+
+        // Control: the same real only-second-shard fixture without a junction reports part 1.
+        let clean = root.join("Clean");
+        write(&clean.join("Model-00002-of-00002.gguf"), b"clean second shard bytes");
+        let clean_scan = scan_import(&clean).unwrap();
+        assert_eq!(clean_scan.candidates.len(), 1, "one real clean candidate: {clean_scan:?}");
+        assert_eq!(clean_scan.candidates[0].id, "local/Clean");
+        assert_eq!(
+            clean_scan.candidates[0].not_listed_shard_parts,
+            Some(StandardSplitNotListed { total: 2, not_listed_parts: vec![1] }),
+            "without a junction the only-second-shard scan reports the not-listed part"
+        );
+
+        let target = root.join("junction-target");
+        let target_dir_file = target.join("Linked-00001-of-00002.gguf");
+        let target_file = target.join("Linked-00002-of-00002.gguf");
+        write(&target_dir_file, b"junction directory target first");
+        write(&target_file, b"junction directory target second");
+        let src = root.join("WithJunction");
+        let regular = src.join("Model-00002-of-00002.gguf");
+        write(&regular, b"regular second shard bytes");
+        let link = src.join("linked-target");
+        assert!(
+            link.starts_with(root) && target.starts_with(root) && target_dir_file.starts_with(root) && target_file.starts_with(root),
+            "fixed junction link and target must stay inside the self-created temp root"
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "fresh temp root has no junction link yet");
+        let cleanup = FixJunctionCleanup { link: link.clone() };
+        assert!(
+            fix_make_dir_link(&link, &target),
+            "this test needs a real Windows directory junction; fix_make_dir_link failure must fail, not skip"
+        );
+        let junction_meta = std::fs::symlink_metadata(&link).expect("the created junction entry must exist");
+        assert!(
+            junction_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "fix_make_dir_link must create a real reparse-point directory junction"
+        );
+        assert!(link.exists(), "the created junction must resolve to its target directory");
+        let target_before = fix_snapshot_tree(&target);
+
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1, "the real second-shard file is one existing candidate; the junction target is not scanned: {scan:?}");
+        let candidate = &scan.candidates[0];
+        assert_eq!(candidate.id, "local/WithJunction");
+        assert_eq!(candidate.rel, "");
+        assert_eq!(candidate.format, ModelFormat::Gguf);
+        assert_eq!(candidate.files, ["Model-00002-of-00002.gguf"]);
+        assert_eq!(candidate.file_count, 1);
+        assert_eq!(candidate.bytes, b"regular second shard bytes".len() as u64, "only the regular file's bytes are counted");
+        assert_eq!(scan.files_scanned, 1, "the junction target is not walked or counted");
+        assert_eq!(
+            candidate.not_listed_shard_parts,
+            None,
+            "the skipped junction makes the direct listing incomplete, suppressing the not-listed hint"
+        );
+        assert!(
+            !candidate.files.iter().any(|f| f.contains("linked") || f.contains("Linked")),
+            "no junction target name enters the candidate files: {scan:?}"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes");
+        assert_eq!(fix_snapshot_tree(&target), target_before, "scan_import must leave the junction target untouched");
+        let after_scan = std::fs::symlink_metadata(&link).expect("scan must not remove or alter the junction entry");
+        assert!(
+            after_scan.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "the junction remains a reparse point after scan"
+        );
+
+        drop(cleanup);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "cleanup must remove only the self-created junction link"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes", "cleanup must leave the source file untouched");
+        assert_eq!(fix_snapshot_tree(&target), target_before, "cleanup must leave the junction target intact");
+    }
+
     #[cfg(any(windows, unix))]
     #[test]
     fn unreadable_optional_parent_projector_keeps_models_and_refuses_stale_selection() {
