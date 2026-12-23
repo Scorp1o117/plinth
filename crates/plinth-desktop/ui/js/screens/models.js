@@ -609,18 +609,23 @@ function mixedWeightsMissingShards(candidates) {
 /** Local import preview only: the folder scan has file names/sizes but no pack manifest, so keep the explicit
  *  missing-file evidence from the backend without asserting a family or that those files are required companions. */
 const STRATA_PREVIEW_UNCERTAIN = new Set(['import_strata_companions', 'strata_shape_unsupported']);
-function importPreviewWarningText(candidate, warning) {
-  if (candidate.format === 'strata' && warning && STRATA_PREVIEW_UNCERTAIN.has(warning.code)) {
-    const missing = String(warning.params?.missing || warning.params?.files || '').trim();
-    if (missing) return t('models.import_strata_unconfirmed_companions', { missing });
-  }
-  return msgText(warning);
+function importPreviewWarningText(candidate, warning, result, imported) {
+  if (!(candidate.format === 'strata' && warning && STRATA_PREVIEW_UNCERTAIN.has(warning.code))) return msgText(warning);
+  const missing = String(warning.params?.missing || warning.params?.files || '').trim();
+  if (!missing) return msgText(warning);
+  const key = !result?.added ? 'models.import_strata_unconfirmed_companions'
+    : imported.has(candidate.id) ? 'models.import_strata_unconfirmed_imported'
+    : 'models.import_strata_unconfirmed_unticked';
+  return t(key, { missing });
 }
 
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
   const sel = i?.selected || [];
+  // After confirmation the backend lists the entries it really imported; fall back to the ticks only for older responses.
+  const imported = new Set(Array.isArray(i?.imported) ? i.imported.map((r) => r?.id || r?.repo).filter(Boolean) : sel);
+  const notImported = i?.added ? (i?.candidates || []).filter((c) => !imported.has(c.id)) : [];
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
@@ -670,14 +675,14 @@ function importHtml() {
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
-      <ul class="items imp-cands">${candidateRows(i.candidates, sel, importPreviewWarningText)}</ul>
+      <ul class="items imp-cands">${candidateRows(i.candidates, sel, (c, w) => importPreviewWarningText(c, w, i, imported))}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}
       ${sharedFailureHtml(i)}
       ${sharedResultHtml(i)}
       ${importBar(S.importing)}
-      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span>${notImported.length ? `<span class="t-meta" id="import-receipt-unticked">${esc(t('models.import_receipt_unticked', { n: notImported.length }))}</span>` : ''}<button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
