@@ -2014,10 +2014,11 @@ fn cannot_start_message(engine: EngineId, reasons: &[String]) -> String {
     format!("{} cannot be started on this PC with this file:\n  - {}", engine.label(), reasons.join("\n  - "))
 }
 
-/// Human-only `run --dry-run` note for a Strata native pack whose companion check produced a structured native refusal
-/// code. Uses only the structured cause code from the single probe; never reads text, file names, model families or a
-/// manifest. The caller prints it only for human dry runs before the unchanged original error; JSON output, the raw error
-/// and exit codes stay untouched.
+/// Human-only `run --dry-run` note for a Strata native pack whose Plinth preparation check produced a structured
+/// native cause code. Uses only the structured cause code from the single probe; never reads text, file names, model
+/// families or a manifest. The note states that Plinth's preparation check did not pass rather than attributing a
+/// refusal to a running engine, and it does not confirm a model family or Qwen4. The caller prints it only for human
+/// dry runs before the unchanged original error; JSON output, the raw error and exit codes stay untouched.
 fn native_strata_dry_run_note(print_only: bool, json_output: bool, cause: Option<plinth_core::msg::Code>) -> Option<String> {
     if !print_only || json_output {
         return None;
@@ -2026,10 +2027,10 @@ fn native_strata_dry_run_note(print_only: bool, json_output: bool, cause: Option
     if !matches!(code, plinth_core::msg::Code::StrataPleMissing | plinth_core::msg::Code::StrataTokenizerMissing | plinth_core::msg::Code::StrataShapeUnsupported | plinth_core::msg::Code::StrataSidecarOnly) {
         return None;
     }
-    Some(format!(
-        "{} The original engine error is kept below unchanged. This preview does not read a pack manifest, so neither the file name nor that error confirms the model family or that any particular companion files are required.",
-        Coded::new(plinth_core::msg::Code::LibStrataRefused).english()
-    ))
+    Some(
+        "Plinth's preparation check did not pass. This check did not verify the model family or companion relationship; check the model publisher's companion requirements first. The original error is kept below unchanged. This preview does not read a pack manifest, so neither the file name nor that error confirms the model family or that any particular companion files are required."
+            .to_string(),
+    )
 }
 
 /// Why the order is empty: what each engine that reads this kind of file answered.
@@ -2675,7 +2676,10 @@ mod tests {
         let model = ModelFiles { name: "renamed".into(), shards: vec![PathBuf::from("C:/synthetic/renamed/model.strata")], total_bytes: 1, facts: Default::default(), companions: Vec::new() };
         for code in [Code::StrataPleMissing, Code::StrataTokenizerMissing, Code::StrataShapeUnsupported, Code::StrataSidecarOnly] {
             let note = native_strata_dry_run_note(true, false, Some(code)).expect("native dry-run note");
-            assert!(note.contains("This is a pack made for the Strata engine") && note.contains("may not be the verified Qwen4-35B-A3B"), "{note}");
+            assert!(note.contains("Plinth's preparation check did not pass") && note.contains("did not verify the model family or companion relationship"), "{note}");
+            assert!(note.contains("check the model publisher's companion requirements first"), "{note}");
+            assert!(!note.contains("Strata does not accept") && !note.contains("Qwen4"), "the note does not attribute the static check to an engine run/refusal or confirm Qwen4: {note}");
+            assert!(note.contains("The original error is kept below unchanged"), "{note}");
             assert!(note.contains("does not read a pack manifest"), "{note}");
             assert!(note.contains("neither the file name nor that error confirms the model family or that any particular companion files are required"), "{note}");
             assert!(!note.contains("Qwen4-35B-A3B-PLE-Q4.gguf") && !note.contains("Put the table in"), "no guessed Qwen4 companion requirement in the note: {note}");
@@ -2801,7 +2805,7 @@ mod tests {
         );
         assert_eq!(cannot_start_message(EngineId::Basalt, &["Basalt raw".to_string()]), "Basalt cannot be started on this PC with this file:\n  - Basalt raw");
         let note = native_strata_dry_run_note(true, false, Some(Code::StrataPleMissing)).expect("human dry-run note");
-        assert!(note.contains("original engine error is kept below unchanged"), "{note}");
+        assert!(note.contains("original error is kept below unchanged"), "{note}");
         assert!(!note.contains("Nothing on this PC can run") && !note.contains("cannot be started"), "the display note never replaces the original failure text");
     }
 
