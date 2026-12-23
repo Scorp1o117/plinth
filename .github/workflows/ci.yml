@@ -179,6 +179,10 @@ jobs:
               'real::byok::turn::https::wire_tls::edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reuses_ticket',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_post',
+              'real::byok::turn::confirmation::tests::prewritten_previous_qa_confirmation_matches_utf16_units',
+              'real::byok::turn::confirmation::tests::prewritten_cleared_selection_confirmation_matches_utf16_units',
+              'real::byok::turn::confirmation::tests::prewritten_cancel_old_confirmation_matches_utf16_units',
+              'real::byok::turn::confirmation::tests::prewritten_reconfirm_edited_confirmation_matches_utf16_units',
             ])
             .concat([
               'host_turns_require_verified_owner_token',
