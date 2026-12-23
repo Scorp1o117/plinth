@@ -6683,6 +6683,180 @@ mod tests {
         assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "preview must not change settings");
         assert_eq!(rig.app.settings().active_library, Some(root));
     }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn actual_scan_and_preview_only_second_shard_reports_not_listed_without_fake_candidate() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let settings_before = std::fs::read(&rig.settings_path).unwrap();
+        let library_before = snapshot_tree(&rig.library_b);
+
+        // Empty synthetic folder: the actual scan has no candidate and preview returns the
+        // existing lib_no_weights error, instead of a fabricated candidate or hint field.
+        let empty = temp.join("preview source").join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty_before = snapshot_tree(&empty);
+        let err = preview_desktop_import(&rig, &empty).await.unwrap_err();
+        let err: Value = serde_json::from_str(&err).unwrap_or_else(|_| panic!("not coded error: {err}"));
+        assert_eq!(err["code"], json!("lib_no_weights"), "{err}");
+        assert!(err.get("candidates").is_none(), "no candidate or preview hint is fabricated: {err}");
+        assert!(err.get("not_listed_shard_parts").is_none(), "no response-level preview hint is fabricated: {err}");
+        assert_eq!(snapshot_tree(&empty), empty_before, "preview must not write into the empty folder");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+
+        // Only the second shard exists: the actual walk creates its one existing candidate; the
+        // preview attaches the evidence to that candidate and mounts its files relative to its
+        // relative directory. No first-shard candidate or file is synthesized.
+        let only_second = temp.join("preview source").join("Model");
+        write(&only_second.join("Model-00002-of-00002.gguf"), b"second shard fixture bytes");
+        let source_before = snapshot_tree(&only_second);
+        let preview = preview_desktop_import(&rig, &only_second).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one existing candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Model"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [1]}), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"].as_object().unwrap().len(), 2, "only total and part numbers leave the backend: {preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the first shard is not listed or fabricated: {preview}");
+        assert_eq!(files[0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(files[0]["bindable"], json!(false), "a later shard is not offered as a shared companion: {preview}");
+        assert!(one.get("companion_only").is_none(), "the existing candidate is not a companion: {preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "preview evidence stays on the candidate, not the response: {preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&only_second), source_before, "preview must not write or rewrite the source");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "preview must not change settings");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+
+        // Nested relative directory: walk_models records rel "nested"; the evidence keyed by that
+        // relative directory reaches the candidate, and candidates_json_at mounts its file there.
+        let nested = temp.join("preview source").join("Collection");
+        write(&nested.join("nested").join("Model").join("Model-00002-of-00002.gguf"), b"nested second shard fixture");
+        let nested_before = snapshot_tree(&nested);
+        let preview = preview_desktop_import(&rig, &nested).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one nested candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Model"), "{preview}");
+        assert_eq!(one["folder"], json!("Model"), "{preview}");
+        assert_eq!(one["rel"], json!("nested/Model"), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [1]}), "{preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{preview}");
+        assert_eq!(files[0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(snapshot_tree(&nested), nested_before, "nested preview must not write");
+
+        // Only the first shard exists: the one real candidate reports part 2 as not listed;
+        // the missing second file is never synthesized as a candidate or file entry.
+        let only_first = temp.join("preview source").join("FirstOnly");
+        write(&only_first.join("Model-00001-of-00002.gguf"), b"first shard fixture bytes");
+        let first_before = snapshot_tree(&only_first);
+        let preview = preview_desktop_import(&rig, &only_first).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one first-shard candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/FirstOnly"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [2]}), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"].as_object().unwrap().len(), 2, "{preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the second shard is not listed or fabricated: {preview}");
+        assert_eq!(files[0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(files[0]["bindable"], json!(true), "the first shard stays a valid shared target: {preview}");
+        assert!(one.get("companion_only").is_none(), "{preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&only_first), first_before, "first-only preview must not write");
+
+        // Complete two-shard group: one candidate with both files and no not-listed field.
+        let complete = temp.join("preview source").join("Complete");
+        write(&complete.join("Model-00001-of-00002.gguf"), b"complete first shard");
+        write(&complete.join("Model-00002-of-00002.gguf"), b"complete second shard");
+        let complete_before = snapshot_tree(&complete);
+        let preview = preview_desktop_import(&rig, &complete).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "complete pair is one candidate: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Complete"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(2), "{preview}");
+        assert!(one.get("not_listed_shard_parts").is_none(), "complete two-shard group emits no not-listed hint: {preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "{preview}");
+        assert_eq!(files[0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert_eq!(files[1]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert!(files.iter().all(|f| f["kind"] == "model"), "{preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&complete), complete_before, "complete preview must not write");
+
+        // Same shard base in two candidate directories must not cross-group into a not-listed
+        // claim for either candidate; each directory keeps its own candidate and relative mount.
+        let cross = temp.join("preview source").join("Cross");
+        write(&cross.join("One").join("Model-00001-of-00002.gguf"), b"cross directory first shard");
+        write(&cross.join("Two").join("Model-00002-of-00002.gguf"), b"cross directory second shard");
+        let cross_before = snapshot_tree(&cross);
+        let preview = preview_desktop_import(&rig, &cross).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "two directory candidates stay separate: {preview}");
+        let one = candidates.iter().find(|c| c["rel"] == json!("One")).unwrap_or_else(|| panic!("One candidate missing: {preview}"));
+        assert_eq!(one["id"], json!("local/One"), "{preview}");
+        assert_eq!(one["folder"], json!("One"), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["files"][0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert!(one.get("not_listed_shard_parts").is_none(), "cross-directory same base must not attach a hint: {preview}");
+        let two = candidates.iter().find(|c| c["rel"] == json!("Two")).unwrap_or_else(|| panic!("Two candidate missing: {preview}"));
+        assert_eq!(two["id"], json!("local/Two"), "{preview}");
+        assert_eq!(two["folder"], json!("Two"), "{preview}");
+        assert_eq!(two["file_count"], json!(1), "{preview}");
+        assert_eq!(two["files"][0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert!(two.get("not_listed_shard_parts").is_none(), "cross-directory same base must not attach a hint: {preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&cross), cross_before, "cross-directory preview must not write");
+
+        // Every preview in this test is read-only: source folders, settings, active library and
+        // the isolated temp library remain unchanged after all previews.
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "previews must not change settings");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        assert_eq!(snapshot_tree(&rig.library_b), library_before, "previews must not write the isolated temp library");
+
+        // Confirmation receipt: reuse the same isolated temp rig with a fresh candidate folder so
+        // it does not conflict with the rig's pre-imported local/Model. Only the receipt field
+        // stripping and unchanged synthetic source are asserted; writes stay inside the temp rig.
+        let receipt_src = temp.join("preview source").join("ReceiptOnlySecond");
+        write(&receipt_src.join("Model-00002-of-00002.gguf"), b"receipt second shard fixture");
+        let receipt_before = snapshot_tree(&receipt_src);
+        let receipt = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            receipt_src.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            false,
+            vec![],
+        ).await.unwrap();
+        assert_eq!(receipt["added"], json!(true), "{receipt}");
+        assert_eq!(receipt["refreshed"], json!(false), "{receipt}");
+        let receipt_candidates = receipt["candidates"].as_array().unwrap();
+        assert_eq!(receipt_candidates.len(), 1, "{receipt}");
+        assert_eq!(receipt_candidates[0]["id"], json!("local/ReceiptOnlySecond"), "{receipt}");
+        assert_eq!(receipt_candidates[0]["file_count"], json!(1), "{receipt}");
+        assert!(receipt_candidates[0].get("not_listed_shard_parts").is_none(), "confirmation receipt must strip preview evidence: {receipt}");
+        assert_eq!(receipt.get("not_listed_shard_parts"), None, "{receipt}");
+        let imported = receipt["imported"].as_array().unwrap();
+        assert_eq!(imported.len(), 1, "{receipt}");
+        assert_eq!(imported[0]["id"], json!("local/ReceiptOnlySecond"), "{receipt}");
+        assert_eq!(snapshot_tree(&receipt_src), receipt_before, "confirmation must keep the synthetic source unchanged");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "active-library confirmation must not save settings");
+    }
 }
 
 #[cfg(test)]

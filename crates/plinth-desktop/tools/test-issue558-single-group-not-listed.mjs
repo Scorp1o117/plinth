@@ -73,6 +73,7 @@ const candidateRows = () => (view.innerHTML.match(/class="imp-cand"/g) || []).le
 test('only second or first shard shows the opposite part number bilingually, without false disk-missing claim', async () => {
   for (const lang of languages) {
     const secondOnly = withFiles('local/Model', [['Model-00002-of-00002.gguf']]);
+    secondOnly.file_count = 1; // the real scan counts only the one listed second shard
     secondOnly.not_listed_shard_parts = { total: 2, not_listed_parts: [1] };
     await scanPayload(lang, {
       candidates: [secondOnly], folder_hint: null, source_inside_library: true,
@@ -114,6 +115,8 @@ test('multiple bounded not-listed parts are sorted and formatted bilingually', a
 
 test('no candidates never renders the hint or fabricates an importable row', async () => {
   for (const lang of languages) {
+    // Defensive UI-only simulation: a real empty directory returns the coded lib_no_weights
+    // error before any preview payload (crates/plinth-desktop/src/real/library.rs:2206-2218).
     await scanPayload(lang, {
       candidates: [], folder_hint: null, source_inside_library: true,
       // A stray response-level field cannot create a candidate or a hint.
