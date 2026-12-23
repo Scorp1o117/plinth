@@ -3,7 +3,8 @@
 // Mirrors the real `prepare_plan` plain serialization shape: `{ code:'qeng_unsupported', params:{engine,reason} }`
 // plus the optional top-level `cause` preserving only the native-only Strata code with empty params. This is a
 // synthetic contract test: the Rust serialization test source covers the backend side separately, and no real
-// library, model, engine, GUI or network is involved.
+// library, model, engine, GUI or network is involved. The four explicit native structured causes use the
+// independent prepare-check key, while the shared lib_strata_refused key stays unchanged for its other caller.
 //
 // Run only this file: node --test tools/test-389-prepare-qeng-cause-contract.mjs
 import assert from 'node:assert/strict';
@@ -48,13 +49,15 @@ const { prepareQengError } = await import('../ui/js/prepare-guidance.js');
 const { PLAN_ERROR_ACTIONS } = await import('../ui/js/screens/prepare.js');
 
 const RAW_REASON = 'RAW_ENGINE_REFUSAL_MARKER: the Strata engine refused this native pack.';
-const NATIVE_CODES = [
+const PREPARE_CHECK_CODES = [
   'strata_ple_missing',
   'strata_tokenizer_missing',
   'strata_shape_unsupported',
   'strata_sidecar_only',
-  'strata_sidecar_chosen',
 ];
+const LEGACY_CAUSE_CODES = ['strata_sidecar_chosen'];
+const NATIVE_CODES = [...PREPARE_CHECK_CODES, ...LEGACY_CAUSE_CODES];
+const PREPARE_CHECK_CODE = 'strata_prepare_unconfirmed';
 const serializedQeng = (causeCode, next = undefined, causeParams = {}) => {
   const obj = {
     code: 'qeng_unsupported',
@@ -79,12 +82,18 @@ test('serialized native cause is displayed with neutral bilingual wording, raw e
       assert.equal(JSON.stringify(err), before, `${lang} ${causeCode}: input not mutated`);
       assert.equal(out.code, 'qeng_unsupported');
       assert.deepEqual(out.params, { engine: 'Strata', reason: RAW_REASON });
-      assert.deepEqual(out.cause, { code: 'lib_strata_refused', params: {} });
+      const expectedCauseCode = PREPARE_CHECK_CODES.includes(causeCode) ? PREPARE_CHECK_CODE : 'lib_strata_refused';
+      assert.deepEqual(out.cause, { code: expectedCauseCode, params: {} });
       assert.ok(!('next' in out), `${lang} ${causeCode}: real plain serialization has no next and none is invented`);
       const html = errorBlock(out, PLAN_ERROR_ACTIONS);
       assert.ok(html.includes(escHtml(t('msg.qeng_unsupported.what', { engine: 'Strata' }))), `${lang}: wrapper heading kept`);
       assert.ok(html.includes(escHtml(RAW_REASON)), `${lang}: raw original error stays visible`);
-      assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: neutral bilingual cause shown`);
+      assert.ok(html.includes(escHtml(msgText({ code: expectedCauseCode, params: {} }))), `${lang}: ${expectedCauseCode} cause shown`);
+      if (expectedCauseCode === PREPARE_CHECK_CODE) {
+        assert.ok(!html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: shared wording not substituted for native prepare causes`);
+      } else {
+        assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: legacy compatibility mapping kept`);
+      }
       assert.doesNotMatch(html, /Switch to llama\.cpp|换用 llama\.cpp/, `${lang}: no llama.cpp action invented`);
       assert.ok(!html.includes('data-action="choose-file"'), `${lang}: no choose-file action without next`);
       assert.ok(!html.includes('C:/secret/path/pack.strata'), `${lang}: cause path parameter not exposed`);
@@ -95,8 +104,39 @@ test('serialized native cause is displayed with neutral bilingual wording, raw e
     }
   }
   setLanguage('en');
+  const newEn = en['msg.strata_prepare_unconfirmed'];
+  const newZh = zh['msg.strata_prepare_unconfirmed'];
+  assert.ok(typeof newEn === 'string' && typeof newZh === 'string', 'independent bilingual prepare-check key exists');
+  assert.match(newEn, /preparation check did not pass/i);
+  assert.match(newEn, /did not verify the model family or companion relationship/i);
+  assert.match(newEn, /model publisher's companion requirements/i);
+  assert.match(newZh, /准备检查未通过/);
+  assert.match(newZh, /未核实模型族群与配套关系/);
+  assert.match(newZh, /模型发布方.*配套要求/);
+  assert.doesNotMatch(newEn, /Qwen4|download|does not accept/i);
+  assert.doesNotMatch(newZh, /Qwen4|下载|不接受/);
   assert.match(en['msg.lib_strata_refused'], /may not be the verified Qwen4-35B-A3B/i);
   assert.match(zh['msg.lib_strata_refused'], /可能不是已验证的 Qwen4-35B-A3B/);
+});
+
+test('prepare check wording keeps the raw error and concrete missing-file evidence', () => {
+  const rawMissing = 'The PLE table (Qwen4-35B-A3B-PLE-Q4.gguf or Qwen4-35B-A3B-PLE-Q8_0.gguf) is missing: Plinth looked at C:/synthetic/fixture/model.strata.';
+  const err = parseCoded(JSON.stringify({
+    code: 'qeng_unsupported',
+    params: { engine: 'Strata', reason: rawMissing },
+    cause: { code: 'strata_ple_missing', params: {} },
+  }));
+  for (const lang of ['en', 'zh-CN']) {
+    setLanguage(lang);
+    const out = prepareQengError(err);
+    assert.deepEqual(out.cause, { code: PREPARE_CHECK_CODE, params: {} });
+    assert.equal(out.params.reason, rawMissing, `${lang}: raw original error unchanged`);
+    const html = errorBlock(out, PLAN_ERROR_ACTIONS);
+    assert.ok(html.includes(escHtml(rawMissing)), `${lang}: concrete missing-file evidence stays visible`);
+    assert.ok(html.includes(escHtml(msgText({ code: PREPARE_CHECK_CODE, params: {} }))), `${lang}: independent prepare-check wording shown`);
+    assert.ok(!html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: shared wording is not substituted for the four native causes`);
+  }
+  setLanguage('en');
 });
 
 test('structured native cause replaces only the inapplicable llama.cpp action and preserves other valid actions in place', () => {
@@ -151,6 +191,7 @@ test('counterexamples: no structured cause keeps original behavior even when Eng
       assert.ok(html.includes(escHtml(err.params.reason)), `${lang}: raw original error remains visible`);
       assert.match(html, lang === 'en' ? /Switch to llama\.cpp/ : /换用 llama\.cpp/, `${lang}: existing valid action preserved unchanged`);
       assert.ok(!html.includes(escHtml(msgText({ code: 'lib_strata_refused' }))), `${lang}: neutral native cause is not injected`);
+      assert.ok(!html.includes(escHtml(msgText({ code: PREPARE_CHECK_CODE, params: {} }))), `${lang}: independent prepare-check cause is not injected`);
     }
   }
   const otherEngine = parseCoded(JSON.stringify({
@@ -176,7 +217,8 @@ test('native cause without a llama.cpp action keeps the supplied actions and doe
   assert.ok(html.includes('data-action="open-logs"'));
   assert.ok(html.includes('data-action="prep-choose-ple"'));
   assert.equal(html.includes('data-action="choose-file"'), false);
-  assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused' }))));
+  assert.ok(html.includes(escHtml(msgText({ code: PREPARE_CHECK_CODE, params: {} }))));
+  assert.ok(!html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))));
 });
 
 test('ApiError receives the real plain serialization shape and prepare.js displays the neutral cause', async () => {
@@ -197,10 +239,11 @@ test('ApiError receives the real plain serialization shape and prepare.js displa
   for (const lang of ['en', 'zh-CN']) {
     setLanguage(lang);
     const out = prepareQengError(obj);
-    assert.deepEqual(out.cause, { code: 'lib_strata_refused', params: {} });
+    assert.deepEqual(out.cause, { code: PREPARE_CHECK_CODE, params: {} });
     const html = errorBlock(out, PLAN_ERROR_ACTIONS);
     assert.ok(html.includes(escHtml(RAW_REASON)), `${lang}: real ApiError raw reason stays visible`);
-    assert.ok(html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: neutral cause shown`);
+    assert.ok(html.includes(escHtml(msgText({ code: PREPARE_CHECK_CODE, params: {} }))), `${lang}: independent prepare-check cause shown`);
+    assert.ok(!html.includes(escHtml(msgText({ code: 'lib_strata_refused', params: {} }))), `${lang}: shared wording not used for this native cause`);
     assert.match(html, /data-action="report-issue"/, `${lang}: report action remains`);
     assert.doesNotMatch(html, /Switch to llama\.cpp|换用 llama\.cpp/, `${lang}: real plain shape has no next and no llama.cpp action`);
     assert.doesNotMatch(html, /Qwen4-35B-A3B-PLE-Q4\.gguf|tokenizer\/tokenizer\.json/, `${lang}: no guessed companion files shown`);

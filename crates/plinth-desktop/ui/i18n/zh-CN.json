@@ -2191,6 +2191,7 @@
   "msg.strata_ple_outside_library.why": "{file} 不是模型库 {root} 下列出的文件。Plinth 没有复制、移动或改名它。请把该文件或所在文件夹加入模型库（或者只在命令行临时运行时用 --ple-gguf 指定），再重新选择；取消不会改动这个模型的设置",
   "msg.strata_ple_missing.what": "Strata 包的 PLE 表不见了",
   "msg.strata_ple_missing.why": "Strata 用 --ple-gguf 从这个 GGUF 文件读取逐层 token 表（{file}），缺了它第一层的表会被悄悄跳过，所有数值都会变。没有转换任何东西。Plinth 找过：{searched}。把这张表放在主包 {pack} 旁边（{pack_dir} 里）——它和包来自同一个 Hugging Face 仓库（{repo}）——或者自己选择 PLE 文件",
+  "msg.strata_prepare_unconfirmed": "Plinth 的准备检查未通过。此检查未核实模型族群与配套关系；建议先核对模型发布方的配套要求",
   "msg.strata_shape_unsupported.what": "缺少 Qwen4 所需的配套文件",
   "msg.strata_shape_unsupported.why": "Plinth 的 Qwen4 配套检查没有找到 {missing}。路径或文件名还包含 {shape}，可能表示这是 {shape} 的 Strata 原生包；如果确实是，这个版本不支持该形态，Qwen4 的 PLE 表和四个 tokenizer 文件也不适用于它，不需要添加这些文件。没有转换或启动任何内容（{file}）",
   "msg.strata_sidecar_chosen": "{file} 是包的 {kind} 伴随文件，不是模型。Plinth 改为准备 {pack_dir} 里的主包 {pack}",
