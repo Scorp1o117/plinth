@@ -259,6 +259,8 @@ jobs:
             'preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories',
             'preview_local_registration_bounds_and_fallbacks',
             'desktop_preview_reports_local_registration_read_only_detail',
+            'candidates_json_includes_not_listed_parts_only_when_some',
+            'confirm_strip_removes_preview_evidence_but_keeps_other_candidate_fields',
           ]
           execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'
