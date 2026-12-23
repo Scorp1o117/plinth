@@ -1,10 +1,12 @@
-// Targeted UI-copy simulation for the post-handoff uncertain BYOK state (test-only synthetic bridge).
+// Targeted UI-copy simulation for uncertain BYOK turn states (test-only synthetic bridge).
 //
-// Verifies the updated chat.turn_discarded copy in both languages: the service may have received,
-// a manual resend may duplicate, check service records first, and no false not-sent/failure/local
-// wording. It also checks that only byok_after_handoff uses this warning, that drafts/local chat
-// stay intact, and that no automatic resend or direct chat_send occurs. No real WebView/Tauri IPC,
-// settings, credentials, network, models or engines.
+// Verifies the updated bilingual warnings for chat.turn_stopped, chat.turn_discarded, and
+// chat.turn_failed: check service-side available records first, manual resend may duplicate,
+// do not resend before checking, and never false not-sent/definite-failure/local-chat wording.
+// turn_failed stays generic (cannot confirm whether sent, does not assert handoff); ticket-less,
+// pre-handoff cancelled/stale/unverified, definite not-sent, and local chat do not get these
+// warnings. It also checks drafts/local chat stay intact and no automatic resend or chat_send
+// occurs. No real WebView/Tauri IPC, settings, credentials, network, models or engines.
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
@@ -78,6 +80,7 @@ rmSync(dir, { recursive: true, force: true });
 const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
 const profile = { keyRef: 'ref-handoff-warning', baseUrl: 'https://example.invalid/v1', model: 'M' };
 const draft = '  synthetic post-handoff summary draft  ';
+const warningKeys = ['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed'];
 
 function installView() {
   const view = fakeEl();
@@ -137,61 +140,81 @@ async function openPreview(lang, nextHandler) {
   return active;
 }
 
-async function submitDraft(active, text, wait = true) {
+async function submitDraft(active, text) {
   active.box.value = text;
   active.box.dispatchEvent(new Event('input'));
   const before = calls.length;
   active.button.click();
-  if (wait) await flush();
+  await flush();
   return calls.slice(before);
 }
 
-test('post-handoff warning names receipt, manual-resend duplication, and service records only for turn_stopped and turn_discarded', () => {
-  const shared = [
-    ['en', [
-      /service may (already )?have received the message/i,
-      /check the service's records first/i,
-      /manual resend may duplicate the message/i,
-      /do not resend/i,
-    ], /\bnot sent\b|definitely failed|send failed|local chat/i],
-    ['zh-CN', [
-      /服务可能(已|已经)?收到消息/,
-      /请先查服务记录/,
-      /手动重发可能重复发送/,
-      /请勿重复发送/,
-    ], /未发送|发送失败|确定失败|本地对话/],
+function turnCalls() {
+  return calls.filter(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
+}
+
+test('uncertain post-ticket warnings cover service records and duplicate resend only for turn_stopped, turn_discarded, and turn_failed', () => {
+  const cases = [
+    {
+      lang: 'en',
+      catalog: en,
+      shared: [
+        /check the service's (available )?records first/i,
+        /manual resend may duplicate the message/i,
+        /do not resend/i,
+      ],
+      stopped: [/^Stopped waiting\./, /service may already have received the message/i],
+      discarded: [/^No usable reply after handoff\./, /outcome is uncertain/i, /service may have received the message/i, /confirm again/i],
+      failed: [/^No usable reply\./, /outcome is uncertain/i, /cannot confirm whether the message was sent/i,
+        /check the service's available records first/i, /confirm again/i, /No automatic retry\./],
+      failedForbidden: /after handoff/i,
+      forbidden: /\bnot sent\b|definitely failed|send failed|local chat/i,
+      otherExclusion: /service's (available )?records first|manual resend may duplicate/i,
+    },
+    {
+      lang: 'zh-CN',
+      catalog: zh,
+      shared: [
+        /服务端?可用记录|服务记录/,
+        /手动重发可能重复发送/,
+        /请勿重复发送/,
+      ],
+      stopped: [/^已停止等待/, /服务可能已收到消息/],
+      discarded: [/^交接后未获得可用回复/, /结果不确定/, /服务可能已收到消息/, /重新确认/],
+      failed: [/^未收到可用回复/, /结果不明/, /无法确认消息是否已发送/, /请先查服务端可用记录/,
+        /手动重发可能重复发送/, /重新确认/, /不会自动重发/],
+      failedForbidden: /交接后/,
+      forbidden: /未发送|发送失败|确定失败|本地对话/,
+      otherExclusion: /服务.*记录|手动重发可能重复/,
+    },
   ];
-  const catalogs = { en, 'zh-CN': zh };
-  for (const [lang, required, forbidden] of shared) {
-    const catalog = catalogs[lang];
-    for (const key of ['chat.turn_stopped', 'chat.turn_discarded']) {
+  for (const item of cases) {
+    const { lang, catalog, shared, forbidden } = item;
+    for (const key of warningKeys) {
       const copy = catalog[key];
-      for (const re of required) assert.match(copy, re, `${lang}/${key}: missing required post-handoff warning phrase ${re}`);
+      for (const re of shared) assert.match(copy, re, `${lang}/${key}: missing shared duplicate/service-record phrase ${re}`);
       assert.doesNotMatch(copy, forbidden, `${lang}/${key}: must not claim not-sent/definite failure/local chat`);
-      assert.doesNotMatch(copy, /本地对话|local chat/i);
     }
-    assert.match(catalog['chat.turn_stopped'], lang === 'en' ? /^Stopped waiting\./ : /^已停止等待/);
-    assert.match(catalog['chat.turn_stopped'], lang === 'en' ? /service may already have received the message/i : /服务可能已收到消息/);
-    assert.match(catalog['chat.turn_discarded'], lang === 'en' ? /^No usable reply after handoff\./ : /^交接后未获得可用回复/);
-    assert.match(catalog['chat.turn_discarded'], lang === 'en' ? /outcome is uncertain/i : /结果不确定/);
-    assert.match(catalog['chat.turn_discarded'], lang === 'en' ? /service may have received the message/i : /服务可能已收到消息/);
-    assert.match(catalog['chat.turn_discarded'], lang === 'en' ? /confirm again/i : /重新确认/);
+    for (const re of item.stopped) assert.match(catalog['chat.turn_stopped'], re, `${lang}/stopped`);
+    for (const re of item.discarded) assert.match(catalog['chat.turn_discarded'], re, `${lang}/discarded`);
+    for (const re of item.failed) assert.match(catalog['chat.turn_failed'], re, `${lang}/failed`);
+    assert.doesNotMatch(catalog['chat.turn_failed'], item.failedForbidden, `${lang}/failed: cannot assert handoff`);
     for (const key of Object.keys(catalog)) {
-      if (key === 'chat.turn_stopped' || key === 'chat.turn_discarded' || !key.startsWith('chat.turn_')) continue;
-      assert.doesNotMatch(catalog[key], lang === 'en' ? /records first|manual resend may duplicate/i : /服务记录|手动重发可能重复/,
-        `${lang}/${key}: new duplicate warning must stay on post-handoff turn_stopped/turn_discarded only`);
+      if (warningKeys.includes(key) || !key.startsWith('chat.turn_')) continue;
+      assert.doesNotMatch(catalog[key], item.otherExclusion,
+        `${lang}/${key}: new duplicate/service-record warning must stay on uncertain ticket states only`);
     }
   }
 });
 
-test('byok_after_handoff shows the new warning, keeps an editable draft, and never auto-resends', async () => {
+test('byok_after_handoff shows turn_discarded warning, keeps an editable draft, and never auto-resends', async () => {
   for (const lang of ['en', 'zh-CN']) {
     resetChat();
-    const active = await openPreview(lang, async (cmd, req) => {
+    const active = await openPreview(lang, async (cmd) => {
       if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
       if (cmd === 'byok_prepare_turn') return 'ticket-handoff';
       if (cmd === 'byok_review_turn') throw 'byok_after_handoff';
-      if (cmd === 'byok_cancel_turn') { throw new Error('cancel should not run after post-handoff failure'); }
+      if (cmd === 'byok_cancel_turn') throw new Error('cancel should not run after post-handoff failure');
       throw new Error(`unexpected bridge call ${cmd}`);
     });
     const attempt = await submitDraft(active, draft);
@@ -202,8 +225,8 @@ test('byok_after_handoff shows the new warning, keeps an editable draft, and nev
       ['byok_review_turn', { id: 'ticket-handoff' }],
     ], `${lang}: one explicit attempt only`);
     assert.equal(active.html.includes(warning), true, `${lang}: post-handoff warning rendered`);
-    assert.match(active.html, lang === 'en' ? /check the service's records first/i : /请先查服务记录/, `${lang}: rendered text includes records-first guidance`);
-    assert.equal(active.html.includes(catalog['chat.turn_failed']), false, `${lang}: not generic pre-send warning`);
+    assert.match(active.html, lang === 'en' ? /check the service's records first/i : /请先查服务记录/, `${lang}: rendered records-first guidance`);
+    assert.equal(active.html.includes(catalog['chat.turn_failed']), false, `${lang}: not generic unknown warning`);
     assert.equal(active.html.includes(catalog['chat.turn_not_sent']), false, `${lang}: not false not-sent warning`);
     assert.equal(active.html.includes(catalog['chat.turn_stopped']), false, `${lang}: not stop-waiting warning`);
     assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}: not mislabeled cancelled`);
@@ -215,9 +238,7 @@ test('byok_after_handoff shows the new warning, keeps an editable draft, and nev
     const after = calls.length;
     await flush();
     assert.equal(calls.length, after, `${lang}: no automatic retry`);
-    const turnCalls = () => calls.filter(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
     const turnsBeforeNav = turnCalls().length;
-    // Existing MAYBE_SENT behavior: the post-handoff warning survives explicit navigation.
     chat.destroy();
     await actions['chat-byok']();
     assert.equal(active.box.value, draft);
@@ -226,110 +247,167 @@ test('byok_after_handoff shows the new warning, keeps an editable draft, and nev
   }
 });
 
-test('non-post-handoff errors and local chat do not display the new duplicate-resend warning', async () => {
+test('ticket-less failures, pre-handoff rejections, and local chat do not show duplicate-resend warnings', async () => {
+  const warningFor = (lang) => lang === 'en'
+    ? /check the service's (available )?records first|manual resend may duplicate/i
+    : /请先查服务(端可用)?记录|手动重发可能重复/;
   for (const lang of ['en', 'zh-CN']) {
     const catalog = lang === 'en' ? en : zh;
-    const postHandoffCopies = [catalog['chat.turn_stopped'], catalog['chat.turn_discarded']];
-    const warningPhrase = lang === 'en' ? /check the service's records first/i : /请先查服务记录/;
+    const warningPhrase = warningFor(lang);
+    const assertNoWarning = (active, label) => {
+      for (const key of warningKeys) assert.equal(active.html.includes(catalog[key]), false, `${lang}/${label}: no ${key}`);
+      assert.doesNotMatch(active.html, warningPhrase, `${lang}/${label}: no duplicate/service-record warning`);
+    };
 
-    // Prepare-stage failure: definitely not sent, no ticket, no post-handoff warning.
-    resetChat();
-    let active = await openPreview(lang, async (cmd) => {
-      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-      if (cmd === 'byok_prepare_turn') throw 'byok_store';
-      throw new Error(`unexpected bridge call ${cmd}`);
-    });
-    await submitDraft(active, draft);
-    assert.equal(active.html.includes(catalog['chat.turn_not_sent']), true, `${lang}: prepare failure shows not-sent`);
-    for (const copy of postHandoffCopies) assert.equal(active.html.includes(copy), false, `${lang}: no post-handoff warning on prepare failure`);
-    assert.doesNotMatch(active.html, warningPhrase);
-    assert.equal(active.box.value, draft);
-    assert.equal(chat.draftText(), 'local draft stays');
+    // Prepare-stage failures before a ticket: definitely not sent.
+    for (const raw of ['byok_store', 'byok_invalid', 'byok_request_failed']) {
+      resetChat();
+      const active = await openPreview(lang, async (cmd) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+        if (cmd === 'byok_prepare_turn') throw raw;
+        throw new Error(`unexpected bridge call ${cmd}`);
+      });
+      const attempt = await submitDraft(active, draft);
+      assert.deepEqual(attempt.map(([cmd]) => cmd), ['byok_prepare_turn'], `${lang}/${raw}: only prepare called`);
+      assert.equal(active.html.includes(catalog['chat.turn_not_sent']), true, `${lang}/${raw}: not-sent copy shown`);
+      assertNoWarning(active, raw);
+      assert.equal(active.box.value, draft);
+      assert.equal(chat.draftText(), 'local draft stays');
+      const count = calls.length;
+      await flush();
+      assert.equal(calls.length, count, `${lang}/${raw}: no automatic retry`);
+    }
 
-    // Unknown review-stage failure (non-dedicated): generic uncertain warning, not post-handoff copy.
-    resetChat();
-    active = await openPreview(lang, async (cmd) => {
-      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-      if (cmd === 'byok_prepare_turn') return 'ticket-unknown';
-      if (cmd === 'byok_review_turn') throw 'byok_request_failed';
-      throw new Error(`unexpected bridge call ${cmd}`);
-    });
-    await submitDraft(active, draft);
-    assert.equal(active.html.includes(catalog['chat.turn_failed']), true, `${lang}: unknown failure shows generic uncertain copy`);
-    for (const copy of postHandoffCopies) assert.equal(active.html.includes(copy), false, `${lang}: post-handoff copy not reused on non-dedicated unknown failure`);
-    assert.doesNotMatch(active.html, warningPhrase);
-    assert.equal(active.box.value, draft);
-    assert.equal(chat.draftText(), 'local draft stays');
+    // Dedicated pre-handoff rejections: cancelled/stale/unverified keep their own prompt.
+    for (const [raw, key] of [['byok_cancelled', 'chat.turn_cancelled'], ['byok_stale', 'chat.turn_stale'], ['byok_caller_unverified', 'chat.turn_unverified']]) {
+      resetChat();
+      const active = await openPreview(lang, async (cmd) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+        if (cmd === 'byok_prepare_turn') return 'ticket-pre-handoff';
+        if (cmd === 'byok_review_turn') throw raw;
+        throw new Error(`unexpected bridge call ${cmd}`);
+      });
+      const attempt = await submitDraft(active, draft);
+      assert.deepEqual(attempt, [
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_review_turn', { id: 'ticket-pre-handoff' }],
+      ], `${lang}/${raw}: explicit attempt`);
+      assert.equal(active.html.includes(catalog[key]), true, `${lang}/${raw}: dedicated pre-handoff prompt shown`);
+      assertNoWarning(active, raw);
+      assert.equal(active.box.value, draft);
+      assert.equal(chat.draftText(), 'local draft stays');
+      const count = calls.length;
+      await flush();
+      assert.equal(calls.length, count, `${lang}/${raw}: no automatic retry`);
+    }
 
-    // Pre-handoff cancellation: dedicated cancelled copy, no post-handoff warning.
+    // Local chat view never shows these BYOK warnings.
     resetChat();
-    active = await openPreview(lang, async (cmd) => {
-      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-      if (cmd === 'byok_prepare_turn') return 'ticket-cancelled';
-      if (cmd === 'byok_review_turn') throw 'byok_cancelled';
-      throw new Error(`unexpected bridge call ${cmd}`);
-    });
-    await submitDraft(active, draft);
-    assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}: cancelled copy shown`);
-    for (const copy of postHandoffCopies) assert.equal(active.html.includes(copy), false, `${lang}: no post-handoff warning on cancel`);
-    assert.doesNotMatch(active.html, warningPhrase);
-
-    // Local chat view does not show the post-handoff warning.
-    resetChat();
-    active = await openPreview(lang);
+    const active = await openPreview(lang);
     await actions['chat-local']();
-    for (const copy of postHandoffCopies) assert.equal(active.html.includes(copy), false, `${lang}: local chat view has no post-handoff warning`);
-    assert.doesNotMatch(active.html, warningPhrase);
+    assertNoWarning(active, 'local chat');
     assert.equal(chat.draftText(), 'local draft stays', `${lang}: local chat draft unchanged`);
   }
 });
 
-test('manual retry after post-handoff warning needs an explicit click and fresh ticket, never chat_send', async () => {
+test('ticket-unknown review failures show turn_failed duplicate warning without asserting handoff', async () => {
+  const failedCopyChecks = {
+    en: [/check the service's available records first/i, /manual resend may duplicate the message/i, /confirm again/i, /No automatic retry\./],
+    'zh-CN': [/请先查服务端可用记录/, /手动重发可能重复发送/, /重新确认/, /不会自动重发/],
+  };
   for (const lang of ['en', 'zh-CN']) {
-    resetChat();
     const catalog = lang === 'en' ? en : zh;
-    let prepareSeq = 0;
-    let reviewSeq = 0;
-    const active = await openPreview(lang, async (cmd, req) => {
-      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-      if (cmd === 'byok_prepare_turn') { prepareSeq++; return `ticket-${prepareSeq}`; }
-      if (cmd === 'byok_review_turn') {
-        reviewSeq++;
-        if (reviewSeq === 1) throw 'byok_after_handoff';
-        throw 'byok_cancelled';
-      }
-      if (cmd === 'byok_cancel_turn') return false;
-      throw new Error(`unexpected bridge call ${cmd}`);
-    });
-    const firstAttempt = await submitDraft(active, draft);
-    assert.deepEqual(firstAttempt, [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
-      ['byok_review_turn', { id: 'ticket-1' }],
-    ], `${lang}: first explicit attempt`);
-    assert.equal(active.html.includes(catalog['chat.turn_discarded']), true, `${lang}: warning first`);
-    assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}: not cancelled yet`);
-    const edited = draft + ' edited';
-    active.box.value = edited;
-    active.box.dispatchEvent(new Event('input'));
-    const before = calls.length;
-    active.button.click();
-    await flush();
-    assert.deepEqual(calls.slice(before), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: edited }],
-      ['byok_review_turn', { id: 'ticket-2' }],
-    ], `${lang}: manual retry uses a fresh explicit prepare/review ticket`);
-    assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chat_send'), false, `${lang}: manual retry never calls chat_send`);
-    assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}: fresh explicit attempt reaches cancelled state`);
-    assert.equal(active.html.includes(catalog['chat.turn_discarded']), false, `${lang}: old warning replaced by new explicit attempt result`);
-    assert.equal(active.box.value, edited);
-    assert.equal(chat.draftText(), 'local draft stays');
-    const after = calls.length;
-    await flush();
-    assert.equal(calls.length, after, `${lang}: no automatic retry after manual attempt`);
+    const warningPhrase = lang === 'en'
+      ? /check the service's available records first|manual resend may duplicate/i
+      : /请先查服务端可用记录|手动重发可能重复/;
+    for (const raw of ['byok_request_failed', 'byok_store', 'byok_invalid', 'unknown failure']) {
+      resetChat();
+      const active = await openPreview(lang, async (cmd) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+        if (cmd === 'byok_prepare_turn') return 'ticket-unknown';
+        if (cmd === 'byok_review_turn') throw raw;
+        throw new Error(`unexpected bridge call ${cmd}`);
+      });
+      const attempt = await submitDraft(active, draft);
+      assert.deepEqual(attempt, [
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_review_turn', { id: 'ticket-unknown' }],
+      ], `${lang}/${raw}: explicit attempt only`);
+      assert.equal(active.html.includes(catalog['chat.turn_failed']), true, `${lang}/${raw}: turn_failed shown`);
+      for (const re of failedCopyChecks[lang]) assert.match(active.html, re, `${lang}/${raw}: turn_failed carries duplicate/service-record guidance`);
+      assert.doesNotMatch(catalog['chat.turn_failed'], lang === 'en' ? /after handoff/i : /交接后/, `${lang}/${raw}: cannot assert handoff`);
+      assert.equal(active.html.includes(catalog['chat.turn_discarded']), false, `${lang}/${raw}: not post-handoff discarded copy`);
+      assert.equal(active.html.includes(catalog['chat.turn_stopped']), false, `${lang}/${raw}: not stop-waiting copy`);
+      assert.equal(active.html.includes(catalog['chat.turn_not_sent']), false, `${lang}/${raw}: not false not-sent copy`);
+      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}/${raw}: not cancelled copy`);
+      assert.equal(active.html.includes(catalog['chat.turn_stale']), false, `${lang}/${raw}: not stale copy`);
+      assert.equal(active.html.includes(catalog['chat.turn_unverified']), false, `${lang}/${raw}: not unverified copy`);
+      assert.match(active.html, warningPhrase, `${lang}/${raw}: rendered duplicate/service-record guidance`);
+      assert.equal(active.box.value, draft, `${lang}/${raw}: draft kept`);
+      assert.doesNotMatch(active.html, /id="byok-text"[^>]*readonly/, `${lang}/${raw}: editable draft`);
+      assert.equal(chat.draftText(), 'local draft stays', `${lang}/${raw}: local draft untouched`);
+      assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${raw}: no chat_send`);
+      const after = calls.length;
+      await flush();
+      assert.equal(calls.length, after, `${lang}/${raw}: no automatic retry`);
+      const turnsBeforeNav = turnCalls().length;
+      chat.destroy();
+      await actions['chat-byok']();
+      assert.equal(active.box.value, draft);
+      assert.equal(active.html.includes(catalog['chat.turn_failed']), true, `${lang}/${raw}: warning survives navigation`);
+      assert.equal(turnCalls().length, turnsBeforeNav, `${lang}/${raw}: navigation does not auto-retry`);
+    }
   }
 });
 
-test('post-handoff stop and unknown cancel show the duplicate warning on turn_stopped; pre-handoff cancel stays turn_cancelled', async () => {
+test('manual retry after an uncertain warning needs an explicit fresh ticket, never chat_send', async () => {
+  for (const lang of ['en', 'zh-CN']) {
+    const catalog = lang === 'en' ? en : zh;
+    for (const [firstError, firstKey] of [['byok_after_handoff', 'chat.turn_discarded'], ['byok_request_failed', 'chat.turn_failed']]) {
+      resetChat();
+      let prepareSeq = 0;
+      let reviewSeq = 0;
+      const active = await openPreview(lang, async (cmd) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+        if (cmd === 'byok_prepare_turn') { prepareSeq++; return `ticket-${prepareSeq}`; }
+        if (cmd === 'byok_review_turn') {
+          reviewSeq++;
+          if (reviewSeq === 1) throw firstError;
+          throw 'byok_cancelled';
+        }
+        if (cmd === 'byok_cancel_turn') return false;
+        throw new Error(`unexpected bridge call ${cmd}`);
+      });
+      const firstAttempt = await submitDraft(active, draft);
+      assert.deepEqual(firstAttempt, [
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_review_turn', { id: 'ticket-1' }],
+      ], `${lang}/${firstError}: first explicit attempt`);
+      assert.equal(active.html.includes(catalog[firstKey]), true, `${lang}/${firstError}: initial warning shown`);
+      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}/${firstError}: not cancelled yet`);
+      const edited = draft + ' edited';
+      active.box.value = edited;
+      active.box.dispatchEvent(new Event('input'));
+      const before = calls.length;
+      active.button.click();
+      await flush();
+      assert.deepEqual(calls.slice(before), [
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: edited }],
+        ['byok_review_turn', { id: 'ticket-2' }],
+      ], `${lang}/${firstError}: manual retry uses fresh explicit prepare/review ticket`);
+      assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${firstError}: manual retry never calls chat_send`);
+      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}/${firstError}: fresh attempt reaches cancelled state`);
+      assert.equal(active.html.includes(catalog[firstKey]), false, `${lang}/${firstError}: old warning replaced by explicit attempt result`);
+      assert.equal(active.box.value, edited);
+      assert.equal(chat.draftText(), 'local draft stays');
+      const after = calls.length;
+      await flush();
+      assert.equal(calls.length, after, `${lang}/${firstError}: no automatic retry after manual attempt`);
+    }
+  }
+});
+
+test('post-handoff stop and unknown cancel show turn_stopped warning; pre-handoff cancel stays turn_cancelled', async () => {
   for (const lang of ['en', 'zh-CN']) {
     const catalog = lang === 'en' ? en : zh;
     const warningPhrase = lang === 'en' ? /check the service's records first/i : /请先查服务记录/;
@@ -371,6 +449,7 @@ test('post-handoff stop and unknown cancel show the duplicate warning on turn_st
       } else {
         assert.equal(active.html.includes(catalog['chat.turn_stopped']), false, `${lang}/false: not post-handoff stop warning`);
         assert.equal(active.html.includes(catalog['chat.turn_discarded']), false, `${lang}/false: not post-handoff warning`);
+        assert.equal(active.html.includes(catalog['chat.turn_failed']), false, `${lang}/false: not generic unknown warning`);
         assert.doesNotMatch(active.html, warningPhrase, `${lang}/false: no records-first warning on pre-handoff cancel`);
         assert.doesNotMatch(active.html, duplicatePhrase, `${lang}/false: no duplicate warning on pre-handoff cancel`);
       }
