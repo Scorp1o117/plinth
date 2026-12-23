@@ -119,6 +119,72 @@ fn receive_one_counted(
     size
 }
 
+fn receive_one_body_then_disconnect(
+    listener: &TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    original: &str,
+    counts: &Counts,
+) -> usize {
+    let tcp = accept_one(listener);
+    counts.connections.fetch_add(1, Ordering::SeqCst);
+    tcp.set_nonblocking(false).unwrap();
+    tcp.set_read_timeout(Some(TIMEOUT)).unwrap();
+    let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(cfg).unwrap(), tcp);
+    // Frame in bytes. A TLS record can end inside a UTF-8 scalar.
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 16384);
+        let mut byte = [0];
+        tls.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let mut lines = std::str::from_utf8(&head).unwrap().lines();
+    assert!(lines.next() == Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1"));
+    let fields: Vec<_> = lines
+        .filter(|s| !s.is_empty())
+        .map(|s| s.split_once(':').unwrap())
+        .collect();
+    let header = |name: &str| {
+        let mut matches = fields.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name));
+        let value = matches.next().unwrap().1.trim();
+        assert!(matches.next().is_none());
+        value
+    };
+    assert_eq!(header("host"), listener.local_addr().unwrap().to_string());
+    assert!(header("authorization") == format!("Bearer {KEY}"));
+    assert_eq!(header("content-type"), "application/json");
+    assert!(!fields.iter().any(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")));
+    let size = header("content-length").parse::<usize>().unwrap();
+    assert!((65536..=1024 * 1024).contains(&size));
+    let mut bytes = vec![0; size];
+    tls.read_exact(&mut bytes).unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        request
+            == serde_json::json!({
+                "model": MODEL, "stream": false,
+                "messages": [{"role":"user", "content":original}]
+            }),
+        "unexpected request body"
+    );
+    let expected_body = serde_json::to_vec(&serde_json::json!({
+        "model": MODEL, "stream": false,
+        "messages": [{"role":"user", "content": original}]
+    }))
+    .unwrap();
+    assert_eq!(bytes, expected_body, "serialized request body bytes must match confirmed summary");
+    let content = request["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        content.as_bytes() == original.as_bytes(),
+        "user content UTF-8 bytes must match the confirmed summary"
+    );
+    counts.posts.fetch_add(1, Ordering::SeqCst);
+    // Deliberately write no HTTP response: dropping the TLS/TCP stream disconnects the peer
+    // after the full edited request body has been read and verified.
+    drop(tls);
+    size
+}
+
 fn receive_one(listener: &TcpListener, cfg: Arc<rustls::ServerConfig>, original: &str) {
     let counts = Counts::default();
     let size = receive_one_counted(
@@ -409,6 +475,82 @@ fn edited_lf_unicode_summary_reaches_private_tls_body_once() {
     assert!(host.review(&owner, "edited-once").is_err());
     assert!(host.cancel(&owner, "edited-once").is_err());
     no_connections(&listener);
+}
+
+#[test]
+fn edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries() {
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/edited-summary-tls-eof").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let edited = edited_lf_unicode_summary();
+    assert!(!edited.contains('\r'), "edited text must use normalized LF only");
+    assert!(edited.as_bytes().len() > 65536);
+    assert_eq!(edited.matches('\n').count(), 6002);
+    let expected_units = Arc::new(edited_lf_unicode_confirmation(addr));
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presented = Arc::new(AtomicUsize::new(0));
+    let expected_presenter = expected_units.clone();
+    let presented_presenter = presented.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected = expected_presenter.clone();
+        let presented = presented_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            assert_eq!(doc.units.as_slice(), expected.as_slice(), "confirmation snapshot must match edited LF/Unicode summary");
+            presented.fetch_add(1, Ordering::SeqCst);
+            Some(doc.units.clone())
+        })
+    });
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: edited.clone() },
+        "edited-eof".into(),
+    ).unwrap();
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let counts = Arc::new(Counts::default());
+    let result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let original = edited.clone();
+        let server_counts = counts.clone();
+        let server = scope.spawn(move || {
+            let size = receive_one_body_then_disconnect(server_listener, server_cfg, &original, &server_counts);
+            assert!(size > 65536);
+        });
+        let reply = host.review(&owner, "edited-eof");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
+    no_connections(&listener);
+    // The failed ticket is consumed and cannot be replayed; no automatic retry occurs.
+    assert!(host.review(&owner, "edited-eof").is_err());
+    assert!(host.cancel(&owner, "edited-eof").is_err());
+    no_connections(&listener);
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
+    eprintln!("edited LF/Unicode request body fully read, then loopback TLS disconnected without HTTP response: one POST, uncertain outcome, old ticket denied, no retry");
 }
 
 #[test]
