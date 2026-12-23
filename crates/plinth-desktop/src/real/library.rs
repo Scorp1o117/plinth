@@ -1490,17 +1490,33 @@ fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PreviewTopLevelObservation {
     file_count: usize,
-    /// Part count of exactly one complete, unambiguous standard split GGUF group by file name.
-    /// Only the count is retained: no file names or paths are returned, file contents are not
-    /// read or verified, and registration is never inferred.
+    /// Part count of one continuously numbered standard split GGUF name sequence by file name.
+    /// Only the count is retained: no file names or paths are returned, contents and model or
+    /// companion roles are not read or verified, and registration is never inferred.
     standard_split_parts: Option<u32>,
 }
 
-/// Filename-only recognition of exactly one complete, unambiguous standard multi-part GGUF
-/// group. Reuses the existing standard shard parser. Returns only the part count (>= 2), never
-/// names or paths. Any other top-level weight/companion/sidecar name, multiple groups,
-/// missing/duplicate/case/total conflicts, a one-part `-00001-of-00001` name or an unsafe name
-/// falls back to None. No model content is read and no registration is inferred.
+/// Whether `name` is a part spelling the actual split resolver can select for this parsed part.
+/// Mirrors the opener's plain expected, unique `.gguf`-extension-case, and downloader-renamed
+/// rules without an extra directory lookup. The expected stem check enforces the exact
+/// five-digit numeric positions (`parse_shard_name` itself accepts a leading `+`).
+fn preview_standard_part_name_is_selectable(name: &str, parsed: &plinth_core::shard::ShardName) -> bool {
+    let Some(expected_stem) = parsed.expected.strip_suffix(".gguf") else {
+        return false;
+    };
+    if parsed.renamed {
+        return name.starts_with(expected_stem);
+    }
+    name == parsed.expected || plinth_engines::extension_case_variant(name, &parsed.expected)
+}
+
+/// Filename-numbering continuity check for one standard multi-part GGUF name sequence. Reuses
+/// the existing standard parser and the opener's selectable-name rules; returns only the part
+/// count (>= 2), never names or paths. Parsed but unselectable spellings (for example an
+/// unrenamed `+0002` decoy) are ignored like the opener ignores them, while unrelated weight,
+/// companion/sidecar, multiple-group, missing/duplicate/case/total conflict, one-part or unsafe
+/// names fall back to None. This is continuity of file names only: contents and model/companion
+/// roles are not verified, and split-style companion names are deliberately not gated by name.
 fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
     struct Group {
         bases: std::collections::BTreeSet<String>,
@@ -1508,6 +1524,7 @@ fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
         parts: std::collections::BTreeMap<u32, usize>,
     }
     let mut groups: std::collections::BTreeMap<String, Group> = std::collections::BTreeMap::new();
+    let mut invalid_parsed_bases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut saw_standard = false;
     for name in names {
         if name.is_empty()
@@ -1522,6 +1539,13 @@ fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
         if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
             if parsed.total < 2 {
                 return None;
+            }
+            if !preview_standard_part_name_is_selectable(name, &parsed) {
+                // Parsed only because the parser accepts lenient spellings (for example a
+                // leading `+`). Do not count it as a part; keep its base so an unrelated
+                // such `.gguf` still makes filename-only grouping ambiguous.
+                invalid_parsed_bases.insert(parsed.base.to_ascii_lowercase());
+                continue;
             }
             saw_standard = true;
             let group = groups.entry(parsed.base.to_ascii_lowercase()).or_insert_with(|| Group {
@@ -1544,6 +1568,9 @@ fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
         }
     }
     if !saw_standard || groups.len() != 1 {
+        return None;
+    }
+    if invalid_parsed_bases.iter().any(|base| !groups.contains_key(base)) {
         return None;
     }
     let (_, group) = groups.into_iter().next()?;
@@ -1573,10 +1600,11 @@ fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
 /// cap, no top-level link/reparse point is present, and at least one top-level regular file exists.
 /// Subdirectories (including revision and nested companion folders) are skipped without being
 /// entered; top-level companion files are ordinary files and are counted. `standard_split_parts`
-/// is filled only from the same traversal's direct names when there is exactly one complete,
-/// unambiguous standard split group and no other top-level weight/companion/sidecar ambiguity.
-/// No content is opened/hashed, no names or paths are returned, and no model count or registration
-/// inference is made.
+/// is filled only from the same traversal's direct names when they are continuously numbered
+/// for one standard split sequence using selectable spellings and no other top-level weight/
+/// companion/sidecar ambiguity. This is filename-numbering continuity only (no content or model/
+/// companion-role verification and no name-based companion gate). No content is opened/hashed,
+/// no names or paths are returned, and no model count or registration inference is made.
 fn preview_local_model_top_level(requested: &Path, src: &Path, root: &Path) -> Option<PreviewTopLevelObservation> {
     let raw_models = root.join("models");
     let raw_local = raw_models.join("local");
@@ -3687,8 +3715,9 @@ mod tests {
             assert!(link_target.join("outside.bin").is_file());
         }
 
-        // Existing count observation stays for grouping fallbacks; a complete standard split group
-        // is reported only as a parts count, with no names, paths, content reads or registration.
+        // Existing count observation stays for grouping fallbacks; continuous standard split
+        // numbering is reported only as a parts count, with no names, paths, content/model-role
+        // reads, registration inference or name-based companion gate.
         let selected_observation = preview_local_model_top_level(&selected, &src, &root).unwrap();
         assert_eq!(selected_observation.file_count, 2);
         assert_eq!(selected_observation.standard_split_parts, None, "incomplete group plus mmproj falls back");
@@ -3730,6 +3759,57 @@ mod tests {
         assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Gamma-00001-of-00002.gguf"]), None, "complete plus incomplete group falls back");
         assert_eq!(split_hint(&["One-00001-of-00001.gguf"]), None, "one-part shard name falls back");
         assert_eq!(split_hint(&["nested/Model-00001-of-00002.gguf"]), None, "unsafe direct name falls back");
+
+        // Strict numeric positions / actual selection rule: parser-accepted unrenamed `+` forms
+        // are ignored like the opener ignores them and cannot complete a group.
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002.GGUF"]), None, "unrenamed +0002 decoy cannot complete a group");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-00002-of-00002.GGUF", "Set-Plus-+0002-of-00002.GGUF"]), Some(2), "valid .GGUF sibling completes while +0002 decoy is ignored like the opener");
+        assert_eq!(split_hint(&["Set-Plus-+0001-of-00002.gguf", "Set-Plus-00002-of-00002.gguf"]), None, "leading + part 1 is not selectable");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002-2.gguf"]), None, "strict numeric positions reject +0002 even with a downloader suffix");
+
+        // Split-style companion names remain filename numbering continuity only (no main-model
+        // claim and no mmproj/MTP/PLE filename gate). Existing name-based weight classification
+        // differs and header-aware roles (not names) decide real model vs companion elsewhere.
+        for (first, second, weight_by_name) in [
+            ("mmproj-F16-00001-of-00002.gguf", "mmproj-F16-00002-of-00002.gguf", false),
+            ("Qwen3.8-27B-MTP-Q8_0-00001-of-00002.gguf", "Qwen3.8-27B-MTP-Q8_0-00002-of-00002.gguf", false),
+            ("Qwen4-35B-A3B-PLE-Q4-00001-of-00002.gguf", "Qwen4-35B-A3B-PLE-Q4-00002-of-00002.gguf", true),
+        ] {
+            assert_eq!(split_hint(&[first, second]), Some(2), "filename numbering continuity only; no name gate for {first}");
+            assert_eq!(plinth_runtime::library::is_weight_file(first), weight_by_name, "existing weight/companion name boundary for {first}");
+        }
+        assert!(!plinth_runtime::library::is_weight_file("Qwen4-35B-A3B-PLE-Q4.gguf"), "exact PLE sidecar name stays distinct from split-style PLE names");
+
+        // Duplicate plain + downloader-renamed copy: the opener picks the plain part while the
+        // filename hint conservatively falls back and the existing #590 count is preserved.
+        let dup_dir = root.join("models").join("local").join("DuplicateSample");
+        write(&dup_dir.join("Model-00001-of-00002.gguf"), b"one");
+        write(&dup_dir.join("Model-00002-of-00002.gguf"), b"two");
+        write(&dup_dir.join("Model-00002-of-00002-2.gguf"), b"two copy");
+        assert_eq!(split_part_file(&dup_dir, "Model", 2, 2), Some(dup_dir.join("Model-00002-of-00002.gguf")), "opener prefers plain while hint stays conservative");
+
+        // Non-Unicode ordinary file keeps existing #590 `to_str()?` fallback (no new false hint).
+        #[cfg(any(windows, unix))]
+        {
+            use std::ffi::OsString;
+            #[cfg(windows)]
+            let bad_name = {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(&[0xD800])
+            };
+            #[cfg(unix)]
+            let bad_name = {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(vec![0xFF])
+            };
+            let bad_dir = root.join("models").join("local").join("BadNameSample");
+            write(&bad_dir.join("Model-00001-of-00002.gguf"), b"one");
+            write(&bad_dir.join("Model-00002-of-00002.gguf"), b"two");
+            let bad_src = plinth_runtime::library::canonical_import_source(&bad_dir).unwrap();
+            assert_eq!(preview_local_model_top_level(&bad_dir, &bad_src, &root).unwrap().standard_split_parts, Some(2));
+            write(&bad_dir.join(bad_name), b"x");
+            assert!(preview_local_model_top_level(&bad_dir, &bad_src, &root).is_none(), "non-Unicode ordinary file keeps existing #590 count fallback");
+        }
 
         let over_split = root.join("models").join("local").join("OverSplit");
         write(&over_split.join("Model-00001-of-00002.gguf"), b"one");
