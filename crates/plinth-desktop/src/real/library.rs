@@ -3673,7 +3673,72 @@ mod tests {
             drop(root_junction);
             assert!(std::fs::symlink_metadata(&root_link).is_err());
             assert!(real_root.join("models").join("local").join("Model").join("direct.gguf").is_file());
+
+            let link_model = root.join("models").join("local").join("TopLevelLink");
+            write(&link_model.join("Model-00001-of-00002.gguf"), b"one");
+            write(&link_model.join("Model-00002-of-00002.gguf"), b"two");
+            let link_target = d.path().join("top-level-link-target");
+            write(&link_target.join("outside.bin"), b"outside");
+            let escaping = test_junction(&link_model.join("escape"), &link_target);
+            let link_src = plinth_runtime::library::canonical_import_source(&link_model).unwrap();
+            assert!(preview_local_model_top_level(&link_model, &link_src, &root).is_none(), "top-level link falls back");
+            drop(escaping);
+            assert!(std::fs::symlink_metadata(&link_model.join("escape")).is_err());
+            assert!(link_target.join("outside.bin").is_file());
         }
+
+        // Existing count observation stays for grouping fallbacks; a complete standard split group
+        // is reported only as a parts count, with no names, paths, content reads or registration.
+        let selected_observation = preview_local_model_top_level(&selected, &src, &root).unwrap();
+        assert_eq!(selected_observation.file_count, 2);
+        assert_eq!(selected_observation.standard_split_parts, None, "incomplete group plus mmproj falls back");
+
+        let complete = root.join("models").join("local").join("StandardComplete");
+        write(&complete.join("Model-00001-of-00002.gguf"), b"one");
+        write(&complete.join("Model-00002-of-00002.gguf"), b"two");
+        write(&complete.join("config.json"), b"{}");
+        write(&complete.join("imported").join("plinth.manifest.json"), b"manifest");
+        write(&complete.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let complete_src = plinth_runtime::library::canonical_import_source(&complete).unwrap();
+        let observation = preview_local_model_top_level(&complete, &complete_src, &root).unwrap();
+        assert_eq!(observation.file_count, 3);
+        assert_eq!(observation.standard_split_parts, Some(2));
+        let debug = format!("{observation:?}");
+        for forbidden in [
+            root.to_string_lossy().into_owned(),
+            complete.to_string_lossy().into_owned(),
+            "Model-00001".to_string(),
+            "plinth.manifest".to_string(),
+            "registered".to_string(),
+        ] {
+            assert!(!debug.contains(forbidden.as_str()), "observation must not leak names/paths or registration: {debug}");
+        }
+
+        let split_hint = |names: &[&str]| -> Option<u32> {
+            preview_single_complete_standard_split(&names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "config.json"]), Some(2));
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), Some(2), "unique renamed part is accepted by the parser");
+        assert_eq!(split_hint(&["Model-00001-of-00003.gguf"]), None, "missing shard falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), None, "duplicate part falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf"]), None, "case-conflicting base falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00003.gguf"]), None, "conflicting totals fall back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "mmproj-F16.gguf"]), None, "projector sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-MTP.gguf"]), None, "draft sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Other.gguf"]), None, "standalone GGUF ambiguity falls back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Beta-00001-of-00002.gguf", "Beta-00002-of-00002.gguf"]), None, "multiple complete groups fall back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Gamma-00001-of-00002.gguf"]), None, "complete plus incomplete group falls back");
+        assert_eq!(split_hint(&["One-00001-of-00001.gguf"]), None, "one-part shard name falls back");
+        assert_eq!(split_hint(&["nested/Model-00001-of-00002.gguf"]), None, "unsafe direct name falls back");
+
+        let over_split = root.join("models").join("local").join("OverSplit");
+        write(&over_split.join("Model-00001-of-00002.gguf"), b"one");
+        write(&over_split.join("Model-00002-of-00002.gguf"), b"two");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT - 1 {
+            write(&over_split.join(format!("h{i:03}.bin")), b"x");
+        }
+        let over_split_src = plinth_runtime::library::canonical_import_source(&over_split).unwrap();
+        assert!(preview_local_model_top_level(&over_split, &over_split_src, &root).is_none(), "over-limit fallback");
     }
 
     #[test]
