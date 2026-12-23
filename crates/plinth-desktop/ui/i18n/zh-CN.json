@@ -1318,6 +1318,7 @@
   "models.import_storage_referenced": "原地引用：{size}。这些文件仍依赖原目录，请保留原位置。",
   "models.import_storage_refreshed": "已刷新原有模型库条目，没有重复添加。",
   "models.import_storage_unknown": "未返回文件存放结果，请先保留原目录。",
+  "models.import_strata_unknown_companions": "这个 Strata 包可以照原样导入。当前文件夹预览无法确认它需要哪些配套文件，也不会猜测模型族群。尝试运行前请查看该包自己仓库的说明；没有改动或启动任何内容",
   "models.kind_basalt": "Basalt 包",
   "models.kind_gguf": "GGUF",
   "models.kind_safetensors": "Safetensors",

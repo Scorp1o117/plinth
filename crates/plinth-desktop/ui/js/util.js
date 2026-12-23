@@ -341,12 +341,19 @@ export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.to
 
 /** The models a scanned folder holds, one row each: its manifest id, file count, size and format or family. Every row
  *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import. */
+const STRATA_PREVIEW_UNCERTAIN = new Set(['import_strata_companions', 'strata_shape_unsupported']);
+function importWarningText(candidate, warning) {
+  // The folder scan holds names and sizes only, no pack manifest: never infer a family or Qwen4 files from its name.
+  return candidate.format === 'strata' && warning && STRATA_PREVIEW_UNCERTAIN.has(warning.code)
+    ? t('models.import_strata_unknown_companions')
+    : msgText(warning);
+}
 export function candidateRows(cands, selected) {
   return cands.map((c) => {
     const kind = c.companion_only ? t('models.shared_role_vision') : c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
-    // What a native Strata package still lacks (issues #75 and #94): the import is allowed, and the warning names the files
-    // and the folder they belong in, so it is shown on the candidate itself.
-    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(msgText(w))}</span>`).join('');
+    // A native Strata package missing companion files: the import is allowed; the warning is neutral because the
+    // import preview has no manifest content to identify the family (only file names).
+    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(importWarningText(c, w))}</span>`).join('');
     return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${selected.includes(c.id) ? ' checked' : ''}>
       <span class="grow"><span class="t-item mono">${esc(c.id)}</span><span class="t-meta">${th('models.candidate_meta', { files: raw(c.file_count), size: raw(fmtGb(c.size_gb)), kind })}</span>${warns}</span></label></li>`;
   }).join('');
