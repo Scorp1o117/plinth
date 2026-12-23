@@ -85,6 +85,7 @@ jobs:
           cargo test -p plinth-cli --test engine_preview
           cargo test -p plinth-cli --test agent_cli only_the_removal_confirmation_and_bounded_preview_read_stdin
           cargo test -p plinth-cli --bin plinth cli_dry_run_
+          cargo test -p plinth-cli --bin plinth engine_prepare_strata_note_
 
       # It is an integration test, so `--lib` above does not select it, but it is not one of the heavy
       # kind: no engine binary, no model bytes, no port, no network and no GPU. The test writes a few

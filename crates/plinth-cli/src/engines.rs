@@ -1206,6 +1206,23 @@ fn named_build(installed: &[plinth_engines::InstalledBuild], id: EngineId, versi
     }
 }
 
+/// Human-only `engine prepare` note when the existing native model open or plan call already returned one of the four
+/// structured native cause codes. Reads only the returned error's structured code; adds no probe, manifest read,
+/// file-name/message parsing, JSON change or error replacement. The original error is returned unchanged. The preview-only
+/// manifest sentence from the dry-run note is deliberately omitted here: the real prepare chain opens the native package
+/// and may inspect library records/files before this error, so this note does not promise that the whole chain reads no manifest.
+const NATIVE_STRATA_PREPARE_NOTE: &str = "Plinth's preparation check did not pass. This check did not verify the model family or companion relationship; check the model publisher's companion requirements first. The original error is kept below unchanged.";
+
+fn native_strata_prepare_note(json_output: bool, error: &plinth_engines::Error) -> Option<&'static str> {
+    if json_output {
+        return None;
+    }
+    use plinth_core::msg::{Code, HasCode};
+    let code = error.coded().code;
+    matches!(code, Code::StrataPleMissing | Code::StrataTokenizerMissing | Code::StrataShapeUnsupported | Code::StrataSidecarOnly)
+        .then_some(NATIVE_STRATA_PREPARE_NOTE)
+}
+
 /// `plinth engine prepare <gguf> --engine ...`
 fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>, ple_gguf: Option<PathBuf>) -> Res<u8> {
     let id: EngineId = parse_word(&engine)?;
@@ -1219,7 +1236,15 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let a = ad.dynamic();
     // a Strata native pack (`.strata`) is prepared like a GGUF: its tokenizer is a conversion that needs approval
     let model = if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("strata")) {
-        plinth_engines::strata::native_model(&gguf)?
+        match plinth_engines::strata::native_model(&gguf) {
+            Ok(model) => model,
+            Err(e) => {
+                if let Some(note) = native_strata_prepare_note(out::json(), &e) {
+                    out::note(note);
+                }
+                return Err(e.into());
+            }
+        }
     } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
         if id != EngineId::Basalt {
             return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
@@ -1251,7 +1276,15 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
         return Err(missing_error(plinth_core::msg::Coded::new(plinth_core::msg::Code::NoBuild).with("engine", id.as_str()), hint));
     }
     let opts = LaunchOptions { build: named_build(&a.installed(), id, build.as_deref())?, ple_gguf, ..Default::default() };
-    let mut plan = a.plan_for_hardware(&model, &opts, &HardwareFacts::probe_basic())?;
+    let mut plan = match a.plan_for_hardware(&model, &opts, &HardwareFacts::probe_basic()) {
+        Ok(plan) => plan,
+        Err(e) => {
+            if let Some(note) = native_strata_prepare_note(out::json(), &e) {
+                out::note(note);
+            }
+            return Err(e.into());
+        }
+    };
     // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
     // coded warning (also when the converted pack is already there and reused). It never blocks anything.
     let notices: Vec<Coded> = if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
@@ -2669,6 +2702,30 @@ mod tests {
         let text = nothing_can_run(&model, &[(EngineId::Strata, unsupported.clone()), (EngineId::LlamaCpp, Support { level: SupportLevel::Works, ..unsupported })]);
         assert!(text.contains("Nothing on this PC can run m") && text.contains("Strata: needs an NVIDIA graphics card"), "{text}");
         assert!(!text.contains("llama.cpp"), "an engine that is not refused is not in the list: {text}");
+    }
+
+    #[test]
+    fn engine_prepare_strata_note_is_human_only_and_keeps_original_error() {
+        use plinth_core::msg::HasCode;
+        let raw = "The PLE table (raw marker) is missing. Nothing is converted.";
+        for code in [Code::StrataPleMissing, Code::StrataTokenizerMissing, Code::StrataShapeUnsupported, Code::StrataSidecarOnly] {
+            let err = plinth_engines::Error::refused(code, raw, Default::default());
+            let before = (err.to_string(), err.coded());
+            let note = native_strata_prepare_note(false, &err).expect("human prepare note");
+            assert!(note.contains("Plinth's preparation check did not pass"), "{note}");
+            assert!(note.contains("did not verify the model family or companion relationship"), "{note}");
+            assert!(note.contains("check the model publisher's companion requirements first"), "{note}");
+            assert!(note.contains("The original error is kept below unchanged"), "{note}");
+            assert!(!note.contains("pack manifest") && !note.contains("preview") && !note.contains("file name"), "the preview-only manifest/file-name sentence is absent from the prepare note: {note}");
+            assert!(!note.contains("Strata does not accept") && !note.contains("Qwen4"), "{note}");
+            assert_eq!(err.to_string(), before.0, "the original error stays unchanged");
+            assert_eq!(err.coded(), before.1, "structured error code and params stay unchanged");
+            assert_eq!(native_strata_prepare_note(true, &err), None, "JSON output gets no extra note");
+        }
+        let unsupported = plinth_engines::Error::Unsupported("Strata native route raw refusal".into());
+        assert_eq!(native_strata_prepare_note(false, &unsupported), None, "non-native/plain errors never trigger");
+        let text_trap = plinth_engines::Error::Unsupported("StrataPleMissing Qwen4 in English text".into());
+        assert_eq!(native_strata_prepare_note(false, &text_trap), None, "the code gate does not parse error text");
     }
 
     #[test]
