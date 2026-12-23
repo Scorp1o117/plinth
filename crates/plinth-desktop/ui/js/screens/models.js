@@ -446,6 +446,166 @@ function sharedFailureHtml(i) {
   </div></div>`;
 }
 
+const IMPORT_WEIGHT_EXT = /\.(gguf|strata|basalt|ninfer)$/i;
+// Standard lowercase `-NNNNN-of-NNNNN` is what the existing scanner groups together; other
+// split-looking names still count as shard signs for the conservative hint below.
+const IMPORT_SPLIT_KEY = /^(.*?)-(\d{5})-of-(\d{5})(?:[- .(_].*)?$/;
+const SHARD_OFF = /\d+-of-\d+/i;
+const SHARD_WORD = /(^|[-_. ])(part|shard)[-_. ]?\d+($|[-_. ])/i;
+const looksLikeShardStem = (stem) => SHARD_OFF.test(stem) || SHARD_WORD.test(stem);
+const fileBase = (file) => String(file?.name || '').split('/').pop();
+const importWeightKey = (file) => {
+  const raw = typeof file?.name === 'string' ? file.name : '';
+  const base = raw.split('/').pop();
+  if (!base || !IMPORT_WEIGHT_EXT.test(base)) return null;
+  if (file?.kind === 'mmproj' || file?.kind === 'draft' || file?.kind === 'ple') return null;
+  if (/\.gguf$/i.test(base) && /lora/i.test(base)) return null;
+  const stem = base.replace(IMPORT_WEIGHT_EXT, '');
+  if (!looksLikeShardStem(stem)) return `file:${raw}`;
+  const part = stem.match(IMPORT_SPLIT_KEY);
+  return part ? `split:${part[1].toLowerCase()}:${part[3]}` : `shard:${stem.toLowerCase()}`;
+};
+/**
+ * Refine the existing backend mixed_weights hint using only preview metadata already returned.
+ * `kind: 'model'` and a filename do not prove a header-level single model, so this never confirms
+ * independence: it only chooses between a "may be standalone" hint and a conservative shard hint.
+ * Returns null when the data is insufficient, so the caller keeps the fixed generic message.
+ */
+function mixedWeightsHint(candidates) {
+  if (!Array.isArray(candidates) || !candidates.length) return null;
+  const mixed = [];
+  for (const c of candidates) {
+    const files = Array.isArray(c?.files) ? c.files : null;
+    if (!files || !files.length || files.some((f) => !f || typeof f.name !== 'string' || typeof f.kind !== 'string')) return null;
+    const groups = new Set();
+    for (const f of files) {
+      const key = importWeightKey(f);
+      if (key) groups.add(key);
+    }
+    if (groups.size > 1) mixed.push(c);
+  }
+  if (!mixed.length) return null;
+  const mayBeStandaloneGguf = (c) => {
+    if (c.files.some((f) => f.kind === 'mmproj' || f.kind === 'draft' || f.kind === 'ple')) return false;
+    const weights = c.files.filter((f) => IMPORT_WEIGHT_EXT.test(fileBase(f)));
+    if (weights.length < 2) return false;
+    return weights.every((f) => {
+      const base = fileBase(f);
+      const stem = base.replace(/\.gguf$/i, '');
+      return f.kind === 'model' && /\.gguf$/i.test(base) && !/lora/i.test(base) && !looksLikeShardStem(stem);
+    });
+  };
+  return mixed.every(mayBeStandaloneGguf) ? 'models.import_mixed_weights_independent' : 'models.import_mixed_weights_shards';
+}
+
+const STANDARD_SHARD_NAME = /^(.+)-(\d{5})-of-(\d{5})\.gguf$/;
+const MISSING_SHARD_LIMITS = { candidates: 8, files: 256, total: 64, groups: 2, parts: 4, base: 64 };
+/**
+ * Name-only missing shard part numbers for standard canonical `-NNNNN-of-NNNNN.gguf` sequences in
+ * already-returned preview candidates. This only says which parts the preview did not list, never
+ * that files are absent on disk. Returns null when the metadata is insufficient or ambiguous, a
+ * non-canonical shard-like or backslash-path name is present, duplicate part entries or
+ * case-sensitive directory prefixes conflict, the same displayed basename occurs in distinct
+ * preview entries, or output/computation limits would be exceeded; the caller then keeps the
+ * existing generic shard advice.
+ */
+function mixedWeightsMissingShards(candidates) {
+  if (!Array.isArray(candidates) || !candidates.length || candidates.length > MISSING_SHARD_LIMITS.candidates) return null;
+  let scanned = 0;
+  const mixed = [];
+  for (const c of candidates) {
+    const files = Array.isArray(c?.files) ? c.files : null;
+    if (!files || !files.length) return null;
+    scanned += files.length;
+    if (scanned > MISSING_SHARD_LIMITS.files) return null;
+    if (files.some((f) => !f || typeof f.name !== 'string' || typeof f.kind !== 'string')) return null;
+    const groups = new Set();
+    for (const f of files) {
+      const key = importWeightKey(f);
+      if (key) groups.add(key);
+    }
+    if (groups.size > 1) mixed.push(c);
+  }
+  if (!mixed.length) return null;
+  // The single global paragraph has no candidate label: if two preview entries carry the same
+  // displayed canonical shard basename (missing or complete), its detail cannot be attributed to
+  // one entry without guessing. Fall back to the existing generic shard advice instead.
+  const seenBases = new Set();
+  for (const c of candidates) {
+    const basesHere = new Set();
+    for (const f of c.files) {
+      if (f.kind !== 'model' || f.name.includes('\\')) continue;
+      const base = fileBase(f);
+      if (!base || !/\.gguf$/i.test(base) || /lora/i.test(base)) continue;
+      const m = STANDARD_SHARD_NAME.exec(base);
+      if (!m) continue;
+      const baseName = m[1];
+      const part = Number(m[2]);
+      const total = Number(m[3]);
+      if (!baseName || baseName.length > MISSING_SHARD_LIMITS.base || total < 2 || total > MISSING_SHARD_LIMITS.total || part < 1 || part > total) continue;
+      const key = baseName.toLowerCase();
+      if (seenBases.has(key)) return null;
+      basesHere.add(key);
+    }
+    for (const key of basesHere) seenBases.add(key);
+  }
+  const found = [];
+  for (const c of mixed) {
+    const groups = new Map();
+    for (const f of c.files) {
+      if (f.kind !== 'model') continue;
+      const base = fileBase(f);
+      if (!base || !/\.gguf$/i.test(base) || /lora/i.test(base)) continue;
+      if (f.name.includes('\\')) return null;
+      const m = STANDARD_SHARD_NAME.exec(base);
+      if (!m) {
+        // Renamed/uppercase/non-standard shard-like names make the omitted-part list unreliable.
+        if (looksLikeShardStem(base.replace(/\.gguf$/i, ''))) return null;
+        continue;
+      }
+      const baseName = m[1];
+      const part = Number(m[2]);
+      const total = Number(m[3]);
+      if (!baseName || baseName.length > MISSING_SHARD_LIMITS.base || total < 2 || total > MISSING_SHARD_LIMITS.total || part < 1 || part > total) return null;
+      const slash = f.name.lastIndexOf('/');
+      const dir = slash >= 0 ? f.name.slice(0, slash) : '';
+      const key = baseName.toLowerCase();
+      let g = groups.get(key);
+      if (!g) {
+        g = { base: baseName, bases: new Set(), totals: new Set(), dirs: new Set(), partsByTotal: new Map() };
+        groups.set(key, g);
+      }
+      g.bases.add(baseName);
+      g.totals.add(total);
+      g.dirs.add(dir);
+      if (!g.partsByTotal.has(total)) g.partsByTotal.set(total, new Set());
+      const have = g.partsByTotal.get(total);
+      if (have.has(part)) return null;
+      have.add(part);
+    }
+    for (const g of groups.values()) {
+      if (g.bases.size !== 1 || g.totals.size !== 1 || g.dirs.size !== 1) return null;
+      const total = [...g.totals][0];
+      const have = g.partsByTotal.get(total);
+      const missing = [];
+      for (let p = 1; p <= total; p += 1) if (!have.has(p)) missing.push(p);
+      if (!missing.length) continue;
+      if (missing.length > MISSING_SHARD_LIMITS.parts) return null;
+      found.push({ base: g.base, parts: missing, total });
+      if (found.length > MISSING_SHARD_LIMITS.groups) return null;
+    }
+  }
+  if (!found.length) return null;
+  found.sort((a, b) => {
+    const ak = a.base.toLowerCase();
+    const bk = b.base.toLowerCase();
+    if (ak !== bk) return ak < bk ? -1 : 1;
+    if (a.total !== b.total) return a.total - b.total;
+    return a.base < b.base ? -1 : a.base > b.base ? 1 : 0;
+  });
+  return found;
+}
+
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
@@ -453,20 +613,52 @@ function importHtml() {
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
-  const folderHint = hasMixedWeights ? 'models.import_mixed_weights'
+  const folderHint = hasMixedWeights ? (mixedWeightsHint(i?.candidates) || 'models.import_mixed_weights')
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
+  const insideLibraryHint = i?.source_inside_library === true && !i.added && !i.error && !i.conflict;
+  const topLevelSignal = i?.local_model_top_level;
+  const topLevelHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level', { files: raw(topLevelSignal.file_count) })
+    : null;
+  const standardSplitParts = topLevelSignal?.standard_split_parts;
+  const standardSplitHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && Number.isInteger(standardSplitParts)
+    && standardSplitParts >= 2
+    && standardSplitParts <= topLevelSignal.file_count
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level_standard_split', { parts: raw(standardSplitParts) })
+    : null;
+  const missingShardGroups = hasMixedWeights && folderHint === 'models.import_mixed_weights_shards' && !i?.added && !i?.error && !i?.conflict
+    ? mixedWeightsMissingShards(i?.candidates) : null;
+  const missingShardHint = missingShardGroups
+    ? t('models.import_mixed_weights_missing_shards', {
+        groups: missingShardGroups.map((g) => th('models.import_mixed_weights_missing_group', { base: g.base, parts: g.parts.map(String), total: g.total })).join(t('sep.list')),
+      })
+    : null;
   const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
+    <p class="t-meta" id="import-folder-guidance">${t('models.import_folder_guidance')}</p>
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
+    ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
+    ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}
+    ${standardSplitHint ? `<p class="t-meta" id="import-local-model-standard-split-hint" role="status">${ico('info', true)} ${standardSplitHint}</p>` : ''}
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
       <div class="acts-row"><p class="t-item">${totalLabel}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
         ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
+      ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
       <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}

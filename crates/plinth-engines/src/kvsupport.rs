@@ -6,16 +6,19 @@
 //! said (`Unknown`) and the request still goes out; what it can prove against the request is the only thing that
 //! changes the word, and there is exactly one such rule today:
 //!
-//! * `nvfp4` and `kv-resident` together. Basalt's own documentation (`docs/configuration/index.md`) says `nvfp4` runs
-//!   "on one card and not with `kv-resident`", and its dense stack refuses the pair
+//! * `nvfp4` and `kv-resident` together. In the Basalt v0.7.1 guide checked by Plinth (`docs/configuration/index.md`)
+//!   `nvfp4` runs "on one card and not with `kv-resident`", and its dense stack refuses the pair
 //!   (`src/dense/model.cpp`: "`--kv nvfp4` needs 256-wide heads, the int8 buffers (kv_int8) and every cell on the card
-//!   (no `--kv-resident`)"). Plinth writes no `kv-resident` key at all, so this only fires if a launch ever carries
-//!   one; the guard is here so that combination is never written silently.
+//!   (no `--kv-resident`)"). Upstream v0.10.0 documents `nvfp4` sharing windows with `kv-resident`, but Plinth's guard
+//!   is unchanged here (behavior change out of scope); Plinth writes no `kv-resident` key at all, so this only fires
+//!   if a launch ever carries one; the guard is here so that combination is never written silently.
 //!
 //! Everything else is a **note**, in the order a person reads it: the engine's own words about what is measured, what
 //! this build says about itself, what the pack's own metadata states, how many cards the launch names, and what the
-//! format does to concurrency. Nothing here promises speed or quality, and nothing here is a version, model-name or
-//! digest list: the facts are read from the actual build, the actual pack and the actual launch.
+//! format does to concurrency. Nothing here promises speed or quality. The evidence copy separates the Basalt v0.7.1
+//! guide/build checked by Plinth (nvfp4 was not measured by Plinth) from upstream v0.10.0 documentation and makes no
+//! claim for any other imported build; this uses the existing `build_version` fact only to choose the copy, never the
+//! word or the decision. The rest of the facts are read from the actual build, the actual pack and the actual launch.
 //!
 //! The facts are the caller's; a fact the caller could not read is [`Evidence::Unknown`] and is reported as unknown,
 //! never as a "no".
@@ -48,6 +51,28 @@ impl<T> Default for Evidence<T> {
     /// Nothing read is the honest default: a fact nobody asked for is unknown, never a "no".
     fn default() -> Self {
         Evidence::Unknown
+    }
+}
+
+/// The only upstream release whose KV evidence is cited in the copy (import-compat/REPORT.md: v0.10.0 configuration
+/// docs, Qwen4 guide and `kv_batch.hpp`). Exact match only: no other version is assumed to share its behavior.
+const UPSTREAM_KV_EVIDENCE_VERSION: &str = "v0.10.0";
+
+/// Which source an evidence note names: the Basalt v0.7.1 guide/build checked by Plinth, upstream v0.10.0
+/// documentation, or a build for which Plinth has no evidence. This selects copy only; it never changes `word` or
+/// `applied`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvEvidence {
+    Checked071,
+    UpstreamV010,
+    Other,
+}
+
+fn kv_evidence(facts: &Facts) -> KvEvidence {
+    match facts.build_version.as_deref() {
+        Some(version) if version == crate::assets::BASALT_RELEASE_VERSION => KvEvidence::Checked071,
+        Some(UPSTREAM_KV_EVIDENCE_VERSION) => KvEvidence::UpstreamV010,
+        _ => KvEvidence::Other,
     }
 }
 
@@ -169,24 +194,62 @@ pub fn decide(engine: EngineId, requested: Option<CacheType>, facts: &Facts) -> 
 
 fn basalt(requested: CacheType, facts: &Facts, default: &'static str) -> Decision {
     let mut notes = Vec::new();
-    // The one rule that changes the word: the engine refuses `nvfp4` together with `kv-resident`.
+    let evidence = kv_evidence(facts);
+    // The one rule that changes the word: Plinth's guard for the Basalt v0.7.1 guide/build "not with kv-resident"
+    // rule. Upstream v0.10.0 documents the pair as supported, but changing this guard would be a behavior change; the
+    // copy says which evidence applies and that Plinth still writes fp16.
     if requested == CacheType::Nvfp4 && facts.kv_resident {
-        notes.push(Note::new(
-            "params.kv_note.kv_resident_conflict",
-            "nvfp4 and kv-resident cannot run together: Basalt documents nvfp4 as \"on one card and not with kv-resident\" and its engine refuses the pair. This launch carries kv-resident, so Plinth writes fp16 instead and leaves the engine's own default to run.",
-        ));
+        let (key, text) = match evidence {
+            KvEvidence::Checked071 => (
+                "params.kv_note.kv_resident_conflict",
+                "This launch carries kv-resident. Plinth checked the Basalt v0.7.1 guide/build: nvfp4 cannot run with kv-resident there, so Plinth writes fp16 for this launch. Plinth itself does not write kv-resident.".to_string(),
+            ),
+            KvEvidence::UpstreamV010 => (
+                "params.kv_note.kv_resident_conflict_v010",
+                "This launch carries kv-resident. Upstream Basalt v0.10.0 documents nvfp4 sharing windows with kv-resident (resident or streamed), but Plinth writes fp16 for this launch because it carries kv-resident. Plinth has not tested this imported build and does not write kv-resident itself.".to_string(),
+            ),
+            KvEvidence::Other => (
+                "params.kv_note.kv_resident_conflict_other",
+                "This launch carries kv-resident. Plinth checked only the Basalt v0.7.1 guide/build and has no evidence for this build on nvfp4 with kv-resident; it writes fp16 for this launch. Plinth itself does not write kv-resident.".to_string(),
+            ),
+        };
+        notes.push(Note::new(key, text));
         return Decision { word: Some(default), applied: None, notes };
     }
     if requested == CacheType::Nvfp4 {
-        notes.push(Note::new(
-            "params.kv_note.unmeasured",
-            "Basalt's own guide for Qwen4-35B-A3B says nvfp4 is accepted \"as on Flash-Next\" and is not measured on that model; only fp16 and int8 are measured there. Plinth passes it as the engine's own word and promises nothing about speed, memory or answer quality.",
-        ));
-        notes.push(Note::new(
-            "params.kv_note.no_batch_kernels",
-            "nvfp4 has no batch attention kernels in this engine (src/models/qwen4exp/cli/kv_batch.hpp): requests take turns on single windows instead of running together, so several requests at once behave differently from fp16 or int8. Nothing is refused.",
-        ));
-        notes.push(concurrency_note(facts));
+        match evidence {
+            KvEvidence::Checked071 => {
+                notes.push(Note::new(
+                    "params.kv_note.unmeasured",
+                    "Plinth checked the Basalt v0.7.1 guide/build for Qwen4-35B-A3B: nvfp4 is accepted but was not measured on that model, and Plinth has not measured nvfp4; only fp16 and int8 were measured there. It passes nvfp4 as the engine's word; speed, memory and answer quality are not promised.",
+                ));
+                notes.push(Note::new(
+                    "params.kv_note.no_batch_kernels",
+                    "Plinth checked the Basalt v0.7.1 guide/build: nvfp4 has no batch attention kernels for Qwen4-35B-A3B, so requests take turns on single windows. Nothing is refused; nvfp4 is passed as the engine's word.",
+                ));
+            }
+            KvEvidence::UpstreamV010 => {
+                notes.push(Note::new(
+                    "params.kv_note.unmeasured_v010",
+                    "Upstream Basalt v0.10.0 lists fp16, int8 and nvfp4 as measured KV formats for Qwen4-35B-A3B (nvfp4 is opt-in). Plinth has not tested this imported build and passes nvfp4 as the engine's word; upstream documentation is not a support promise.",
+                ));
+                notes.push(Note::new(
+                    "params.kv_note.no_batch_kernels_v010",
+                    "Upstream Basalt v0.10.0 lists nvfp4 among Qwen4-35B-A3B's batch attention kernel formats (resident or streamed with kv-resident) and reports multi-slot measurements for it. Plinth has not tested this imported build; nothing is refused, and the engine decides at load.",
+                ));
+            }
+            KvEvidence::Other => {
+                notes.push(Note::new(
+                    "params.kv_note.unmeasured_other",
+                    "Plinth checked only the Basalt v0.7.1 guide/build, has not measured nvfp4, and has no KV evidence for this build. It passes nvfp4 as the engine's word; the engine decides at load, and this does not claim nvfp4 is measured or supported here.",
+                ));
+                notes.push(Note::new(
+                    "params.kv_note.no_batch_kernels_other",
+                    "Plinth checked only the Basalt v0.7.1 guide/build for batch attention kernels and has no evidence for this build. Nothing is refused; nvfp4 is passed as the engine's word, and the engine decides at load.",
+                ));
+            }
+        }
+        notes.push(concurrency_note(facts, evidence));
         notes.push(head_width_note(facts));
         notes.push(build_note(facts));
     } else if requested != CacheType::F16 {
@@ -207,19 +270,43 @@ fn basalt(requested: CacheType, facts: &Facts, default: &'static str) -> Decisio
     Decision { word: Some(requested.strata_word()), applied: Some(requested), notes }
 }
 
-fn concurrency_note(facts: &Facts) -> Note {
-    match facts.cards {
-        Evidence::Known(1) => Note::new(
+fn concurrency_note(facts: &Facts, evidence: KvEvidence) -> Note {
+    match (evidence, facts.cards) {
+        (KvEvidence::Checked071, Evidence::Known(1)) => Note::new(
             "params.kv_note.one_card",
-            "Basalt's config names one graphics card, which is what nvfp4 documents (\"on one card\"); every other card stays idle.",
+            "Plinth's config names one graphics card for this launch. Plinth checked the Basalt v0.7.1 guide/build for Qwen4-35B-A3B: nvfp4 is documented as on one card only; Plinth does not check other GPUs.",
         ),
-        Evidence::Known(n) => Note::new(
+        (KvEvidence::UpstreamV010, Evidence::Known(1)) => Note::new(
+            "params.kv_note.one_card_v010",
+            "Plinth's config names one graphics card for this launch and does not check other GPUs. Upstream Basalt v0.10.0 documents peer/split multi-card operation for Qwen4-35B-A3B and states no one-card limit for nvfp4; Plinth has not tested this imported build.",
+        ),
+        (KvEvidence::Other, Evidence::Known(1)) => Note::new(
+            "params.kv_note.one_card_other",
+            "Plinth's config names one graphics card for this launch and does not check other GPUs. Plinth checked only the Basalt v0.7.1 guide/build and makes no nvfp4 card-count claim for this build; the engine decides at load.",
+        ),
+        (KvEvidence::Checked071, Evidence::Known(n)) => Note::new(
             "params.kv_note.more_than_one_card",
-            format!("This launch names {n} cards, and Basalt documents nvfp4 for one card only. Plinth passes the request on; Basalt decides at load and its own message is kept."),
+            format!("This launch names {n} cards. Plinth checked the Basalt v0.7.1 guide/build for Qwen4-35B-A3B: nvfp4 is documented as on one card only; Plinth passes the request on and Basalt decides at load."),
         ),
-        Evidence::Unknown => Note::new(
+        (KvEvidence::UpstreamV010, Evidence::Known(n)) => Note::new(
+            "params.kv_note.more_than_one_card_v010",
+            format!("This launch names {n} cards. Upstream Basalt v0.10.0 documents peer/split multi-card operation for Qwen4-35B-A3B with no one-card nvfp4 limit; Plinth has not tested this imported build, passes the request on, and keeps the engine's own message at load."),
+        ),
+        (KvEvidence::Other, Evidence::Known(n)) => Note::new(
+            "params.kv_note.more_than_one_card_other",
+            format!("This launch names {n} cards. Plinth checked only the Basalt v0.7.1 guide/build and makes no nvfp4 card-count claim for this build; it passes the request on and keeps the engine's own message at load."),
+        ),
+        (KvEvidence::Checked071, Evidence::Unknown) => Note::new(
             "params.kv_note.cards_unknown",
-            "Plinth could not say how many cards this launch names. Basalt documents nvfp4 for one card only; the engine decides at load.",
+            "Plinth could not tell how many cards this launch names. Plinth checked the Basalt v0.7.1 guide/build for Qwen4-35B-A3B: nvfp4 is documented as on one card only; the engine decides at load.",
+        ),
+        (KvEvidence::UpstreamV010, Evidence::Unknown) => Note::new(
+            "params.kv_note.cards_unknown_v010",
+            "Plinth could not tell how many cards this launch names. Upstream Basalt v0.10.0 documents peer/split multi-card operation for Qwen4-35B-A3B with no one-card nvfp4 limit; Plinth has not tested this imported build, and the engine decides at load.",
+        ),
+        (KvEvidence::Other, Evidence::Unknown) => Note::new(
+            "params.kv_note.cards_unknown_other",
+            "Plinth could not tell how many cards this launch names. Plinth checked only the Basalt v0.7.1 guide/build and makes no nvfp4 card-count claim for this build; the engine decides at load.",
         ),
     }
 }
@@ -352,7 +439,7 @@ mod tests {
         assert_eq!(d.word, Some("nvfp4"));
         let keys: Vec<&str> = d.notes.iter().map(|n| n.key).collect();
         assert!(keys.contains(&"params.kv_note.build_unknown"));
-        assert!(keys.contains(&"params.kv_note.cards_unknown"));
+        assert!(keys.contains(&"params.kv_note.cards_unknown_other"));
         assert!(keys.contains(&"params.kv_note.head_width_unknown"));
     }
 
@@ -397,6 +484,115 @@ mod tests {
         let d = decide(EngineId::Basalt, Some(CacheType::F16), &facts());
         assert_eq!(d.notes.len(), 1);
         assert_eq!(d.notes[0].key, "params.kv_note.requested_not_reported");
+    }
+
+    #[test]
+    fn kv_evidence_copy_distinguishes_checked_v071_from_upstream_v010_and_other_builds() {
+        let no_decision_change = |f: &Facts| {
+            let d = decide(EngineId::Basalt, Some(CacheType::Nvfp4), f);
+            assert_eq!((d.word, d.applied), (Some("nvfp4"), Some(CacheType::Nvfp4)));
+            d
+        };
+        let d071 = no_decision_change(&facts());
+        let k071: Vec<&str> = d071.notes.iter().map(|n| n.key).collect();
+        assert!(k071.contains(&"params.kv_note.unmeasured"));
+        assert!(k071.contains(&"params.kv_note.no_batch_kernels"));
+        assert!(k071.contains(&"params.kv_note.one_card"));
+        let t071 = d071.sentences().join("\n");
+        assert!(t071.contains("Plinth checked the Basalt v0.7.1 guide") && t071.contains("has not measured nvfp4") && t071.contains("not measured") && t071.contains("take turns"), "{t071}");
+        assert!(t071.contains("does not check other GPUs"), "{t071}");
+        assert!(!t071.contains("Upstream Basalt v0.10.0") && !t071.contains("stays idle") && !t071.contains("verified nvfp4"), "{t071}");
+
+        let f010 = Facts { build_version: Some("v0.10.0".into()), ..facts() };
+        let d010 = no_decision_change(&f010);
+        let k010: Vec<&str> = d010.notes.iter().map(|n| n.key).collect();
+        assert!(k010.contains(&"params.kv_note.unmeasured_v010"));
+        assert!(k010.contains(&"params.kv_note.no_batch_kernels_v010"));
+        assert!(k010.contains(&"params.kv_note.one_card_v010"));
+        assert!(!k010.contains(&"params.kv_note.unmeasured") && !k010.contains(&"params.kv_note.no_batch_kernels") && !k010.contains(&"params.kv_note.one_card"));
+        let t010 = d010.sentences().join("\n");
+        assert!(t010.contains("Upstream Basalt v0.10.0") && t010.contains("measured KV formats") && t010.contains("batch attention kernel formats"), "{t010}");
+        assert!(t010.contains("Plinth has not tested this imported build") && t010.contains("upstream documentation is not a support promise"), "{t010}");
+        assert!(t010.contains("peer/split multi-card") && t010.contains("no one-card limit for nvfp4"), "{t010}");
+        assert!(!t010.contains("has no batch attention kernels") && !t010.contains("documents nvfp4 for one card only") && !t010.contains("was not measured on that model") && !t010.contains("stays idle") && !t010.contains("not changing"), "{t010}");
+        assert_eq!(options(EngineId::Basalt, &f010), ["nvfp4"], "options are unchanged");
+
+        // Other/unreadable builds explain this request and the unknown boundary only.
+        for version in [Some("v0.7.2"), Some("v0.11.0"), None] {
+            let f = Facts { build_version: version.map(str::to_string), ..facts() };
+            let d = no_decision_change(&f);
+            let keys: Vec<&str> = d.notes.iter().map(|n| n.key).collect();
+            assert!(keys.contains(&"params.kv_note.unmeasured_other") && keys.contains(&"params.kv_note.no_batch_kernels_other") && keys.contains(&"params.kv_note.one_card_other"), "{version:?} {keys:?}");
+            let text = d.sentences().join("\n");
+            assert!(text.contains("checked only the Basalt v0.7.1 guide/build") && text.contains("has not measured nvfp4") && text.contains("has no KV evidence for this build") && text.contains("does not claim nvfp4 is measured or supported here"), "{version:?} {text}");
+            assert!(text.contains("does not check other GPUs"), "{version:?} {text}");
+            assert!(!text.contains("Upstream Basalt v0.10.0") && !text.contains("has no batch attention kernels") && !text.contains("documents nvfp4 for one card only") && !text.contains("verified nvfp4") && !text.contains("has verified") && !text.contains("stays idle"), "{version:?} {text}");
+        }
+
+        // Card-count branches exist in the judge even though the current Basalt writer always names one card.
+        let f010_2 = Facts { build_version: Some("v0.10.0".into()), cards: Evidence::Known(2), ..facts() };
+        let d = no_decision_change(&f010_2);
+        assert!(d.notes.iter().any(|n| n.key == "params.kv_note.more_than_one_card_v010" && n.text.contains("2 cards") && n.text.contains("peer/split") && n.text.contains("Plinth has not tested this imported build")));
+        let f010_unknown = Facts { build_version: Some("v0.10.0".into()), cards: Evidence::Unknown, ..facts() };
+        let d = no_decision_change(&f010_unknown);
+        assert!(d.notes.iter().any(|n| n.key == "params.kv_note.cards_unknown_v010" && n.text.contains("peer/split") && n.text.contains("Plinth has not tested this imported build")));
+        let f_other_2 = Facts { build_version: Some("v0.7.2".into()), cards: Evidence::Known(2), ..facts() };
+        let d = no_decision_change(&f_other_2);
+        assert!(d.notes.iter().any(|n| n.key == "params.kv_note.more_than_one_card_other" && n.text.contains("2 cards") && n.text.contains("checked only the Basalt v0.7.1 guide/build") && n.text.contains("makes no nvfp4 card-count claim") && !n.text.contains("verified nvfp4") && !n.text.contains("has verified") && !n.text.contains("stays idle") && !n.text.contains("v0.10.0")), "{:?}", d.notes);
+        let f_other_unknown = Facts { build_version: Some("v0.7.2".into()), cards: Evidence::Unknown, ..facts() };
+        let d = no_decision_change(&f_other_unknown);
+        assert!(d.notes.iter().any(|n| n.key == "params.kv_note.cards_unknown_other" && n.text.contains("checked only the Basalt v0.7.1 guide/build") && n.text.contains("makes no nvfp4 card-count claim") && !n.text.contains("verified nvfp4") && !n.text.contains("has verified") && !n.text.contains("stays idle") && !n.text.contains("v0.10.0")), "{:?}", d.notes);
+
+        // The latent kv-resident guard keeps its decision (fp16, applied None) on every version; only the evidence copy differs.
+        for (version, expected_key) in [("v0.7.1", "params.kv_note.kv_resident_conflict"), ("v0.10.0", "params.kv_note.kv_resident_conflict_v010"), ("v0.7.2", "params.kv_note.kv_resident_conflict_other")] {
+            let f = Facts { build_version: Some(version.into()), kv_resident: true, ..facts() };
+            let d = decide(EngineId::Basalt, Some(CacheType::Nvfp4), &f);
+            assert_eq!((d.word, d.applied), (Some("fp16"), None), "{version}");
+            assert_eq!(d.notes.len(), 1, "{version}");
+            assert_eq!(d.notes[0].key, expected_key, "{version}");
+        }
+        let f010_res = Facts { build_version: Some("v0.10.0".into()), kv_resident: true, ..facts() };
+        let t = decide(EngineId::Basalt, Some(CacheType::Nvfp4), &f010_res).sentences().join("\n");
+        assert!(t.contains("Upstream Basalt v0.10.0 documents nvfp4 sharing windows with kv-resident") && t.contains("Plinth writes fp16 for this launch") && t.contains("Plinth has not tested this imported build") && !t.contains("not changing") && !t.contains("guard"), "{t}");
+        let f071_res = Facts { build_version: Some("v0.7.1".into()), kv_resident: true, ..facts() };
+        let t = decide(EngineId::Basalt, Some(CacheType::Nvfp4), &f071_res).sentences().join("\n");
+        assert!(t.contains("Plinth checked the Basalt v0.7.1 guide") && t.contains("writes fp16") && !t.contains("verified nvfp4"), "{t}");
+        let f_other_res = Facts { build_version: Some("v0.7.2".into()), kv_resident: true, ..facts() };
+        let t = decide(EngineId::Basalt, Some(CacheType::Nvfp4), &f_other_res).sentences().join("\n");
+        assert!(t.contains("checked only the Basalt v0.7.1 guide/build") && t.contains("no evidence for this build on nvfp4 with kv-resident") && t.contains("writes fp16 for this launch") && !t.contains("changing behavior"), "{t}");
+
+        // Every user-visible variant of this PR stays free of the old contradictions and development notes.
+        let expected = [
+            "params.kv_note.unmeasured", "params.kv_note.unmeasured_v010", "params.kv_note.unmeasured_other",
+            "params.kv_note.no_batch_kernels", "params.kv_note.no_batch_kernels_v010", "params.kv_note.no_batch_kernels_other",
+            "params.kv_note.one_card", "params.kv_note.one_card_v010", "params.kv_note.one_card_other",
+            "params.kv_note.more_than_one_card", "params.kv_note.more_than_one_card_v010", "params.kv_note.more_than_one_card_other",
+            "params.kv_note.cards_unknown", "params.kv_note.cards_unknown_v010", "params.kv_note.cards_unknown_other",
+            "params.kv_note.kv_resident_conflict", "params.kv_note.kv_resident_conflict_v010", "params.kv_note.kv_resident_conflict_other",
+        ];
+        let forbidden = ["verified nvfp4", "has verified", "stays idle", "every other card", "not changing", "changing behavior", "rather than changing", "not verified"];
+        let mut seen: Vec<&str> = Vec::new();
+        for version in [Some("v0.7.1"), Some("v0.10.0"), Some("v0.7.2"), None] {
+            for cards in [Evidence::Known(1), Evidence::Known(2), Evidence::Unknown] {
+                for kv_resident in [false, true] {
+                    let f = Facts { build_version: version.map(str::to_string), cards, kv_resident, ..facts() };
+                    let d = decide(EngineId::Basalt, Some(CacheType::Nvfp4), &f);
+                    assert!(!d.notes.is_empty());
+                    for n in &d.notes {
+                        if let Some(key) = expected.iter().find(|k| **k == n.key) {
+                            if !seen.contains(key) { seen.push(key); }
+                            for bad in forbidden {
+                                assert!(!n.text.contains(bad), "{} still contains forbidden copy {:?}: {}", n.key, bad, n.text);
+                            }
+                            if version != Some("v0.10.0") {
+                                assert!(!n.text.contains("v0.10.0") && !n.text.contains("Upstream"), "{}: {}", n.key, n.text);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), expected.len(), "all 18 copy variants were exercised: {seen:?}");
     }
 
     #[test]

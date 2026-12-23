@@ -2196,8 +2196,65 @@ mod tests {
         assert_eq!(tree(&dir), before, "reading existing public settings with pending recovery must not change files");
     }
 
+    #[cfg(target_os = "linux")]
+    const REMOVAL_ISOLATION_ENV: &str = "PLINTH_MODELMETA_REMOVAL_CHILD";
+    #[cfg(target_os = "linux")]
+    const REMOVAL_ISOLATION_TEST: &str =
+        "modelmeta::tests::in_place_removal_creates_no_lock_sidecar_and_preserves_a_user_file_with_that_name";
+
+    /// Run the original removal test in a fresh single-threaded test binary process. This follows the
+    /// existing modelmeta child-test convention: another test's concurrent Command::spawn in this
+    /// process cannot inherit this test's shared FileLock fd while the original lock is held/dropped.
+    #[cfg(target_os = "linux")]
+    fn run_original_removal_test_isolated() {
+        let exe = std::env::current_exe().unwrap();
+        let logs = tempfile::tempdir().unwrap();
+        let log_path = logs.path().join("isolated-removal.log");
+        let log = std::fs::File::create(&log_path).unwrap();
+        let err = log.try_clone().unwrap();
+        let mut child = Command::new(exe)
+            .args(["--exact", REMOVAL_ISOLATION_TEST, "--test-threads=1"])
+            .env(REMOVAL_ISOLATION_ENV, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("start isolated removal test child");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            match child.try_wait().unwrap() {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let kill = child.kill();
+                    let wait = child.wait();
+                    let log = std::fs::read_to_string(&log_path)
+                        .unwrap_or_else(|e| format!("<log unreadable: {e}>"));
+                    panic!("isolated removal test timed out; kill={kill:?} wait={wait:?}; log: {log}");
+                }
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let log = std::fs::read_to_string(&log_path).unwrap_or_else(|e| format!("<log unreadable: {e}>"));
+        assert!(status.success(), "isolated removal test failed ({status:?}); log: {log}");
+        assert!(
+            log.contains("running 1 test"),
+            "isolated removal test did not run exactly one test; log: {log}"
+        );
+        assert!(
+            log.contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated removal test did not report exactly one passing test; log: {log}"
+        );
+    }
+
     #[test]
     fn in_place_removal_creates_no_lock_sidecar_and_preserves_a_user_file_with_that_name() {
+        #[cfg(target_os = "linux")]
+        {
+            if std::env::var_os(REMOVAL_ISOLATION_ENV).is_none() {
+                run_original_removal_test_isolated();
+                return;
+            }
+        }
         let _ = plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         use plinth_runtime::progress::NullSink;
         struct NoLinks;

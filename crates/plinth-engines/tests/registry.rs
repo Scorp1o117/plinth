@@ -309,6 +309,44 @@ async fn create_refuses_duplicates_and_remove_refuses_a_running_instance() {
     reg.create(definition("scribe", Some("scribe-3b")))
         .await
         .expect("a fresh alias");
+    // The reverse cross-collision: a new instance alias may not take an existing
+    // model_alias (section 4.1: one id, one owner), and the refusal changes neither the
+    // original record nor its route.
+    let scribe = reg.store().get("scribe").expect("scribe's definition");
+    let scribe_path = reg.store().path("scribe").expect("scribe's path");
+    let scribe_bytes = std::fs::read(&scribe_path).expect("scribe's file");
+    let reverse = reg
+        .create(definition("scribe-3b", Some("other")))
+        .await
+        .unwrap_err();
+    assert_eq!(reverse.status, 409);
+    assert_eq!(reverse.code, "instance_alias_conflict");
+    assert_eq!(
+        reverse.params.get("alias").and_then(|v| v.as_str()),
+        Some("scribe-3b")
+    );
+    assert_eq!(
+        reverse.params.get("other").and_then(|v| v.as_str()),
+        Some("scribe")
+    );
+    assert!(
+        reg.runner_handle("scribe-3b").await.is_none(),
+        "a refused create left no runner for the taken model_alias"
+    );
+    assert!(
+        !reg.store().exists("scribe-3b"),
+        "a refused create wrote no definition"
+    );
+    assert_eq!(
+        reg.store().get("scribe").expect("scribe still readable"),
+        scribe,
+        "the refused create did not edit the original record"
+    );
+    assert_eq!(
+        std::fs::read(&scribe_path).expect("scribe's file still readable"),
+        scribe_bytes,
+        "the refused create did not rewrite the original file"
+    );
     let map = reg.snapshot().await;
     assert_eq!(
         map.route_model(Some("scribe-3b")),
@@ -780,6 +818,122 @@ async fn a_definition_for_a_new_alias_appears_on_refresh() {
     );
     assert!(reg.runner_handle("scribe").await.is_some());
     let _ = QueueParams::default();
+}
+
+/// Two independent libraries in one process, each with a `shared` definition but its own model_alias:
+/// changes to A's definition (hand edit/refresh, remove, recreate) leave B's file bytes, store query,
+/// stopped state and routing map untouched. Pure registry only: no gateway, engine start or child process.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_libraries_keep_the_same_alias_and_different_model_alias_isolated() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let lib_a = library_with_model(dir_a.path(), b"GGUF");
+    let lib_b = library_with_model(dir_b.path(), b"GGUF");
+    let store_a = InstanceStore::new(&lib_a);
+    let store_b = InstanceStore::new(&lib_b);
+    let reg_a = InstanceRegistry::new(store_a.clone(), Arc::new(PortRegistry::new()));
+    let reg_b = InstanceRegistry::new(store_b.clone(), Arc::new(PortRegistry::new()));
+
+    let a = reg_a.create(definition("shared", Some("shared-a"))).await.expect("A's shared definition");
+    let b = reg_b.create(definition("shared", Some("shared-b"))).await.expect("B's shared definition");
+    assert_eq!((a.alias.as_str(), a.model_alias.as_deref()), ("shared", Some("shared-a")), "{a:?}");
+    assert_eq!((b.alias.as_str(), b.model_alias.as_deref()), ("shared", Some("shared-b")), "{b:?}");
+
+    let b_path = store_b.path("shared").expect("B's definition path");
+    let b_bytes = std::fs::read(&b_path).expect("B's definition bytes");
+    let b_definition = store_b.get("shared").expect("B's definition query");
+    let b_runner_token = reg_b.runner_handle("shared").await.expect("B's runner").token();
+    let b_live = reg_b.get("shared").await.expect("B's live entry");
+    assert_eq!((b_live.view.state, b_live.view.published, b_live.view.pid, b_live.view.port), (RunnerState::Stopped, false, None, None), "{b_live:?}");
+    let b_map = reg_b.snapshot().await;
+    let b_entries = b_map.entries().to_vec();
+    let b_known = b_map.known_ids();
+    assert_eq!(b_known.len(), 2, "{b_known:?}");
+    assert_eq!(b_known[0].as_str(), "shared", "{b_known:?}");
+    assert_eq!(b_known[1].as_str(), "shared-b", "{b_known:?}");
+    let b_route_shared = b_map.route_model(Some("shared"));
+    let b_route_alias = b_map.route_model(Some("shared-b"));
+    let b_route_empty = b_map.route_model(None);
+    assert_eq!(b_route_shared, RouteOutcome::Instance { alias: "shared".into(), kind: RouteKind::Id });
+    assert_eq!(b_route_alias, RouteOutcome::Instance { alias: "shared".into(), kind: RouteKind::Id });
+    assert_eq!(b_route_empty, RouteOutcome::Instance { alias: "shared".into(), kind: RouteKind::Default });
+
+    // A lifecycle step 1: hand edit A's definition, refresh A's map.
+    let mut edited = store_a.get("shared").expect("A's definition before edit");
+    edited.model_alias = Some("shared-a2".into());
+    store_a.put(&edited).expect("A's edit writes");
+    assert!(reg_a.refresh().await, "A's edit rebuilds A's map");
+    let map_a = reg_a.snapshot().await;
+    let known_a = map_a.known_ids();
+    assert_eq!(known_a.len(), 2, "{known_a:?}");
+    assert_eq!(known_a[0].as_str(), "shared", "{known_a:?}");
+    assert_eq!(known_a[1].as_str(), "shared-a2", "{known_a:?}");
+    assert_eq!(reg_a.get("shared").await.unwrap().definition.model_alias.as_deref(), Some("shared-a2"));
+    assert_eq!(std::fs::read(&b_path).unwrap(), b_bytes, "editing A must not rewrite B's definition bytes");
+    assert_eq!(store_b.get("shared").unwrap(), b_definition, "editing A must not change B's definition query");
+    let live_b = reg_b.get("shared").await.expect("B's live entry after A edit");
+    assert_eq!(live_b.definition, b_definition, "{live_b:?}");
+    assert_eq!((live_b.view.state, live_b.view.published, live_b.view.pid, live_b.view.port), (RunnerState::Stopped, false, None, None), "{live_b:?}");
+    assert_eq!(reg_b.runner_handle("shared").await.expect("B's runner after A edit").token(), b_runner_token);
+    let map_b = reg_b.snapshot().await;
+    assert_eq!(map_b.entries(), b_entries.as_slice(), "editing A must not change B's routing entries");
+    let known_b = map_b.known_ids();
+    assert_eq!(known_b.len(), 2, "{known_b:?}");
+    assert_eq!(known_b[0].as_str(), "shared", "{known_b:?}");
+    assert_eq!(known_b[1].as_str(), "shared-b", "{known_b:?}");
+    assert_eq!(map_b.route_model(Some("shared")), b_route_shared);
+    assert_eq!(map_b.route_model(Some("shared-b")), b_route_alias);
+    assert_eq!(map_b.route_model(None), b_route_empty);
+
+    // A lifecycle step 2: remove A's shared definition entirely.
+    reg_a.remove("shared").await.expect("A's shared definition removes");
+    assert!(!store_a.exists("shared"), "A's definition file is gone");
+    assert!(reg_a.get("shared").await.is_none(), "A's registry entry is gone");
+    let map_a = reg_a.snapshot().await;
+    assert_eq!(map_a.len(), 0, "A's map is empty");
+    assert_eq!(map_a.known_ids(), Vec::<String>::new(), "A has no routed ids");
+    assert_eq!(std::fs::read(&b_path).unwrap(), b_bytes, "removing A must not rewrite B's definition bytes");
+    assert_eq!(store_b.get("shared").unwrap(), b_definition, "removing A must not change B's definition query");
+    let live_b = reg_b.get("shared").await.expect("B's live entry after A remove");
+    assert_eq!(live_b.definition, b_definition, "{live_b:?}");
+    assert_eq!((live_b.view.state, live_b.view.published, live_b.view.pid, live_b.view.port), (RunnerState::Stopped, false, None, None), "{live_b:?}");
+    assert_eq!(reg_b.runner_handle("shared").await.expect("B's runner after A remove").token(), b_runner_token);
+    let map_b = reg_b.snapshot().await;
+    assert_eq!(map_b.entries(), b_entries.as_slice(), "removing A must not change B's routing entries");
+    let known_b = map_b.known_ids();
+    assert_eq!(known_b.len(), 2, "{known_b:?}");
+    assert_eq!(known_b[0].as_str(), "shared", "{known_b:?}");
+    assert_eq!(known_b[1].as_str(), "shared-b", "{known_b:?}");
+    assert_eq!(map_b.route_model(Some("shared")), b_route_shared);
+    assert_eq!(map_b.route_model(Some("shared-b")), b_route_alias);
+    assert_eq!(map_b.route_model(None), b_route_empty);
+
+    // A lifecycle step 3: recreate A's shared definition with another model_alias.
+    let recreated = reg_a.create(definition("shared", Some("shared-a3"))).await.expect("A's shared definition recreates");
+    assert_eq!((recreated.alias.as_str(), recreated.model_alias.as_deref()), ("shared", Some("shared-a3")), "{recreated:?}");
+    let live_a = reg_a.get("shared").await.expect("A's recreated entry");
+    assert_eq!((live_a.view.state, live_a.view.published, live_a.view.pid, live_a.view.port), (RunnerState::Stopped, false, None, None), "{live_a:?}");
+    let map_a = reg_a.snapshot().await;
+    let known_a = map_a.known_ids();
+    assert_eq!(known_a.len(), 2, "{known_a:?}");
+    assert_eq!(known_a[0].as_str(), "shared", "{known_a:?}");
+    assert_eq!(known_a[1].as_str(), "shared-a3", "{known_a:?}");
+    assert_eq!(map_a.route_model(Some("shared-a3")), RouteOutcome::Instance { alias: "shared".into(), kind: RouteKind::Id });
+    assert_eq!(std::fs::read(&b_path).unwrap(), b_bytes, "recreating A must not rewrite B's definition bytes");
+    assert_eq!(store_b.get("shared").unwrap(), b_definition, "recreating A must not change B's definition query");
+    let live_b = reg_b.get("shared").await.expect("B's live entry after A recreate");
+    assert_eq!(live_b.definition, b_definition, "{live_b:?}");
+    assert_eq!((live_b.view.state, live_b.view.published, live_b.view.pid, live_b.view.port), (RunnerState::Stopped, false, None, None), "{live_b:?}");
+    assert_eq!(reg_b.runner_handle("shared").await.expect("B's runner after A recreate").token(), b_runner_token);
+    let map_b = reg_b.snapshot().await;
+    assert_eq!(map_b.entries(), b_entries.as_slice(), "recreating A must not change B's routing entries");
+    let known_b = map_b.known_ids();
+    assert_eq!(known_b.len(), 2, "{known_b:?}");
+    assert_eq!(known_b[0].as_str(), "shared", "{known_b:?}");
+    assert_eq!(known_b[1].as_str(), "shared-b", "{known_b:?}");
+    assert_eq!(map_b.route_model(Some("shared")), b_route_shared);
+    assert_eq!(map_b.route_model(Some("shared-b")), b_route_alias);
+    assert_eq!(map_b.route_model(None), b_route_empty);
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -16,9 +16,10 @@ import { actions as byokActions } from './byok.js';
 import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../audio-host-options.js';
+import { applyUiFont, composeFontStacks, fontInputState, normalizeUiFont } from '../font.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -770,6 +771,22 @@ function advancedCard() {
     <div class="stack-sm">
       <div class="field"><span class="lbl">${t('settings.appearance')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.appearance')}">${[['system', t('common.follow_system')], ['light', t('common.light')], ['dark', t('common.dark')]].map(([k, l]) => `<label><input type="radio" name="theme" value="${k}" ${(s.theme || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <div class="field"><span class="lbl">${t('settings.language')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.language')}">${[['system', t('common.follow_system')], ['zh-CN', t('lang.zh-CN')], ['en', t('lang.en')]].map(([k, l]) => `<label><input type="radio" name="ui_language" value="${k}" ${(s.ui_language || 'system') === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.language_note')}</span></div>
+      <div class="field font-field" id="field-ui-font" aria-busy="${T.fontBusy ? 'true' : 'false'}">
+        <label for="s-ui-font">${t('settings.ui_font')}</label>
+        <div class="input-row">
+          <input class="input" id="s-ui-font" type="text" maxlength="200" value="${esc(fontDraftValue())}" placeholder="${esc(t('settings.ui_font_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ui-font-hint ui-font-status" ${T.fontBusy ? 'disabled' : ''}>
+          <button class="btn btn-primary sm" type="button" data-action="ui-font-apply" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_apply')}</button>
+          <button class="btn btn-ghost sm" type="button" data-action="ui-font-cancel" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_cancel')}</button>
+          <button class="btn btn-outline sm" type="button" data-action="ui-font-reset" ${T.fontBusy ? 'disabled' : ''}>${t('settings.ui_font_reset')}</button>
+        </div>
+        <span class="hint" id="ui-font-hint">${t('settings.ui_font_hint')}</span>
+        <span class="hint" id="ui-font-status" role="status" aria-live="polite"></span>
+        <div class="font-preview" id="ui-font-preview" role="group" aria-labelledby="ui-font-preview-label">
+          <span class="hint" id="ui-font-preview-label">${t('settings.ui_font_preview')}</span>
+          <span>${t('settings.ui_font_preview_text')}</span>
+          <code class="mono">${t('settings.ui_font_preview_mono')}</code>
+        </div>
+      </div>
       <label class="switch"><input type="checkbox" disabled><span class="track"></span><span>${t('settings.anonymous_statistics_always_off')}</span></label>
       <details><summary class="t-meta">${t('settings.feedback_and_github_sign_in')}</summary>
         <div class="stack-sm">
@@ -896,6 +913,7 @@ export function render() {
   if (project.open) loadProject();
   if (onSummary && focusGroup) document.getElementById(focusGroup)?.querySelector('summary')?.focus({ preventScroll: true });
   applyVars(el());
+  paintFontField();
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
   if (S.remote?.enabled && T.fw === undefined) loadFw();
   if (T.cli === undefined) loadCli();
@@ -928,6 +946,110 @@ export function update(what) {
   }
 }
 
+function savedUiFont() {
+  return normalizeUiFont(S.settings?.ui_font);
+}
+function fontDraftValue() {
+  return T.fontDraft === null ? savedUiFont() : T.fontDraft;
+}
+function fontErrorText() {
+  return T.fontError ? t(T.fontError.key, T.fontError.params || {}) : '';
+}
+function syncFontControls() {
+  const disabled = !!T.fontBusy;
+  const input = document.getElementById('s-ui-font');
+  if (input) input.disabled = disabled;
+  for (const action of ['ui-font-apply', 'ui-font-cancel', 'ui-font-reset']) {
+    const button = document.querySelector(`[data-action="${action}"]`);
+    if (button) button.disabled = disabled;
+  }
+  const field = document.getElementById('field-ui-font');
+  if (field) field.setAttribute('aria-busy', disabled ? 'true' : 'false');
+}
+/** Paints only the local preview/status and the draft input value; the global root font changes on apply only. */
+function paintFontField() {
+  const raw = fontDraftValue();
+  const input = document.getElementById('s-ui-font');
+  const preview = document.getElementById('ui-font-preview');
+  const status = document.getElementById('ui-font-status');
+  const invalid = !!fontInputState(raw).error || T.fontError?.key === 'settings.ui_font_invalid';
+  if (input) {
+    if (input.value !== raw) input.value = raw;
+    if (invalid) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+  if (preview) preview.style.fontFamily = composeFontStacks(raw).text;
+  if (status) status.textContent = T.fontError ? fontErrorText() : (fontInputState(raw).error ? t('settings.ui_font_invalid') : '');
+  syncFontControls();
+}
+function rememberFontDraft(value) {
+  if (T.fontBusy) { paintFontField(); return; }
+  T.fontDraft = typeof value === 'string' ? value : '';
+  T.fontError = fontInputState(T.fontDraft).error ? { key: 'settings.ui_font_invalid' } : null;
+  paintFontField();
+}
+function cancelFontDraft() {
+  if (T.fontBusy) return;
+  T.fontDraft = null;
+  T.fontError = null;
+  paintFontField();
+}
+async function saveUiFont(target, rawForRetry) {
+  if (T.fontBusy) return false;
+  T.fontBusy = true;
+  T.fontDraft = rawForRetry;
+  T.fontError = null;
+  syncFontControls();
+  try {
+    const ans = await api.setSettings({ ui_font: target });
+    let saved = target;
+    if (ans && typeof ans === 'object' && Object.prototype.hasOwnProperty.call(ans, 'ui_font')) {
+      saved = normalizeUiFont(ans.ui_font);
+    }
+    S.settings = { ...(S.settings || {}), ...(ans && typeof ans === 'object' ? ans : {}), ui_font: saved };
+    T.fontDraft = null;
+    T.fontError = null;
+    T.fontBusy = false;
+    applyUiFont(saved);
+    paintFontField();
+    toast(t('settings.settings_saved'));
+    return true;
+  } catch {
+    try {
+      const now = await api.settings();
+      if (now && typeof now === 'object') S.settings = { ...(S.settings || {}), ...now };
+    } catch { /* keep the previous saved snapshot for the revert */ }
+    applyUiFont(S.settings?.ui_font);
+    T.fontDraft = rawForRetry;
+    T.fontError = { key: 'settings.ui_font_not_saved' };
+    T.fontBusy = false;
+    paintFontField();
+    toast(t('settings.ui_font_not_saved'), 'error');
+    return false;
+  }
+}
+async function applyFontDraft() {
+  if (T.fontBusy) return false;
+  const input = document.getElementById('s-ui-font');
+  const raw = input ? input.value : (T.fontDraft === null ? savedUiFont() : T.fontDraft);
+  T.fontDraft = typeof raw === 'string' ? raw : '';
+  const state = fontInputState(T.fontDraft);
+  if (state.error) {
+    T.fontError = { key: 'settings.ui_font_invalid' };
+    paintFontField();
+    toast(t('settings.ui_font_invalid'), 'error');
+    return false;
+  }
+  return saveUiFont(state.value, T.fontDraft);
+}
+async function resetUiFont() {
+  if (T.fontBusy) return false;
+  T.fontDraft = '';
+  T.fontError = null;
+  paintFontField();
+  return saveUiFont('', '');
+}
+
 const SOURCE_KEYS = ['endpoints', 'modelscope_endpoints', 'github_mirrors', 'source_order'];
 async function patch(p, msg = lz('settings.settings_saved')) {
   // A list the person edits by hand is their own order from here on: the check's suggestion is put aside rather than
@@ -948,6 +1070,9 @@ async function patch(p, msg = lz('settings.settings_saved')) {
 }
 
 export const actions = {
+  'ui-font-apply'() { return applyFontDraft(); },
+  'ui-font-cancel'() { cancelFontDraft(); },
+  'ui-font-reset'() { return resetUiFont(); },
   'open-audio'() { go('audio'); },
   async 'audio-host-refresh'() {
     T.audioHostError = null;
@@ -1311,14 +1436,28 @@ export const actions = {
 };
 
 export function onInput(e) {
+  if (e.target?.id === 's-ui-font') { rememberFontDraft(e.target.value); return; }
   if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value;
   if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value;
   if (e.target?.id === customInputId()) T.customDraft = e.target.value;
   if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
 }
-export function onKey(e) { if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); } if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); } if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); } }
+export function onKey(e) {
+  if (e.target?.id === 's-ui-font') {
+    // Leave Enter/Escape to the IME while a Chinese/Japanese composition is active, including legacy keyCode 229.
+    if (e.isComposing || e.keyCode === 229) return;
+    if (T.fontBusy) return;
+    if (e.key === 'Enter') { e.preventDefault(); return actions['ui-font-apply'](); }
+    if (e.key === 'Escape') { e.preventDefault(); cancelFontDraft(); return; }
+    return;
+  }
+  if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); }
+  if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
+  if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }
+}
 export async function onChange(e) {
   const box = e.target;
+  if (box.id === 's-ui-font') { rememberFontDraft(box.value); return; }
   if (!el().contains(box) && !box.closest?.('[data-view=workspace]')) return;
   if (box.id === 'diag-engine-log') { T.diagEngine = box.checked; return; }
   if (box.dataset?.cli === 'path') return cliPathChange(box);

@@ -104,6 +104,39 @@ submit_package alice "$H1" "$ALICE/1.0.0.json"
 market search firefly
 ```
 
+Before exporting, the optional read-only `export-preview` action in the author
+entry (`pi_author.py export-preview`, or `author.py export-preview` with the
+package/local export request) reports the recommended export filename (a safe
+basename `<id>-<version>.json`; if its first dot-separated component is a
+Windows reserved device name — `CON`, `PRN`, `AUX`, `NUL`, `COM1`–`COM9` or
+`LPT1`–`LPT9`, matched case-insensitively — it is prefixed with `engine-`,
+so `con.demo` becomes `engine-con.demo-1.0.0.json` while other names stay
+unchanged), UTF-8 byte count and SHA-256 of the bytes `export` would return,
+plus the validated public package. It writes no file and leaves the existing
+`describe`/`export` contracts unchanged; compare `sha256` with
+`describe.package_sha256` and with the saved export bytes, save the unchanged
+export text under the returned recommended basename (or another chosen
+filename; bytes and `sha256` are unchanged), and use that same file for
+`submit_package`.
+导出前可选用作者条目的只读 `export-preview`（`pi_author.py export-preview`，或使用
+package/local 导出请求的 `author.py export-preview`），查看 `export` 将返回字节的
+建议文件名（安全基名 `<id>-<version>.json`；若其首个点分隔段为 Windows 保留设备名
+`CON`/`PRN`/`AUX`/`NUL`/`COM1`–`COM9`/`LPT1`–`LPT9`，按大小写不敏感匹配并加
+`engine-` 前缀，例如 `con.demo` 变为 `engine-con.demo-1.0.0.json`，其他名称不变）、
+UTF-8 字节数和 SHA-256，以及已校验的公开包。它不写文件、不改既有 `describe`/`export`
+契约；用 `sha256` 对照 `describe.package_sha256` 与保存后的导出字节，将未改动的导出
+文本按返回的建议文件名（或自选文件名，字节数与 `sha256` 不变）保存，并用同一文件执行
+`submit_package`。
+
+```sh
+printf '%s' '{"overrides":{"version":"2.0.0","formats":["gguf"]}}' |
+  python3 -IBS tools/engine-package/pi_author.py export-preview
+# stdout: action "export-preview", filename "firefly-demo-2.0.0.json",
+# bytes and sha256 matching the unchanged bytes returned by export.
+# Windows reserved first segments get an engine- prefix
+# (con.demo -> engine-con.demo-1.0.0.json); normal names stay unchanged.
+```
+
 `submit_package` first runs read-only `submit-preview`, which prints the public
 author, source, version, exact shared identity and package SHA-256 plus a
 single submission `confirmation` without writing the catalog. Paste that value
@@ -118,6 +151,73 @@ callers; the preview/confirm step is the recommended user flow.
 空行取消且不改变任何内容。`submit ... --confirm TOKEN` 复用既有投稿路径，仅当确认值
 匹配当前目录、作者与包时写入；错误或过期的确认值以不写入拒绝。原有直接
 `market submit AUTHOR SHA256 < file` 形式仍保留给既有调用，推荐用户使用预览/确认步骤。
+
+Save exports byte-for-byte. The `export-preview` `bytes`/`sha256`,
+`describe.package_sha256` and `submit-preview` digest all identify the exact
+compact UTF-8 bytes `export` produces, not a whitespace- or escape-normalized
+JSON digest: Chinese and non-BMP characters are multi-byte UTF-8, request JSON
+`\uXXXX` escapes decode to those characters, and no trailing newline is added.
+A CRLF/LF or ASCII-escaped copy has a different raw digest even when its PEC or
+decoded package is identical. Windows editors may add CRLF, a trailing newline
+or a UTF-8 BOM: passing the preview digest for those changed bytes fails with
+`package digest mismatch`; a CRLF/LF or escaped copy is accepted by
+`submit-preview` only with the digest of its actual bytes, showing that
+different raw digest and confirmation, while a UTF-8 BOM is rejected as
+`expected UTF-8 JSON` even with its own digest. Keep the export unchanged as
+UTF-8 without BOM or extra line endings.
+请逐字节保存导出原件。`export-preview` 的 `bytes`/`sha256`、
+`describe.package_sha256` 与 `submit-preview` 摘要都对应 `export` 生成的紧凑
+UTF-8 字节，而不是按空白或转义规范化后的 JSON 摘要：中文和非 BMP 字符按多字节
+UTF-8 保存，请求中的 JSON `\uXXXX` 转义会解码成这些字符，导出末尾不添加换行。
+即使 PEC 或解码后的公开包相同，CRLF/LF 副本或 ASCII 转义 JSON 的原始摘要也不同。
+Windows 编辑器可能加入 CRLF、末尾换行或 UTF-8 BOM：对这些改动字节传入预览摘要会以
+`package digest mismatch` 拒绝；CRLF/LF 或转义副本只有传入其实际字节摘要时才被
+`submit-preview` 接受，并显示不同的原始摘要和确认值；带 UTF-8 BOM 的文件即使摘要
+匹配也会以 `expected UTF-8 JSON` 拒绝。请将导出原件保存为无 BOM、无额外换行符的
+UTF-8。
+
+The short example is for Linux Bash using the workflow helpers above; do not
+use encoding-changing Windows PowerShell or cmd.exe text redirection. Set
+`EXPECTED_SHA` from an `export-preview.sha256` you reviewed first; the example
+computes the saved file's digest only to check equality, then passes that
+expected digest to the original confirmation step. `submit-preview` checks the
+actual saved file bytes, so only an unchanged export matches the export digest.
+下方短例仅适用于使用上述辅助函数的 Linux Bash；不要使用会改变编码的 Windows
+PowerShell 或 cmd.exe 文本重定向。请先将已核对的 `export-preview.sha256` 填入
+`EXPECTED_SHA`；示例只计算保存文件的摘要以核验相等，随后将预期摘要交给原确认步骤。
+`submit-preview` 按实际保存的文件字节校验，因此只有保持原样的导出文件与导出摘要一致。
+
+```bash
+# Linux Bash using the workflow helpers above. request.json holds
+# {"package": ..., "local": {}}; export writes compact UTF-8 bytes without
+# BOM or trailing newline. Do not use Windows PowerShell/cmd.exe text
+# redirection; on Windows write bytes in binary mode.
+# Copy EXPECTED_SHA from the export-preview.sha256 you reviewed; never fill
+# it with the freshly computed saved-file digest.
+EXPECTED_SHA='paste-reviewed-export-preview-sha256'
+(
+  set -euC   # exit on failure, unset variables, and noclobber redirection
+  # Explicit exits keep failures local even without caller errexit.
+  tmpdir=$(mktemp -d "${WORK:?set WORK first}/export.XXXXXXXX") || exit 1
+  [ -n "$tmpdir" ] && [ -d "$tmpdir" ] || exit 1
+  OUT="$tmpdir/package.json"
+  [ ! -e "$OUT" ] || exit 1   # fresh dir + noclobber: refuse overwrite
+  author export < request.json > "$OUT" || exit 1
+  actual=$(sha256sum < "$OUT") || exit 1
+  actual=${actual%% *}
+  [ -n "$actual" ] || exit 1
+  [ "${#EXPECTED_SHA}" -eq 64 ] || exit 1
+  [ "$actual" = "$EXPECTED_SHA" ] || {
+    printf '%s\n' 'saved export digest does not match reviewed export-preview.sha256; stop' >&2
+    exit 1
+  }
+  # Keep these exact bytes: no BOM, no CRLF conversion, no added trailing newline.
+  # submit-preview checks the actual saved file bytes; only this unchanged
+  # export matches export-preview.sha256. Review the preview, then paste its
+  # confirmation through submit_package; never skip preview/digest confirmation.
+  submit_package alice "$EXPECTED_SHA" "$OUT"
+)
+```
 
 Give Bob the exact `share` returned by submission. Bob opens the same catalog.
 Check the fetched copy against Alice's digest. For each import below, review
@@ -151,6 +251,67 @@ submit_package alice "$H2" "$ALICE/2.0.0.json"
 market compare "$BOB" "$FILE" "$H1" "$V2"
 review_import "$V2" && binding check "$BOB" "$H2" "$FILE"
 ```
+
+**Check before unbinding / 解绑前只读检查** — Before each `binding revoke ...
+--confirm` below, inspect only the exact target package about to be removed. The
+two removals below use different package digests: `$H1` for the first v1 removal
+and `$H2` for the later v2 removal; never use `$H1` to preview the `$H2` removal
+(or vice versa). For `binding revoke-preview PROFILE SHA256`, `PROFILE` must be
+the existing private profile directory you originally chose for import (here
+`$BOB`), not the author parameter object also called `profile`; the directory
+path reported as `profile` by `market preview` JSON (top-level `profile`) or
+`browse --json` (inside `preview.profile`) is that resolved directory path, not
+a profile ID or name. Pass the reviewed lowercase package SHA-256
+(`package.sha256`; `$H1` for v1, `$H2` for v2), never the selected file digest
+(`local.sha256` or text `file sha256`), the share, or a guessed catalog/offline
+source. `market preview` JSON shows `profile`, `package.sha256` and
+`local.sha256` for both catalog and offline input; `browse` JSON/text shows the
+same package SHA-256 and `profile` for its catalog selection route (text also
+labels `file sha256`); `market import` and `binding check` report the package
+digest for the chosen profile/input but print no profile path. Offline input
+uses the same originally chosen profile and the digest supplied with `-` (here
+`$H1`).
+
+```sh
+# Use only the line matching the exact target about to be removed; both are
+# read-only previews. First v1 removal below uses $H1; later v2 removal uses $H2.
+# 只选与即将移除目标一致的对应行；两行都是只读预览。下方先移除 v1 用 $H1，后续移除 v2 用 $H2。
+binding revoke-preview "$BOB" "$H1"   # before removing v1 / 移除 v1 前
+binding revoke-preview "$BOB" "$H2"   # before removing v2 / 移除 v2 前
+# Returns bound, sha256, writes_nothing:true and fixed impact only; no
+# path/source/token/write and no unbind. Only the separate explicitly confirmed
+# `binding revoke ... --confirm` below clears a reference.
+# 仅返回 bound、sha256、writes_nothing:true 与固定 impact；不含路径/来源/
+# token，不写盘、不解绑；只有下方另行显式确认的 `binding revoke ... --confirm`
+# 才清除引用。
+```
+
+`binding revoke-preview` is completely read-only and never clears or changes any
+reference or file. Only the separate explicitly confirmed `binding revoke ...
+--confirm` clears one profile's active local reference for that package, keeping
+the stored public package, offline copy, selected file and other
+bindings/profiles. Unbinding is not start authorization and not an uninstall;
+starting needs separate host authorization, and this folder has no uninstall
+CLI.
+
+解绑前在下方每个 `binding revoke ... --confirm` 前只检查即将移除的确切目标包。下方
+两次撤销使用不同包摘要：首次移除 v1 用 `$H1`，后续移除 v2 用 `$H2`；不要用 `$H1`
+预览 `$H2` 的撤销（反之亦然）。对于 `binding revoke-preview PROFILE SHA256`，
+`PROFILE` 必须是导入时自己原选的现有私有配置目录（本处 `$BOB`），不是作者参数对象
+`profile`；`market preview` JSON 顶层 `profile` 或 `browse --json` 的
+`preview.profile` 报告的是该解析后的目录路径，不是 profile 标识/名称。传入已核对的
+小写包 SHA-256（`package.sha256`；v1 用 `$H1`，v2 用 `$H2`），不要传所选文件摘要
+（`local.sha256` 或文本 `file sha256`）、分享标识或猜出的目录/离线来源。
+`market preview` JSON 对目录与离线输入都会显示 `profile`、`package.sha256` 与
+`local.sha256`；`browse` JSON/文本在目录选择路径显示相同包 SHA-256 与 `profile`
+（文本另标 `file sha256`）；`market import` 与 `binding check` 只报告所传 profile/
+输入的包摘要，不打印 profile 路径。离线导入沿用同一原选 profile 和随 `-` 提供的
+摘要（本工作流为 `$H1`）。
+
+`binding revoke-preview` 完全只读，绝不清除或改动任何引用或文件；只有另行显式确认的
+`binding revoke ... --confirm` 才清除一个 profile 中该包的当前活动本地引用，并保留
+已存公开包、离线副本、所选文件及其他绑定/其他 profile。解绑不是启动授权，也不是
+卸载：启动需要独立宿主授权，本目录工具没有卸载 CLI。
 
 Only if v2 is bound and you agree to remove Bob's v1 reference, run this
 separate step. For the rollback example, complete this step first.

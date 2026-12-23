@@ -77,6 +77,8 @@ Plinth 是一个桌面应用加命令行，同时支持 Windows 10/11 x64 与 Li
 2. **选择模型。** 跟随首次使用引导搜索模型，或导入已有的本地模型。确认下载前先查看兼容性提示。
 3. **开始对话。** 用推荐参数启动模型，等模型就绪后发出第一条消息。需要调整上下文时，打开该模型的启动参数页。
 
+如果你已经把分片 GGUF 手动放进模型库（`models/local/<模型>/`），桌面端模型列表可能不显示它，导入对话框也会拒绝已在模型库内的文件夹。[手动放入的分片 GGUF：用显式路径做只读预览](docs/hand-placed-model-preview.md) 说明如何用 `plinth run <第一片> --dry-run` 检查它，而不移动、复制或登记文件，也不改变模型列表（包含带空格的引号路径和标准分片名示例）。
+
 ### 在 Linux 上（x86_64）
 
 Linux 包在固定的 `ubuntu-24.04` runner 上构建：**.deb** 面向 Debian / Ubuntu 及其衍生发行版，**AppImage** 面向其他发行版。直达下载：[.deb](https://plinth.sc117.org/download/deb/) · [AppImage](https://plinth.sc117.org/download/appimage/)。
@@ -144,6 +146,47 @@ curl http://127.0.0.1:17870/v1/chat/completions -H "Content-Type: application/js
 另一条流可以继续、另一个实例保持运行；需要时用 `plinth instance start <别名>` 单独启动它。不要用 `plinth stop` 取消单个
 请求——它会停掉整个网关。
 流式命令与恢复检查见 `docs/cli-for-agents.md`；这些步骤针对上面的本地 llama.cpp 实例，不代表所有引擎。
+
+**聊天和嵌入同时使用。** 同一个网关里已经加载的独立 embedding 实例（llama.cpp 示例中其定义启用了
+`launch.embedding: true`）可以在两条聊天流运行时处理 `/v1/embeddings`。从 `GET /v1/models` 取出它的实际 `id`
+（它的 `alias`，或可选的 `model_alias`）填进 `model`。记录的检查在两条聊天流仍活跃时向同一个网关发送了这个请求：
+
+    curl -s "$GATEWAY_URL/v1/embeddings" -H 'Content-Type: application/json' \
+      -d '{"model":"embed","input":"Plinth three-way overlap check"}'
+
+`GATEWAY_URL` 用 `plinth serve --instances` 打印的基地址。200 JSON 响应的向量在 `data[0].embedding`，响应的 `model`
+标明路由到的实例；向量长度由模型自己决定——记录的检查中 EmbeddingGemma Q3_K 是 768 维，不是其他模型的固定值。两路
+聊天流仍在输出时，`/v1/models` 中三个实例的 id 都保持 `loaded:true`，两路聊天继续收到 `[DONE]`。同时加载只是共驻；
+真正的并发是在这两条聊天流活跃期间发出这条嵌入请求。是否支持以及向量维度都取决于引擎和模型：这些步骤只覆盖上面的
+本地 llama.cpp CPU 实例，不代表所有引擎或 GPU，也不承诺速度或自主编排。
+
+**模型 ID 或端点用错。** `GET /v1/models` 里的 `loaded:true` 只说明实例已加载，不保证该模型支持你调用的端点。按用途选择
+实际 `id`——聊天实例用于 `/v1/chat/completions`，embedding 实例用于 `/v1/embeddings`——并填进 `model`。如果网关返回明确
+错误，先对照 `/v1/models` 和实例配置的用途核对 `model` id 与端点，然后在同一网关用修正后的组合重试。在这两次明确
+指定 ID 的实测中，请求没有被自动转给另一个实例；不承诺内部别名或下游响应里的 ID 保持不变。在记录的官方 v0.2.0 本地
+llama.cpp CPU 检查中，把 embedding ID 用在 chat 得到 HTTP 500
+`server_error`，把聊天 ID 用在 `/v1/embeddings` 得到 HTTP 501 `not_supported_error`——这些只是已验证实例上的示例，
+不是通用状态码；错误文本、重试行为和恢复方式取决于引擎/模型，也不承诺自动修复。
+
+**同一模型文件，两个实例 ID。** 两份定义可以指向同一模型文件但使用不同的别名/model_alias。在记录的官方 v0.2.0
+本地 llama.cpp CPU 检查中，`alpha`/`alpha-chat` 和 `beta`/`beta-chat` 从同一个文件同时启动；`/v1/models` 列出全部四个
+ID 且都 `loaded:true`——请求时从那里选择对应实例 ID——显式请求分别返回 `alpha-chat` 或 `beta-chat` 响应模型，指标也分别
+归属 `alpha` 或 `beta`。执行 `plinth instance stop alpha` 后，点名 `alpha`/`alpha-chat` 的请求返回 503
+`instance_not_running`、alias `alpha`，不会
+自动改投 `beta`；`beta`/`beta-chat` 继续应答。读取同一个文件并不表示它们共用内存或零额外资源：它们是两个独立引擎
+进程/端口，各有自己的内存与上下文开销。这仅覆盖官方 v0.2.0 本地 llama.cpp CPU，不保证 GPU 或其他引擎。
+
+**正常重启网关。** 用非默认库时，每条 `plinth instance` 命令都要带同一个 `--library <目录>`（或设置
+`PLINTH_LIBRARY`）；`plinth stop` 不读库，而是用 `--url` 指向同一个网关。先正常停止每个实例，再停止网关：
+`plinth instance stop alpha --library <目录>`、`plinth instance stop beta --library <目录>`、
+`plinth stop --url http://127.0.0.1:<网关端口>`。然后在终端前台运行
+`plinth serve --instances --library <目录> --listen 127.0.0.1:<网关端口>`，后续命令另开终端执行。手动启动任何
+实例之前先看 `/v1/models`：同库重启后定义和别名仍然列出，`alpha`、`alpha-chat`、`beta`、`beta-chat` 全部
+`loaded:false`；点名这些 ID 的请求返回 503 `instance_not_running`，alias 分别对应 `alpha` 或 `beta`，不会被
+路由到另一个实例。然后只启动一个实例：`plinth instance start alpha --library <目录>`。在记录的官方 v0.2.0
+本地 llama.cpp CPU 检查中，`alpha`/`alpha-chat` 变为 `loaded:true` 并能应答，而 `beta`/`beta-chat` 仍为
+`loaded:false`、`beta` 仍停止（请求返回 503、alias `beta`）。这仅覆盖上面的“先停全部实例、再停网关、同库重启”
+正常情况，不代表运行中重启网关、崩溃恢复或其他引擎的自动行为。
 
 ## 局域网访问与管理页面（0.1.7，0.1.8 起可管理）
 

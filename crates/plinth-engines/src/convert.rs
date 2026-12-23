@@ -1634,8 +1634,23 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path());
         let j = job(vec![writer("big", "pack.bin", 8_000_000, 10)], vec!["pack.bin"]);
-        // a drive of 10 MB: what the folder holds is gone from it; 5 MB must stay free
-        let limits = WriteLimits::default().with_reserve(5_000_000).with_free_space(|d| Some(10_000_000u64.saturating_sub(dir_bytes(d))));
+        // a drive of 10 MB: what the folder holds is gone from it; 5 MB must stay free.
+        // The fast PowerShell write can land between the monitor's held-size sample and this probe's
+        // own dir_bytes sample. Record the first low reading and keep the fake free space high; the
+        // writer sleeps 60 s, so the file stays and the next 250 ms poll still sees both the bytes and
+        // the low free space. Only a second consecutive low sample triggers the stop.
+        let pending_low = std::sync::atomic::AtomicBool::new(false);
+        let limits = WriteLimits::default().with_reserve(5_000_000).with_free_space(move |d| {
+            let free = 10_000_000u64.saturating_sub(dir_bytes(d));
+            if free >= 5_000_000 {
+                pending_low.store(false, std::sync::atomic::Ordering::SeqCst);
+                Some(free)
+            } else if pending_low.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                Some(free)
+            } else {
+                Some(10_000_000)
+            }
+        });
         let started = Instant::now();
         let e = run_with_limits(&lib, &j, &NoProgress, None, &limits).unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(30), "the program must be ended, not waited for");

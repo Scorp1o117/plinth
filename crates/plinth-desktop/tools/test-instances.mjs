@@ -165,6 +165,90 @@ test('one row per definition: the alias, the engine build and version, the model
   assert.ok(out.includes(t('instances.port', { port: 17880 })), 'a running one shows the port it serves on');
 });
 
+test('a stopped instance shows its model alias and stopped/not-loaded hint with a manual Start entry in both languages', () => {
+  const stopped = {
+    ...WRITER,
+    alias: 'alpha',
+    model_alias: 'alpha-chat',
+    definition: { ...WRITER.definition, alias: 'alpha', model_alias: 'alpha-chat' },
+  };
+  const running = {
+    ...CODER,
+    alias: 'beta',
+    model_alias: 'beta-chat',
+    definition: { ...CODER.definition, alias: 'beta', model_alias: 'beta-chat' },
+  };
+  const failed = {
+    ...WRITER,
+    alias: 'failed',
+    model_alias: 'failed-chat',
+    state: 'failed',
+    last_exit: { line: 'engine exited with code 1', code: 1 },
+    definition: { ...WRITER.definition, alias: 'failed', model_alias: 'failed-chat' },
+  };
+  const noModelName = {
+    ...WRITER,
+    alias: 'fallback',
+    model_alias: 'fallback-chat',
+    definition: {
+      ...WRITER.definition,
+      alias: 'fallback',
+      model_alias: 'fallback-chat',
+      model: { ...WRITER.definition.model, name: '' },
+    },
+  };
+  const weird = 'alias-<tag>&"x';
+  const escaped = {
+    ...WRITER,
+    alias: 'escaped',
+    model_alias: weird,
+    definition: { ...WRITER.definition, alias: 'escaped', model_alias: weird },
+  };
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [stopped, running, failed, DRAFT, noModelName, escaped] });
+      const out = html();
+      const rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 6, `${lang}: one row per definition`);
+      // Stopped definition: alias, public model alias, stopped state, not-loaded hint and enabled Start.
+      assert.ok(rows[0].includes('alpha'), `${lang}: the alias is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.model_alias', { model_alias: 'alpha-chat' }))), `${lang}: the model alias is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.state_stopped'))), `${lang}: the stopped state is shown`);
+      assert.ok(rows[0].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped/not-loaded hint is shown`);
+      assert.ok(!disabled(out, 'ins-start', 'alpha'), `${lang}: manual Start is offered for the stopped definition`);
+      assert.ok(disabled(out, 'ins-stop', 'alpha'), `${lang}: Stop stays disabled while stopped`);
+      assert.match(rows[0], /data-action="ins-start" data-alias="alpha"/, `${lang}: Start binds this alias`);
+      assert.deepEqual(rows[0].match(/data-action="[^"]+"/g), [
+        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
+      ], `${lang}: no new row action is added`);
+      // Running row shows its model alias but never the stopped/not-loaded hint.
+      assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
+      assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
+      // Failed row keeps its own failure state/reason and never gets the stopped hint (canStart includes failed).
+      assert.ok(rows[2].includes(esc(t('instances.state_failed'))), `${lang}: the failed state is shown`);
+      assert.ok(rows[2].includes(esc(t('instances.last_exit', { line: failed.last_exit.line }))), `${lang}: the failure reason is kept`);
+      assert.ok(!rows[2].includes(esc(t('instances.stopped_hint'))), `${lang}: failed does not get the stopped hint`);
+      // A draft with no model_alias and no build shows neither a model-alias line nor the Start hint.
+      assert.ok(!rows[3].includes('Model alias:') && !rows[3].includes('模型别名：'), `${lang}: no model alias line without a model_alias`);
+      assert.ok(!rows[3].includes(esc(t('instances.stopped_hint'))), `${lang}: no Start hint when the build is missing`);
+      assert.ok(disabled(out, 'ins-start', 'draft'), `${lang}: Start is disabled without a build`);
+      // Without a model name, the existing model line already falls back to row.model_alias: do not repeat it.
+      assert.ok(rows[4].includes('fallback-chat'), `${lang}: the fallback model line names the alias`);
+      assert.ok(!rows[4].includes(esc(t('instances.model_alias', { model_alias: 'fallback-chat' }))), `${lang}: no repeated model alias line when model name is missing`);
+      assert.equal((rows[4].match(/fallback-chat/g) || []).length, 1, `${lang}: the fallback alias appears once`);
+      // The real row.model_alias is escaped, never injected as markup.
+      assert.ok(rows[5].includes(esc(t('instances.model_alias', { model_alias: weird }))), `${lang}: the model alias is escaped`);
+      assert.ok(!rows[5].includes(weird), `${lang}: the raw model alias is not injected`);
+      const hint = t('instances.stopped_hint');
+      assert.ok(!hint.includes('/') && !hint.includes('\\'), `${lang}: the new hint shows no path`);
+      assert.ok(!/restart|重启/i.test(hint), `${lang}: the hint promises no restart behavior`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
 test('saved devices stay with each alias, including stopped instances and missing definitions', () => {
   const withDevices = (row, devices) => ({ ...row, definition: { ...row.definition, launch: { devices } } });
   try {
@@ -430,4 +514,63 @@ test('the migration note explains where a `default` instance came from', () => {
   setup({ migration: { created: true, alias: 'default', backup_dir: 'C:/lib/instances/backup-20261211', notes: [], reason: null, error: null } });
   const out = html();
   assert.ok(out.includes('C:/lib/instances/backup-20261211'), 'the folder the 0.1.x files were copied to');
+});
+
+test('running instances show their own launch pid, invalid or non-running pids hide, and refresh follows new rows', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const answerWith = (instances) => async (cmd) => (cmd === 'instances_list'
+    ? { schema: 1, instances, library: 'C:/lib', routing: false, refused: null, migration: null }
+    : real(cmd));
+  const runningRow = (alias, pid) => ({ ...CODER, alias, pid, definition: { ...CODER.definition, alias } });
+  const otherState = (alias, state, pid) => ({ ...runningRow(alias, pid), state });
+  const stoppedRow = (alias, pid) => ({ ...WRITER, alias, pid, definition: { ...WRITER.definition, alias } });
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      const alpha = runningRow('alpha', 1111);
+      const beta = runningRow('beta', 2222);
+      globalThis.window.__TAURI__.core.invoke = answerWith([alpha, beta]);
+      await store.loadInstances();
+      let out = html();
+      let rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, 2, `${lang}: two running rows`);
+      assert.ok(rows[0].includes(esc(t('instances.process_id', { pid: 1111 }))), `${lang}: alpha shows its own pid`);
+      assert.ok(rows[1].includes(esc(t('instances.process_id', { pid: 2222 }))), `${lang}: beta shows its own pid`);
+      assert.ok(!rows[0].includes('2222') && !rows[1].includes('1111'), `${lang}: pids are not mixed between rows`);
+      // Refresh from instances_list: stopped keeps a stale pid but hides it; restarted gets the new pid;
+      // non-running states and invalid PIDs never show the label.
+      const refreshed = [
+        stoppedRow('alpha', 1111),
+        runningRow('beta', 5555),
+        otherState('starting', 'starting', 6666),
+        otherState('stopping', 'stopping', 7777),
+        otherState('failed', 'failed', 8888),
+        runningRow('zero', 0),
+        runningRow('negative', -12),
+        runningRow('fraction', 12.5),
+        runningRow('text', '4444'),
+        runningRow('missing', null),
+        runningRow('huge', Number.MAX_SAFE_INTEGER + 2),
+      ];
+      globalThis.window.__TAURI__.core.invoke = answerWith(refreshed);
+      await store.loadInstances();
+      out = html();
+      rows = out.split('class="row ins-row"').slice(1);
+      assert.equal(rows.length, refreshed.length, `${lang}: refreshed row count`);
+      assert.ok(!rows[0].includes('ins-pid') && !rows[0].includes('1111'), `${lang}: stopped hides stale pid`);
+      assert.ok(rows[1].includes(esc(t('instances.process_id', { pid: 5555 }))), `${lang}: refresh shows the new pid`);
+      assert.ok(!rows[1].includes('2222'), `${lang}: the old pid is gone after refresh`);
+      for (const row of rows.slice(2)) {
+        assert.ok(!row.includes('ins-pid'), `${lang}: non-running or invalid pid has no label`);
+        assert.ok(!row.includes('Launched process PID:') && !row.includes('启动的进程 PID：'), `${lang}: no pid label text leaks`);
+      }
+      // A later refresh where everything stopped removes all PID labels.
+      globalThis.window.__TAURI__.core.invoke = answerWith([stoppedRow('alpha', 1111), stoppedRow('beta', 5555)]);
+      await store.loadInstances();
+      assert.ok(!html().includes('ins-pid'), `${lang}: stopped refresh removes every pid label`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
 });

@@ -1441,6 +1441,233 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Cap on direct top-level entries inspected for the optional preview count signal.
+const PREVIEW_TOP_LEVEL_ENTRY_LIMIT: usize = 64;
+
+fn preview_entry_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn preview_plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !preview_entry_is_link_or_reparse(&meta) && meta.is_dir())
+}
+
+fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
+    let components: Vec<std::path::Component<'_>> = relative.components().collect();
+    if components.len() != 3 {
+        return None;
+    }
+    if !matches!(components[0], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    if !matches!(components[1], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("local")) {
+        return None;
+    }
+    let std::path::Component::Normal(model_name) = components[2] else {
+        return None;
+    };
+    #[cfg(windows)]
+    {
+        let name = model_name.to_string_lossy();
+        if name.ends_with(['.', ' ']) {
+            return None;
+        }
+    }
+    Some(model_name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewTopLevelObservation {
+    file_count: usize,
+    /// Part count of one continuously numbered standard split GGUF name sequence by file name.
+    /// Only the count is retained: no file names or paths are returned, contents and model or
+    /// companion roles are not read or verified, and registration is never inferred.
+    standard_split_parts: Option<u32>,
+}
+
+/// Whether `name` is a part spelling the actual split resolver can select for this parsed part.
+/// Mirrors the opener's plain expected, unique `.gguf`-extension-case, and downloader-renamed
+/// rules without an extra directory lookup. The expected stem check enforces the exact
+/// five-digit numeric positions (`parse_shard_name` itself accepts a leading `+`).
+fn preview_standard_part_name_is_selectable(name: &str, parsed: &plinth_core::shard::ShardName) -> bool {
+    let Some(expected_stem) = parsed.expected.strip_suffix(".gguf") else {
+        return false;
+    };
+    if parsed.renamed {
+        return name.starts_with(expected_stem);
+    }
+    name == parsed.expected || plinth_engines::extension_case_variant(name, &parsed.expected)
+}
+
+/// Filename-numbering continuity check for one standard multi-part GGUF name sequence. Reuses
+/// the existing standard parser and the opener's selectable-name rules; returns only the part
+/// count (>= 2), never names or paths. Parsed but unselectable spellings (for example an
+/// unrenamed `+0002` decoy) are ignored like the opener ignores them, while unrelated weight,
+/// companion/sidecar, multiple-group, missing/duplicate/case/total conflict, one-part or unsafe
+/// names fall back to None. This is continuity of file names only: contents and model/companion
+/// roles are not verified, and split-style companion names are deliberately not gated by name.
+fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
+    struct Group {
+        bases: std::collections::BTreeSet<String>,
+        totals: std::collections::BTreeSet<u32>,
+        parts: std::collections::BTreeMap<u32, usize>,
+    }
+    let mut groups: std::collections::BTreeMap<String, Group> = std::collections::BTreeMap::new();
+    let mut invalid_parsed_bases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saw_standard = false;
+    for name in names {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
+            if parsed.total < 2 {
+                return None;
+            }
+            if !preview_standard_part_name_is_selectable(name, &parsed) {
+                // Parsed only because the parser accepts lenient spellings (for example a
+                // leading `+`). Do not count it as a part; keep its base so an unrelated
+                // such `.gguf` still makes filename-only grouping ambiguous.
+                invalid_parsed_bases.insert(parsed.base.to_ascii_lowercase());
+                continue;
+            }
+            saw_standard = true;
+            let group = groups.entry(parsed.base.to_ascii_lowercase()).or_insert_with(|| Group {
+                bases: std::collections::BTreeSet::new(),
+                totals: std::collections::BTreeSet::new(),
+                parts: std::collections::BTreeMap::new(),
+            });
+            group.bases.insert(parsed.base);
+            group.totals.insert(parsed.total);
+            *group.parts.entry(parsed.index).or_insert(0usize) += 1;
+        } else if lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".strata")
+            || lower.ends_with(".basalt")
+            || lower.ends_with(".ninfer")
+        {
+            // Another top-level weight or companion/sidecar name (standalone GGUF, mmproj,
+            // draft/MTP, PLE, native sidecar/pack): filename-only grouping is ambiguous.
+            return None;
+        }
+    }
+    if !saw_standard || groups.len() != 1 {
+        return None;
+    }
+    if invalid_parsed_bases.iter().any(|base| !groups.contains_key(base)) {
+        return None;
+    }
+    let (_, group) = groups.into_iter().next()?;
+    if group.bases.len() != 1 || group.totals.len() != 1 {
+        return None;
+    }
+    let total = *group.totals.iter().next()?;
+    if total as usize > names.len() || group.parts.len() != total as usize {
+        return None;
+    }
+    for part in 1..=total {
+        match group.parts.get(&part) {
+            Some(&count) if count == 1 => {}
+            _ => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Read-only bounded observation of direct top-level regular files for the optional
+/// `local_model_top_level` preview signal. `requested` is the original selected path before
+/// canonicalization (canonicalization would otherwise hide target/intermediate junctions or
+/// symlinks); `src` is the already-canonical preview source; `root` is the configured library
+/// root. The signal is emitted only when the original path is lexically and canonically exactly
+/// `<root>/models/local/<model>`, every component from the library root through the target is a
+/// plain directory (no reparse point/symlink/escape), enumeration is complete within the entry
+/// cap, no top-level link/reparse point is present, and at least one top-level regular file exists.
+/// Subdirectories (including revision and nested companion folders) are skipped without being
+/// entered; top-level companion files are ordinary files and are counted. `standard_split_parts`
+/// is filled only from the same traversal's direct names when they are continuously numbered
+/// for one standard split sequence using selectable spellings and no other top-level weight/
+/// companion/sidecar ambiguity. This is filename-numbering continuity only (no content or model/
+/// companion-role verification and no name-based companion gate). No content is opened/hashed,
+/// no names or paths are returned, and no model count or registration inference is made.
+fn preview_local_model_top_level(requested: &Path, src: &Path, root: &Path) -> Option<PreviewTopLevelObservation> {
+    let raw_models = root.join("models");
+    let raw_local = raw_models.join("local");
+    preview_exact_local_model_name(requested.strip_prefix(root).ok()?)?;
+    for path in [root, raw_models.as_path(), raw_local.as_path(), requested, src] {
+        if !preview_plain_directory(path) {
+            return None;
+        }
+    }
+    let canonical_root = plinth_runtime::library::canonical_import_source(root).ok()?;
+    preview_exact_local_model_name(src.strip_prefix(&canonical_root).ok()?)?;
+    if plinth_runtime::library::canonical_import_source(requested).ok()?.as_path() != src {
+        return None;
+    }
+    let rd = std::fs::read_dir(src).ok()?;
+    let mut entries_seen = 0usize;
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd {
+        if entries_seen >= PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            return None;
+        }
+        let entry = entry.ok()?;
+        entries_seen += 1;
+        let meta = std::fs::symlink_metadata(entry.path()).ok()?;
+        if preview_entry_is_link_or_reparse(&meta) {
+            return None;
+        }
+        if meta.is_dir() {
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_str()?;
+        if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let standard_split_parts = preview_single_complete_standard_split(&names);
+    Some(PreviewTopLevelObservation { file_count: names.len(), standard_split_parts })
+}
+
+/// Existing read-only count view, kept for the helper's tests; it uses the same single traversal.
+#[cfg(test)]
+fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path) -> Option<usize> {
+    preview_local_model_top_level(requested, src, root).map(|observation| observation.file_count)
+}
+
+/// Whether the already-canonical preview source is inside the existing library root. Read-only:
+/// uses the runtime's canonical source helper for the root (canonicalize + strip verbatim + is a
+/// folder), matching `Library::import_source` without creating a missing root. Missing or
+/// unresolvable roots are indeterminate and keep the ordinary preview; confirmation still
+/// re-validates through the runtime's own containment check.
+fn preview_source_inside_library(src: &Path, root: &Path) -> bool {
+    let Ok(root) = plinth_runtime::library::canonical_import_source(root) else { return false };
+    src.starts_with(&root)
+}
+
 /// Import a folder the user already has. `confirm = false` scans only; `only` names the candidates to import (their
 /// ids, as the scan returned them), and an empty `only` imports every candidate — every one starts ticked. `replace` is
 /// the person's answer to a conflict: the model already in the library has other files, and they chose to replace it
@@ -1492,6 +1719,12 @@ pub async fn import_folder_with_shared(
     let root = app.library_root().await;
     let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
     let same = same_volume(&src, &root);
+    let source_inside_library = !confirm && preview_source_inside_library(&src, &root);
+    let local_model_top_level = if source_inside_library {
+        preview_local_model_top_level(&requested, &src, &root)
+    } else {
+        None
+    };
     // A guess is only worth showing for one model, when the Hub knows it (quick lookup, a few seconds at most).
     let mut guess: Option<String> = None;
     if scan.candidates.len() == 1 {
@@ -1519,6 +1752,16 @@ pub async fn import_folder_with_shared(
         "files": first.files.iter().map(|f| { let p = src.join(first.rel.replace('/', std::path::MAIN_SEPARATOR_STR)).join(f.replace('/', std::path::MAIN_SEPARATOR_STR)); json!({ "name": f, "size_gb": gb(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)) }) }).collect::<Vec<_>>(),
         "note": Coded::new(if same { Code::LibNoteSameDisk } else { Code::LibNoteOtherDisk }).to_json(),
     });
+    if source_inside_library {
+        result["source_inside_library"] = json!(true);
+    }
+    if let Some(observation) = local_model_top_level {
+        let mut signal = json!({"status": "unconfirmed", "file_count": observation.file_count});
+        if let Some(parts) = observation.standard_split_parts {
+            signal["standard_split_parts"] = json!(parts);
+        }
+        result["local_model_top_level"] = signal;
+    }
     if !confirm {
         return Ok(result);
     }
@@ -3332,6 +3575,253 @@ mod tests {
     }
 
     #[test]
+    fn preview_inside_library_uses_component_containment_and_never_creates_the_root() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        write(&root.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"shard");
+        let root_src = plinth_runtime::library::canonical_import_source(&root).unwrap();
+        assert!(preview_source_inside_library(&root_src, &root), "the library root itself is inside");
+        let inside = root.join("models/local/Model/imported");
+        let inside_src = plinth_runtime::library::canonical_import_source(&inside).unwrap();
+        assert!(preview_source_inside_library(&inside_src, &root), "a folder below the root is inside");
+        assert!(preview_source_inside_library(&inside_src, &root.join("models").join("..")), "root canonicalization matches runtime");
+
+        let root_text = root_src.to_string_lossy().into_owned();
+        let sibling = d.path().join("library-sibling");
+        std::fs::create_dir_all(&sibling).unwrap();
+        let sibling_src = plinth_runtime::library::canonical_import_source(&sibling).unwrap();
+        assert!(sibling_src.to_string_lossy().as_ref().starts_with(root_text.as_str()), "fixture shares the root's textual path prefix");
+        assert!(!preview_source_inside_library(&sibling_src, &root), "same-prefix sibling is not a contained component");
+
+        let missing = d.path().join("missing-library");
+        assert!(!missing.exists());
+        assert!(!preview_source_inside_library(&sibling_src, &missing), "a missing root is indeterminate");
+        assert!(!missing.exists(), "a missing library root must not be created");
+
+        let file_root = d.path().join("library-file");
+        write(&file_root, b"not a folder");
+        assert!(!preview_source_inside_library(&sibling_src, &file_root), "a non-folder root is indeterminate");
+        assert!(!preview_source_inside_library(&sibling_src, Path::new("")), "an empty root is indeterminate");
+        assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[test]
+    fn preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let selected = root.join("models").join("local").join("Model");
+        write(&selected.join("Model-00001-of-00002.gguf"), b"direct");
+        write(&selected.join("mmproj-F16.gguf"), b"top-level companion");
+        write(&selected.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&selected.join("MTP").join("model-MTP.gguf"), b"nested draft");
+        write(&selected.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let src = plinth_runtime::library::canonical_import_source(&selected).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&selected, &src, &root), Some(2), "top-level companion is an ordinary file; subdirs are skipped");
+
+        // Only top-level companion files still count as ordinary files, without inferring models.
+        let top_only = root.join("models").join("local").join("TopOnly");
+        write(&top_only.join("mmproj-F16.gguf"), b"companion");
+        write(&top_only.join("config.json"), b"{}");
+        write(&top_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        let top_only_src = plinth_runtime::library::canonical_import_source(&top_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&top_only, &top_only_src, &root), Some(2));
+
+        // Only companion subdirectories (zero top-level ordinary files) fall back.
+        let subdir_only = root.join("models").join("local").join("SubdirOnly");
+        write(&subdir_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&subdir_only.join("MTP").join("model-MTP.gguf"), b"draft");
+        let subdir_src = plinth_runtime::library::canonical_import_source(&subdir_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&subdir_only, &subdir_src, &root), None);
+
+        // Non-target/deeper locations fall back.
+        for wrong in [selected.join("imported"), selected.join("tokenizer"), root.join("models").join("local")] {
+            let wrong_src = plinth_runtime::library::canonical_import_source(&wrong).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&wrong, &wrong_src, &root), None, "{wrong:?}");
+        }
+
+        // Lexical `..` escapes are rejected even when canonicalization resolves to the target.
+        let escape_requested = root.join("models").join("local").join("..").join("local").join("Model");
+        let escape_src = plinth_runtime::library::canonical_import_source(&escape_requested).unwrap();
+        assert_eq!(escape_src, src);
+        assert_eq!(preview_local_model_top_level_count(&escape_requested, &escape_src, &root), None, "lexical escape falls back");
+
+        // Exactly 64 top-level entries are accepted; the 65th entry falls back as truncated.
+        let exact = root.join("models").join("local").join("Exact64");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&exact.join(format!("f{i:03}.bin")), b"x");
+        }
+        let exact_src = plinth_runtime::library::canonical_import_source(&exact).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&exact, &exact_src, &root), Some(PREVIEW_TOP_LEVEL_ENTRY_LIMIT));
+        let over = root.join("models").join("local").join("Over64");
+        for i in 0..=PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&over.join(format!("g{i:03}.bin")), b"x");
+        }
+        let over_src = plinth_runtime::library::canonical_import_source(&over).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&over, &over_src, &root), None);
+
+        // Missing root is indeterminate and is not created.
+        let missing = d.path().join("missing-library");
+        let missing_requested = missing.join("models").join("local").join("Model");
+        assert_eq!(preview_local_model_top_level_count(&missing_requested, &src, &missing), None);
+        assert!(!missing.exists());
+
+        // Original-path reparse points are rejected even when canonical src/root paths are exact.
+        #[cfg(windows)]
+        {
+            let real_target = root.join("models").join("local").join("RealModel");
+            write(&real_target.join("direct.gguf"), b"direct");
+            let target_link = root.join("models").join("local").join("TargetLink");
+            let target_junction = test_junction(&target_link, &real_target);
+            let target_src = plinth_runtime::library::canonical_import_source(&target_link).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&target_link, &target_src, &root), None, "target reparse point falls back after canonicalization");
+            drop(target_junction);
+            assert!(std::fs::symlink_metadata(&target_link).is_err());
+            assert!(real_target.join("direct.gguf").is_file());
+
+            let alt_root = d.path().join("alt-library");
+            let real_local = alt_root.join("real-local");
+            write(&real_local.join("Model").join("direct.gguf"), b"direct");
+            std::fs::create_dir_all(alt_root.join("models")).unwrap();
+            let local_link = alt_root.join("models").join("local");
+            let local_junction = test_junction(&local_link, &real_local);
+            let intermediate_requested = local_link.join("Model");
+            let intermediate_src = plinth_runtime::library::canonical_import_source(&intermediate_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&intermediate_requested, &intermediate_src, &alt_root), None, "intermediate reparse point falls back");
+            drop(local_junction);
+            assert!(std::fs::symlink_metadata(&local_link).is_err());
+            assert!(real_local.join("Model").join("direct.gguf").is_file());
+
+            let real_root = d.path().join("real-root");
+            write(&real_root.join("models").join("local").join("Model").join("direct.gguf"), b"direct");
+            let root_link = d.path().join("root-link");
+            let root_junction = test_junction(&root_link, &real_root);
+            let root_requested = root_link.join("models").join("local").join("Model");
+            let root_src = plinth_runtime::library::canonical_import_source(&root_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&root_requested, &root_src, &root_link), None, "root reparse point falls back even when canonical paths match");
+            drop(root_junction);
+            assert!(std::fs::symlink_metadata(&root_link).is_err());
+            assert!(real_root.join("models").join("local").join("Model").join("direct.gguf").is_file());
+
+            let link_model = root.join("models").join("local").join("TopLevelLink");
+            write(&link_model.join("Model-00001-of-00002.gguf"), b"one");
+            write(&link_model.join("Model-00002-of-00002.gguf"), b"two");
+            let link_target = d.path().join("top-level-link-target");
+            write(&link_target.join("outside.bin"), b"outside");
+            let escaping = test_junction(&link_model.join("escape"), &link_target);
+            let link_src = plinth_runtime::library::canonical_import_source(&link_model).unwrap();
+            assert!(preview_local_model_top_level(&link_model, &link_src, &root).is_none(), "top-level link falls back");
+            drop(escaping);
+            assert!(std::fs::symlink_metadata(&link_model.join("escape")).is_err());
+            assert!(link_target.join("outside.bin").is_file());
+        }
+
+        // Existing count observation stays for grouping fallbacks; continuous standard split
+        // numbering is reported only as a parts count, with no names, paths, content/model-role
+        // reads, registration inference or name-based companion gate.
+        let selected_observation = preview_local_model_top_level(&selected, &src, &root).unwrap();
+        assert_eq!(selected_observation.file_count, 2);
+        assert_eq!(selected_observation.standard_split_parts, None, "incomplete group plus mmproj falls back");
+
+        let complete = root.join("models").join("local").join("StandardComplete");
+        write(&complete.join("Model-00001-of-00002.gguf"), b"one");
+        write(&complete.join("Model-00002-of-00002.gguf"), b"two");
+        write(&complete.join("config.json"), b"{}");
+        write(&complete.join("imported").join("plinth.manifest.json"), b"manifest");
+        write(&complete.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let complete_src = plinth_runtime::library::canonical_import_source(&complete).unwrap();
+        let observation = preview_local_model_top_level(&complete, &complete_src, &root).unwrap();
+        assert_eq!(observation.file_count, 3);
+        assert_eq!(observation.standard_split_parts, Some(2));
+        let debug = format!("{observation:?}");
+        for forbidden in [
+            root.to_string_lossy().into_owned(),
+            complete.to_string_lossy().into_owned(),
+            "Model-00001".to_string(),
+            "plinth.manifest".to_string(),
+            "registered".to_string(),
+        ] {
+            assert!(!debug.contains(forbidden.as_str()), "observation must not leak names/paths or registration: {debug}");
+        }
+
+        let split_hint = |names: &[&str]| -> Option<u32> {
+            preview_single_complete_standard_split(&names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "config.json"]), Some(2));
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), Some(2), "unique renamed part is accepted by the parser");
+        assert_eq!(split_hint(&["Model-00001-of-00003.gguf"]), None, "missing shard falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), None, "duplicate part falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf"]), None, "case-conflicting base falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00003.gguf"]), None, "conflicting totals fall back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "mmproj-F16.gguf"]), None, "projector sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-MTP.gguf"]), None, "draft sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Other.gguf"]), None, "standalone GGUF ambiguity falls back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Beta-00001-of-00002.gguf", "Beta-00002-of-00002.gguf"]), None, "multiple complete groups fall back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Gamma-00001-of-00002.gguf"]), None, "complete plus incomplete group falls back");
+        assert_eq!(split_hint(&["One-00001-of-00001.gguf"]), None, "one-part shard name falls back");
+        assert_eq!(split_hint(&["nested/Model-00001-of-00002.gguf"]), None, "unsafe direct name falls back");
+
+        // Strict numeric positions / actual selection rule: parser-accepted unrenamed `+` forms
+        // are ignored like the opener ignores them and cannot complete a group.
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002.GGUF"]), None, "unrenamed +0002 decoy cannot complete a group");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-00002-of-00002.GGUF", "Set-Plus-+0002-of-00002.GGUF"]), Some(2), "valid .GGUF sibling completes while +0002 decoy is ignored like the opener");
+        assert_eq!(split_hint(&["Set-Plus-+0001-of-00002.gguf", "Set-Plus-00002-of-00002.gguf"]), None, "leading + part 1 is not selectable");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002-2.gguf"]), None, "strict numeric positions reject +0002 even with a downloader suffix");
+
+        // Split-style companion names remain filename numbering continuity only (no main-model
+        // claim and no mmproj/MTP/PLE filename gate). Existing name-based weight classification
+        // differs and header-aware roles (not names) decide real model vs companion elsewhere.
+        for (first, second, weight_by_name) in [
+            ("mmproj-F16-00001-of-00002.gguf", "mmproj-F16-00002-of-00002.gguf", false),
+            ("Qwen3.8-27B-MTP-Q8_0-00001-of-00002.gguf", "Qwen3.8-27B-MTP-Q8_0-00002-of-00002.gguf", false),
+            ("Qwen4-35B-A3B-PLE-Q4-00001-of-00002.gguf", "Qwen4-35B-A3B-PLE-Q4-00002-of-00002.gguf", true),
+        ] {
+            assert_eq!(split_hint(&[first, second]), Some(2), "filename numbering continuity only; no name gate for {first}");
+            assert_eq!(plinth_runtime::library::is_weight_file(first), weight_by_name, "existing weight/companion name boundary for {first}");
+        }
+        assert!(!plinth_runtime::library::is_weight_file("Qwen4-35B-A3B-PLE-Q4.gguf"), "exact PLE sidecar name stays distinct from split-style PLE names");
+
+        // Duplicate plain + downloader-renamed copy: the opener picks the plain part while the
+        // filename hint conservatively falls back and the existing #590 count is preserved.
+        let dup_dir = root.join("models").join("local").join("DuplicateSample");
+        write(&dup_dir.join("Model-00001-of-00002.gguf"), b"one");
+        write(&dup_dir.join("Model-00002-of-00002.gguf"), b"two");
+        write(&dup_dir.join("Model-00002-of-00002-2.gguf"), b"two copy");
+        assert_eq!(split_part_file(&dup_dir, "Model", 2, 2), Some(dup_dir.join("Model-00002-of-00002.gguf")), "opener prefers plain while hint stays conservative");
+
+        // Non-Unicode ordinary file keeps existing #590 `to_str()?` fallback (no new false hint).
+        #[cfg(any(windows, unix))]
+        {
+            use std::ffi::OsString;
+            #[cfg(windows)]
+            let bad_name = {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(&[0xD800])
+            };
+            #[cfg(unix)]
+            let bad_name = {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(vec![0xFF])
+            };
+            let bad_dir = root.join("models").join("local").join("BadNameSample");
+            write(&bad_dir.join("Model-00001-of-00002.gguf"), b"one");
+            write(&bad_dir.join("Model-00002-of-00002.gguf"), b"two");
+            let bad_src = plinth_runtime::library::canonical_import_source(&bad_dir).unwrap();
+            assert_eq!(preview_local_model_top_level(&bad_dir, &bad_src, &root).unwrap().standard_split_parts, Some(2));
+            write(&bad_dir.join(bad_name), b"x");
+            assert!(preview_local_model_top_level(&bad_dir, &bad_src, &root).is_none(), "non-Unicode ordinary file keeps existing #590 count fallback");
+        }
+
+        let over_split = root.join("models").join("local").join("OverSplit");
+        write(&over_split.join("Model-00001-of-00002.gguf"), b"one");
+        write(&over_split.join("Model-00002-of-00002.gguf"), b"two");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT - 1 {
+            write(&over_split.join(format!("h{i:03}.bin")), b"x");
+        }
+        let over_split_src = plinth_runtime::library::canonical_import_source(&over_split).unwrap();
+        assert!(preview_local_model_top_level(&over_split, &over_split_src, &root).is_none(), "over-limit fallback");
+    }
+
+    #[test]
     fn import_folder_guidance_leaves_an_existing_mixed_folder_import_available() {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
         let d = tempfile::tempdir().unwrap();
@@ -4807,6 +5297,38 @@ mod tests {
         out
     }
 
+    /// Mirrors the runtime library tests' private junction fixture/cleanup: create with `mklink /J`,
+    /// remove only the link with `remove_dir` (never recursive delete), and do that on Drop so a
+    /// failed assertion cannot leave the link behind or touch the target.
+    #[cfg(windows)]
+    struct TestJunction {
+        link: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for TestJunction {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir(&self.link);
+        }
+    }
+
+    #[cfg(windows)]
+    fn test_junction(link: &Path, target: &Path) -> TestJunction {
+        use std::process::Command;
+        let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+        let ok = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(win(link))
+            .arg(win(target))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "this test needs a real directory junction");
+        TestJunction { link: link.to_path_buf() }
+    }
+
     #[cfg(windows)]
     fn desktop_import_rig(recovery: DesktopRecoveryCase, active_b: bool) -> DesktopImportRig {
         plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
@@ -4911,6 +5433,19 @@ mod tests {
             true,
             vec![],
             replace,
+            vec![],
+        ).await
+    }
+
+    #[cfg(windows)]
+    async fn preview_desktop_import(rig: &DesktopImportRig, path: &Path) -> Result<Value, String> {
+        import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            path.to_string_lossy().into_owned(),
+            false,
+            vec![],
+            false,
             vec![],
         ).await
     }
@@ -5159,5 +5694,76 @@ mod tests {
         assert!(rig.library_b.join("models").join(&projector_id).join("imported/mmproj-F16.gguf").is_file());
         assert_eq!(std::fs::read(target.join("A/Model-Q4_K_M.gguf")).unwrap(), structured_gguf("qwen4exp", Some("model"), Some(2), None, &["blk.0.attn_q.weight"]));
         let _ = std::fs::remove_dir(&link);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_preview_reports_confirmed_inside_library_sources_read_only() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let root = temp.join("synthetic library root").join("Lib");
+        write(&root.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"root shard");
+        write(&root.join("models/local/Model/imported/Model-00002-of-00002.gguf"), b"root shard");
+        let inside = root.join("inside source").join("Model");
+        write(&inside.join("Model-00001-of-00003.gguf"), b"inside shard");
+        write(&inside.join("Model-00003-of-00003.gguf"), b"inside shard");
+        let sibling = temp.join("synthetic library root").join("Lib-sibling").join("outside source").join("Model");
+        write(&sibling.join("Model.gguf"), b"outside model");
+
+        rig.app.settings.lock().unwrap().active_library = Some(root.clone());
+        let root_preview = preview_desktop_import(&rig, &root).await.unwrap();
+        assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
+        let inside_preview = preview_desktop_import(&rig, &inside).await.unwrap();
+        assert_eq!(inside_preview["source_inside_library"], json!(true), "{inside_preview}");
+        let sibling_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(sibling_preview.get("source_inside_library").is_none(), "same-prefix sibling stays ordinary preview: {sibling_preview}");
+
+        let missing = temp.join("missing library root").join("Lib");
+        rig.app.settings.lock().unwrap().active_library = Some(missing.clone());
+        let missing_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(missing_preview.get("source_inside_library").is_none(), "missing root stays ordinary preview: {missing_preview}");
+        assert!(!missing.exists(), "preview must not create a missing library root");
+
+        let file_root = temp.join("root-file");
+        write(&file_root, b"not a folder");
+        rig.app.settings.lock().unwrap().active_library = Some(file_root.clone());
+        let file_root_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(file_root_preview.get("source_inside_library").is_none(), "non-folder root stays ordinary preview: {file_root_preview}");
+        assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_preview_reports_inside_through_existing_library_root_junction() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let target = temp.join("junction target root").join("Lib");
+        write(&target.join("models/local/Model/imported/Model-00001-of-00002.gguf"), b"root shard");
+        write(&target.join("models/local/Model/imported/Model-00002-of-00002.gguf"), b"root shard");
+        let inside = target.join("inside source").join("Model");
+        write(&inside.join("Model-00001-of-00002.gguf"), b"inside shard");
+        write(&inside.join("Model-00002-of-00002.gguf"), b"inside shard");
+        let sibling = temp.join("junction target root").join("Lib-sibling").join("outside source").join("Model");
+        write(&sibling.join("Model.gguf"), b"outside model");
+        let link = temp.join("library root link");
+        let junction = test_junction(&link, &target);
+
+        rig.app.settings.lock().unwrap().active_library = Some(link.clone());
+        let before = snapshot_tree(&target);
+        let root_preview = preview_desktop_import(&rig, &target).await.unwrap();
+        assert_eq!(root_preview["source_inside_library"], json!(true), "{root_preview}");
+        let link_root_preview = preview_desktop_import(&rig, &link).await.unwrap();
+        assert_eq!(link_root_preview["source_inside_library"], json!(true), "{link_root_preview}");
+        let via_link = link.join("inside source").join("Model");
+        let inside_preview = preview_desktop_import(&rig, &via_link).await.unwrap();
+        assert_eq!(inside_preview["source_inside_library"], json!(true), "{inside_preview}");
+        let sibling_preview = preview_desktop_import(&rig, &sibling).await.unwrap();
+        assert!(sibling_preview.get("source_inside_library").is_none(), "same-prefix sibling stays ordinary preview: {sibling_preview}");
+        assert_eq!(snapshot_tree(&target), before, "junction-root previews must be read-only");
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the junction link remains present during preview");
+
+        drop(junction);
+        assert!(std::fs::symlink_metadata(&link).is_err(), "safe cleanup removes only the link");
+        assert_eq!(snapshot_tree(&target), before, "the junction target survives cleanup untouched");
     }
 }

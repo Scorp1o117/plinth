@@ -9,6 +9,7 @@
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readdirSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -36,7 +37,7 @@ assert.equal(tool.parameters.additionalProperties, false);
 assert.ok(!("private_profile" in tool.parameters.properties));
 assert.ok(!("selected_file" in tool.parameters.properties));
 assert.deepEqual(tool.parameters.properties.action.enum,
-  ["describe", "templates", "changes", "preview", "pec", "export", "verify", "cancel"]);
+  ["describe", "templates", "changes", "preview", "pec", "export", "export-preview", "verify", "cancel"]);
 assert.equal(tool.parameters.properties.overrides.properties.formats.items.enum, undefined);
 assert.equal(tool.parameters.properties.profile.properties.format.enum, undefined);
 assert.equal(tool.parameters.properties.overrides.additionalProperties, false);
@@ -237,6 +238,29 @@ try {
     matches_author_export: true, keys: Object.keys(parsedExport),
   }));
 
+  const previewResult = await tool.execute(
+    "export-preview-1", { action: "export-preview", overrides: adapterUtf8 });
+  const previewListed = parseSuccess(previewResult);
+  assert.equal(previewResult.content.length, 1);
+  assert.equal(previewResult.content[0].type, "text");
+  assert.deepEqual(previewResult.details, previewListed);
+  assert.equal(previewListed.action, "export-preview");
+  assert.equal(previewListed.writes_nothing, true);
+  assert.equal(previewListed.authorized, false);
+  assert.equal(previewListed.executed, false);
+  assert.equal(previewListed.filename,
+    `${adapterUtf8.id}-${adapterUtf8.version}.json`);
+  assert.equal(previewListed.bytes, exportBytes);
+  assert.equal(previewListed.sha256,
+    createHash("sha256").update(Buffer.from(exportText, "utf8")).digest("hex"));
+  assert.deepEqual(previewListed.package, JSON.parse(exportText));
+  assert.ok(!JSON.stringify(previewResult).includes("PRIVATE"));
+  console.log("export-preview:", JSON.stringify({
+    action: previewListed.action, filename: previewListed.filename,
+    bytes: previewListed.bytes, matches_author_export: true,
+    writes_nothing: true,
+  }));
+
   const verifyResult = await tool.execute(
     "verify-1", { action: "verify", package_text: exportText });
   assert.equal(verifyResult.isError, undefined);
@@ -360,6 +384,13 @@ try {
     ["oversized export", {
       action: "export", overrides: { ...adapter, name: "x".repeat(17 * 1024) },
     }, "request exceeds 16 KiB"],
+    ["export-preview profile", {
+      action: "export-preview", overrides: adapter, profile,
+    }, "unexpected field"],
+    ["export-preview private", {
+      action: "export-preview", overrides: adapter,
+      private_profile: sentinelDir, selected_file: sentinel,
+    }, "unexpected field"],
     ["verify profile", {
       action: "verify", package_text: exportText, profile,
     }, "unexpected field"],
@@ -449,7 +480,7 @@ try {
   assert.equal(readFileSync(sentinel, "utf8"), before.bytes);
   console.log("offline simulation (no Pi runtime, no plugin load): ok");
   console.log("registered tools:", [...registered.keys()].join(","));
-  console.log(`templates/changes/describe/preview/pec/export/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
+  console.log(`templates/changes/describe/preview/pec/export/export-preview/verify/cancel, ${rejected.length} rejected requests and abort/refusal paths passed against real pi_author.py`);
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

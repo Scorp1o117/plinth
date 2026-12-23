@@ -243,6 +243,10 @@ jobs:
             'desktop_mixed_batch_still_refuses_pending_recovery_on_unchanged_model',
             'desktop_junction_preview_and_confirmation_use_the_canonical_projector_identity',
             'strata_candidate_validates_companions_before_path_hints',
+            'preview_inside_library_uses_component_containment_and_never_creates_the_root',
+            'desktop_preview_reports_confirmed_inside_library_sources_read_only',
+            'desktop_preview_reports_inside_through_existing_library_root_junction',
+            'preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories',
           ]
           execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'

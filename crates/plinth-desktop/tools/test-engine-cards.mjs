@@ -173,6 +173,21 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
   assert.doesNotMatch(zh['msg.start_pack_too_old.why'] + en['msg.start_pack_too_old.why'], /about 37 GB|37 GB/);
 });
 
+test('the official-import missing-parts summary keeps Basalt details out of the shared text and does not promise serving Python', () => {
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    const generic = cat['official.missing_parts'];
+    assert.match(generic, /\{list\}/, `${lang} shared summary keeps the list placeholder`);
+    assert.doesNotMatch(generic, /Basalt|\.basalt|Python|converter|转换器|转换/i, `${lang} shared summary contains no Basalt-specific explanation`);
+    const basalt = cat['official.missing_parts_basalt'];
+    assert.ok(basalt, `${lang} has the Basalt-only missing-parts text`);
+    assert.match(basalt, lang === 'en' ? /existing compatible Basalt pack needs no GGUF conversion or converter/ : /已有兼容的 Basalt 包不需要 GGUF 转换或转换器/, `${lang} states only the conversion/converter exemption`);
+    assert.match(basalt, lang === 'en' ? /serving Python is separate and depends on this build's environment/ : /服务 Python 另计，取决于这个版本的环境/, `${lang} keeps serving Python as a separate environment check`);
+    assert.match(basalt, /uv\.lock/, `${lang} names the version lock check where it applies`);
+    assert.match(basalt, lang === 'en' ? /does not guarantee it starts as it is/ : /不能保证它能直接启动/, `${lang} does not promise direct startup`);
+    assert.doesNotMatch(basalt, /needs no Python|不需要 Python|runs as it is and needs no|照原样运行，不需要 Python|basalt-converter-071/i, `${lang} overclaim or old converter hint is gone`);
+  }
+});
+
 test('the current-engine hero does not call a failed start “in use”', () => {
   setup();
   S.instance = { state: 'error', engine: 'strata' };
@@ -416,5 +431,47 @@ test('Strata RC/final desktop can_update gates the Update button and keeps lates
       assert.ok(r.includes(t(`engupd.blocked.${blocked}`)), `${blocked}: ${r}`);
       if (!verified) assert.ok(!r.includes(t('engupd.verified', { version: '0.1.89' })), `untrusted latest is not shown as verified: ${r}`);
     }
+  }
+});
+
+test('a failed engine check shows a fixed bilingual retry hint without raw error details (#551)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const rawSensitive = 'GitHub could not be reached: https://user:secret@mirror.example/private/path?token=abc /home/alice/.config/plinth C:\Users\alice\AppData\plinth';
+  const hostile = 'remote said <img src=x onerror=alert(1)> & https://mirror.example/leak token=abc';
+  const engineRow = (card, id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    const fixed = t('engupd.problem');
+    assert.ok(fixed && !fixed.includes('{detail}') && !fixed.includes('{'), `${language} fixed hint has no detail placeholder: ${fixed}`);
+    assert.notEqual(fixed, t('engupd.retry_hint'), `${language} fixed hint does not blame the network`);
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: rawSensitive, previous: { version: '0.1.83' } },
+      { id: 'basalt', installed: true, installed_version: 'v0.7.1', blocked: 'converter', problem: hostile },
+      { id: 'polystrata', installed: true, installed_version: 'poly.12', problem: hostile },
+    ] };
+    const card = engUpdCard();
+    const strata = engineRow(card, 'strata');
+    assert.ok(strata.includes(t('engupd.badge.unknown')), card);
+    assert.ok(strata.includes(fixed), card);
+    assert.ok(strata.includes('data-action="engupd-check"'), `${language} retry action remains: ${strata}`);
+    for (const raw of ['GitHub could not be reached', 'user:secret', 'mirror.example', 'private/path', 'token=abc', '/home/alice', 'C:\Users\alice', rawSensitive]) {
+      assert.ok(!strata.includes(raw), `${language} raw problem detail leaked (${raw}): ${strata}`);
+    }
+    assert.ok(strata.includes(t('engupd.action.back', { version: '0.1.83' })), card);
+    const basalt = engineRow(card, 'basalt');
+    assert.ok(basalt.includes(t('engupd.blocked.converter')), card);
+    assert.ok(!basalt.includes('remote said') && !basalt.includes('mirror.example'), card);
+    const polystrata = engineRow(card, 'polystrata');
+    assert.ok(polystrata.includes(fixed), card);
+    assert.ok(polystrata.includes('data-action="engupd-check"'), polystrata);
+    assert.ok(!polystrata.includes('<img') && !polystrata.includes('mirror.example') && !polystrata.includes('token=abc'), polystrata);
+    // Network failures also show only the fixed hint, never the raw hostname/URL/path.
+    S.engUpd.engines = [{ id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: 'GitHub could not be reached: api.github.com did not answer (https://api.github.com/repos/Niko1221/Strata /tmp/cache)' }];
+    const net = engineRow(engUpdCard(), 'strata');
+    assert.ok(net.includes(fixed), net);
+    assert.ok(net.includes('data-action="engupd-check"'), net);
+    for (const raw of ['api.github.com', 'https://', '/tmp/cache', 'GitHub could not be reached']) assert.ok(!net.includes(raw), `${language} raw network detail leaked (${raw}): ${net}`);
   }
 });

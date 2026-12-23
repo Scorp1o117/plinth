@@ -187,6 +187,153 @@ test('ambiguous build data: malformed entries are skipped and conflicting or non
   assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'a non-boolean active value is not treated as reliable');
 });
 
+test('pointer state notes are bilingual, path-free, never guess roles and offer only the supported Prepare entry', () => {
+  const cases = [
+    ['absent', 'absent', ['engines.pointer.active_absent', 'engines.pointer.previous_absent']],
+    ['broken', 'broken', ['engines.pointer.active_broken', 'engines.pointer.previous_broken']],
+    ['missing', 'missing', ['engines.pointer.active_missing', 'engines.pointer.previous_missing']],
+    ['resolved', 'same_as_active', ['engines.pointer.previous_same_as_active']],
+    ['resolved', 'resolved', []],
+  ];
+  const pointerKeys = ['active_absent', 'active_broken', 'active_missing', 'previous_absent', 'previous_broken', 'previous_missing', 'previous_same_as_active'].map((k) => `engines.pointer.${k}`);
+  const actionKeys = ['engines.pointer.open_prepare', 'engines.pointer.open_prepare_hint', 'engines.pointer.recovery_entry'];
+  for (const cat of [en, zh]) {
+    for (const key of [...pointerKeys, ...actionKeys]) {
+      assert.ok(cat[key], key);
+      assert.doesNotMatch(cat[key], /rollback|回滚|\{[^}]+\}|[\\/]/i, `${key} stays path-free and non-committal`);
+    }
+  }
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    for (const [activeState, previousState, expected] of cases) {
+      const abnormal = ['missing', 'broken'].includes(activeState) || ['missing', 'broken', 'same_as_active'].includes(previousState);
+      setup([engine('strata', 'Strata', {
+        active_state: activeState, previous_state: previousState,
+        builds: [{ version: '0.1.80', backend: 'cuda13', value: '0.1.80-cuda13', active: false, previous: false }],
+      })]);
+      engines.render();
+      const section = installedSection();
+      const row = engineRow(section, 'strata');
+      for (const key of expected) assert.ok(row.includes(t(key)), `${lang} ${activeState}/${previousState}: ${key}`);
+      const allowed = new Set(expected.map((k) => t(k)));
+      for (const key of pointerKeys) {
+        const text = t(key);
+        if (!allowed.has(text)) assert.ok(!row.includes(text), `${lang}: unexpected ${key}`);
+      }
+      assert.equal((row.match(/data-build-role=/g) || []).length, 0, 'a state note never invents a role');
+      if (abnormal) {
+        const buttons = [...row.matchAll(/<button\b[^>]*>/g)].map((m) => m[0]);
+        assert.equal(buttons.length, 1, `${lang}: abnormal note offers one navigation button`);
+        assert.match(buttons[0], /data-action="goto"/);
+        assert.match(buttons[0], /data-to="prepare"/);
+        assert.doesNotMatch(buttons[0], /data-(?:model|build|version|root|path|engine|repo|file)=|https?:|[?#]/, 'no guessed model/build/URL parameters');
+        assert.equal((row.match(/data-action=/g) || []).length, 1, `${lang}: only the existing goto action is present`);
+        assert.match(row, /<details class="eng-pointer-recovery">/);
+        for (const key of actionKeys) assert.ok(row.includes(t(key)), `${lang}: ${key}`);
+        assert.ok(row.includes(t('engines.installed_builds_recover')), `${lang}: existing recovery steps are disclosed`);
+      } else {
+        assert.doesNotMatch(section, /<button|data-action=/, 'normal pointer states stay read-only');
+        assert.doesNotMatch(row, /eng-pointer-recovery/, 'normal pointer states have no recovery entry');
+      }
+      assert.doesNotMatch(row, /C:\\|D:\\|\/Users\/|\/home\//, 'state notes do not expose paths');
+    }
+  }
+  i18n.setLanguage('en');
+});
+
+test('uninstalled engines still show abnormal pointer notes while absent records stay hidden', () => {
+  const abnormal = [
+    ['active missing', { active_state: 'missing', previous_state: 'absent' }, ['engines.pointer.active_missing']],
+    ['broken record', { active_state: 'broken', previous_state: 'broken' }, ['engines.pointer.active_broken', 'engines.pointer.previous_broken']],
+    ['previous missing', { active_state: 'resolved', previous_state: 'missing' }, ['engines.pointer.previous_missing']],
+    ['conflicting records', { active_state: 'resolved', previous_state: 'same_as_active' }, ['engines.pointer.previous_same_as_active']],
+  ];
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    for (const [label, states, expected] of abnormal) {
+      setup([engine('strata', 'Strata', { installed: false, builds: [], ...states })]);
+      engines.render();
+      const section = installedSection();
+      const row = engineRow(section, 'strata');
+      assert.ok(row, `${lang} ${label}: abnormal uninstalled engine remains visible`);
+      for (const key of expected) assert.ok(row.includes(t(key)), `${lang} ${label}: ${key}`);
+      assert.equal((section.match(/data-build-role=/g) || []).length, 0, 'abnormal state never invents a role');
+      assert.doesNotMatch(section, /<button|data-action=/, 'no Prepare button when there are no selectable builds');
+      assert.match(row, /<details class="eng-pointer-recovery">/, `${lang} ${label}: recovery entry remains available`);
+      assert.ok(row.includes(t('engines.pointer.recovery_entry')) && row.includes(t('engines.installed_builds_recover')));
+      assert.doesNotMatch(row, /C:\\|D:\\|\/Users\/|\/home\//, `${lang} ${label}: no paths in abnormal note`);
+    }
+    for (const states of [
+      { active_state: 'absent', previous_state: 'absent' },
+      {},
+    ]) {
+      setup([engine('strata', 'Strata', { installed: false, builds: [], ...states })]);
+      engines.render();
+      assert.equal(engineRow(installedSection(), 'strata'), '', `${lang}: normal uninstalled engine with absent/no record stays hidden`);
+    }
+  }
+  i18n.setLanguage('en');
+});
+
+test('missing pointer notes require a unique match among discovered builds, not disk absence', () => {
+  for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
+    for (const key of ['engines.pointer.active_missing', 'engines.pointer.previous_missing']) {
+      const text = cat[key];
+      assert.ok(text, `${lang} ${key}`);
+      assert.doesNotMatch(text, /not in (this|the) library|不在库中|does not exist|不存在/i, `${lang} ${key}: no disk-absence claim`);
+      if (lang === 'en') assert.match(text, /uniquely matched to a discovered .*build/i, text);
+      else {
+        assert.match(text, /唯一匹配/, text);
+        assert.match(text, /已发现/, text);
+      }
+    }
+  }
+});
+
+test('Prepare entry is limited to selectable installed builds and never carries guessed model/build or auto actions', () => {
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    const supported = eng => engine(eng, eng === 'llama_cpp' ? 'llama.cpp' : 'PolyStrata', {
+      installed: true, active_state: 'missing', previous_state: 'missing',
+      builds: [{ version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13' }],
+    });
+    setup([supported('polystrata')]);
+    engines.render();
+    let section = installedSection();
+    let row = engineRow(section, 'polystrata');
+    assert.match(row, /data-action="goto" data-to="prepare"/, `${lang}: supported engine opens existing Prepare`);
+    assert.equal((row.match(/data-action=/g) || []).length, 1);
+    assert.equal(location.hash, '#/engines', `${lang}: rendering never navigates by itself`);
+    const buttonTag = row.match(/<button\b[^>]*>/)?.[0] || '';
+    assert.ok(!buttonTag.includes(REPO) && !buttonTag.includes(FILE) && !row.includes(REPO) && !row.includes(FILE), `${lang}: no guessed model is attached to the entry`);
+    assert.doesNotMatch(buttonTag, /data-(?:model|build|version|root|path|repo|file)=|https?:|[?#]/, `${lang}: no guessed selection parameters`);
+
+    for (const [label, e] of [
+      ['llama.cpp has no build selector in Prepare', engine('llama_cpp', 'llama.cpp', { installed: true, active_state: 'missing', builds: [{ version: 'b1', backend: 'cpu', value: 'b1-cpu' }] })],
+      ['no installed builds', engine('polystrata', 'PolyStrata', { installed: true, active_state: 'missing', builds: [] })],
+      ['unreadable builds', engine('polystrata', 'PolyStrata', { installed: true, active_state: 'missing', builds: {} })],
+      ['uninstalled engine', engine('polystrata', 'PolyStrata', { installed: false, active_state: 'broken', builds: [] })],
+    ]) {
+      setup([e]);
+      engines.render();
+      section = installedSection();
+      row = engineRow(section, e.id);
+      assert.ok(row, `${lang}: ${label} row remains visible`);
+      assert.doesNotMatch(section, /<button|data-action=/, `${lang}: ${label} has no Prepare entry`);
+      assert.ok(row.includes(t('engines.pointer.recovery_entry')) && row.includes(t('engines.installed_builds_recover')), `${lang}: ${label} still exposes recovery steps`);
+    }
+
+    setup([engine('polystrata', 'PolyStrata', {
+      installed: true, active_state: 'resolved', previous_state: 'resolved',
+      builds: [{ version: '0.2.0', backend: 'cuda13', value: '0.2.0-cuda13' }],
+    })]);
+    engines.render();
+    row = engineRow(installedSection(), 'polystrata');
+    assert.doesNotMatch(row, /<button|data-action=|eng-pointer-recovery/, `${lang}: normal resolved state gets no entry`);
+  }
+  i18n.setLanguage('en');
+});
+
 test('both languages give the view and recovery paths and warn that manual removal can strand a pinned instance', () => {
   for (const [lang, parts] of [
     ['en', [

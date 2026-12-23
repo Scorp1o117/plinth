@@ -306,6 +306,62 @@ stream can continue and the other instance keeps running; restart only that alia
 `plinth instance start agent --json` when needed. Do not use `plinth stop` to cancel one client request — it stops the
 gateway itself. These steps cover the two local llama.cpp instances above, not every engine.
 
+**Using a loaded embedding instance alongside two chat streams (local llama.cpp instances).**
+
+A separate instance configured for embeddings (`launch.embedding: true` in its llama.cpp definition) must already be
+loaded; take its actual `id` from `GET /v1/models` (its `alias`, or optional `model_alias`). While the two chat streams
+above are still receiving chunks, send this minimal request to the same local gateway:
+
+    curl -s "$GATEWAY_URL/v1/embeddings" -H 'Content-Type: application/json' \
+      -d '{"model":"embed","input":"Plinth three-way overlap check"}'
+
+Replace `embed` with the embedding instance's printed `id`; the recorded check used `embed`, returned HTTP 200 JSON
+with the vector in `data[0].embedding` and the response `model` naming that instance, and produced a 768-element vector
+for the EmbeddingGemma Q3_K instance. The length is that model's own dimension, not a fixed constant; check
+`data[0].embedding` is an array and judge success from the status/model, not from a hardcoded length. Both chat streams
+still reach `[DONE]`, and `/v1/models` keeps all three instances' ids `loaded:true`. Three loaded instances are only
+co-resident; actual concurrency is the overlap of the active chat streams with this embedding request. Support and
+dimensions belong to the engine/model; this was verified on the local llama.cpp CPU instances above, not every engine
+or GPU, and it makes no speed or autonomous-orchestration claim.
+
+**Mismatched model ID and endpoint (local llama.cpp instances, official v0.2.0 checks).**
+
+`loaded:true` in `GET /v1/models` only means the instance is loaded; it does not guarantee support for the endpoint you
+call. Pick the actual `id` by purpose: a chat instance for `/v1/chat/completions`, an embedding instance for
+`/v1/embeddings`. If the gateway returns an explicit error, compare the `model` you sent and the endpoint with
+`/v1/models` and the instance's configured purpose, then retry the corrected pair on the same gateway. In the two
+measured requests that explicitly named a model ID, the request was not automatically forwarded to another instance;
+no promise is made that internal aliases or downstream response IDs stay unchanged. In the recorded checks,
+`model:"embed"` on `/v1/chat/completions` returned HTTP 500 `server_error` and `model:"qwen25"` on
+`/v1/embeddings` returned HTTP 501 `not_supported_error`. Those are
+observations on the verified local llama.cpp CPU instances, not universal status codes or retry guarantees; error text
+and behavior depend on the engine/model. Retrying with the matching model/endpoint pair succeeded on the same gateway.
+
+**Same model file under two instance IDs (local llama.cpp instances, official v0.2.0 check).**
+
+Two definitions can use the same library model id with different aliases/model_alias values. In the recorded check,
+`alpha`/`alpha-chat` and `beta`/`beta-chat` both started from that one file; `/v1/models` listed all four IDs
+`loaded:true` — pick the instance's ID there for each request — explicit chat requests returned response model
+`alpha-chat` or `beta-chat`, and metrics attributed each request to `alpha` or `beta`. After `plinth instance stop alpha`,
+requests naming `alpha` or `alpha-chat` returned 503 `instance_not_running` with alias `alpha` — never automatically
+rerouted to `beta` — while `beta`/`beta-chat` still
+answered 200 with model `beta-chat`. The same file does not mean shared memory or zero extra resource use: these are two
+engine processes/ports with their own memory/context footprint. This was observed on the official v0.2.0 local
+llama.cpp CPU instances above, not a GPU or all-engine guarantee.
+
+**Restarting the gateway normally (local llama.cpp CPU, official v0.2.0 check).** For a non-default library, pass the
+same `--library <dir>` (or set `PLINTH_LIBRARY`) to every `plinth instance` command; `plinth stop` uses the gateway URL
+instead. Stop each instance normally, then stop the gateway: `plinth instance stop alpha --library <dir>`,
+`plinth instance stop beta --library <dir>`, `plinth stop --url http://127.0.0.1:<gateway-port>`. Start
+`plinth serve --instances --library <dir> --listen 127.0.0.1:<gateway-port>` in the foreground and run the next
+commands in another terminal. Before manually starting any instance, the same library still lists the definitions
+and aliases; `/v1/models` shows `alpha`, `alpha-chat`, `beta`, `beta-chat` all `loaded:false`, and requests naming any
+of them return 503 `instance_not_running` with alias `alpha` or `beta` and are not routed to the other instance. Then
+explicitly start only one: `plinth instance start alpha --library <dir>`. In the recorded check,
+`alpha`/`alpha-chat` became `loaded:true` and answered, while `beta`/`beta-chat` stayed `loaded:false` and `beta`
+stayed stopped (503 with alias `beta`). This covers only the normal stop-all-instances-then-gateway restart above, not
+restarting a gateway while instances run, crash recovery, or other engines' automatic behavior.
+
 While a gateway answers, `create`, `remove` and `migrate` are commands to it and return only after it has rebuilt its
 routing map (`docs/instances-v1.md` §4.1), so a request naming the new id issued afterwards is routed, never
 `model_not_found`. With no gateway they write the files under `<library>/instances` and say that nothing routes until

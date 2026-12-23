@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -441,6 +442,167 @@ class BrowseTest(unittest.TestCase):
         self.assertEqual(preserved["selection"]["share"], "alice/other-demo@1.0.0")
         self.assertEqual(preserved["preview"]["package"]["sha256"], other_digest)
         self.assertEqual(self.snapshot(), changed)
+        self.assertEqual(list(self.profile.iterdir()), [])
+
+    def test_browse_versions_search_distinguish_authors_versions_withdrawal_and_unverified(self):
+        newer = RAW.replace(b"1.0.0", b"2.0.0")
+        newer_sha = sha256(newer).hexdigest()
+        self.catalog("submit", "alice", newer_sha, data=newer)
+        withdrawn = RAW.replace(b"1.0.0", b"3.0.0")
+        self.catalog("submit", "alice", sha256(withdrawn).hexdigest(), data=withdrawn)
+        self.catalog("withdraw", "alice", "alice/firefly-demo@3.0.0")
+        bob = json.loads(RAW)
+        bob["id"] = "bob-firefly"
+        bob["name"] = "Firefly Demo"
+        bob["engine"] = dict(bob["engine"], engine_id="bob-firefly")
+        bob_raw = browser.author.encode(bob)
+        bob_sha = sha256(bob_raw).hexdigest()
+        self.catalog("submit", "bob", bob_sha, data=bob_raw)
+        extra = json.loads(RAW)
+        extra["id"] = "firefly-extra"
+        extra["name"] = "Firefly Demo"
+        extra["engine"] = dict(extra["engine"], engine_id="firefly-extra")
+        extra_raw = browser.author.encode(extra)
+        extra_sha = sha256(extra_raw).hexdigest()
+        self.catalog("submit", "alice", extra_sha, data=extra_raw)
+        before = self.snapshot()
+
+        def nested_strings(value):
+            if isinstance(value, str):
+                yield value
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    yield from nested_strings(key)
+                    yield from nested_strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from nested_strings(item)
+
+        def assert_no_private_strings(data, forbidden):
+            raw = data.decode("utf-8")
+            parsed = json.loads(raw)
+            strings = list(nested_strings(parsed))
+            variants = set()
+            for token in forbidden:
+                variants.add(token)
+                variants.add(token.replace("\\", "/"))
+                variants.add(token.replace("/", "\\"))
+                variants.add(json.dumps(token)[1:-1])
+            for variant in variants:
+                self.assertNotIn(variant, raw)
+                normalized = variant.replace("\\", "/")
+                for text in strings:
+                    self.assertNotIn(variant, text)
+                    self.assertNotIn(normalized, text.replace("\\", "/"))
+
+        target_share = "alice/firefly-demo@2.0.0"
+        probe = self.browse_compare_only("--json", "--versions",
+                                         data=(target_share + "\n").encode())
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual(json.loads(probe.stdout)["selection"]["share"], target_share)
+        menu = []
+        for line in probe.stderr.decode().splitlines():
+            stripped = line.strip()
+            if not stripped or not stripped[0].isdigit():
+                continue
+            match = re.fullmatch(r"(\d+)\. (\S+) - (.+) \(source: (\w+)\)", stripped)
+            self.assertIsNotNone(match, line)
+            menu.append((int(match.group(1)), match.group(2),
+                         match.group(3), match.group(4)))
+        expected_menu = {
+            "alice/firefly-demo@1.0.0": "Firefly Demo",
+            "alice/firefly-demo@2.0.0": "Firefly Demo",
+            "bob/bob-firefly@1.0.0": "Firefly Demo",
+            "alice/firefly-extra@1.0.0": "Firefly Demo",
+        }
+        self.assertEqual(len(menu), len(expected_menu))
+        self.assertEqual(len({number for number, *_ in menu}), len(menu))
+        self.assertEqual(len({share for _, share, *_ in menu}), len(menu))
+        self.assertEqual({share for _, share, *_ in menu}, set(expected_menu))
+        self.assertEqual({number for number, *_ in menu}, set(range(1, len(menu) + 1)))
+        for number, share, name, source in menu:
+            self.assertEqual((name, source), (expected_menu[share], "catalog"))
+        target_numbers = [number for number, share, *_ in menu if share == target_share]
+        self.assertEqual(len(target_numbers), 1)
+
+        listed = self.browse_compare_only(
+            "--json", "--versions", data=f"{target_numbers[0]}\n".encode())
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        view = json.loads(listed.stdout)
+        self.assertEqual(set(view), {"status", "selection", "versions", "binding_written"})
+        self.assertEqual(view["selection"], {
+            "share": target_share, "author": "alice",
+            "id": "firefly-demo", "name": "Firefly Demo", "version": "2.0.0"})
+        self.assertFalse(view["binding_written"])
+        expected_versions = {
+            "alice/firefly-demo@1.0.0": {
+                "share": "alice/firefly-demo@1.0.0", "source": "catalog",
+                "author": "alice", "id": "firefly-demo", "name": "Firefly Demo",
+                "version": "1.0.0", "sha256": SHA, "digest_checked": True,
+                "verified": False, "withdrawn": False},
+            "alice/firefly-demo@2.0.0": {
+                "share": "alice/firefly-demo@2.0.0", "source": "catalog",
+                "author": "alice", "id": "firefly-demo", "name": "Firefly Demo",
+                "version": "2.0.0", "sha256": newer_sha, "digest_checked": True,
+                "verified": False, "withdrawn": False},
+        }
+        versions = view["versions"]
+        self.assertEqual(len(versions), len(expected_versions))
+        self.assertEqual(len({item["share"] for item in versions}), len(versions))
+        self.assertEqual({item["share"] for item in versions}, set(expected_versions))
+        for share, wanted in expected_versions.items():
+            matches = [item for item in versions if item["share"] == share]
+            self.assertEqual(len(matches), 1)
+            self.assertEqual(matches[0], wanted)
+        assert_no_private_strings(listed.stdout, (
+            "bob-firefly", "firefly-extra", "3.0.0", "confirmation",
+            str(self.root), str(self.profile), str(self.engine), SECRET.decode(),
+        ))
+
+        search = self.catalog("search", "firefly")
+        expected_search = {
+            "alice/firefly-demo@1.0.0": ("alice", "firefly-demo", "Firefly Demo", "1.0.0", SHA),
+            "alice/firefly-demo@2.0.0": ("alice", "firefly-demo", "Firefly Demo", "2.0.0", newer_sha),
+            "bob/bob-firefly@1.0.0": ("bob", "bob-firefly", "Firefly Demo", "1.0.0", bob_sha),
+            "alice/firefly-extra@1.0.0": ("alice", "firefly-extra", "Firefly Demo", "1.0.0", extra_sha),
+        }
+        self.assertEqual(len(search), len(expected_search))
+        self.assertEqual(len({item["share"] for item in search}), len(search))
+        self.assertEqual({item["share"] for item in search}, set(expected_search))
+        for share, fields in expected_search.items():
+            matches = [item for item in search if item["share"] == share]
+            self.assertEqual(len(matches), 1)
+            item = matches[0]
+            self.assertEqual((item["author"], item["id"], item["name"],
+                              item["version"], item["sha256"]), fields)
+            self.assertEqual((item["source"], item["digest_checked"], item["verified"],
+                              "withdrawn" in item),
+                             ("catalog", True, False, False))
+
+        compared = self.browse_compare_only(
+            "--json", "--compare-old", "alice/firefly-demo@3.0.0",
+            data=f"{target_numbers[0]}\n".encode())
+        self.assertEqual(compared.returncode, 0, compared.stderr)
+        compared_view = json.loads(compared.stdout)
+        self.assertEqual((compared_view["old"]["share"],
+                          compared_view["old"]["version"],
+                          compared_view["old"]["withdrawn"]),
+                         ("alice/firefly-demo@3.0.0", "3.0.0", True))
+        self.assertEqual((compared_view["new"]["share"],
+                          compared_view["new"]["version"],
+                          compared_view["new"]["withdrawn"]),
+                         ("alice/firefly-demo@2.0.0", "2.0.0", False))
+        self.assertEqual((compared_view["old"]["source"],
+                          compared_view["old"]["verified"],
+                          compared_view["new"]["source"],
+                          compared_view["new"]["verified"]),
+                         ("catalog", False, "catalog", False))
+        self.assertNotIn("confirmation", compared_view)
+        assert_no_private_strings(compared.stdout, (
+            "bob-firefly", "firefly-extra", "confirmation",
+            str(self.root), str(self.profile), str(self.engine), SECRET.decode(),
+        ))
+        self.assertEqual(self.snapshot(), before)
         self.assertEqual(list(self.profile.iterdir()), [])
 
     def test_browse_compare_old_selected_version_is_read_only(self):
