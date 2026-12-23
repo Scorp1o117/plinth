@@ -703,16 +703,8 @@ fn test_completed_id_is_reusable_without_stale_cancel() {
     let list = client.recv_id(id.clone(), WAIT);
     assert_eq!(list["result"]["tools"][0]["name"], "plinth_list_models");
 
-    // Wait until the worker has finished the first request, then a stale cancel
-    // for that completed id must not poison the future reused id.
-    client.send(json!({ "jsonrpc": "2.0", "id": 999, "method": "ping" }));
-    assert_eq!(client.recv_id(json!(999), WAIT)["result"], json!({}));
-    client.send(json!({
-        "jsonrpc": "2.0",
-        "method": "notifications/cancelled",
-        "params": { "requestId": id }
-    }));
-
+    // Reuse the id immediately after receiving the response, with no
+    // intervening ping or sleep; observing the response must retire the id.
     client.send(tool_call(id.clone(), json!({})));
     let call = client.recv_id(id.clone(), WAIT);
     assert_eq!(
@@ -723,6 +715,23 @@ fn test_completed_id_is_reusable_without_stale_cancel() {
         ]})
     );
     assert!(!call.to_string().contains(CANARY));
+
+    // A stale cancel for a completed id must not poison a later reuse.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": id }
+    }));
+    client.send(tool_call(id.clone(), json!({})));
+    let again = client.recv_id(id.clone(), WAIT);
+    assert_eq!(
+        again["result"]["structuredContent"],
+        json!({ "models": [
+            { "id": MODEL_A, "input_modalities": ["text", "image"] },
+            { "id": MODEL_B, "input_modalities": ["audio", "video"] }
+        ]})
+    );
+    assert!(!again.to_string().contains(CANARY));
     client.close_stdin();
     assert!(client.wait_exit().success());
     assert!(client.drain().is_empty());

@@ -156,9 +156,6 @@ pub fn serve(
         let mut session = Session::new();
         while let Ok(incoming) = receiver.recv() {
             if worker_control.is_shutdown() {
-                if let Some(id) = incoming.id.as_ref() {
-                    worker_control.finish(id);
-                }
                 break;
             }
             let Some(id) = incoming.id else {
@@ -168,11 +165,16 @@ pub fn serve(
                 continue;
             };
             let live_flag = worker_control.begin(&id);
+            let flag_for_live = live_flag.clone();
             let shutdown = worker_control.shutdown_flag();
             let live: Arc<dyn Fn() -> bool + Send + Sync> =
-                Arc::new(move || !live_flag.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst));
-            session.process(&incoming.value, &live, &source, &presenter, &worker_output);
-            worker_control.finish(&id);
+                Arc::new(move || !flag_for_live.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst));
+            let response = session.process(&incoming.value, &live, &source, &presenter);
+            if let Some(response) = response {
+                publish_response(&worker_control, &id, &live_flag, &worker_output, &response);
+            } else {
+                worker_control.finish(&id, &live_flag);
+            }
         }
     });
     let _ = reader.join();
@@ -366,12 +368,16 @@ impl Control {
         flag
     }
 
-    fn finish(&self, id: &RequestId) {
+    fn finish(&self, id: &RequestId, token: &Arc<AtomicBool>) {
         let mut state = self.state.lock().unwrap();
+        // Only retire this exact request generation; a delayed finish from an
+        // older same-id request must never clear a newer active request.
         // queue() rejects an id that is active, so no same-id pending entry can
         // coexist here; clearing only the matching active slot leaves newer
         // (different-id or post-finish reused-id) requests untouched.
-        if state.active.as_ref().is_some_and(|(active_id, _)| active_id == id) {
+        if state.active.as_ref().is_some_and(|(active_id, flag)| {
+            active_id == id && Arc::ptr_eq(flag, token)
+        }) {
             state.active = None;
         }
     }
@@ -424,22 +430,19 @@ impl Session {
         live: &Arc<dyn Fn() -> bool + Send + Sync>,
         source: &Arc<dyn SnapshotSource>,
         presenter: &Arc<dyn Presenter>,
-        output: &Arc<Mutex<Box<dyn Write + Send>>>,
-    ) {
+    ) -> Option<Value> {
         if !live() {
             self.revoke();
-            return;
+            return None;
         }
         let Some(object) = value.as_object() else {
-            let _ = write_json(output, &rpc_error(-32600, "Invalid Request", Value::Null));
-            return;
+            return Some(rpc_error(-32600, "Invalid Request", Value::Null));
         };
         if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || object.get("method").and_then(Value::as_str).is_none()
             || !object.get("id").is_some_and(host::valid_id)
         {
-            let _ = write_json(output, &rpc_error(-32600, "Invalid Request", Value::Null));
-            return;
+            return Some(rpc_error(-32600, "Invalid Request", Value::Null));
         }
         let reply_id = object.get("id").cloned().unwrap_or(Value::Null);
         let method = object.get("method").and_then(Value::as_str).unwrap_or_default();
@@ -449,8 +452,7 @@ impl Session {
                     None => None,
                     Some(value) if value.is_object() => Some(value),
                     Some(_) => {
-                        let _ = write_json(output, &rpc_error(-32602, "Invalid params", reply_id));
-                        return;
+                        return Some(rpc_error(-32602, "Invalid params", reply_id));
                     }
                 };
                 self.revoke();
@@ -460,7 +462,7 @@ impl Session {
                 let version = requested
                     .filter(|version| PROTOCOL_VERSIONS.contains(version))
                     .unwrap_or("2025-06-18");
-                let response = json!({
+                Some(json!({
                     "jsonrpc": "2.0",
                     "id": reply_id,
                     "result": {
@@ -469,48 +471,30 @@ impl Session {
                         "serverInfo": { "name": "plinth-desktop", "version": env!("CARGO_PKG_VERSION") },
                         "instructions": "Use plinth_list_models to read locally configured model names and reported input capabilities after explicit desktop confirmation."
                     }
-                });
-                let _ = write_json(output, &response);
+                }))
             }
-            "ping" => {
-                let _ = write_json(
-                    output,
-                    &json!({ "jsonrpc": "2.0", "id": reply_id, "result": {} }),
-                );
-            }
+            "ping" => Some(json!({ "jsonrpc": "2.0", "id": reply_id, "result": {} })),
             "tools/list" => {
                 if !matches!(object.get("params"), None | Some(Value::Object(_))) {
-                    let _ = write_json(output, &rpc_error(-32602, "Invalid params", reply_id));
-                    return;
+                    return Some(rpc_error(-32602, "Invalid params", reply_id));
                 }
                 if !live() {
                     self.revoke();
-                    return;
+                    return None;
                 }
-                if let Some(response) = self.list_flow(value, live, source, presenter) {
-                    if live() {
-                        let _ = write_json(output, &response);
-                    }
-                }
+                self.list_flow(value, live, source, presenter)
             }
             "tools/call" => {
                 if let Err(response) = validate_call(value) {
-                    let _ = write_json(output, &response);
-                    return;
+                    return Some(response);
                 }
                 if !live() {
                     self.revoke();
-                    return;
+                    return None;
                 }
-                if let Some(response) = self.call_flow(value, &reply_id, live, source, presenter) {
-                    if live() {
-                        let _ = write_json(output, &response);
-                    }
-                }
+                self.call_flow(value, &reply_id, live, source, presenter)
             }
-            _ => {
-                let _ = write_json(output, &rpc_error(-32601, "Method not found", reply_id));
-            }
+            _ => Some(rpc_error(-32601, "Method not found", reply_id)),
         }
     }
 
@@ -734,6 +718,21 @@ fn write_json(output: &Arc<Mutex<Box<dyn Write + Send>>>, value: &Value) -> bool
         && output.write_all(b"\n").is_ok()
         && output.flush().is_ok();
     ok
+}
+
+fn publish_response(
+    control: &Control,
+    id: &RequestId,
+    token: &Arc<AtomicBool>,
+    output: &Arc<Mutex<Box<dyn Write + Send>>>,
+    response: &Value,
+) {
+    // Retire the request before the response becomes observable, so an id
+    // reused immediately after receiving it is never rejected as active.
+    control.finish(id, token);
+    if !token.load(Ordering::SeqCst) && !control.is_shutdown() {
+        let _ = write_json(output, response);
+    }
 }
 
 #[cfg(test)]

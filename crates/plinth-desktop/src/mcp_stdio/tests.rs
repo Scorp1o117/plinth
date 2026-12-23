@@ -89,7 +89,7 @@ fn active_duplicate_id_is_rejected_without_disturbing_cancel_and_is_reusable_aft
     control.cancel(&id);
     assert!(original.load(Ordering::SeqCst));
     assert!(matches!(control.queue(&id), Admission::Duplicate));
-    control.finish(&id);
+    control.finish(&id, &original);
 
     // After completion the same id is reusable and receives a fresh uncancelled
     // flag; the earlier cancel must not leak into the new generation.
@@ -99,7 +99,7 @@ fn active_duplicate_id_is_rejected_without_disturbing_cancel_and_is_reusable_aft
     assert!(!std::sync::Arc::ptr_eq(&original, &fresh));
     control.cancel(&id);
     assert!(fresh.load(Ordering::SeqCst));
-    control.finish(&id);
+    control.finish(&id, &fresh);
 }
 
 #[test]
@@ -122,10 +122,10 @@ fn active_duplicate_rejection_leaves_other_pending_requests_intact() {
     assert!(!control.state.lock().unwrap().pending[&other].load(Ordering::SeqCst));
     control.cancel(&other);
     assert!(control.state.lock().unwrap().pending[&other].load(Ordering::SeqCst));
-    control.finish(&active);
+    control.finish(&active, &active_flag);
     let other_flag = control.begin(&other);
     assert!(other_flag.load(Ordering::SeqCst));
-    control.finish(&other);
+    control.finish(&other, &other_flag);
 }
 
 #[test]
@@ -146,15 +146,98 @@ fn cancellation_at_full_pending_queue_still_applies_and_admission_is_bounded() {
     control.cancel(&admitted);
     let flag = control.begin(&admitted);
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
-    control.finish(&admitted);
+    control.finish(&admitted, &flag);
 
     let fresh = RequestId::Number(8);
     let flag = control.begin(&fresh);
     assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
     control.cancel(&fresh);
     assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
-    control.finish(&fresh);
+    control.finish(&fresh, &flag);
 }
+
+#[test]
+fn stale_finish_and_stale_cancel_cannot_affect_reused_request() {
+    use std::sync::atomic::Ordering;
+
+    let control = Control::default();
+    let id = RequestId::Text("reused".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let first = control.begin(&id);
+    control.finish(&id, &first);
+
+    // A stale cancel for the completed id is a no-op before the new request.
+    control.cancel(&id);
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let second = control.begin(&id);
+    assert!(!second.load(Ordering::SeqCst));
+    assert!(!std::sync::Arc::ptr_eq(&first, &second));
+
+    // A delayed old finish with the old token must not clear the new active slot.
+    control.finish(&id, &first);
+    assert!(control.state.lock().unwrap().active.is_some());
+    control.cancel(&id);
+    assert!(second.load(Ordering::SeqCst));
+    assert!(!first.load(Ordering::SeqCst));
+    control.finish(&id, &second);
+    assert!(control.state.lock().unwrap().active.is_none());
+}
+
+#[test]
+fn response_publication_retires_before_writer_observes_same_id_reuse() {
+    use std::io::{self, Write};
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+
+    struct Probe {
+        control: Arc<Control>,
+        id: RequestId,
+        seen: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl Write for Probe {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut seen = self.seen.lock().unwrap();
+            if seen.is_none() {
+                *seen = Some(matches!(self.control.queue(&self.id), Admission::Admitted));
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let control = Arc::new(Control::default());
+    let id = RequestId::Text("publish-reuse".into());
+    assert!(matches!(control.queue(&id), Admission::Admitted));
+    let token = control.begin(&id);
+    assert!(!token.load(Ordering::SeqCst));
+    let seen = Arc::new(Mutex::new(None));
+    let writer: Box<dyn Write + Send> = Box::new(Probe {
+        control: control.clone(),
+        id: id.clone(),
+        seen: seen.clone(),
+    });
+    let output = Arc::new(Mutex::new(writer));
+
+    publish_response(
+        control.as_ref(),
+        &id,
+        &token,
+        &output,
+        &json!({ "jsonrpc": "2.0", "id": "publish-reuse", "result": {} }),
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        Some(true),
+        "a same-id request arriving while the response is written must be admitted, not seen as active duplicate"
+    );
+    assert!(control.state.lock().unwrap().active.is_none());
+    assert!(control.state.lock().unwrap().pending.remove(&id).is_some());
+}
+
 
 #[test]
 fn pending_to_active_cancellation_transition_has_no_lost_window() {
