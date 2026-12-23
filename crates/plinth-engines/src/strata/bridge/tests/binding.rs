@@ -42,6 +42,13 @@ fn refused(f: &Fixture, r: Request) {
 
 #[test]
 fn before_lock_cached_gguf_same_size_and_mtime() {
+    // A thread-private folder for this example's locks, kept alive until after the exclusive lock is dropped.
+    #[cfg(target_os = "linux")]
+    let lock_dir = tempfile::tempdir().unwrap();
+    #[cfg(target_os = "linux")]
+    plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(
+        lock_dir.path().to_path_buf(),
+    );
     let f = Fixture::new();
     let m = f.gguf();
     let pack = f.dir.join("draft.pack");
@@ -49,7 +56,20 @@ fn before_lock_cached_gguf_same_size_and_mtime() {
     let r = reviewed(&f, f.qwen(&m, None), "draft.pack");
     replace(&pack);
     refused(&f, r);
-    assert!(crate::mtp::maintenance_lock(&pack).is_ok());
+    let lock = crate::mtp::maintenance_lock(&pack);
+    assert!(
+        lock.is_ok(),
+        "maintenance lock failed: {}",
+        match lock.as_ref().err() {
+            Some(crate::Error::Io { source, .. }) => match source.raw_os_error() {
+                Some(code) => format!("category=io os_error={code}"),
+                None => "category=io os_error=none".to_string(),
+            },
+            Some(crate::Error::Unsupported(_)) => "category=refused os_error=none".to_string(),
+            _ => "category=other os_error=none".to_string(),
+        }
+    );
+    drop(lock);
 }
 
 #[test]
