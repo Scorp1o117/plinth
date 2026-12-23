@@ -66,7 +66,7 @@ function refusalBlock(e) {
   const params = e?.params || {};
   const alias = params.alias || '';
   const button = r.action
-    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''}>${ico(r.icon, true)}${esc(t(r.label))}</button>`
+    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''} data-scope="${instancesScopeToken()}">${ico(r.icon, true)}${esc(t(r.label))}</button>`
     : '';
   return `<div class="err-block ins-err" role="alert" data-code="${esc(code)}">${ico('error')}<div class="grow">
     <p class="t-item">${esc(what)}</p>
@@ -132,10 +132,10 @@ function rowHtml(row) {
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
     </span>
     <span class="ins-act"><span class="chips">
-      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
     </span></span>
   </div>`;
 }
@@ -211,11 +211,11 @@ function logsCard() {
     ? refusalBlock(l.error)
     : l.loading
       ? `<p class="t-meta">${t('common.reading')}</p>`
-      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
+      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}" data-scope="${instancesScopeToken()}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
         ${l.tail ? `<pre class="code ins-log" tabindex="0">${esc(l.tail)}</pre>` : `<p class="t-meta">${t('instances.logs_empty')}</p>`}`;
   return `<section class="card span-all ins-logs" id="ins-logs" aria-labelledby="h-inslogs">
     <header><h2 class="t-card" id="h-inslogs" tabindex="-1">${esc(t('instances.logs_title', { alias: l.alias }))}</h2>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close">${ico('close', true)}${esc(t('common.close'))}</button></header>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" data-scope="${instancesScopeToken()}">${ico('close', true)}${esc(t('common.close'))}</button></header>
     <p class="t-meta">${esc(t('instances.logs_note'))}</p>
     ${body}
   </section>`;
@@ -260,14 +260,21 @@ const CALLS = { start: (a) => api.instancesStart(a), stop: (a) => api.instancesS
 
 /** One lifecycle operation, then the list read again: the row shows the state the backend reports, not the request. */
 async function operate(btn, kind) {
-  if (S.instances.busy || !CALLS[kind] || !S.instances.loaded || S.instances.error) return;
+  if (S.instances.busy || !CALLS[kind]) return;
   const alias = btn?.dataset.alias;
-  if (!alias || !S.instances.rows.some((r) => r.alias === alias)) return;
+  if (!alias) return;
+  const renderedScope = btn?.dataset?.scope;
   const scope = instancesScopeToken();
+  const sameScope = () => scope === instancesScopeToken() && (renderedScope === undefined || renderedScope === String(scope));
+  const rowCurrent = () => S.instances.loaded && !S.instances.error && S.instances.rows.some((r) => r.alias === alias);
+  if (!sameScope() || !rowCurrent()) return;
   S.instances.busy = { alias, op: kind };
   S.instances.opError = null;
   render();
   try {
+    // Re-check immediately before the actual dispatch: an action held across an async confirmation or a library switch
+    // must not reach a new library's same-alias instance.
+    if (!sameScope() || !rowCurrent()) return;
     await CALLS[kind](alias);
     if (scope !== instancesScopeToken()) return;
     toast(t(DONE[kind], { alias }), kind === 'stop' ? 'stop' : 'start');
@@ -297,6 +304,8 @@ export const actions = {
     const alias = b?.dataset.alias;
     if (!alias) return;
     const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
     S.instances.logs = { alias, loading: true, tail: '', run_dir: null, error: null };
     render();
     await loadInstanceLogs(alias);
@@ -304,8 +313,17 @@ export const actions = {
     render();
     document.getElementById('h-inslogs')?.focus({ preventScroll: true });
   },
-  'ins-logs-close'() { S.instances.logs = null; render(); },
+  'ins-logs-close'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
+    S.instances.logs = null;
+    render();
+  },
   async 'ins-reveal'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
     try { await api.reveal(b.dataset.path); } catch (e) { bad(b, e.coded ? e.message : t('instances.unavailable')); }
   },
 };
