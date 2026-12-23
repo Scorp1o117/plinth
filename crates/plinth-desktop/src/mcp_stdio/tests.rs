@@ -36,10 +36,12 @@ fn prompt_names_tool_arguments_models_and_capabilities() {
     assert!(call.contains("演示/模型 v2 — text, image"));
     assert!(call.contains("cloud/model — 能力未知 / capabilities unknown"));
     assert!(!call.contains("PRIVATE"));
+    assert!(!call.ends_with('\r') && !call.ends_with('\n'), "no trailing line break for Windows EDIT end check");
 
     let list = build_prompt(PromptKind::List, &[]).expect("empty prompt");
     assert!(list.contains("请求 / Request: tools/list"));
     assert!(list.contains("（无模型名 / no model names）"));
+    assert!(!list.ends_with('\r') && !list.ends_with('\n'));
 
     let huge = host::ModelRow {
         id: "x".repeat(MAX_PROMPT_UNITS),
@@ -62,4 +64,60 @@ fn request_id_accepts_only_strings_and_safe_integers() {
     assert_eq!(request_id(&json!(9_007_199_254_740_992_i64)), None);
     assert_eq!(request_id(&json!({ "id": 1 })), None);
     assert_eq!(request_id(&json!(null)), None);
+}
+
+#[test]
+fn cancellation_at_full_pending_queue_still_applies_and_admission_is_bounded() {
+    let control = Control::default();
+    for index in 0..MAX_PENDING_REQUESTS {
+        assert!(matches!(
+            control.queue(&RequestId::Number(index as i64)),
+            Admission::Admitted
+        ));
+    }
+    assert!(matches!(
+        control.queue(&RequestId::Number(9999)),
+        Admission::Full
+    ));
+    let admitted = RequestId::Number(7);
+    assert!(matches!(control.queue(&admitted), Admission::Duplicate));
+    control.cancel(&admitted);
+    let flag = control.begin(&admitted);
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    control.finish(&admitted);
+
+    let fresh = RequestId::Number(8);
+    let flag = control.begin(&fresh);
+    assert!(!flag.load(std::sync::atomic::Ordering::SeqCst));
+    control.cancel(&fresh);
+    assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
+    control.finish(&fresh);
+}
+
+#[test]
+fn pending_to_active_cancellation_transition_has_no_lost_window() {
+    use std::sync::{atomic::Ordering, Arc, Barrier};
+
+    for iteration in 0..200 {
+        let control = Arc::new(Control::default());
+        let id = RequestId::Number(iteration);
+        assert!(matches!(control.queue(&id), Admission::Admitted));
+        let barrier = Arc::new(Barrier::new(2));
+        let worker = {
+            let control = control.clone();
+            let id = id.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                control.begin(&id)
+            })
+        };
+        barrier.wait();
+        control.cancel(&id);
+        let flag = worker.join().expect("worker");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "cancellation lost across pending-to-active transition at iteration {iteration}"
+        );
+    }
 }

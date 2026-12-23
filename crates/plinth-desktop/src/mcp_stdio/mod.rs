@@ -8,7 +8,6 @@
 //! prompt that names the exact tool, arguments, model IDs and capabilities.
 
 mod host;
-#[cfg(windows)]
 mod native;
 mod snapshot;
 
@@ -17,7 +16,7 @@ use host::{
     ConfirmResult, PrepareResult, TOOL_ARGUMENTS, TOOL_NAME,
 };
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -74,30 +73,33 @@ fn build_prompt(kind: PromptKind, models: &[host::ModelRow]) -> Result<String, (
         PromptKind::List => "tools/list",
         PromptKind::Call => "tools/call",
     };
-    let mut text = format!(
-        "本机 MCP 客户端请求访问 Plinth 本地工具。\r\n\
-         Local MCP client request to Plinth local tool.\r\n\
-         请求 / Request: {request}\r\n\
-         工具 / Tool: {TOOL_NAME}\r\n\
-         参数 / Arguments: {TOOL_ARGUMENTS}\r\n\
-         \r\n\
-         确认后将向此本机客户端披露以下模型名与能力（仅一次）:\r\n\
-         Confirming will disclose these model names and capabilities to this local client (once):\r\n"
-    );
+    let mut lines: Vec<String> = vec![
+        "本机 MCP 客户端请求访问 Plinth 本地工具。".into(),
+        "Local MCP client request to Plinth local tool.".into(),
+        format!("请求 / Request: {request}"),
+        format!("工具 / Tool: {TOOL_NAME}"),
+        format!("参数 / Arguments: {TOOL_ARGUMENTS}"),
+        String::new(),
+        "确认后将向此本机客户端披露以下模型名与能力（仅一次）:".into(),
+        "Confirming will disclose these model names and capabilities to this local client (once):".into(),
+    ];
     if models.is_empty() {
-        text.push_str("（无模型名 / no model names）\r\n");
+        lines.push("（无模型名 / no model names）".into());
     } else {
         for model in models {
             match model.input_modalities.as_deref() {
                 Some(list) if !list.is_empty() => {
-                    text.push_str(&format!("- {} — {}\r\n", model.id, list.join(", ")));
+                    lines.push(format!("- {} — {}", model.id, list.join(", ")));
                 }
                 _ => {
-                    text.push_str(&format!("- {} — 能力未知 / capabilities unknown\r\n", model.id));
+                    lines.push(format!("- {} — 能力未知 / capabilities unknown", model.id));
                 }
             }
         }
     }
+    // No trailing line break: the native multiline EDIT end check expects the
+    // last visible line to end at the exact text length (r5019361548).
+    let text = lines.join("\r\n");
     if text.contains('\0') || text.encode_utf16().count() > MAX_PROMPT_UNITS {
         return Err(());
     }
@@ -287,7 +289,19 @@ fn read_loop(
                 }
                 let id = value.get("id").and_then(request_id);
                 if let Some(id) = id.as_ref() {
-                    control.queue(id);
+                    match control.queue(id) {
+                        Admission::Admitted => {}
+                        Admission::Duplicate => {
+                            let reply_id = value.get("id").cloned().unwrap_or(Value::Null);
+                            let _ = write_json(&output, &rpc_error(-32600, "Invalid Request", reply_id));
+                            continue;
+                        }
+                        Admission::Full => {
+                            let reply_id = value.get("id").cloned().unwrap_or(Value::Null);
+                            let _ = write_json(&output, &rpc_error(-32000, "Request queue full", reply_id));
+                            continue;
+                        }
+                    }
                 }
                 if sender.send(Incoming { value, id }).is_err() {
                     break;
@@ -297,12 +311,24 @@ fn read_loop(
     }
 }
 
+const MAX_PENDING_REQUESTS: usize = 256;
+
+enum Admission {
+    Admitted,
+    Duplicate,
+    Full,
+}
+
+#[derive(Default)]
+struct ControlState {
+    pending: HashMap<RequestId, Arc<AtomicBool>>,
+    active: Option<(RequestId, Arc<AtomicBool>)>,
+}
+
 #[derive(Default)]
 struct Control {
     shutdown: Arc<AtomicBool>,
-    pending: Mutex<HashSet<RequestId>>,
-    cancelled: Mutex<HashSet<RequestId>>,
-    active: Mutex<Option<(RequestId, Arc<AtomicBool>)>>,
+    state: Mutex<ControlState>,
 }
 
 impl Control {
@@ -314,48 +340,54 @@ impl Control {
         self.shutdown.load(Ordering::SeqCst)
     }
 
-    fn queue(&self, id: &RequestId) {
-        self.pending.lock().unwrap().insert(id.clone());
+    fn queue(&self, id: &RequestId) -> Admission {
+        let mut state = self.state.lock().unwrap();
+        if state.pending.contains_key(id) {
+            return Admission::Duplicate;
+        }
+        if state.pending.len() >= MAX_PENDING_REQUESTS {
+            return Admission::Full;
+        }
+        state.pending.insert(id.clone(), Arc::new(AtomicBool::new(false)));
+        Admission::Admitted
     }
 
     fn begin(&self, id: &RequestId) -> Arc<AtomicBool> {
-        self.pending.lock().unwrap().remove(id);
-        let already_cancelled = self.cancelled.lock().unwrap().remove(id);
-        let flag = Arc::new(AtomicBool::new(already_cancelled));
-        *self.active.lock().unwrap() = Some((id.clone(), flag.clone()));
+        let mut state = self.state.lock().unwrap();
+        let flag = state
+            .pending
+            .remove(id)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        state.active = Some((id.clone(), flag.clone()));
         flag
     }
 
     fn finish(&self, id: &RequestId) {
-        let mut active = self.active.lock().unwrap();
-        if active.as_ref().is_some_and(|(active_id, _)| active_id == id) {
-            *active = None;
+        let mut state = self.state.lock().unwrap();
+        if state.active.as_ref().is_some_and(|(active_id, _)| active_id == id) {
+            state.active = None;
         }
-        drop(active);
-        self.pending.lock().unwrap().remove(id);
-        self.cancelled.lock().unwrap().remove(id);
     }
 
     fn cancel(&self, id: &RequestId) {
-        let active = self.active.lock().unwrap();
-        if let Some((active_id, flag)) = active.as_ref() {
+        let state = self.state.lock().unwrap();
+        if let Some((active_id, flag)) = state.active.as_ref() {
             if active_id == id {
                 flag.store(true, Ordering::SeqCst);
-                return;
             }
         }
-        drop(active);
-        if self.pending.lock().unwrap().contains(id) {
-            let mut cancelled = self.cancelled.lock().unwrap();
-            if cancelled.len() < 256 {
-                cancelled.insert(id.clone());
-            }
+        if let Some(flag) = state.pending.get(id) {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 
     fn close(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
-        if let Some((_, flag)) = self.active.lock().unwrap().as_ref() {
+        let state = self.state.lock().unwrap();
+        if let Some((_, flag)) = state.active.as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        for flag in state.pending.values() {
             flag.store(true, Ordering::SeqCst);
         }
     }

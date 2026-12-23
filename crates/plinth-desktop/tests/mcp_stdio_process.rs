@@ -273,6 +273,17 @@ impl Client {
         }
     }
 
+    fn next_message(&self, timeout: Duration) -> Value {
+        match self
+            .rx
+            .recv_timeout(timeout)
+            .unwrap_or_else(|_| panic!("timeout waiting for next response"))
+        {
+            Line::Json(value) => value,
+            Line::Bad(line) => panic!("non-JSON on MCP stdout: {line}"),
+        }
+    }
+
     fn expect_silence(&self, timeout: Duration) {
         match self.rx.recv_timeout(timeout) {
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -519,6 +530,67 @@ fn test_config_switch_during_prompt_never_discloses() {
     assert!(client.drain().iter().all(|v| !v.to_string().contains(MODEL_A) && !v.to_string().contains("changed/model")));
 }
 
+fn test_full_queue_admitted_cancellation_never_discloses() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = dir.path().join("ready");
+    let mut client = Client::spawn("block", &[("PLINTH_MCP_READY", ready.clone())]);
+    initialize(&mut client);
+    client.send(tool_call(json!("hold"), json!({})));
+    wait_for_file(&ready);
+
+    for id in 1..=256_i64 {
+        client.send(json!({ "jsonrpc": "2.0", "id": id, "method": "ping" }));
+    }
+    client.send(json!({ "jsonrpc": "2.0", "id": 257, "method": "ping" }));
+    let full = client.recv_id(json!(257), WAIT);
+    assert_eq!(full["error"]["code"], -32000);
+    assert_eq!(full["error"]["message"], "Request queue full");
+    assert!(!full.to_string().contains(MODEL_A));
+
+    // Both an admitted queued request (id 128) and the active prompt are
+    // cancelled while the pending queue is at its 256-entry capacity.
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": 128 }
+    }));
+    client.send(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "hold" }
+    }));
+
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..255 {
+        let response = client.next_message(WAIT);
+        assert!(
+            response.get("id") != Some(&json!("hold")),
+            "cancelled active request responded: {response}"
+        );
+        let id = response
+            .get("id")
+            .and_then(Value::as_i64)
+            .expect("numeric queued ping id");
+        assert_ne!(id, 128, "cancelled admitted request received a response");
+        assert!((1..=256).contains(&id));
+        assert_eq!(response["result"], json!({}));
+        assert!(seen.insert(id));
+        assert!(!response.to_string().contains(MODEL_A));
+        assert!(!response.to_string().contains(CANARY));
+    }
+    assert_eq!(seen.len(), 255);
+    assert!(!seen.contains(&128));
+
+    client.send(json!({ "jsonrpc": "2.0", "id": 300, "method": "ping" }));
+    let done = client.recv_id(json!(300), WAIT);
+    assert_eq!(done["result"], json!({}));
+    client.close_stdin();
+    assert!(client.wait_exit().success());
+    let rest = client.drain();
+    assert!(rest.iter().all(|v| v.get("id") != Some(&json!("hold")) && v.get("id") != Some(&json!(128))));
+    assert!(rest.iter().all(|v| !v.to_string().contains(MODEL_A) && !v.to_string().contains(CANARY)));
+}
+
 fn test_real_binary_entry_with_no_gateway_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -561,6 +633,7 @@ fn main() {
     test_cancellation_notification_stops_prompt_without_disclosure();
     test_stdin_close_while_prompt_open_never_discloses();
     test_config_switch_during_prompt_never_discloses();
+    test_full_queue_admitted_cancellation_never_discloses();
     test_real_binary_entry_with_no_gateway_fails_closed();
-    println!("mcp_stdio_process: 6 scenarios passed");
+    println!("mcp_stdio_process: 7 scenarios passed");
 }
