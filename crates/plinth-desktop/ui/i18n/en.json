@@ -691,7 +691,7 @@
   "engupd.model.stopped": "The model was stopped. Start it from the workspace.",
   "engupd.not_checked": "Not checked yet. \"Check for engine updates\" asks GitHub about each engine.",
   "engupd.not_installed": "Not installed",
-  "engupd.problem": "Could not check: {detail}",
+  "engupd.problem": "Could not finish the engine update check. Try again.",
   "engupd.rb.body": "Points {engine} back at the previous build {version}. The current build {current} stays on disk.",
   "engupd.rb.ok": "Go back",
   "engupd.rb.running": "The running model {model} stops and is not started again by this. Start it from the workspace afterwards.",

@@ -381,36 +381,44 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
   }
 });
 
-test('a failed engine check shows its own problem detail instead of a blanket network hint (#551)', async () => {
+test('a failed engine check shows a fixed bilingual retry hint without raw error details (#551)', async () => {
   setup();
   const { engUpdCard } = await import(file('engupd.js'));
-  const feedProblem = 'The Strata feed lists no Qwen4 engine package for the windows-x86_64 AMD Radeon (RDNA 4, HIP) build.';
-  const networkProblem = 'GitHub could not be reached: api.github.com did not answer (network).';
-  const hostile = 'remote said <img src=x onerror=alert(1)> & more';
+  const rawSensitive = 'GitHub could not be reached: https://user:secret@mirror.example/private/path?token=abc /home/alice/.config/plinth C:\Users\alice\AppData\plinth';
+  const hostile = 'remote said <img src=x onerror=alert(1)> & https://mirror.example/leak token=abc';
   const engineRow = (card, id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
   for (const language of ['zh-CN', 'en']) {
     i18n.setLanguage(language);
     S.engUpdRun = { busy: false };
+    const fixed = t('engupd.problem');
+    assert.ok(fixed && !fixed.includes('{detail}') && !fixed.includes('{'), `${language} fixed hint has no detail placeholder: ${fixed}`);
+    assert.notEqual(fixed, t('engupd.retry_hint'), `${language} fixed hint does not blame the network`);
     S.engUpd = { checked_ms: Date.now(), engines: [
-      { id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: feedProblem, previous: { version: '0.1.83' } },
+      { id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: rawSensitive, previous: { version: '0.1.83' } },
       { id: 'basalt', installed: true, installed_version: 'v0.7.1', blocked: 'converter', problem: hostile },
       { id: 'polystrata', installed: true, installed_version: 'poly.12', problem: hostile },
     ] };
     const card = engUpdCard();
     const strata = engineRow(card, 'strata');
     assert.ok(strata.includes(t('engupd.badge.unknown')), card);
-    assert.ok(strata.includes(t('engupd.problem', { detail: feedProblem })), card);
-    assert.ok(!strata.includes(t('engupd.retry_hint')), card);
+    assert.ok(strata.includes(fixed), card);
+    assert.ok(strata.includes('data-action="engupd-check"'), `${language} retry action remains: ${strata}`);
+    for (const raw of ['GitHub could not be reached', 'user:secret', 'mirror.example', 'private/path', 'token=abc', '/home/alice', 'C:\Users\alice', rawSensitive]) {
+      assert.ok(!strata.includes(raw), `${language} raw problem detail leaked (${raw}): ${strata}`);
+    }
     assert.ok(strata.includes(t('engupd.action.back', { version: '0.1.83' })), card);
     const basalt = engineRow(card, 'basalt');
     assert.ok(basalt.includes(t('engupd.blocked.converter')), card);
-    assert.ok(!basalt.includes('remote said'), card);
+    assert.ok(!basalt.includes('remote said') && !basalt.includes('mirror.example'), card);
     const polystrata = engineRow(card, 'polystrata');
-    assert.ok(!polystrata.includes('<img'), card);
-    assert.ok(polystrata.includes('remote said &lt;img src=x onerror=alert(1)&gt; &amp; more'), card);
-    S.engUpd.engines = [{ id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: networkProblem }];
+    assert.ok(polystrata.includes(fixed), card);
+    assert.ok(polystrata.includes('data-action="engupd-check"'), polystrata);
+    assert.ok(!polystrata.includes('<img') && !polystrata.includes('mirror.example') && !polystrata.includes('token=abc'), polystrata);
+    // Network failures also show only the fixed hint, never the raw hostname/URL/path.
+    S.engUpd.engines = [{ id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: 'GitHub could not be reached: api.github.com did not answer (https://api.github.com/repos/Niko1221/Strata /tmp/cache)' }];
     const net = engineRow(engUpdCard(), 'strata');
-    assert.ok(net.includes(t('engupd.problem', { detail: networkProblem })), net);
-    assert.ok(!net.includes(t('engupd.retry_hint')), net);
+    assert.ok(net.includes(fixed), net);
+    assert.ok(net.includes('data-action="engupd-check"'), net);
+    for (const raw of ['api.github.com', 'https://', '/tmp/cache', 'GitHub could not be reached']) assert.ok(!net.includes(raw), `${language} raw network detail leaked (${raw}): ${net}`);
   }
 });

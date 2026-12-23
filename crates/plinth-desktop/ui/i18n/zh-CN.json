@@ -691,7 +691,7 @@
   "engupd.model.stopped": "模型已停止，请到工作台再启动",
   "engupd.not_checked": "还没有检查过。点“检查引擎更新”会向 GitHub 询问各个引擎的最新版本",
   "engupd.not_installed": "未安装",
-  "engupd.problem": "没能检查：{detail}",
+  "engupd.problem": "引擎更新检查未完成，请重试。",
   "engupd.rb.body": "把 {engine} 指回上一个版本 {version}，当前版本 {current} 会继续保留在磁盘上",
   "engupd.rb.ok": "切回",
   "engupd.rb.running": "正在运行的模型 {model} 会停止，切换后不会自动重新启动，请到工作台再启动",
