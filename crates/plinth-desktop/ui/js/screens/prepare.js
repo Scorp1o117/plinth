@@ -21,6 +21,8 @@ const el = () => $('[data-view=prepare]');
 // The buttons a coded failure of this page can offer (see `errors::default_next` and `plan_q4`): the next step for a
 // native package whose companions are missing is opening the model folder (issues #75 and #94).
 export const PLAN_ERROR_ACTIONS = { open_params: 'open-params', retry: 'prep-retry', retry_launch: 'prep-retry', open_settings: 'open-settings', open_logs: 'open-logs', choose_location: 'prep-focus-loc', choose_file: 'choose-file', choose_ple: 'prep-choose-ple', open_model_folder: 'prep-open-folder' };
+// A plan failure only refreshes the plan: never route its retry through start() (which may launch a run).
+const PLAN_FAILURE_ACTIONS = { ...PLAN_ERROR_ACTIONS, retry: 'prep-replan', retry_launch: 'prep-replan' };
 const P = { plan: null, key: '', flight: null, token: 0, loading: false, err: null, errObj: null, errKey: '', root: null, visionFetch: null };
 const paramsOf = (...errs) => errs.find((e) => e?.params)?.params || {};
 /** The folder the prepare page's "open the model folder" action opens (issues #75 and #94): the plan's native package
@@ -394,7 +396,26 @@ const enginePlanKey = () => `${S.enginesRev ?? 0}:${engineInventoryKey()}`;
 const planBuildOf = (plan) => buildKeyOf(plan?.selected_build || plan?.q4?.selected_build);
 let knownEngines = '';
 
-export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}|${enginePlanKey()}` : '');
+const SOURCE_ORDER_KINDS = {
+  huggingface_only: ['huggingface'],
+  huggingface_first: ['huggingface', 'modelscope'],
+  modelscope_first: ['modelscope', 'huggingface'],
+  modelscope_only: ['modelscope'],
+};
+const DEFAULT_MODELSCOPE_ENDPOINT = 'https://modelscope.cn';
+/** The effective source order and endpoints the settings use for an unpinned plan (mirrors Settings::source_plan). */
+function effectiveSourceKey(settings = S.settings) {
+  const kinds = SOURCE_ORDER_KINDS[String(settings?.source_order || '').trim()] || SOURCE_ORDER_KINDS.huggingface_only;
+  const hf = Array.isArray(settings?.endpoints) ? settings.endpoints : [];
+  const configuredMs = Array.isArray(settings?.modelscope_endpoints) ? settings.modelscope_endpoints : [];
+  const plan = [];
+  for (const kind of kinds) {
+    if (kind === 'huggingface') for (const endpoint of hf) plan.push(['huggingface', endpoint]);
+    else for (const endpoint of (configuredMs.length ? configuredMs : [DEFAULT_MODELSCOPE_ENDPOINT])) plan.push(['modelscope', endpoint]);
+  }
+  return JSON.stringify([!!settings?.smart_source, plan]);
+}
+export const planKeyOf = (cur, root = P.root || S.settings?.library_root) => (cur ? `${cur.repo}|${cur.file}|${cur.revision}|${cur.library_id || ''}|${cur.engine}|${buildKeyOf(cur.build)}|${cur.source || ''}|${cur.smart_source_commit || ''}|${root}|${S.settings?.mock_fail}|${S.library.length}|${enginePlanKey()}${cur.source ? '' : `|${effectiveSourceKey()}`}` : '');
 
 function buildField(engine, cur, busy) {
   // The selector uses the existing engine_list builds; llama.cpp's release-record path has no build selection here.
@@ -436,16 +457,16 @@ export async function ensurePlan(force = false) {
   const promise = (async () => {
     let plan, error;
     try { plan = await api.plan(cur.repo, cur.file, cur.engine, root, cur.revision, cur.source, cur.smart_source_commit, cur.library_id || null, cur.build || null); } catch (e) { error = e; }
-    // A newer request (another engine, another location, a changed engine inventory) has taken over, or the
-    // selection changed while this request was away: its answer is the page's, ours is dropped without
-    // touching the current plan or error cache.
-    const currentKey = planKeyOf(S.current, root);
+    // A newer request (another engine, another location, a changed engine inventory or source
+    // settings) has taken over, or the selection changed while this request was away: its answer is
+    // the page's, ours is dropped without touching the current plan or error cache.
+    const currentKey = planKeyOf(S.current, P.root || S.settings?.library_root);
     if (token !== P.token || currentKey !== key) {
       if (P.flight?.token === token) { P.flight = null; P.loading = false; }
-      if (currentKey === key) return P.plan;
-      // The caller asked about a choice the page has moved away from: hand it the current plan instead
-      // of the stale answer it no longer needs.
-      return P.flight && P.flight.key === currentKey ? P.flight.promise : P.plan;
+      const flight = P.flight && P.flight.key === currentKey ? P.flight.promise : null;
+      if (P.key && P.key !== currentKey) { P.plan = null; P.key = ''; }
+      // Hand the caller the current flight/settled plan only when it belongs to the page's current key.
+      return flight || (P.key === currentKey ? P.plan : null);
     }
     if (P.flight?.token === token) P.flight = null;
     if (error) {
@@ -561,6 +582,14 @@ export async function render() {
   drawPlanPage(c, f, cur, run, busy, busy ? run.plan : P.plan);
 }
 
+/** The plan failure block: every plan failure gets an explicit manual replan, never a download/run action. */
+function planFailureBlock() {
+  const base = prepareQengError(P.errObj) || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] };
+  const next = Array.isArray(base.next) ? [...base.next] : [];
+  if (!next.some((n) => n && ['retry', 'retry_launch', 'prep-replan'].includes(n.action))) next.push({ key: 'act.retry', action: 'prep-replan' });
+  return errorBlock({ ...base, next }, PLAN_FAILURE_ACTIONS);
+}
+
 function drawPlanPage(c, f, cur, run, busy, plan) {
   const focused = document.activeElement?.id === 'btn-run';
   const ready = isRunningSelection(cur, planBuildOf(plan));
@@ -603,7 +632,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
         <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
       ${P.loading && !plan ? planLoadingBlock() : ''}
-      ${P.err ? errorBlock(prepareQengError(P.errObj) || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
+      ${P.err ? planFailureBlock() : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(['qeng_ninfer_missing', 'no_build'].includes((plan.problems?.[0] || startProblems[0])?.code) ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>
@@ -707,6 +736,14 @@ async function submit(mode, button) {
 export const actions = {
   'prep-run'(b) { return submit(b.dataset.mode, b); },
   'prep-retry'() { return submit(S.run?.mode || 'prepare_and_start'); },
+  async 'prep-replan'() {
+    // Explicit manual plan refresh for the same selection: it never starts a download/run and never
+    // retries on its own; rapid clicks share the one in-flight request.
+    if (P.loading) return P.flight?.promise || null;
+    const plan = await ensurePlan(true);
+    await render();
+    return plan;
+  },
   async 'prep-pause'() { const d = S.run.steps.download; await api.downloadPause(S.run.task_id, d.state !== 'paused'); },
   async 'prep-cancel'() { await api.downloadCancel(S.run.task_id); },
   async 'prep-vision-fetch'() {
