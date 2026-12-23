@@ -11,6 +11,7 @@ import { idOf, dropFits } from '../hub.js';
 import { visionState } from '../visionstate.js';
 import { api } from '../api.js';
 import { fileRoleKey, libraryIdentity } from '../modelidentity.js';
+import { prepareQengError } from '../prepare-guidance.js';
 import { t, th, ta, lz, raw, msgText } from '../i18n.js';
 
 const el = () => $('[data-view=prepare]');
@@ -602,7 +603,7 @@ function drawPlanPage(c, f, cur, run, busy, plan) {
         <button class="btn btn-ghost" data-action="goto" data-to="prepare/config">${ico('tuning', true)}${t('nav.parameters')}</button>
       </div>
       ${P.loading && !plan ? planLoadingBlock() : ''}
-      ${P.err ? errorBlock(P.errObj || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
+      ${P.err ? errorBlock(prepareQengError(P.errObj) || { what: t('prepare.cant_build_a_plan_yet'), why: P.err, next: [{ label: t('common.choose_a_model'), action: 'choose-file' }] }, PLAN_ERROR_ACTIONS) : ''}
     </section>
     <section class="card" aria-labelledby="h-prev">
       <header><h2 class="t-card" id="h-prev">${t('prepare.plan_preview')}</h2>${plan && !(plan.ok && !nativeStartBlocked && run?.error?.step === 'launch') ? `<span class="badge ${plan.ok && !nativeStartBlocked ? 'sage' : 'sand'}">${plan.ok && !nativeStartBlocked ? t(ready ? 'downloads.server_running' : 'prepare.ready_to_start') : t(['qeng_ninfer_missing', 'no_build'].includes((plan.problems?.[0] || startProblems[0])?.code) ? 'prepare.engine_missing' : 'prepare.not_enough_space')}</span>` : ''}</header>

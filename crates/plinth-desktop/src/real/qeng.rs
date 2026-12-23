@@ -23,7 +23,7 @@ use plinth_engines::{
     strata::StrataAdapter,
     EngineId, FoundBuild, HardwareFacts, InstalledBuild, LaunchOptions, Library as EngLibrary, ModelFiles, PrepPlan, RejectedBuild, SupportLevel,
 };
-use plinth_core::msg::{Code, Coded};
+use plinth_core::msg::{Code, Coded, HasCode as _};
 use plinth_runtime::DownloaderConfig;
 use serde_json::{json, Value};
 use std::{
@@ -691,7 +691,18 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
     let strata_native = model_path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("strata"));
     let sup = a.probe_model(&model, facts);
     if sup.level == SupportLevel::Unsupported {
-        return Err(ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]));
+        let mut err = ui(Code::QengUnsupported, &[("engine", json!(label(id))), ("reason", json!(sup.reasons.join(" ")))], &[errors::SWITCH_LLAMACPP]);
+        // Preserve only the structured native-refusal code for an explicit Strata native route; drop its parameters
+        // (paths and guessed companion names) and leave generic/GGUF/other-engine errors untouched.
+        if id == EngineId::Strata && strata_native {
+            if let Err(why) = plinth_engines::qwen4::native_requirement(&model) {
+                let cause = why.coded();
+                if matches!(cause.code, Code::StrataPleMissing | Code::StrataTokenizerMissing | Code::StrataShapeUnsupported | Code::StrataSidecarOnly) {
+                    err = err.with_cause(Coded::new(cause.code));
+                }
+            }
+        }
+        return Err(err);
     }
     // The native Basalt pack is a model of its own. Next to a GGUF on Basalt the plan shows an offer for it (with the proof that the
     // selected GGUF is the same weights or the plain statement that it is another model); the plan itself is always the selected

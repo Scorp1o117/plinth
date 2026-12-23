@@ -11,6 +11,8 @@ pub type Next = (&'static str, &'static str);
 pub struct UiErr {
     pub coded: Coded,
     pub next: Vec<Next>,
+    /// Optional coded cause, serialized as the existing top-level `cause` field when present.
+    pub cause: Option<Coded>,
 }
 
 pub const RETRY: Next = ("act.retry", "retry");
@@ -89,29 +91,48 @@ pub fn default_next(code: Code) -> Vec<Next> {
 /// A test (and a log) can print a `UiErr` as the coded JSON it answers with, rather than only through `.plain()`.
 impl std::fmt::Debug for UiErr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UiErr").field("coded", &self.coded.to_json()).field("next", &self.next).finish()
+        let cause = self.cause.as_ref().map(|c| c.to_json());
+        f.debug_struct("UiErr").field("coded", &self.coded.to_json()).field("next", &self.next).field("cause", &cause).finish()
     }
 }
 
 impl UiErr {
     pub fn new(coded: Coded, next: &[Next]) -> UiErr {
-        UiErr { coded, next: next.to_vec() }
+        UiErr { coded, next: next.to_vec(), cause: None }
     }
 
     /// A code with the buttons that normally go with it.
     pub fn of(coded: Coded) -> UiErr {
         let next = default_next(coded.code);
-        UiErr { coded, next }
+        UiErr { coded, next, cause: None }
     }
 
-    /// `{ code, params, next: [{key, action}] }`; the UI words it.
+    /// Attach an optional structured cause; serialization keeps the existing shape when this is absent.
+    pub fn with_cause(mut self, cause: Coded) -> UiErr {
+        self.cause = Some(cause);
+        self
+    }
+
+    /// `{ code, params, next: [{key, action}] }` (plus `cause` only when present); the UI words it.
     pub fn json(&self) -> Value {
-        json!({ "code": self.coded.code.as_str(), "params": Value::Object(self.coded.params.clone()), "next": self.next.iter().map(|(k, a)| json!({ "key": k, "action": a })).collect::<Vec<_>>() })
+        let mut v = json!({ "code": self.coded.code.as_str(), "params": Value::Object(self.coded.params.clone()), "next": self.next.iter().map(|(k, a)| json!({ "key": k, "action": a })).collect::<Vec<_>>() });
+        if let Some(cause) = &self.cause {
+            v["cause"] = cause.to_json();
+        }
+        v
     }
 
     /// For commands that return `Result<_, String>`: the code and parameters as JSON text, which `api.js` reads back.
+    /// An optional cause is included in the same top-level `cause` field; errors without one serialize as before.
     pub fn plain(&self) -> String {
-        coded_string(&self.coded)
+        match &self.cause {
+            None => coded_string(&self.coded),
+            Some(cause) => {
+                let mut v = self.coded.to_json();
+                v["cause"] = cause.to_json();
+                v.to_string()
+            }
+        }
     }
 
     /// English, for the log file.
@@ -281,5 +302,34 @@ error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file c
         let bad = parse_proxy(&Some("://broken".into()), Code::AppUpdateProxyBad).unwrap_err();
         assert_eq!(bad.code, Code::AppUpdateProxyBad);
         assert_eq!(bad.to_json()["code"], "app_update_proxy_bad");
+    }
+
+    #[test]
+    fn optional_coded_cause_serializes_without_changing_cause_free_errors() {
+        let base = Coded::new(Code::QengUnsupported).with("engine", "Strata").with("reason", "raw English reason");
+        let cause = Coded::new(Code::StrataPleMissing);
+        let with_cause = UiErr::new(base.clone(), &[SWITCH_LLAMACPP]).with_cause(cause.clone());
+
+        let plain: Value = serde_json::from_str(&with_cause.plain()).unwrap();
+        assert_eq!(plain["code"], "qeng_unsupported");
+        assert_eq!(plain["params"]["engine"], "Strata");
+        assert_eq!(plain["params"]["reason"], "raw English reason");
+        assert_eq!(plain["cause"]["code"], "strata_ple_missing");
+        assert_eq!(plain["cause"]["params"], json!({}));
+        assert!(plain.get("next").is_none(), "plain keeps its existing shape and does not start returning next");
+
+        let json = with_cause.json();
+        assert_eq!(json["code"], "qeng_unsupported");
+        assert_eq!(json["params"]["engine"], "Strata");
+        assert_eq!(json["params"]["reason"], "raw English reason");
+        assert_eq!(json["next"][0]["key"], "act.switch_llamacpp");
+        assert_eq!(json["cause"]["code"], "strata_ple_missing");
+        assert_eq!(json["cause"]["params"], json!({}));
+
+        let without = UiErr::new(base.clone(), &[SWITCH_LLAMACPP]);
+        assert_eq!(serde_json::from_str::<Value>(&without.plain()).unwrap(), base.to_json());
+        assert!(without.json().get("cause").is_none());
+        assert_eq!(without.json()["next"][0]["key"], "act.switch_llamacpp");
+        assert_eq!(with_cause.cause, Some(cause));
     }
 }
