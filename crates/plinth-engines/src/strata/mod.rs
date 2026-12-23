@@ -18,6 +18,7 @@ use serde_json::Value;
 pub mod bridge;
 pub mod caps_shim;
 pub mod components;
+pub mod inkling_preview;
 pub mod package_host;
 pub mod package_policy;
 pub mod packages;
@@ -138,6 +139,17 @@ impl StrataAdapter {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Read-only Inkling 2 preparation preview candidate (#389). It uses the existing
+    /// Strata surface but does not plan, install, start, update or alter the Qwen4 route;
+    /// unknown and conflicting manifests are returned explicitly, never guessed.
+    pub fn inkling_preparation_preview(
+        &self,
+        pack: &Path,
+        tokenizer_dir: Option<&Path>,
+    ) -> std::result::Result<inkling_preview::InklingPreparationLookup, inkling_preview::PreviewError> {
+        inkling_preview::inkling_preparation_preview(pack, tokenizer_dir)
     }
 
     /// Opt-in package inventory. The caller must supply the host trust and
