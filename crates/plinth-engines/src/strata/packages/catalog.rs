@@ -139,7 +139,19 @@ pub fn catalog(feed: Feed, release: &str, bytes: &[u8]) -> Result<Vec<Asset>> {
                 "engine" => Kind::Engine,
                 "dsv41" => Kind::Dsv41,
                 "control" => Kind::Control,
-                "shapes" => Kind::shape(row.shape.as_deref().unwrap_or_default())?,
+                "shapes" => {
+                    let shape = row.shape.as_deref().unwrap_or_default();
+                    if shape.is_empty() {
+                        return Err(invalid("missing component shape"));
+                    }
+                    match Kind::shape(shape) {
+                        Ok(kind) => kind,
+                        // Upstream may add a component shape this build does not install (v0.2.38 added
+                        // `glimmer`). Those rows are never selected here; skipping them must not hide
+                        // or alter the strictly validated rows of the shapes this build does know.
+                        Err(_) => continue,
+                    }
+                }
                 _ => Kind::Drafter {
                     name: row.name.ok_or_else(|| invalid("missing pack name"))?,
                     base: row.base.ok_or_else(|| invalid("missing revision"))?,

@@ -288,6 +288,138 @@ fn name_of(url: &str) -> String {
     url.rsplit('/').next().unwrap_or(url).to_string()
 }
 
+/// The `gfx` targets a Windows HIP q4_lite package must cover for `backend`.
+/// Windows folds Strix Halo (gfx1151) into the RDNA 3 package, as the dedicated archive did.
+fn windows_hip_targets(backend: Backend) -> &'static [&'static str] {
+    match backend {
+        Backend::HipRdna2 => &["gfx1030", "gfx1031", "gfx1032"],
+        Backend::HipRdna3 => &["gfx1100", "gfx1101", "gfx1102", "gfx1151"],
+        Backend::HipRdna4 => &["gfx1200", "gfx1201"],
+        _ => &[],
+    }
+}
+
+/// Whether a Strata feed row is the unified Windows HIP q4_lite package for `backend`.
+/// The row must name HIP, carry no variant suffix and declare at least one explicit gfx
+/// target of the backend. The archive name still has to be the unified Windows HIP name;
+/// URLs, sizes and checksums stay checked by the existing release/catalog paths.
+fn is_windows_unified_hip_row(row: &Value, backend: Backend, name: &str) -> bool {
+    let targets = windows_hip_targets(backend);
+    if targets.is_empty()
+        || row.get("backend").and_then(Value::as_str) != Some("hip")
+        || !name.starts_with("strata-q4-lite-")
+        || !name.ends_with("-windows-x86_64-hip.tar.gz")
+    {
+        return false;
+    }
+    let no_variant = match row.get("variant") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(v)) => v.is_empty(),
+        _ => false,
+    };
+    let version = row.get("version").and_then(Value::as_str).unwrap_or("");
+    if !no_variant || version.is_empty() || name != format!("strata-q4-lite-{version}-windows-x86_64-hip.tar.gz") {
+        return false;
+    }
+    row.get("archs").and_then(Value::as_array).is_some_and(|archs| {
+        archs.iter().any(|arch| arch.as_str().is_some_and(|arch| targets.contains(&arch)))
+    })
+}
+
+/// Whether a feed row is the Qwen4 engine package for `backend` on `platform`. Dedicated
+/// packages keep the existing filename rule; a unified Windows HIP package is selected by
+/// its explicit row metadata. Ambiguity is rejected by the caller, never resolved by order.
+fn strata_engine_row_matches(row: &Value, backend: Backend, platform: crate::platform::HostPlatform) -> bool {
+    let plat_word = if platform == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+    if row.get("shape").and_then(Value::as_str) != Some("q4_lite") || row.get("platform").and_then(Value::as_str) != Some(plat_word) {
+        return false;
+    }
+    let name = name_of(row.get("url").and_then(Value::as_str).unwrap_or(""));
+    crate::update::asset_matches_backend_for(EngineId::Strata, backend, &name, platform)
+        || (platform == crate::platform::HostPlatform::Windows && is_windows_unified_hip_row(row, backend, &name))
+}
+
+/// Check the fields a matching row needs before versions can be compared, and return its
+/// version. A malformed matching row fails the feed choice rather than being skipped, so a
+/// newer incomplete row can never silently fall back to an older package.
+fn checked_strata_engine_version(row: &Value) -> std::result::Result<&str, &'static str> {
+    let version = row.get("version").and_then(Value::as_str).filter(|v| !v.is_empty()).ok_or("missing version")?;
+    if crate::update::issues::compare_versions(version, version).is_none() {
+        return Err("invalid version");
+    }
+    let url = row.get("url").and_then(Value::as_str).filter(|u| !u.is_empty()).ok_or("missing url")?;
+    if name_of(url).is_empty() {
+        return Err("missing archive name");
+    }
+    let size = row.get("size").and_then(Value::as_u64).ok_or("missing size")?;
+    if size == 0 {
+        return Err("zero size");
+    }
+    let sha = row.get("sha256").and_then(Value::as_str).ok_or("missing sha256")?;
+    if !plinth_core::hash::is_valid_sha256(&sha.to_ascii_lowercase()) {
+        return Err("invalid sha256");
+    }
+    match row.get("min_runtime") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(v)) if !v.trim().is_empty() && crate::update::issues::compare_versions(v, v).is_some() => {}
+        Some(_) => return Err("invalid min_runtime"),
+    }
+    Ok(version)
+}
+
+/// Select the unique latest compatible Qwen4 engine row for `backend` on `platform`, using
+/// Strata's component version order (semantic precedence for prereleases and four-part
+/// revisions) instead of feed order. Missing rows, same-version ambiguity, unknown ordering
+/// and malformed matching rows are errors; no candidate is invented and no older package is
+/// guessed as a fallback.
+fn select_strata_engine_package<'a>(feed: &'a Value, backend: Backend, platform: crate::platform::HostPlatform) -> Result<&'a Value> {
+    let plat_word = if platform == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
+    let matches: Vec<&Value> = feed
+        .pointer("/shape_engines/packages")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|row| strata_engine_row_matches(row, backend, platform))
+        .collect();
+    if matches.is_empty() {
+        return Err(Error::Unsupported(format!("The Strata feed lists no Qwen4 engine package for the {plat_word} {} build.", backend.label())));
+    }
+    let mut candidates: Vec<(&Value, &str)> = Vec::with_capacity(matches.len());
+    for row in matches {
+        let version = checked_strata_engine_version(row).map_err(|why| {
+            Error::Unsupported(format!("The Strata feed has an invalid or incomplete Qwen4 engine package for the {plat_word} {} build: {why}.", backend.label()))
+        })?;
+        candidates.push((row, version));
+    }
+    for i in 1..candidates.len() {
+        for j in 0..i {
+            match crate::strata::packages::component_order(candidates[i].1, candidates[j].1) {
+                Some(std::cmp::Ordering::Equal) => {
+                    return Err(Error::Unsupported(format!(
+                        "The Strata feed lists more than one Qwen4 engine package for the {plat_word} {} build at version {}; refusing to guess.",
+                        backend.label(), candidates[i].1
+                    )));
+                }
+                Some(_) => {}
+                None => {
+                    return Err(Error::Unsupported(format!(
+                        "The Strata feed has Qwen4 engine packages whose versions cannot be ordered for the {plat_word} {} build; refusing to guess.",
+                        backend.label()
+                    )));
+                }
+            }
+        }
+    }
+    let (mut best, mut best_version) = candidates[0];
+    for &(row, version) in &candidates[1..] {
+        if crate::strata::packages::component_order(version, best_version) == Some(std::cmp::Ordering::Greater) {
+            best = row;
+            best_version = version;
+        }
+    }
+    Ok(best)
+}
+
 fn other_gpus_note(engine: EngineId) -> Option<String> {
     match engine {
         EngineId::Strata => Some("An update replaces the package this PC runs: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. A package for another card family is installed with `plinth engine install`.".into()),
@@ -389,6 +521,15 @@ impl Updater {
         backend: Backend,
         force: bool,
     ) -> Result<StrataPairOffer> {
+        self.trusted_strata_pair_offer_for_platform(backend, force, crate::platform::HostPlatform::host())
+    }
+
+    fn trusted_strata_pair_offer_for_platform(
+        &self,
+        backend: Backend,
+        force: bool,
+        platform: crate::platform::HostPlatform,
+    ) -> Result<StrataPairOffer> {
         let (rel, f) = self.gh.release_latest(STRATA_REPO, force)?;
         let feed_asset = rel
             .assets
@@ -396,7 +537,7 @@ impl Updater {
             .find(|a| a.name == "strata-feed.json")
             .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
         let feed_text = self.strata_feed(feed_asset)?;
-        let mut target = self.strata_from(&rel, &f, &feed_text, backend)?;
+        let mut target = self.strata_from_with_platform(&rel, &f, &feed_text, backend, platform, |tag| self.strata_previous_release(tag))?;
         if target.files.iter().any(|f| !f.trust.is_trusted()) {
             let signed = self.signed_manifest();
             if signed.stops_the_walk() {
@@ -487,20 +628,23 @@ impl Updater {
         &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
         previous: impl Fn(&str) -> Option<github::GhRelease>,
     ) -> Result<EngineTarget> {
+        self.strata_from_with_platform(rel, f, feed_text, backend, crate::platform::HostPlatform::host(), previous)
+    }
+
+    fn strata_from_with_platform(
+        &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
+        platform: crate::platform::HostPlatform,
+        previous: impl Fn(&str) -> Option<github::GhRelease>,
+    ) -> Result<EngineTarget> {
         let official = f.via == self.gh.api;
         let feed: Value = serde_json::from_str(feed_text).map_err(|e| Error::Unsupported(format!("The Strata feed could not be read: {e}")))?;
-        let platform = crate::platform::HostPlatform::host();
         let plat_word = if platform == crate::platform::HostPlatform::Linux { "linux-x86_64" } else { "windows-x86_64" };
         let find = |what: &str, pkgs: Option<&Vec<Value>>, want: &dyn Fn(&Value) -> bool| -> Result<Value> {
             pkgs.and_then(|v| v.iter().find(|p| want(p)).cloned())
                 .ok_or_else(|| Error::Unsupported(format!("The Strata feed lists no {what} for the {} {} build.", plat_word, backend.label())))
         };
         let s = |p: &Value, k: &str| p.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-        let engine_pkg = find(
-            "Qwen4 engine package",
-            feed.pointer("/shape_engines/packages").and_then(Value::as_array),
-            &|p| p["shape"] == "q4_lite" && p["platform"] == plat_word && crate::update::asset_matches_backend(EngineId::Strata, backend, &name_of(p["url"].as_str().unwrap_or(""))),
-        )?;
+        let engine_pkg = select_strata_engine_package(&feed, backend, platform)?.clone();
         let control_pkg = find("control package", feed.pointer("/control/packages").and_then(Value::as_array), &|p| p["platform"] == plat_word)?;
         let version = s(&engine_pkg, "version");
         if version.is_empty() {
@@ -837,7 +981,7 @@ impl Updater {
     /// Is the offered build newer than `current`?
     fn offered_is_newer(&self, current: &InstalledBuild, t: &EngineTarget) -> bool {
         match t.engine {
-            EngineId::Strata => issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Greater),
+            EngineId::Strata => crate::strata::packages::component_order(&t.version, &current.build.version) == Some(Ordering::Greater),
             EngineId::Polystrata => match release_of(current) {
                 Some(r) => issues::compare_versions(&t.release_tag, &r) == Some(Ordering::Greater),
                 None => false,
@@ -1008,7 +1152,7 @@ impl Updater {
         t.engine == EngineId::Strata
             && current.mode == InstallMode::Downloaded
             && current.root.starts_with(self.lib.engines_dir(EngineId::Strata))
-            && issues::compare_versions(&t.version, &current.build.version) == Some(Ordering::Equal)
+            && crate::strata::packages::component_order(&t.version, &current.build.version) == Some(Ordering::Equal)
             && self.strata_companion_ok(current, t).is_err()
     }
 
@@ -1172,7 +1316,8 @@ impl Updater {
                 return Err(Error::Unsupported(format!("{} is updated to the latest release only ({}).", engine.label(), target.version)));
             }
         }
-        let same_version = target.engine == EngineId::Strata && issues::compare_versions(&target.version, &current.build.version) == Some(Ordering::Equal);
+        let same_version = target.engine == EngineId::Strata
+            && crate::strata::packages::component_order(&target.version, &current.build.version) == Some(Ordering::Equal);
         let needs_repair = same_version && self.strata_needs_companion_repair(&current, &target);
         if !self.offered_is_newer(&current, &target) && !needs_repair {
             return Ok(UpdateReport {
@@ -1996,11 +2141,12 @@ impl Updater {
                 format!("The downloaded Strata engine folder {message}: {}; it was not installed.", p.reason),
             )
         })?;
-        if info.version != t.version || info.backend != t.backend {
+        if info.version != t.version || !info.declares_backend(t.backend) {
+            let declared = info.backend_list();
             return Err(OFail::new(
                 "unpack",
-                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("expected {} {}, found {} {}", t.version, t.backend.label(), info.version, info.backend.label())),
-                format!("The Strata release lists {} {}, but its archive declares {} {}.", t.version, t.backend.label(), info.version, info.backend.label()),
+                Coded::new(Code::UpdateUnpackFailed).with("name", ename.clone()).with("detail", format!("expected {} {}, found {} {}", t.version, t.backend.label(), info.version, declared)),
+                format!("The Strata release lists {} {}, but its archive declares {} {}.", t.version, t.backend.label(), info.version, declared),
             ));
         }
         self.check_strata_control(t, &ctl_dir, info.min_runtime.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))?;
@@ -3174,6 +3320,486 @@ mod tests {
             components: Default::default(),
             mode: InstallMode::Downloaded,
         }
+    }
+
+    const UNIFIED_HIP_NAME: &str = "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz";
+    const UNIFIED_HIP_URL: &str = "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz";
+    const UNIFIED_HIP_SHA: &str = "ed787a50c714c7f2b7a191548d62dcd8ad63e4f8665c5a7df0aaeed24374efde";
+    const UNIFIED_HIP_SIZE: u64 = 855_035_499;
+    const UNIFIED_HIP_MANIFEST_SHA: &str = "a9c480e4f46bfa395ac360beef1840570fed1671b60d686a62a281c14734d457";
+    const UNIFIED_ARCHS: &[&str] = &[
+        "gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102",
+        "gfx1103", "gfx1150", "gfx1151", "gfx1200", "gfx1201",
+    ];
+    const CONTROL_190_NAME: &str = "strata-control-0.1.90-windows-x86_64.zip";
+    const CONTROL_190_SHA: &str = "c0f413bd9fbdcb667bf7b19e3c4a9fdba8c4b8e616a0cee4444f024c6a8958cc";
+    const CONTROL_190_SIZE: u64 = 64_075_830;
+
+    fn unified_hip_row_with(archs: &[&str]) -> Value {
+        serde_json::json!({
+            "shape": "q4_lite", "platform": "windows-x86_64", "backend": "hip", "variant": "",
+            "archs": archs, "version": "0.1.89",
+            "build_id": "564dec055441+rocm10.2.0-win-x86_64",
+            "manifest_sha256": UNIFIED_HIP_MANIFEST_SHA, "format": "tar.gz",
+            "min_runtime": "0.1.84", "url": UNIFIED_HIP_URL,
+            "size": UNIFIED_HIP_SIZE, "sha256": UNIFIED_HIP_SHA,
+        })
+    }
+
+    fn unified_hip_row() -> Value {
+        unified_hip_row_with(UNIFIED_ARCHS)
+    }
+
+    fn dedicated_windows_hip_rows() -> Vec<Value> {
+        vec![
+            serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "backend": "hip", "variant": "rdna2",
+                "archs": ["gfx1030", "gfx1031", "gfx1032"], "version": "0.1.85",
+                "url": "strata-q4-lite-0.1.85-windows-x86_64-hip-rdna2.tar.gz",
+                "size": 192_599_920u64, "sha256": "a4a502932bd29fea0ec8d6639f3121e90f9c5bb0f3c6bce0c14ba28d8961a279",
+                "min_runtime": "0.1.84",
+            }),
+            serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "backend": "hip", "variant": "rdna3",
+                "archs": ["gfx1100", "gfx1101", "gfx1102", "gfx1151"], "version": "0.1.85",
+                "url": "strata-q4-lite-0.1.85-windows-x86_64-hip-rdna3.tar.gz",
+                "size": 257_580_325u64, "sha256": "852ce22de71fdc0da7d34c94afc6819bcc6cdfe53e39933711d8520eb7c91d33",
+                "min_runtime": "0.1.84",
+            }),
+            serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "backend": "hip", "variant": "rx9070",
+                "archs": ["gfx1200", "gfx1201"], "version": "0.1.85",
+                "url": "strata-q4-lite-0.1.85-windows-x86_64-hip-rx9070.tar.gz",
+                "size": 560_089_152u64, "sha256": "e648c2e38128c0dc74b083bfc394cfdb7f2e1afe076d057727a8014953bfd142",
+                "min_runtime": "0.1.84",
+            }),
+            serde_json::json!({
+                "shape": "q4_lite", "platform": "windows-x86_64", "backend": "hip", "variant": "strixpoint",
+                "archs": ["gfx1150"], "version": "0.1.85",
+                "url": "strata-q4-lite-0.1.85-windows-x86_64-hip-strixpoint.tar.gz",
+                "size": 147_423_468u64, "sha256": "f5492a31869175b1a2edb08f885a23f2f6663699fb378ea52e590c0cea10ea4b",
+                "min_runtime": "0.1.84",
+            }),
+        ]
+    }
+
+    fn strata_feed_document(engine_rows: Vec<Value>) -> String {
+        serde_json::to_string(&serde_json::json!({
+            "schema_version": 1, "feed": "strata-updates", "channel": "stable", "sequence": 164,
+            "engine": {"packages": []}, "dsv41": {"packages": []}, "drafters": {"packages": []},
+            "shape_engines": {"packages": engine_rows},
+            "control": {"version": "0.1.90", "packages": [{
+                "entry": "strata.py", "format": "zip", "platform": "windows-x86_64",
+                "url": CONTROL_190_NAME, "size": CONTROL_190_SIZE, "sha256": CONTROL_190_SHA,
+            }]},
+        }))
+        .unwrap()
+    }
+
+    fn strata_release_with(tag: &str, assets: &[(&str, u64, &str)]) -> github::GhRelease {
+        github::GhRelease {
+            tag_name: tag.into(),
+            name: None,
+            html_url: format!("https://github.com/{STRATA_REPO}/releases/tag/{tag}"),
+            published_at: None,
+            body: None,
+            prerelease: false,
+            assets: assets
+                .iter()
+                .map(|(name, size, sha)| github::GhAsset {
+                    name: (*name).into(),
+                    size: *size,
+                    digest: Some(format!("sha256:{sha}")),
+                    browser_download_url: format!("https://github.com/{STRATA_REPO}/releases/download/{tag}/{name}"),
+                })
+                .collect(),
+        }
+    }
+
+    fn strata_release_json(tag: &str, assets: Vec<Value>) -> Value {
+        serde_json::json!({
+            "tag_name": tag, "name": tag,
+            "html_url": format!("https://github.com/{STRATA_REPO}/releases/tag/{tag}"),
+            "published_at": null, "body": "", "prerelease": false, "assets": assets,
+        })
+    }
+
+    fn gh_asset_json(tag: &str, name: &str, size: u64, sha: &str) -> Value {
+        serde_json::json!({
+            "name": name, "size": size, "digest": format!("sha256:{sha}"),
+            "browser_download_url": format!("https://github.com/{STRATA_REPO}/releases/download/{tag}/{name}"),
+        })
+    }
+
+    fn serve_strata_release_fixture(feed: &str, previous_sha: Option<&str>) -> std::net::SocketAddr {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let feed_sha = sha256_hex(feed.as_bytes());
+        let latest = strata_release_json(
+            "v0.2.38",
+            vec![
+                gh_asset_json("v0.2.38", "strata-feed.json", feed.len() as u64, &feed_sha),
+                gh_asset_json("v0.2.38", CONTROL_190_NAME, CONTROL_190_SIZE, CONTROL_190_SHA),
+            ],
+        )
+        .to_string();
+        let previous = previous_sha.map(|sha| {
+            strata_release_json(
+                "v0.2.37",
+                vec![gh_asset_json("v0.2.37", UNIFIED_HIP_NAME, UNIFIED_HIP_SIZE, sha)],
+            )
+            .to_string()
+        });
+        let feed = feed.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 { break; }
+                    request.push_str(&line);
+                    if line == "\r\n" || line == "\n" { break; }
+                }
+                let path = request.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path.contains("/releases/tags/v0.2.37") {
+                    match &previous {
+                        Some(b) => ("200 OK", b.clone()),
+                        None => ("404 Not Found", String::new()),
+                    }
+                } else if path.contains("/releases/latest") {
+                    if path.starts_with("/http") {
+                        ("404 Not Found", String::new())
+                    } else {
+                        ("200 OK", latest.clone())
+                    }
+                } else if path.contains("strata-feed.json") {
+                    ("200 OK", feed.clone())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        addr
+    }
+
+    fn strata_updater_for_server(addr: std::net::SocketAddr) -> (tempfile::TempDir, Updater) {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path());
+        let mirror = format!("http://{addr}");
+        let gh = GithubClient::new(&lib, std::slice::from_ref(&mirror), None)
+            .unwrap()
+            .for_manifest_test(addr)
+            .with_bases(&mirror, "https://github.com");
+        let u = Updater::new(lib, &[mirror], None).unwrap().with_github(gh);
+        (t, u)
+    }
+
+    #[test]
+    fn windows_unified_hip_selection_is_metadata_driven_and_unambiguous() {
+        use crate::platform::HostPlatform;
+        let win = HostPlatform::Windows;
+        let linux = HostPlatform::Linux;
+        let feed = serde_json::json!({"shape_engines": {"packages": [unified_hip_row()]}});
+        for (backend, arch) in [
+            (Backend::HipRdna2, "gfx1030"),
+            (Backend::HipRdna3, "gfx1100"),
+            (Backend::HipRdna3, "gfx1151"),
+            (Backend::HipRdna4, "gfx1200"),
+            (Backend::HipRdna4, "gfx1201"),
+        ] {
+            let row = select_strata_engine_package(&feed, backend, win).unwrap();
+            assert_eq!(row["version"], "0.1.89");
+            assert_eq!(row["url"], UNIFIED_HIP_URL);
+            assert!(UNIFIED_ARCHS.contains(&arch));
+        }
+        let only_1201 = serde_json::json!({"shape_engines": {"packages": [unified_hip_row_with(&["gfx1201"])]}});
+        assert_eq!(select_strata_engine_package(&only_1201, Backend::HipRdna4, win).unwrap()["url"], UNIFIED_HIP_URL);
+        let wrong_gfx = serde_json::json!({"shape_engines": {"packages": [unified_hip_row_with(&["gfx1100"])]}});
+        for backend in [Backend::HipRdna2, Backend::HipRdna4] {
+            let err = select_strata_engine_package(&wrong_gfx, backend, win).unwrap_err().to_string();
+            assert!(err.contains("no Qwen4 engine package"), "{err}");
+        }
+        for (field, value) in [
+            ("platform", serde_json::json!("linux-x86_64")),
+            ("shape", serde_json::json!("hy4")),
+            ("backend", serde_json::json!("cuda")),
+            ("variant", serde_json::json!("rx9070")),
+            ("archs", serde_json::json!([])),
+        ] {
+            let mut row = unified_hip_row();
+            row[field] = value;
+            let bad = serde_json::json!({"shape_engines": {"packages": [row]}});
+            assert!(select_strata_engine_package(&bad, Backend::HipRdna4, win).is_err(), "wrong {field} must not match");
+        }
+        let duplicate = serde_json::json!({"shape_engines": {"packages": [unified_hip_row(), unified_hip_row()]}});
+        let err = select_strata_engine_package(&duplicate, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("more than one Qwen4 engine package") && err.contains("refusing to guess"), "{err}");
+        let dedicated = dedicated_windows_hip_rows();
+        let mixed = serde_json::json!({"shape_engines": {"packages": [dedicated[2].clone(), unified_hip_row()]}});
+        let chosen = select_strata_engine_package(&mixed, Backend::HipRdna4, win).unwrap();
+        assert_eq!(chosen["version"], "0.1.89", "the newer unified package wins over the older dedicated one");
+        assert_eq!(chosen["url"], UNIFIED_HIP_URL);
+        let mut old_same = dedicated[2].clone();
+        old_same["version"] = serde_json::json!("0.1.89");
+        old_same["url"] = serde_json::json!("strata-q4-lite-0.1.89-windows-x86_64-hip-rx9070.tar.gz");
+        let same_version = serde_json::json!({"shape_engines": {"packages": [old_same, unified_hip_row()]}});
+        let err = select_strata_engine_package(&same_version, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("more than one Qwen4 engine package") && err.contains("0.1.89") && err.contains("refusing to guess"), "{err}");
+        // The old Linux dedicated names keep working on Linux and never match Windows.
+        let linux_row = serde_json::json!({"shape": "q4_lite", "platform": "linux-x86_64", "backend": "hip", "variant": "rx9070", "archs": ["gfx1200", "gfx1201"], "version": "0.1.89", "url": "strata-q4-lite-0.1.89-linux-x86_64-hip-rx9070.tar.gz", "size": 8, "sha256": "a".repeat(64)});
+        let linux_feed = serde_json::json!({"shape_engines": {"packages": [linux_row]}});
+        assert!(select_strata_engine_package(&linux_feed, Backend::HipRdna4, linux).is_ok());
+        assert!(select_strata_engine_package(&linux_feed, Backend::HipRdna4, win).is_err());
+    }
+
+    #[test]
+    fn strata_multiple_versions_choose_unique_latest_and_reject_bad_rows() {
+        use crate::platform::HostPlatform;
+        let win = HostPlatform::Windows;
+        let linux = HostPlatform::Linux;
+        let sha = "aa".repeat(32);
+        let row = |platform: &str, suffix: &str, version: &str| {
+            serde_json::json!({
+                "shape": "q4_lite", "platform": platform, "backend": "cuda", "variant": "",
+                "archs": ["gfx1201"], "version": version,
+                "url": format!("strata-q4-lite-{version}-{platform}-{suffix}.tar.gz"),
+                "size": 8, "sha256": sha, "min_runtime": null,
+            })
+        };
+        let mut rows = vec![
+            // CUDA 12 Windows newest first; Linux oldest first.
+            row("windows-x86_64", "cuda-cuda12", "0.1.89"),
+            row("windows-x86_64", "cuda-cuda12", "0.1.79"),
+            row("linux-x86_64", "cuda-cuda12", "0.1.79"),
+            row("linux-x86_64", "cuda-cuda12", "0.1.89"),
+            // CUDA 13 Windows newest first; Linux oldest first.
+            row("windows-x86_64", "cuda-cuda13", "0.1.89"),
+            row("windows-x86_64", "cuda-cuda13", "0.1.79"),
+            row("linux-x86_64", "cuda-cuda13", "0.1.79"),
+            row("linux-x86_64", "cuda-cuda13", "0.1.89"),
+            // SYCL keeps the non-port packages; the higher port variant must not match.
+            row("windows-x86_64", "sycl", "0.1.74"),
+            row("windows-x86_64", "sycl", "0.1.89"),
+            row("windows-x86_64", "sycl-port", "0.1.99"),
+            row("linux-x86_64", "sycl-port", "0.1.99"),
+            row("linux-x86_64", "sycl", "0.1.84"),
+            row("linux-x86_64", "sycl", "0.1.74"),
+        ];
+        rows.extend(dedicated_windows_hip_rows());
+        rows.push(unified_hip_row());
+        let feed = serde_json::json!({"shape_engines": {"packages": rows}});
+        for (platform, backend, version, url_suffix) in [
+            (win, Backend::Cuda12, "0.1.89", "windows-x86_64-cuda-cuda12.tar.gz"),
+            (linux, Backend::Cuda12, "0.1.89", "linux-x86_64-cuda-cuda12.tar.gz"),
+            (win, Backend::Cuda13, "0.1.89", "windows-x86_64-cuda-cuda13.tar.gz"),
+            (linux, Backend::Cuda13, "0.1.89", "linux-x86_64-cuda-cuda13.tar.gz"),
+            (win, Backend::Sycl, "0.1.89", "windows-x86_64-sycl.tar.gz"),
+            (linux, Backend::Sycl, "0.1.84", "linux-x86_64-sycl.tar.gz"),
+            (win, Backend::HipRdna2, "0.1.89", UNIFIED_HIP_NAME),
+            (win, Backend::HipRdna3, "0.1.89", UNIFIED_HIP_NAME),
+            (win, Backend::HipRdna4, "0.1.89", UNIFIED_HIP_NAME),
+        ] {
+            let selected = select_strata_engine_package(&feed, backend, platform).unwrap();
+            assert_eq!(selected["version"], version, "{platform:?} {backend:?}");
+            assert!(selected["url"].as_str().unwrap().ends_with(url_suffix), "{platform:?} {backend:?}: {selected}");
+        }
+        // Same version across old and new rows is still an identity ambiguity.
+        let mut same_old = dedicated_windows_hip_rows().remove(2);
+        same_old["version"] = serde_json::json!("0.1.89");
+        same_old["url"] = serde_json::json!("strata-q4-lite-0.1.89-windows-x86_64-hip-rx9070.tar.gz");
+        let same = serde_json::json!({"shape_engines": {"packages": [unified_hip_row(), same_old]}});
+        let err = select_strata_engine_package(&same, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("more than one Qwen4 engine package") && err.contains("refusing to guess"), "{err}");
+        // Different version kinds have no defined order.
+        let unordered = serde_json::json!({"shape_engines": {"packages": [
+            row("windows-x86_64", "cuda-cuda13", "0.1.89"),
+            row("windows-x86_64", "cuda-cuda13", "b12971"),
+        ]}});
+        let err = select_strata_engine_package(&unordered, Backend::Cuda13, win).unwrap_err().to_string();
+        assert!(err.contains("versions cannot be ordered") && err.contains("refusing to guess"), "{err}");
+        // Every malformed matching candidate fails the choice; the valid newer row is not a fallback excuse.
+        for (field, value, why) in [
+            ("sha256", serde_json::Value::Null, "missing sha256"),
+            ("size", serde_json::json!(0), "zero size"),
+            ("version", serde_json::json!("latest"), "invalid version"),
+            ("min_runtime", serde_json::json!("bad"), "invalid min_runtime"),
+        ] {
+            let mut bad = row("windows-x86_64", "cuda-cuda13", "0.1.89");
+            let mut older = row("windows-x86_64", "cuda-cuda13", "0.1.84");
+            if field == "version" {
+                // Keep the archive name matching the CUDA 13 filename rule while corrupting the version field.
+                older = row("windows-x86_64", "cuda-cuda13", "0.1.89");
+                older["version"] = serde_json::json!("latest");
+                bad = row("windows-x86_64", "cuda-cuda13", "0.1.89");
+                bad["version"] = serde_json::json!("0.1.84");
+            } else {
+                older[field] = value;
+            }
+            let bad_feed = serde_json::json!({"shape_engines": {"packages": [bad, older]}});
+            let err = select_strata_engine_package(&bad_feed, Backend::Cuda13, win).unwrap_err().to_string();
+            assert!(err.contains("invalid or incomplete Qwen4 engine package") && err.contains(why), "{field}: {err}");
+        }
+    }
+
+    #[test]
+    fn strata_final_versions_outrank_same_version_prereleases_in_both_feed_orders() {
+        use crate::platform::HostPlatform;
+        let win = HostPlatform::Windows;
+        let row = |version: &str, name_version: Option<&str>| {
+            let mut r = unified_hip_row();
+            r["version"] = serde_json::json!(version);
+            r["url"] = serde_json::json!(format!(
+                "https://github.com/Niko1221/Strata/releases/download/v0.2.37/strata-q4-lite-{}-windows-x86_64-hip.tar.gz",
+                name_version.unwrap_or(version)
+            ));
+            r
+        };
+        // Same base version: 0.1.89-rc.1 must not outrank the final 0.1.89 in either feed order.
+        let rc = row("0.1.89-rc.1", None);
+        let final_release = row("0.1.89", None);
+        for packages in [vec![rc.clone(), final_release.clone()], vec![final_release.clone(), rc.clone()]] {
+            let feed = serde_json::json!({"shape_engines": {"packages": packages}});
+            let chosen = select_strata_engine_package(&feed, Backend::HipRdna4, win).unwrap();
+            assert_eq!(chosen["version"], "0.1.89", "the unique comparable final release wins over its RC: {chosen}");
+            assert_eq!(chosen["url"], UNIFIED_HIP_URL);
+        }
+        // The four-part numeric revision is compared by the Strata component order, not as an
+        // RC suffix: 0.1.75.1 is a final revision above 0.1.75-rc.1.
+        let four_part = row("0.1.75.1", None);
+        let rc_short = row("0.1.75-rc.1", None);
+        for packages in [vec![rc_short.clone(), four_part.clone()], vec![four_part.clone(), rc_short.clone()]] {
+            let feed = serde_json::json!({"shape_engines": {"packages": packages}});
+            let chosen = select_strata_engine_package(&feed, Backend::HipRdna4, win).unwrap();
+            assert_eq!(chosen["version"], "0.1.75.1", "component_order keeps four-part final revisions above RC: {chosen}");
+        }
+        // Same-version different identity is still an ambiguity, including duplicate RC rows.
+        let duplicate_rc = serde_json::json!({"shape_engines": {"packages": [rc.clone(), rc.clone()]}});
+        let err = select_strata_engine_package(&duplicate_rc, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("more than one Qwen4 engine package") && err.contains("refusing to guess"), "{err}");
+        // Unorderable versions are still refused (kept from the selector's existing constraints).
+        let unordered = serde_json::json!({"shape_engines": {"packages": [
+            row("0.1.89", None),
+            row("b12971", None),
+        ]}});
+        let err = select_strata_engine_package(&unordered, Backend::HipRdna4, win).unwrap_err().to_string();
+        assert!(err.contains("cannot be ordered") && err.contains("refusing to guess"), "{err}");
+    }
+
+    #[test]
+    fn strata_windows_hip_update_keeps_dedicated_and_resolves_unified_cross_release_feed() {
+        use crate::platform::HostPlatform;
+        let (_tmp, u) = strata_updater();
+        let win = HostPlatform::Windows;
+        let old_feed = strata_feed_document(dedicated_windows_hip_rows());
+        let mut old_assets: Vec<(&str, u64, &str)> = vec![
+            ("strata-q4-lite-0.1.85-windows-x86_64-hip-rdna2.tar.gz", 192_599_920, "a4a502932bd29fea0ec8d6639f3121e90f9c5bb0f3c6bce0c14ba28d8961a279"),
+            ("strata-q4-lite-0.1.85-windows-x86_64-hip-rdna3.tar.gz", 257_580_325, "852ce22de71fdc0da7d34c94afc6819bcc6cdfe53e39933711d8520eb7c91d33"),
+            ("strata-q4-lite-0.1.85-windows-x86_64-hip-rx9070.tar.gz", 560_089_152, "e648c2e38128c0dc74b083bfc394cfdb7f2e1afe076d057727a8014953bfd142"),
+            ("strata-q4-lite-0.1.85-windows-x86_64-hip-strixpoint.tar.gz", 147_423_468, "f5492a31869175b1a2edb08f885a23f2f6663699fb378ea52e590c0cea10ea4b"),
+        ];
+        old_assets.push((CONTROL_190_NAME, CONTROL_190_SIZE, CONTROL_190_SHA));
+        let old_rel = strata_release_with("v0.2.35", &old_assets);
+        for (backend, name) in [
+            (Backend::HipRdna2, "strata-q4-lite-0.1.85-windows-x86_64-hip-rdna2.tar.gz"),
+            (Backend::HipRdna3, "strata-q4-lite-0.1.85-windows-x86_64-hip-rdna3.tar.gz"),
+            (Backend::HipRdna4, "strata-q4-lite-0.1.85-windows-x86_64-hip-rx9070.tar.gz"),
+        ] {
+            let t = u
+                .strata_from_with_platform(&old_rel, &fetched(github::DEFAULT_API), &old_feed, backend, win, |_| panic!("same release must not ask a producer"))
+                .unwrap();
+            assert_eq!((t.version.as_str(), t.backend, t.files[0].name.as_str()), ("0.1.85", backend, name));
+        }
+        let latest_feed = strata_feed_document(vec![unified_hip_row()]);
+        let latest_rel = strata_release_with("v0.2.38", &[(CONTROL_190_NAME, CONTROL_190_SIZE, CONTROL_190_SHA)]);
+        let previous_rel = strata_release_with("v0.2.37", &[(UNIFIED_HIP_NAME, UNIFIED_HIP_SIZE, UNIFIED_HIP_SHA)]);
+        let target = u
+            .strata_from_with_platform(&latest_rel, &fetched(github::DEFAULT_API), &latest_feed, Backend::HipRdna4, win, |tag| {
+                assert_eq!(tag, "v0.2.37");
+                Some(previous_rel.clone())
+            })
+            .unwrap();
+        assert_eq!((target.version.as_str(), target.release_tag.as_str(), target.backend), ("0.1.89", "v0.2.38", Backend::HipRdna4));
+        assert_eq!(target.control_version.as_deref(), Some("0.1.90"));
+        let engine = &target.files[0];
+        assert_eq!((engine.name.as_str(), engine.size, engine.sha256.as_deref()), (UNIFIED_HIP_NAME, UNIFIED_HIP_SIZE, Some(UNIFIED_HIP_SHA)));
+        assert_eq!(engine.url, UNIFIED_HIP_URL, "the feed's v0.2.37 URL is kept, never rebuilt from the latest tag");
+        assert_eq!(engine.trust, ChecksumTrust::GithubOfficial);
+        assert!(target.files.iter().all(|f| f.trust.is_trusted()));
+        let mut old = installed(EngineId::Strata, "0.1.85");
+        old.build.backend = Backend::HipRdna4;
+        assert!(u.offered_is_newer(&old, &target));
+        let mut current = old.clone();
+        current.build.version = "0.1.89".into();
+        assert!(!u.offered_is_newer(&current, &target));
+        let wrong = strata_release_with("v0.2.37", &[(UNIFIED_HIP_NAME, UNIFIED_HIP_SIZE, &"bb".repeat(32))]);
+        let err = u
+            .strata_from_with_platform(&latest_rel, &fetched(github::DEFAULT_API), &latest_feed, Backend::HipRdna4, win, |_| Some(wrong.clone()))
+            .unwrap_err();
+        assert!(err.to_string().contains("disagree"), "{err}");
+        let err = u
+            .strata_from_with_platform(&latest_rel, &fetched(github::DEFAULT_API), &latest_feed, Backend::HipRdna4, win, |_| None)
+            .unwrap_err();
+        assert!(err.to_string().contains("could not verify the reused Strata engine archive"), "{err}");
+    }
+
+    #[test]
+    fn strata_windows_unified_hip_pair_offer_resolves_install_from_trusted_feed() {
+        use crate::platform::HostPlatform;
+        let feed = strata_feed_document(vec![unified_hip_row()]);
+        let addr = serve_strata_release_fixture(&feed, Some(UNIFIED_HIP_SHA));
+        let (_tmp, u) = strata_updater_for_server(addr);
+        let offer = u.trusted_strata_pair_offer_for_platform(Backend::HipRdna4, false, HostPlatform::Windows).unwrap();
+        assert_eq!(offer.backend, Backend::HipRdna4);
+        assert_eq!(offer.engine.key.version, "0.1.89");
+        assert_eq!(offer.engine.source.name, UNIFIED_HIP_NAME);
+        assert_eq!(offer.engine.source.tag, "v0.2.37");
+        assert_eq!(offer.engine.source.url, UNIFIED_HIP_URL);
+        assert_eq!((offer.engine.source.size, offer.engine.source.sha256.as_str()), (UNIFIED_HIP_SIZE, UNIFIED_HIP_SHA));
+        assert_eq!(offer.engine.release, "v0.2.38");
+        assert!(offer.engine.archs.iter().any(|a| a == "gfx1201"));
+        assert_eq!(offer.control.source.name, CONTROL_190_NAME);
+        assert_eq!(offer.control.source.tag, "v0.2.38");
+        assert_eq!(offer.control.key.version, "0.1.90");
+        assert_eq!(offer.control.source.sha256, CONTROL_190_SHA);
+        for (asset, target) in [(&offer.engine, &offer.engine_target), (&offer.control, &offer.control_target)] {
+            assert_eq!((target.name.as_str(), target.url.as_str(), target.size), (asset.source.name.as_str(), asset.source.url.as_str(), asset.source.size));
+            assert_eq!(target.sha256.as_deref(), Some(asset.source.sha256.as_str()));
+            assert!(target.trust.is_trusted());
+        }
+    }
+
+    #[test]
+    fn strata_windows_unified_hip_pair_offer_refuses_missing_mismatched_or_ambiguous_feed() {
+        use crate::platform::HostPlatform;
+        let feed = strata_feed_document(vec![unified_hip_row()]);
+        let wrong = "bb".repeat(32);
+        let addr = serve_strata_release_fixture(&feed, Some(&wrong));
+        let (_tmp, u) = strata_updater_for_server(addr);
+        let err = u.trusted_strata_pair_offer_for_platform(Backend::HipRdna4, false, HostPlatform::Windows).unwrap_err();
+        assert!(err.to_string().contains("disagree"), "{err}");
+        let addr = serve_strata_release_fixture(&feed, None);
+        let (_tmp, u) = strata_updater_for_server(addr);
+        let err = u.trusted_strata_pair_offer_for_platform(Backend::HipRdna4, false, HostPlatform::Windows).unwrap_err();
+        assert!(err.to_string().contains("could not verify the reused Strata engine archive"), "{err}");
+        let duplicate_feed = strata_feed_document(vec![unified_hip_row(), unified_hip_row()]);
+        let addr = serve_strata_release_fixture(&duplicate_feed, Some(UNIFIED_HIP_SHA));
+        let (_tmp, u) = strata_updater_for_server(addr);
+        let err = u.trusted_strata_pair_offer_for_platform(Backend::HipRdna4, false, HostPlatform::Windows).unwrap_err();
+        assert!(err.to_string().contains("more than one Qwen4 engine package") && err.to_string().contains("refusing to guess"), "{err}");
+        let wrong_gfx_feed = strata_feed_document(vec![unified_hip_row_with(&["gfx1100"])]);
+        let addr = serve_strata_release_fixture(&wrong_gfx_feed, Some(UNIFIED_HIP_SHA));
+        let (_tmp, u) = strata_updater_for_server(addr);
+        let err = u.trusted_strata_pair_offer_for_platform(Backend::HipRdna4, false, HostPlatform::Windows).unwrap_err();
+        assert!(err.to_string().contains("no Qwen4 engine package"), "{err}");
     }
 
     /// Issue #124: a program Windows refused to load reports only an exit code, so the start-up test says which of the build's

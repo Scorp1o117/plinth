@@ -1371,8 +1371,8 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
                 };
                 Error::Unsupported(format!("The downloaded Strata engine folder {kind}: {}; it was not installed.", p.reason))
             })?;
-            if info.backend != backend {
-                return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend.label(), backend.label())));
+            if !info.declares_backend(backend) {
+                return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend_list(), backend.label())));
             }
             if let Some(required) = &info.min_runtime {
                 let actual = crate::control::control_version_from_release(&ctl.join("BUNDLE.json"));

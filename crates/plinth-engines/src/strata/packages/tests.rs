@@ -665,6 +665,33 @@ fn review_catalog_keeps_four_part_versions_and_strict_tags() {
 }
 
 #[test]
+fn unknown_shape_rows_in_the_trusted_feed_do_not_hide_known_shapes() {
+    let q4 = json!({
+        "shape": "q4_lite", "platform": WIN, "version": "0.1.89", "format": "tar.gz",
+        "backend": "hip", "variant": "", "archs": ["gfx1200", "gfx1201"],
+        "build_id": "id", "sha256": hash(b"a"), "manifest_sha256": hash(b"b"),
+        "min_runtime": "0.1.84", "size": 8,
+        "url": "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz"
+    });
+    let glimmer = json!({
+        "shape": "glimmer", "platform": WIN, "version": "0.1.90", "format": "tar.gz",
+        "backend": "cuda", "variant": "cuda12", "archs": ["sm_89"], "build_id": "id2",
+        "sha256": hash(b"d"), "manifest_sha256": hash(b"e"), "size": 8,
+        "url": "strata-glimmer-0.1.90-windows-x86_64-cuda-cuda12.tar.gz"
+    });
+    let doc = json!({
+        "feed": "strata-updates", "schema_version": 1, "channel": "stable", "sequence": 164,
+        "engine": {"packages": []}, "dsv41": {"packages": []}, "drafters": {"packages": []},
+        "shape_engines": {"packages": [glimmer, q4]}
+    });
+    let rows = catalog(Feed::Main, "v0.2.38", &serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert_eq!(rows.len(), 1, "the unsupported shape is not returned and the known one is kept");
+    assert_eq!(rows[0].key.track.kind, Kind::Q4Lite);
+    assert_eq!(rows[0].key.version, "0.1.89");
+    assert_eq!(rows[0].source.name, "strata-q4-lite-0.1.89-windows-x86_64-hip.tar.gz");
+}
+
+#[test]
 fn review_same_version_older_producer_is_not_an_update() {
     let t = tempdir().unwrap();
     let host = FakeHost::default();

@@ -122,7 +122,10 @@ fn component_parts(s: &str) -> Result<semver::Version> {
     Ok(v)
 }
 
-fn component_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
+/// Orders two Strata component versions: semantic precedence for prereleases and
+/// the existing four-part numeric revision order. Returns `None` when either
+/// version is not a valid comparable component version.
+pub fn component_order(a: &str, b: &str) -> Option<std::cmp::Ordering> {
     let x = component_parts(a).ok()?;
     let y = component_parts(b).ok()?;
     // compare_versions zero-pads missing numeric segments. Validate first:
