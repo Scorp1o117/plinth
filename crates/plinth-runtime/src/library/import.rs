@@ -1893,6 +1893,73 @@ mod tests {
         assert!(lib.import_folder(&missing, &crate::progress::NullSink).is_ok(), "importing a kept shard is allowed; the engine reports the missing part");
     }
 
+    /// Actual runtime scan with a Unix sibling symlink beside a real second-shard file. The
+    /// regular file remains the one real candidate, the skipped link makes the direct listing
+    /// incomplete (suppressing the hint the link-free fixture reports), and neither a symlinked
+    /// directory nor a symlinked file is followed, counted or opened. Link and targets are all
+    /// inside this synthetic temp root.
+    #[cfg(unix)]
+    #[test]
+    fn unix_sibling_symlink_keeps_real_candidate_suppresses_not_listed_and_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+
+        // Control: the same real only-second-shard fixture without a link reports part 1.
+        let clean = root.join("Clean");
+        write(&clean.join("Model-00002-of-00002.gguf"), b"clean second shard bytes");
+        let clean_scan = scan_import(&clean).unwrap();
+        assert_eq!(clean_scan.candidates.len(), 1, "one real clean candidate: {clean_scan:?}");
+        assert_eq!(clean_scan.candidates[0].id, "local/Clean");
+        assert_eq!(
+            clean_scan.candidates[0].not_listed_shard_parts,
+            Some(StandardSplitNotListed { total: 2, not_listed_parts: vec![1] }),
+            "without a link the only-second-shard scan reports the not-listed part"
+        );
+
+        let target = root.join("link-target");
+        let target_dir_file = target.join("Linked-00001-of-00002.gguf");
+        let target_file = target.join("Linked-00002-of-00002.gguf");
+        write(&target_dir_file, b"linked directory target first");
+        write(&target_file, b"linked file target second");
+        let src = root.join("WithLink");
+        let regular = src.join("Model-00002-of-00002.gguf");
+        write(&regular, b"regular second shard bytes");
+        let dir_link = src.join("linked-target");
+        let file_link = src.join("linked-file.gguf");
+        assert!(target.starts_with(root) && target_file.starts_with(root), "targets stay in the synthetic temp root");
+        symlink(&target, &dir_link).unwrap();
+        symlink(&target_file, &file_link).unwrap();
+        assert!(dir_link.starts_with(root) && file_link.starts_with(root), "links stay in the synthetic temp root");
+        assert!(std::fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
+
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1, "the real second-shard file is one existing candidate; the linked target is not: {scan:?}");
+        let candidate = &scan.candidates[0];
+        assert_eq!(candidate.id, "local/WithLink");
+        assert_eq!(candidate.rel, "");
+        assert_eq!(candidate.format, ModelFormat::Gguf);
+        assert_eq!(candidate.files, ["Model-00002-of-00002.gguf"]);
+        assert_eq!(candidate.file_count, 1);
+        assert_eq!(candidate.bytes, b"regular second shard bytes".len() as u64, "only the regular file's bytes are counted");
+        assert_eq!(scan.files_scanned, 1, "the linked directory/file are not walked or counted");
+        assert_eq!(
+            candidate.not_listed_shard_parts,
+            None,
+            "the skipped symlink makes the direct listing incomplete, suppressing the not-listed hint"
+        );
+        assert!(
+            !candidate.files.iter().any(|f| f.contains("linked") || f.contains("Linked")),
+            "no linked name enters the candidate files: {scan:?}"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes");
+        assert_eq!(std::fs::read(&target_dir_file).unwrap(), b"linked directory target first");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"linked file target second");
+        assert!(std::fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
+    }
+
     #[test]
     fn the_library_and_its_children_get_an_actionable_import_error() {
         let d = tempfile::tempdir().unwrap();
