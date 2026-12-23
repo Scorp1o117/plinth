@@ -460,7 +460,7 @@ export async function ensurePlan(force = false) {
     // A newer request (another engine, another location, a changed engine inventory or source
     // settings) has taken over, or the selection changed while this request was away: its answer is
     // the page's, ours is dropped without touching the current plan or error cache.
-    const currentKey = planKeyOf(S.current, root);
+    const currentKey = planKeyOf(S.current, P.root || S.settings?.library_root);
     if (token !== P.token || currentKey !== key) {
       if (P.flight?.token === token) { P.flight = null; P.loading = false; }
       const flight = P.flight && P.flight.key === currentKey ? P.flight.promise : null;

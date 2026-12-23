@@ -1019,6 +1019,153 @@ test('A to B to A with changed source settings rejects the stale A answer', asyn
   assert.equal(prepare.currentPlan()?.marker, 'new-A');
 });
 
+test('a late location-A answer cannot clear the settled location-B plan', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  let releaseA;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) return new Promise((resolve) => { releaseA = () => resolve({ ...planFor(req), library_root: req.library_root, marker: 'A-late' }); });
+    return { ...planFor(req), library_root: req.library_root, marker: 'B-current' };
+  };
+  const pendingA = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 1, 'location A plan is in flight');
+  S.settings = { ...S.settings, library_root: 'E:\\Plinth' };
+  const planB = await prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 2, 'location B starts one new plan');
+  assert.equal(planCalls[1].library_root, 'E:\\Plinth');
+  assert.equal(planB?.marker, 'B-current', 'the B plan is settled');
+  assert.equal(prepare.currentPlan(), planB, 'the B plan is current');
+  releaseA();
+  const lateResult = await pendingA;
+  await sleep(20);
+  assert.equal(prepare.currentPlan(), planB, 'the late A answer keeps the settled B plan');
+  assert.equal(prepare.currentPlan()?.library_root, 'E:\\Plinth');
+  assert.equal(lateResult, planB, 'the superseded caller is handed the settled B plan');
+  assert.equal(planCalls.length, 2, 'the late A answer starts no extra plan request');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'no download or run starts');
+  await prepare.render();
+  await sleep(20);
+  assert.equal(prepare.currentPlan(), planB, 'a re-render still uses the settled B plan');
+  assert.equal(planCalls.length, 2, 'a re-render starts no extra plan request');
+  assert.match(prepareEl.innerHTML, /Ready to start/);
+});
+
+test('a late location-A failure cannot clear the settled location-B plan', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  let rejectA;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) return new Promise((_, reject) => { rejectA = () => reject('{"code":"hub_not_found","params":{"what":"old location"}}'); });
+    return { ...planFor(req), library_root: req.library_root, marker: 'B-current' };
+  };
+  const pendingA = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 1, 'location A plan is in flight');
+  S.settings = { ...S.settings, library_root: 'E:\\Plinth' };
+  const planB = await prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 2, 'location B starts one new plan');
+  assert.equal(prepare.currentPlan(), planB, 'the B plan is current');
+  rejectA();
+  const lateResult = await pendingA;
+  await sleep(20);
+  assert.equal(lateResult, planB, 'the superseded caller is handed the settled B plan');
+  assert.equal(prepare.currentPlan(), planB, 'the late old-root failure keeps the settled B plan');
+  assert.equal(planCalls.length, 2, 'the late failure starts no extra plan request');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'no download or run starts');
+  await prepare.render();
+  await sleep(20);
+  assert.equal(prepare.currentPlan(), planB, 'a re-render still uses the settled B plan');
+  assert.equal(planCalls.length, 2, 'a re-render starts no extra plan request');
+  assert.match(prepareEl.innerHTML, /Ready to start/);
+  assert.doesNotMatch(prepareEl.innerHTML, /old location/, 'the dropped old failure is not shown');
+});
+
+test('a late location-A answer leaves the in-flight location-B plan to finish', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  let releaseA;
+  let releaseB;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) return new Promise((resolve) => { releaseA = () => resolve({ ...planFor(req), library_root: req.library_root, marker: 'A-late' }); });
+    return new Promise((resolve) => { releaseB = () => resolve({ ...planFor(req), library_root: req.library_root, marker: 'B-current' }); });
+  };
+  const pendingA = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 1, 'location A plan is in flight');
+  S.settings = { ...S.settings, library_root: 'E:\\Plinth' };
+  const pendingB = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 2, 'location B starts its own plan request');
+  let aSettled = false;
+  pendingA.then(() => { aSettled = true; }, () => { aSettled = true; });
+  releaseA();
+  await sleep(10);
+  assert.equal(planCalls.length, 2, 'the late A answer starts no extra plan request');
+  assert.equal(aSettled, false, 'the superseded caller still waits for the in-flight B plan');
+  assert.equal(prepare.currentPlan(), null, 'the late A answer does not publish plan A');
+  const drawB = prepare.render();
+  await sleep(0);
+  assert.match(prepareEl.innerHTML, /Making the plan/, 'the in-flight B plan stays shown as loading');
+  assert.equal(planCalls.length, 2, 'a re-render joins the in-flight B request');
+  releaseB();
+  const [resultA, resultB] = await Promise.all([pendingA, pendingB]);
+  await drawB;
+  await sleep(20);
+  assert.equal(resultA, resultB, 'the superseded caller is handed the B plan');
+  assert.equal(prepare.currentPlan()?.marker, 'B-current', 'the in-flight B plan settles as current');
+  assert.equal(prepare.currentPlan()?.library_root, 'E:\\Plinth');
+  assert.equal(planCalls.length, 2, 'no extra plan request after B settles');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'no download or run starts');
+});
+
+test('selecting a new location keeps its settled plan when the old-root request answers late', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  S.settings = { library_root: 'D:\\Plinth' };
+  let releaseA;
+  let asked = 0;
+  planMode = (req) => {
+    asked += 1;
+    if (asked === 1) return new Promise((resolve) => { releaseA = () => resolve({ ...planFor(req), library_root: req.library_root, marker: 'A-late' }); });
+    return { ...planFor(req), library_root: req.library_root, marker: 'B-current' };
+  };
+  try {
+    const pendingA = prepare.ensurePlan();
+    await sleep(0);
+    assert.equal(planCalls.length, 1, 'location A plan is in flight');
+    const select = { id: 'loc', value: 'E:\\Plinth', disabled: false };
+    await prepare.onChange({ target: select });
+    await sleep(20);
+    assert.equal(planCalls.length, 2, 'changing the location requests the new root once');
+    assert.equal(planCalls[1].library_root, 'E:\\Plinth');
+    const planB = prepare.currentPlan();
+    assert.equal(planB?.marker, 'B-current', 'the new location plan is settled');
+    releaseA();
+    const lateResult = await pendingA;
+    await sleep(20);
+    assert.equal(prepare.currentPlan(), planB, 'the settled new-location plan survives the late old-root answer');
+    assert.equal(lateResult, planB, 'the superseded caller is handed the settled new-location plan');
+    assert.equal(planCalls.length, 2, 'the late answer starts no extra plan request');
+    assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'no download or run starts');
+    assert.match(prepareEl.innerHTML, /Ready to start/);
+  } finally {
+    // Put the location choice back so it does not leak into the next test.
+    planDelay = 0;
+    await prepare.onChange({ target: { id: 'loc', value: '' } });
+    await prepare.ensurePlan();
+    await sleep(0);
+    prepare.invalidatePlan();
+  }
+});
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.
 test('a new source is planned for the same folder, and a new location keeps the source and the reused files', async () => {
   reset('llama_cpp');
