@@ -123,7 +123,7 @@ const codedError = (code, detail) => JSON.stringify({ code, params: { detail } }
 
 test('only the latest instances_list read writes back and finishes loading across races', async () => {
   // 1. Library switch: the old library's late response must not replace the new library's rows/aliases.
-  reset();
+  reset({ library: 'C:/old-lib' });
   S.settings.library_root = 'C:/old-lib';
   const oldLibrary = store.loadInstances();
   const switched = store.refresh(['instances']);
@@ -199,7 +199,11 @@ test('only the latest instances_list read writes back and finishes loading acros
   const running = row('alpha', 'alpha-old', 'running', 5555, 17885);
   reset({ rows: [running], loaded: true });
   const olderBeforeAction = store.loadInstances();
-  const action = screen.actions['ins-stop']({ dataset: { alias: 'alpha' } });
+  screen.render();
+  const stopTag = viewEl.innerHTML.match(/<button[^>]*data-action="ins-stop"[^>]*data-alias="alpha"[^>]*>/)?.[0] || '';
+  const renderedScope = stopTag.match(/data-scope="([^"]*)"/)?.[1];
+  assert.ok(renderedScope, 'the simulated stop button uses the scope from the real rendered button');
+  const action = screen.actions['ins-stop']({ dataset: { alias: 'alpha', scope: renderedScope } });
   for (let i = 0; i < 50 && pending.length < 2; i += 1) await Promise.resolve();
   assert.equal(instanceStops, 1, 'the action ran through the synthetic bridge');
   assert.equal(pending.length, 2, 'the action issued its own post-action instances_list read');

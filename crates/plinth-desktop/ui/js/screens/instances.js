@@ -265,7 +265,7 @@ async function operate(btn, kind) {
   if (!alias) return;
   const renderedScope = btn?.dataset?.scope;
   const scope = instancesScopeToken();
-  const sameScope = () => scope === instancesScopeToken() && (renderedScope === undefined || renderedScope === String(scope));
+  const sameScope = () => scope === instancesScopeToken() && renderedScope === String(scope);
   const rowCurrent = () => S.instances.loaded && !S.instances.error && S.instances.rows.some((r) => r.alias === alias);
   if (!sameScope() || !rowCurrent()) return;
   S.instances.busy = { alias, op: kind };
@@ -305,7 +305,7 @@ export const actions = {
     if (!alias) return;
     const scope = instancesScopeToken();
     const renderedScope = b?.dataset?.scope;
-    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
+    if (renderedScope !== String(scope)) return;
     S.instances.logs = { alias, loading: true, tail: '', run_dir: null, error: null };
     render();
     await loadInstanceLogs(alias);
@@ -316,14 +316,14 @@ export const actions = {
   'ins-logs-close'(b) {
     const scope = instancesScopeToken();
     const renderedScope = b?.dataset?.scope;
-    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
+    if (renderedScope !== String(scope)) return;
     S.instances.logs = null;
     render();
   },
   async 'ins-reveal'(b) {
     const scope = instancesScopeToken();
     const renderedScope = b?.dataset?.scope;
-    if (renderedScope !== undefined && renderedScope !== String(scope)) return;
+    if (renderedScope !== String(scope)) return;
     try { await api.reveal(b.dataset.path); } catch (e) { bad(b, e.coded ? e.message : t('instances.unavailable')); }
   },
 };

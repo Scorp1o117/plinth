@@ -101,8 +101,9 @@ const onSrc = prepare.slice(onStart, onEnd).replace(/\r\n/g, '\n').replace('expo
 const held = JSON.stringify('I:' + BS + 'Plinth'); // the folder the page and the settings had before
 const onModule = 'data:text/javascript;base64,' + Buffer.from([
   'const P = { root: null };',
-  'const state = { renders: 0, patches: [] };',
+  'const state = { renders: 0, patches: [], invalidations: 0 };',
   'const render = () => { state.renders += 1; };',
+  'const invalidateInstancesScope = () => { state.invalidations += 1; };',
   // The folder the page and the settings had before, and the roots the storage card reads the rows against.
   `const S = { settings: { library_root: ${held}, library_roots_info: [{ path: ${held}, active: true }], theme: 'system' } };`,
   'const api = { setSettings: async (patch) => { state.patches.push(patch); return { ...S.settings, library_root: patch.library_root, library_roots_info: [{ path: patch.library_root, active: true }] }; } };',
@@ -122,6 +123,7 @@ test('choosing another folder saves it and makes the saved answer the page\'s co
   assert.ok(Array.isArray(m.S.settings.library_roots_info) && m.S.settings.library_roots_info.some((r) => r.active && r.path === chosen),
     'the roots the storage card reads are still there, with the saved folder active: ' + JSON.stringify(m.S.settings.library_roots_info));
   assert.equal(m.state.renders, 1, 'the page is drawn once for the change');
+  assert.equal(m.state.invalidations, 1, 'the old library scope is invalidated for the new folder');
 });
 
 test('choosing an engine still saves nothing itself and leaves the location alone', async () => {
@@ -130,6 +132,7 @@ test('choosing an engine still saves nothing itself and leaves the location alon
   await m.onChange({ target: { id: 'eng', value: 'strata' } });
   assert.equal(m.S.settings.library_root, before, 'an engine change is not a location change');
   assert.deepEqual(m.state.patches, [], 'nothing was saved by this handler');
+  assert.equal(m.state.invalidations, 0, 'an engine change does not invalidate the library scope');
 });
 
 test('a refused library change cannot leak into a later Prepare plan', async () => {
@@ -147,4 +150,5 @@ test('a refused library change cannot leak into a later Prepare plan', async () 
   assert.equal(m.S.settings.library_root, before);
   assert.equal(target.value, before);
   assert.deepEqual(m.state.failure, ['Stop the running model first', 'error']);
+  assert.equal(m.state.invalidations, 0, 'a refused location change leaves the current scope intact');
 });

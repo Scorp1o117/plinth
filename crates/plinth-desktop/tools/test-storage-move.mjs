@@ -135,7 +135,7 @@ test('every ending without kept paths keeps its original sentence and adds nothi
 
 test('every move ending appends the kept paths to the user-visible toast', () => {
   assert.match(settingsJs, /const kept = moveKeptText\(p\);/, 'the ending reads left_behind from the event');
-  assert.match(settingsJs, /if \(done\) \{ toast\(withKept\(t\('storage\.move_done'\)\)\)/, 'done toast carries kept paths');
+  assert.match(settingsJs, /if \(done\) \{[\s\S]{0,160}?invalidateInstancesScope\(\);[\s\S]{0,160}?toast\(withKept\(t\('storage\.move_done'\)\)\)/, 'migration done drops the old instance scope and its toast carries kept paths');
   assert.match(settingsJs, /else if \(cancelled\) toast\(withKept\(t\('storage\.move_cancelled'\)\), 'info'\)/, 'cancelled toast carries kept paths');
   assert.match(settingsJs, /else toast\(withKept\(p\.message \? msgText\(p\.message\) : t\('storage\.move_failed'\)\), 'error'\)/, 'failed toast keeps the original message and adds kept paths');
   assert.doesNotMatch(settingsJs, /storage\.move_done[^\n]*without/, 'no wording claims the folder was deleted');
