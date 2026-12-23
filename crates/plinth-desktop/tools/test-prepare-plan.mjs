@@ -853,6 +853,172 @@ test('a plan answer from before an engine import cannot overwrite the refreshed 
   }
 });
 
+// #631 follow-up: a failed plan can be re-fetched explicitly (plan only, never a download/run), an
+// unpinned selection's old success/failure is invalidated by the effective source policy/endpoints,
+// and late answers from old settings/selections cannot overwrite the current plan.
+test('a failed plan offers an explicit manual replan that preserves source, version and file and never starts a run', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  const selection = { ...S.current, source: 'modelscope', revision: '1'.repeat(40) };
+  S.current = selection;
+  let fail = true;
+  planMode = (req) => {
+    if (fail) { fail = false; throw '{"code":"hub_not_found","params":{"what":"ModelScope file list of test/model@master"}}'; }
+    return planFor(req);
+  };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1);
+  assert.match(prepareEl.innerHTML, /data-action="prep-replan"/, 'a plan failure offers an explicit manual replan');
+  assert.doesNotMatch(prepareEl.innerHTML, /data-action="prep-retry"/, 'a plan retry never routes through the run retry');
+  assert.match(prepareEl.innerHTML, />Retry<\/button>/, 'the existing act.retry copy is reused');
+  const saved = planCalls[0];
+  await prepare.render();
+  prepare.update('refresh');
+  await sleep(20);
+  assert.equal(planCalls.length, 1, 'the failed plan is not retried automatically');
+  await prepare.actions['prep-replan']();
+  await sleep(20);
+  assert.equal(planCalls.length, 2, 'the explicit replan asks exactly once');
+  const retried = planCalls[1];
+  for (const k of ['repo', 'file', 'engine', 'source', 'revision', 'library_root']) assert.equal(retried[k], saved[k], `manual replan preserves ${k}`);
+  assert.deepEqual({ ...S.current }, selection, 'manual replan keeps the selection');
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'manual replan starts no download or run');
+  assert.ok(prepare.currentPlan(), 'the fresh plan is published');
+});
+
+test('rapid manual replan clicks share one request and a failed retry stays cached', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  const fail = () => { throw '{"code":"hub_not_found","params":{"what":"ModelScope file list of test/model@master"}}'; };
+  planMode = fail;
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1);
+  let release;
+  planMode = (req) => new Promise((resolve) => { release = () => resolve(planFor(req)); });
+  const a = prepare.actions['prep-replan']();
+  const b = prepare.actions['prep-replan']();
+  await sleep(0);
+  assert.equal(planCalls.length, 2, 'rapid clicks share the one in-flight replan');
+  const joined = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 2, 'same-selection calls join the retry flight');
+  release();
+  await Promise.all([a, b, joined]);
+  await sleep(20);
+  assert.equal(planCalls.length, 2);
+  assert.ok(prepare.currentPlan());
+  assert.equal(calls.filter(([cmd]) => cmd === 'prepare_run' || cmd === 'download_start').length, 0, 'no download or run starts');
+  reset('llama_cpp');
+  planDelay = 0;
+  planMode = fail;
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1);
+  await prepare.actions['prep-replan']();
+  await sleep(20);
+  assert.equal(planCalls.length, 2);
+  await prepare.render();
+  prepare.update('refresh');
+  await sleep(20);
+  assert.equal(planCalls.length, 2, 'a failed manual retry is not retried automatically');
+});
+
+test('unpinned source settings invalidate old success and failure only when the effective source plan changes', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  S.settings = { ...S.settings, source_order: 'modelscope_only', endpoints: ['https://hf-a.test'], modelscope_endpoints: [], smart_source: false };
+  planMode = (req) => ({ ...planFor(req), marker: `plan-${planCalls.length}` });
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1);
+  const p1 = prepare.currentPlan();
+  S.settings = { ...S.settings, endpoints: ['https://hf-b.test'] };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1, 'an ineffective endpoint does not invalidate the plan');
+  assert.equal(prepare.currentPlan(), p1);
+  S.settings = { ...S.settings, modelscope_endpoints: ['https://ms-a.test'] };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 2, 'an effective endpoint change re-plans');
+  const p2 = prepare.currentPlan();
+  assert.notEqual(p2, p1, 'the old success is invalidated');
+  S.settings = { ...S.settings, source_order: 'huggingface_first' };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 3, 'an effective policy change re-plans');
+  assert.notEqual(prepare.currentPlan(), p2);
+  S.settings = { ...S.settings, smart_source: true };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 4, 'toggling Smart Source re-plans');
+  reset('llama_cpp');
+  planDelay = 0;
+  S.settings = { ...S.settings, source_order: 'modelscope_only', endpoints: ['https://hf-a.test'], modelscope_endpoints: [], smart_source: false };
+  planMode = () => { throw '{"code":"hub_not_found","params":{"what":"ModelScope file list of test/model@master"}}'; };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1);
+  S.settings = { ...S.settings, endpoints: ['https://hf-c.test'] };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 1, 'an ineffective change keeps the cached failure');
+  planMode = (req) => ({ ...planFor(req), marker: 'recovered' });
+  S.settings = { ...S.settings, modelscope_endpoints: ['https://ms-b.test'] };
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 2, 'an effective change invalidates the old failure');
+  assert.equal(prepare.currentPlan()?.marker, 'recovered');
+});
+
+test('a late plan answer from old source settings cannot overwrite the current plan', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  S.settings = { ...S.settings, source_order: 'modelscope_only', endpoints: [], modelscope_endpoints: ['https://ms-one.test'], smart_source: false };
+  let release;
+  planMode = (req) => new Promise((resolve) => { release = () => resolve({ ...planFor(req), marker: 'old-settings' }); });
+  const pending = prepare.render();
+  await sleep(0);
+  assert.equal(planCalls.length, 1);
+  S.settings = { ...S.settings, modelscope_endpoints: ['https://ms-two.test'] };
+  release();
+  await pending;
+  await sleep(20);
+  assert.equal(prepare.currentPlan(), null, 'the old-settings answer is dropped');
+  assert.equal(planCalls.length, 1, 'dropping the late answer does not auto-request');
+  planMode = (req) => ({ ...planFor(req), marker: 'new-settings' });
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 2, 'the next render asks under the new effective settings');
+  assert.equal(prepare.currentPlan()?.marker, 'new-settings');
+});
+
+test('A to B to A with changed source settings rejects the stale A answer', async () => {
+  reset('llama_cpp');
+  planDelay = 0;
+  S.settings = { ...S.settings, source_order: 'modelscope_only', endpoints: [], modelscope_endpoints: ['https://ms-a.test'], smart_source: false };
+  let release;
+  planMode = (req) => new Promise((resolve) => { release = () => resolve({ ...planFor(req), marker: 'old-A' }); });
+  const pending = prepare.ensurePlan();
+  await sleep(0);
+  assert.equal(planCalls.length, 1);
+  S.current = { ...S.current, file: 'other.gguf' };
+  S.current = { ...S.current, file: 'm.gguf' };
+  S.settings = { ...S.settings, modelscope_endpoints: ['https://ms-b.test'] };
+  release();
+  await pending;
+  await sleep(20);
+  assert.equal(prepare.currentPlan(), null, 'the old A answer under old settings is rejected');
+  assert.equal(planCalls.length, 1);
+  planMode = (req) => ({ ...planFor(req), marker: 'new-A' });
+  await prepare.render();
+  await sleep(20);
+  assert.equal(planCalls.length, 2);
+  assert.equal(prepare.currentPlan()?.marker, 'new-A');
+});
+
 // Kept last: the location choice is page state that no reset of this file clears, so the test puts it back.
 test('a new source is planned for the same folder, and a new location keeps the source and the reused files', async () => {
   reset('llama_cpp');
