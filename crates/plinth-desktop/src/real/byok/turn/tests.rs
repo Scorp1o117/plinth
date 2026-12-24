@@ -807,6 +807,22 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
         host.review_with(&owner, "next", |_, _, _| Ok(|| Ok((200, answer("next-ok").into_bytes())))),
         Ok("next-ok".into())
     );
+
+    // Blank or whitespace-only 200 JSON with finish_reason length is rejected
+    // by the production response parser after handoff; HostTurns::finish must
+    // expose the exact post-handoff uncertain code, not byok_request_failed.
+    for (ticket, raw) in [
+        ("blank-length", answer_with_finish("", json!("length"))),
+        ("whitespace-length", answer_with_finish(" \t\r\n", json!("length"))),
+    ] {
+        host.stage(&owner, turn_draft(&profile), ticket.into()).unwrap();
+        let result = host.review_with(&owner, ticket, move |_, _, _| {
+            Ok(move || Ok((200, raw.into_bytes())))
+        });
+        assert_eq!(result, Err("byok_after_handoff"));
+        assert_eq!(host.review_with(&owner, ticket, never), Err(STALE));
+        assert_eq!(host.cancel(&owner, ticket), Err(STALE));
+    }
 }
 
 #[test]
