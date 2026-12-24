@@ -38,7 +38,7 @@
 - **No usable system credential store is available:** the key cannot be saved in this environment; do not fall back to a plaintext file.
 - **Plinth cannot confirm the credential state or says the profile changed:** a write may have taken effect even though reading it back was not confirmed. Close and reopen the dialog to check, and confirm Windows Credential Manager is usable; do not submit repeatedly.
 - **Removing the profile:** choosing **Remove** opens a confirmation; after you confirm, the profile and key are removed from this PC's credential manager and conversations are kept. If removal fails, close, reopen, and check rather than assuming it is gone.
-- Saving, replacing, or removing the profile invalidates an open external preview; finish or cancel a waiting confirmation first.
+- Once a save is submitted or a removal is confirmed, it may clear an unsent external preview draft, even if the save or removal fails; keep anything you need first. Your local chat draft stays here. It also invalidates an open external preview, so finish or cancel a waiting confirmation first.
 
 ### 4. Checking the target offline
 
@@ -132,7 +132,7 @@
 - **提示没有可用的系统凭据库**：当前环境无法保存，不要改用明文文件。
 - **提示无法确认凭据状态或配置已更改**：写入可能已经生效、只是读回没确认。请关闭对话框再重新打开核对，检查 Windows 凭据管理器是否可用；不要连续重复提交。
 - **移除配置**：点**移除**后会出现确认框，确认后从本机凭据管理器移除配置和密钥，聊天记录保留。移除失败时也请关闭重开核对，不要直接认定已删除。
-- 保存、替换或移除配置后，正在显示的外发预览会失效；操作前请先处理或取消正在等待的确认。
+- 提交保存或确认移除后，可能清掉尚未发送的外发预览草稿，即使保存或移除失败也可能清掉；请先保留需要的内容。本地聊天草稿仍保留在本机。它也会让正在显示的外发预览失效，所以操作前请先处理或取消正在等待的确认。
 
 ### 4. 离线核对目标
 
