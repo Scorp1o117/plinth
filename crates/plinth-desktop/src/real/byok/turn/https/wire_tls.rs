@@ -1655,6 +1655,73 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         server.join().unwrap();
         reply
     });
+    // Post-resend late-connection observation. The expected fresh-ticket request has already
+    // been read and answered, and its server thread has joined, before this observer starts
+    // on the SAME listener. The observer cannot take the expected request. It continuously
+    // accepts nonblocking while the bounded settle window runs, drains queued connections
+    // before returning, and reports any accept error or deadline as failure, never zero.
+    // counts.connections is accepted loopback connections only; counts.posts is verified
+    // complete POST requests only; neither is a connect/dial-attempt count.
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let observer_counts = counts.clone();
+        let observer_listener = &listener;
+        let observer = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _ = ready_tx.send(());
+            let result = loop {
+                let stopping = stop_rx.try_recv().is_ok();
+                let mut unexpected = false;
+                let mut accept_error = None;
+                let mut deadline_exceeded = false;
+                loop {
+                    if Instant::now() >= deadline {
+                        deadline_exceeded = true;
+                        break;
+                    }
+                    match observer_listener.accept() {
+                        Ok((_tcp, _peer)) => {
+                            observer_counts.connections.fetch_add(1, Ordering::SeqCst);
+                            unexpected = true;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            accept_error = Some(format!("post-resend observation accept failed: {:?}", e.kind()));
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = accept_error {
+                    break Err(error);
+                }
+                if unexpected {
+                    break Err("unexpected loopback connection after fresh-ticket resend".to_string());
+                }
+                if deadline_exceeded {
+                    break Err("post-resend observation deadline exceeded".to_string());
+                }
+                if stopping {
+                    break Ok(());
+                }
+                std::thread::yield_now();
+            };
+            let _ = done_tx.send(result);
+        });
+        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "same-listener post-resend observer must be ready before settle");
+        // Bounded settle window after the fresh-ticket resend returned; the sleep is only the
+        // observation window, not the zero-connection evidence.
+        std::thread::sleep(Duration::from_millis(150));
+        let stop_sent = stop_tx.send(()).is_ok();
+        let observed = done_rx.recv_timeout(Duration::from_secs(2));
+        let joined = observer.join();
+        assert!(joined.is_ok(), "post-resend observer thread must not panic");
+        assert!(stop_sent, "post-resend observer must still be active when explicit stop is sent after settle");
+        let observed = observed.expect("post-resend observer must acknowledge explicit stop within its bounded window");
+        assert_eq!(observed, Ok(()), "fresh-ticket resend must not open a late loopback connection during settle");
+    });
     assert_eq!(second_result, Ok(ROUND2_REPLY.into()));
     assert_eq!(presented.load(Ordering::SeqCst), 3);
     assert_eq!(

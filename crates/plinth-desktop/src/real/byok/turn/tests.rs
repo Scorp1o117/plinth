@@ -2616,3 +2616,58 @@ fn cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter() {
     assert!(host.current().is_some());
     assert!(!instance.owner().destroyed());
 }
+
+use super::host::TurnInstance;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestCommandArgs<T> {
+    req: T,
+}
+
+fn test_command_prepare<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Draft> =
+        serde_json::from_str(envelope).expect("frontend prepare envelope must deserialize via existing Draft type");
+    instance.prepare(args.req).map(|id| serde_json::to_value(id).unwrap()).map_err(String::from)
+}
+
+fn test_command_cancel<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Ticket> =
+        serde_json::from_str(envelope).expect("frontend cancel envelope must deserialize via existing Ticket type");
+    instance.cancel(&args.req.id).map(|handed| serde_json::to_value(handed).unwrap()).map_err(String::from)
+}
+
+#[test]
+fn cfg_test_command_envelope_adapter_prepare_cancel_and_stale() {
+    // Test-only command boundary adapter over the same synthetic TurnInstance.
+    // It reuses the existing Draft/Ticket serde request types and the existing
+    // String/bool command response values; no real credential store, environment,
+    // native window, presenter, network, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("command envelope adapter must not invoke native presenter or review");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let generation = *session.generation.borrow();
+    let prepare_payload = serde_json::to_string(&json!({
+        "req": {"keyRef": profile.key_ref, "text": TEXT}
+    })).unwrap();
+    let prepared = test_command_prepare(&instance, &prepare_payload).unwrap();
+    let ticket = prepared.as_str().expect("prepare must resolve to the serialized ticket string").to_owned();
+    assert_eq!(ticket.len(), 43);
+    assert_eq!(prepared, json!(ticket.as_str()));
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    let cancel_payload = serde_json::to_string(&json!({"req": {"id": ticket}})).unwrap();
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Ok(json!(false)));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Err(STALE.to_string()));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
+}
