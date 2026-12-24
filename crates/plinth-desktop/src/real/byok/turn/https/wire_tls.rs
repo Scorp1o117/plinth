@@ -1,7 +1,7 @@
 //! Opt in only in a network-isolated sandbox. PLINTH_BYOK_TEST_TLS_DIR must
 //! contain disposable ca.pem, leaf.pem and leaf.key for IP SAN 127.0.0.1.
 use super::super::super::{gate::Gate, remove, save, Draft, KeyRef, Save, STALE};
-use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, TurnReply, CANCELLED};
+use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, TurnReply, FinishReason, CANCELLED};
 use plinth_runtime::secrets::MemorySecrets;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::io::{ErrorKind, Read, Write};
@@ -1346,6 +1346,12 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     const ROUND2_CURRENT: &str = "第二轮正文";
     const ROUND1_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
     const ROUND2_REPLY: &str = "第二轮最终回答";
+    const TRUNCATION_NOTICES: [&str; 4] = [
+        "The service marked this reply as truncated, so it may be incomplete. The text shown is exactly what was returned; nothing was continued automatically.",
+        "服务已标记此回复被截断，内容可能不完整。以上文本按返回原文显示，未自动续写。",
+        "The previous reply included in this preview was marked as truncated and may be incomplete. Nothing was continued automatically.",
+        "本次预览选入的上一轮回复已被标记为截断，内容可能不完整；未自动续写。",
+    ];
     assert!(ROUND1_REPLY.contains("\r"));
     assert!(ROUND1_REPLY.contains("\n"));
 
@@ -1419,7 +1425,7 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "round-1".into(),
     ).unwrap();
     let first_reply_json = serde_json::to_string(&serde_json::json!({
-        "choices": [{"message": {"role": "assistant", "content": ROUND1_REPLY}}]
+        "choices": [{"message": {"role": "assistant", "content": ROUND1_REPLY}, "finish_reason": "length"}]
     })).unwrap();
     super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
     let counts = Arc::new(Counts::default());
@@ -1440,10 +1446,15 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
             );
             assert_eq!(size, first_wire_len);
         });
-        let reply = host.review(&owner, "round-1");
+        let reply = host.review_reply(&owner, "round-1");
         server.join().unwrap();
         reply
     });
+    assert_eq!(
+        first_result.as_ref().map(|reply| reply.finish_reason),
+        Ok(Some(FinishReason::Length))
+    );
+    let first_result = first_result.map(|reply| reply.answer);
     assert_eq!(first_result, Ok(ROUND1_REPLY.into()));
     let round1_reply = first_result.unwrap();
     assert_eq!(round1_reply, ROUND1_REPLY);
@@ -1464,6 +1475,11 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{ROUND1_REPLY}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
     );
     assert_eq!(round2_text.as_bytes(), expected_round2_text.as_bytes());
+    for notice in TRUNCATION_NOTICES {
+        assert!(!round1_reply.contains(notice), "truncation notice must stay out of the parsed answer");
+        assert!(!round2_text.contains(notice), "truncation notice must stay out of the next request");
+        assert!(!expected_round2_text.contains(notice));
+    }
 
     // Round 2 confirmation cancelled before handoff. Start a bounded observer on the SAME
     // loopback listener before invoking review; keep it active through the cancel call and

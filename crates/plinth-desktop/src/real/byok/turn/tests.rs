@@ -2037,8 +2037,14 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     );
     const CMDS_SRC: &str = include_str!("../../cmds.rs");
     const MOD_SRC: &str = include_str!("../../mod.rs");
-    assert!(CMDS_SRC.contains("review_capabilities(cfg!(all(windows, not(test))))"));
-    let meta_src = CMDS_SRC
+    const DEMO_LIB: &str = include_str!("../../../lib.rs");
+    // Windows checkouts may convert source files to CRLF; normalize included text
+    // so these source assertions match identically on LF and CRLF checkouts.
+    let cmds_src = CMDS_SRC.replace("\r\n", "\n");
+    let mod_src = MOD_SRC.replace("\r\n", "\n");
+    let demo_lib = DEMO_LIB.replace("\r\n", "\n");
+    assert!(cmds_src.contains("review_capabilities(cfg!(all(windows, not(test))))"));
+    let meta_src = cmds_src
         .split_once("pub async fn byok_review_turn_meta(")
         .and_then(|(_, rest)| rest.split_once("#[tauri::command]\npub fn byok_review_capabilities()"))
         .map(|(meta, _)| meta)
@@ -2047,16 +2053,15 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     assert!(meta_src.contains("#[cfg(any(not(windows), test))]"));
     assert!(meta_src.contains("instance.review_reply(&req.id)"));
     assert!(meta_src.contains("Err(\"byok_unavailable\".into())"));
-    let handler = MOD_SRC
+    let handler = mod_src
         .split_once("tauri::generate_handler![")
         .and_then(|(_, rest)| rest.split_once("])"))
         .map(|(list, _)| list)
         .expect("real desktop invoke_handler list");
     assert!(handler.contains("cmds::byok_review_capabilities,"));
     assert!(handler.contains("cmds::byok_review_turn_meta,"));
-    const DEMO_LIB: &str = include_str!("../../../lib.rs");
-    assert!(!DEMO_LIB.contains("byok_review_capabilities"));
-    assert!(!DEMO_LIB.contains("byok_review_turn_meta"));
+    assert!(!demo_lib.contains("byok_review_capabilities"));
+    assert!(!demo_lib.contains("byok_review_turn_meta"));
 
     // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
     let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
