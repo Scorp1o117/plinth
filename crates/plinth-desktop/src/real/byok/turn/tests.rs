@@ -2487,3 +2487,108 @@ fn round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_canc
     assert_eq!(posts.load(Ordering::SeqCst), 2);
     assert_eq!(waits.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn fixed_vector_memory_confirmation_and_request_wire_match() {
+    // In-memory production serialization + confirmation document check only.
+    // DOM textContent normalization (CRLF/CR -> LF) is a WebView expectation and
+    // is intentionally not mixed into these Rust UTF-16/UTF-8 assertions.
+    const FIXED_MODEL: &str = r#"模型/甲-"A""#;
+    const FIXED_KEY: &str = "synthetic-byok-loopback-only";
+    const FIXED_ENDPOINT: &str = "https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions";
+    const A1_DRAFT: &str = "第一轮问题";
+    const A2_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
+    const A3_ROUND2_RAW: &str = "Previous round (selected Q&A)\nUser:\n第一轮问题\nAssistant:\n第一轮回答\r\n第二行\r第三行\n字面\\r不是回车\nCurrent message (round 2):\n第二轮正文";
+    const R2_REPLY: &str = "第二轮最终回答";
+    const A2_HASH: &str = "74f06d63f64a93ae99359344cb313750feb609457e201ecb30f606c09f379ade";
+    const A3_HASH: &str = "2de672ca4aca1766704d0577df79a8cf4a8a4d9d618864ff2fefb9fa6ee1c8cf";
+    const A5_HASH: &str = "e256b609252bc86662ca7bcc9a4144318a226e5d4eccfef9045b30373180f7e5";
+    const A7_HASH: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
+    const A8_HASH: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
+
+    fn utf16le_stats(units: &[u16]) -> (usize, usize, String) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (units.len(), bytes.len(), plinth_core::hash::sha256_bytes(&bytes))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/fixed-vector-memory-575").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://127.0.0.1:9443/team/甲/v1/".into(),
+        model: FIXED_MODEL.into(),
+        api_key: FIXED_KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Session { gate, store, generation: watch::channel(0).0 };
+    assert_eq!(A2_REPLY.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(A2_REPLY.as_bytes()), A2_HASH);
+    assert_eq!(A3_ROUND2_RAW.as_bytes().len(), 163);
+    assert_eq!(plinth_core::hash::sha256_bytes(A3_ROUND2_RAW.as_bytes()), A3_HASH);
+
+    let first_reply_json = answer_with_finish(A2_REPLY, json!("length"));
+    let first_turn = session.prepare(&profile, A1_DRAFT.into()).unwrap();
+    let first_result = first_turn
+        .send_verified_reply(
+            |doc| {
+                let (units, bytes, sha) = utf16le_stats(&doc.units);
+                assert_eq!((units, bytes, sha.as_str()), (139usize, 278usize, A7_HASH));
+                Some(doc.units.clone())
+            },
+            move |endpoint, key, body| {
+                assert_eq!(endpoint, FIXED_ENDPOINT);
+                assert_eq!(key, FIXED_KEY);
+                assert_eq!(body.len(), 100);
+                assert!(!body.contains(&b'\r'));
+                assert!(!body.contains(&b'\n'));
+                let value: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+                assert_eq!(value["stream"].as_bool(), Some(false));
+                assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+                let decoded = value["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(decoded, A1_DRAFT);
+                assert_eq!(decoded.as_bytes().len(), 15);
+                assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A5_HASH);
+                Ok(move || Ok((200, first_reply_json.into_bytes())))
+            },
+        )
+        .unwrap();
+    assert_eq!(first_result.answer, A2_REPLY);
+    assert_eq!(first_result.answer.as_bytes(), A2_REPLY.as_bytes());
+    assert_eq!(plinth_core::hash::sha256_bytes(first_result.answer.as_bytes()), A2_HASH);
+    assert_eq!(first_result.finish_reason, Some(FinishReason::Length));
+
+    let second_reply_json = answer(R2_REPLY);
+    let second_turn = session.prepare(&profile, A3_ROUND2_RAW.into()).unwrap();
+    let second_result = second_turn
+        .send_verified_reply(
+            |doc| {
+                let (units, bytes, sha) = utf16le_stats(&doc.units);
+                assert_eq!((units, bytes, sha.as_str()), (254usize, 508usize, A8_HASH));
+                Some(doc.units.clone())
+            },
+            move |endpoint, key, body| {
+                assert_eq!(endpoint, FIXED_ENDPOINT);
+                assert_eq!(key, FIXED_KEY);
+                assert_eq!(body.len(), 259);
+                assert!(!body.contains(&b'\r'));
+                assert!(!body.contains(&b'\n'));
+                let value: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+                assert_eq!(value["stream"].as_bool(), Some(false));
+                assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+                let decoded = value["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(decoded.as_bytes(), A3_ROUND2_RAW.as_bytes());
+                assert_eq!(decoded.as_bytes().len(), 163);
+                assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A3_HASH);
+                Ok(move || Ok((200, second_reply_json.into_bytes())))
+            },
+        )
+        .unwrap();
+    assert_eq!(second_result.answer, R2_REPLY);
+    assert_eq!(second_result.finish_reason, None);
+}
