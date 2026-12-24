@@ -1335,3 +1335,271 @@ fn selected_previous_round_fixed_vector_display_and_single_json_post_body_match(
     assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
     assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
 }
+
+
+#[test]
+fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_ticket_exact_bytes() {
+    // Reuses the existing process-private loopback TLS identity and synthetic-only
+    // HostTurns/presenter boundary. Round 1's reply is parsed by the real HTTPS
+    // response parser and that returned value is used to build the selected round-2 text.
+    const ROUND1_TEXT: &str = "第一轮问题";
+    const ROUND2_CURRENT: &str = "第二轮正文";
+    const ROUND1_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
+    const ROUND2_REPLY: &str = "第二轮最终回答";
+    assert!(ROUND1_REPLY.contains("\r"));
+    assert!(ROUND1_REPLY.contains("\n"));
+
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/round1-reply-round2-selected-tls").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+
+    let expected_first_display = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n{ROUND1_TEXT}\r\n--- 全文结束 / END ---"
+    );
+    let expected_second_display = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n{ROUND1_TEXT}\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n{ROUND2_CURRENT}\r\n--- 全文结束 / END ---"
+    );
+    let expected_first_units: Arc<Vec<u16>> = Arc::new(expected_first_display.encode_utf16().collect());
+    let expected_second_units: Arc<Vec<u16>> = Arc::new(expected_second_display.encode_utf16().collect());
+    let expected_first_wire = serde_json::to_vec(&serde_json::json!({
+        "model": MODEL, "stream": false,
+        "messages": [{"role": "user", "content": ROUND1_TEXT}]
+    })).unwrap();
+    let first_wire_len = expected_first_wire.len();
+
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let phase = Arc::new(AtomicUsize::new(0));
+    let presented = Arc::new(AtomicUsize::new(0));
+    let confirmations: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let expected_first_presenter = expected_first_units.clone();
+    let expected_second_presenter = expected_second_units.clone();
+    let phase_presenter = phase.clone();
+    let presented_presenter = presented.clone();
+    let confirmations_presenter = confirmations.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let phase = phase_presenter.clone();
+        let presented = presented_presenter.clone();
+        let confirmations = confirmations_presenter.clone();
+        let expected_first = expected_first_presenter.clone();
+        let expected_second = expected_second_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let p = phase.load(Ordering::SeqCst);
+            let expected = if p == 0 { expected_first.as_slice() } else { expected_second.as_slice() };
+            assert_eq!(doc.units.as_slice(), expected, "explicit confirmation must show the independently written display");
+            confirmations.lock().unwrap().push(String::from_utf16(&doc.units).unwrap());
+            presented.fetch_add(1, Ordering::SeqCst);
+            if p == 1 { None } else { Some(doc.units.clone()) }
+        })
+    });
+
+    // Round 1: real loopback TLS receiver reads exact POST bytes, returns a JSON reply
+    // containing mixed line endings/escaped characters, and the real response parser yields it.
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: ROUND1_TEXT.into() },
+        "round-1".into(),
+    ).unwrap();
+    let first_reply_json = serde_json::to_string(&serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": ROUND1_REPLY}}]
+    })).unwrap();
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+    let counts = Arc::new(Counts::default());
+    let first_result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let original = ROUND1_TEXT.to_owned();
+        let reply_json = first_reply_json.clone();
+        let server_counts = counts.clone();
+        let server = scope.spawn(move || {
+            let size = receive_one_counted_checked(
+                server_listener,
+                server_cfg,
+                &original,
+                first_wire_len,
+                &reply_json,
+                &server_counts,
+            );
+            assert_eq!(size, first_wire_len);
+        });
+        let reply = host.review(&owner, "round-1");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(first_result, Ok(ROUND1_REPLY.into()));
+    let round1_reply = first_result.unwrap();
+    assert_eq!(round1_reply, ROUND1_REPLY);
+    assert_eq!(round1_reply.as_bytes(), ROUND1_REPLY.as_bytes());
+    assert_eq!(presented.load(Ordering::SeqCst), 1);
+    assert_eq!(confirmations.lock().unwrap().clone(), vec![expected_first_display.clone()]);
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.review(&owner, "round-1"), Err(STALE));
+    assert_eq!(host.cancel(&owner, "round-1"), Err(STALE));
+    no_connections(&listener);
+
+    // Build round 2 from the actual parsed reply; expected bytes are independently derived.
+    let round2_text = format!(
+        "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{round1_reply}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
+    );
+    let expected_round2_text = format!(
+        "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{ROUND1_REPLY}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
+    );
+    assert_eq!(round2_text.as_bytes(), expected_round2_text.as_bytes());
+
+    // Round 2 confirmation cancelled before handoff. Start a bounded observer on the SAME
+    // loopback listener before invoking review; keep it active through the cancel call and
+    // return settle; stop and join it before staging the next ticket. Any accepted
+    // connection, accept error, or observation deadline is a test failure, never zero.
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: round2_text.clone() },
+        "round-2-cancel".into(),
+    ).unwrap();
+    phase.store(1, Ordering::SeqCst);
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+    let cancel_result = std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let observer_counts = counts.clone();
+        let observer_listener = &listener;
+        let observer = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _ = ready_tx.send(());
+            let result = loop {
+                if stop_rx.try_recv().is_ok() {
+                    // Drain once after an explicit stop signal so a just-queued connection
+                    // is never mistaken for a clean cancellation.
+                    break match observer_listener.accept() {
+                        Ok((_tcp, _peer)) => {
+                            observer_counts.connections.fetch_add(1, Ordering::SeqCst);
+                            Err("unexpected loopback connection during cancelled confirmation".to_string())
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+                        Err(e) => Err(format!("cancel observation accept failed: {:?}", e.kind())),
+                    };
+                }
+                match observer_listener.accept() {
+                    Ok((_tcp, _peer)) => {
+                        observer_counts.connections.fetch_add(1, Ordering::SeqCst);
+                        break Err("unexpected loopback connection during cancelled confirmation".to_string());
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            break Err("cancel observation deadline exceeded before explicit stop".to_string());
+                        }
+                        std::thread::yield_now();
+                    }
+                    Err(e) => {
+                        break Err(format!("cancel observation accept failed: {:?}", e.kind()));
+                    }
+                }
+            };
+            let _ = done_tx.send(result);
+        });
+        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "same-listener cancellation observer must be ready before review");
+        let cancel_result = host.review(&owner, "round-2-cancel");
+        // Bounded settle window after review returns while the active observer still checks
+        // the listener; the sleep is only the window, not the zero-connection evidence.
+        std::thread::sleep(Duration::from_millis(150));
+        let stop_sent = stop_tx.send(()).is_ok();
+        let observed = done_rx.recv_timeout(Duration::from_secs(2));
+        let joined = observer.join();
+        assert!(joined.is_ok(), "cancellation observer thread must not panic");
+        assert!(stop_sent, "observer must still be active when explicit stop is sent after settle");
+        let observed = observed.expect("observer must acknowledge explicit stop within its bounded window");
+        assert_eq!(observed, Ok(()), "cancelled confirmation must not open a loopback connection");
+        cancel_result
+    });
+    assert_eq!(cancel_result, Err(CANCELLED));
+    // Supplemental only after the active observer ended and before the next ticket is staged.
+    no_connections(&listener);
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        confirmations.lock().unwrap().clone(),
+        vec![expected_first_display.clone(), expected_second_display.clone()]
+    );
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(host.review(&owner, "round-2-cancel"), Err(STALE));
+    assert_eq!(host.cancel(&owner, "round-2-cancel"), Err(STALE));
+
+    // Fresh round-2 ticket after cancellation: explicit confirmation again, then one exact POST.
+    host.stage(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: round2_text.clone() },
+        "round-2-reprepared".into(),
+    ).unwrap();
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    no_connections(&listener);
+    let expected_second_wire = serde_json::to_vec(&serde_json::json!({
+        "model": MODEL, "stream": false,
+        "messages": [{"role": "user", "content": round2_text}]
+    })).unwrap();
+    let second_wire_len = expected_second_wire.len();
+    let second_reply_json = serde_json::to_string(&serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": ROUND2_REPLY}}]
+    })).unwrap();
+    phase.store(2, Ordering::SeqCst);
+    super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca)));
+    let second_result = std::thread::scope(|scope| {
+        let server_cfg = cfg.clone();
+        let server_listener = &listener;
+        let original = round2_text.clone();
+        let reply_json = second_reply_json.clone();
+        let server_counts = counts.clone();
+        let server = scope.spawn(move || {
+            let size = receive_one_counted_checked(
+                server_listener,
+                server_cfg,
+                &original,
+                second_wire_len,
+                &reply_json,
+                &server_counts,
+            );
+            assert_eq!(size, second_wire_len);
+        });
+        let reply = host.review(&owner, "round-2-reprepared");
+        server.join().unwrap();
+        reply
+    });
+    assert_eq!(second_result, Ok(ROUND2_REPLY.into()));
+    assert_eq!(presented.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        confirmations.lock().unwrap().clone(),
+        vec![
+            expected_first_display.clone(),
+            expected_second_display.clone(),
+            expected_second_display.clone(),
+        ]
+    );
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 2);
+    assert_eq!(host.review(&owner, "round-2-reprepared"), Err(STALE));
+    assert_eq!(host.cancel(&owner, "round-2-reprepared"), Err(STALE));
+    no_connections(&listener);
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 2);
+}
