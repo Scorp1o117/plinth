@@ -198,7 +198,10 @@ let reviewQueue = [];
 let ticketSeq = 0;
 const bridge = {
   async invoke(cmd, payload) {
-    const req = payload && Object.prototype.hasOwnProperty.call(payload, 'req') ? payload.req : null;
+    // Exercise the JSON wire boundary of invoke: arguments are serialized and
+    // parsed as on the real IPC path before command handling.
+    const wirePayload = payload == null ? {} : JSON.parse(JSON.stringify(payload));
+    const req = wirePayload && Object.prototype.hasOwnProperty.call(wirePayload, 'req') ? wirePayload.req : null;
     calls.push({ cmd, req: req == null ? null : JSON.parse(JSON.stringify(req)) });
     switch (cmd) {
       case 'byok_review_capabilities':
@@ -214,7 +217,7 @@ const bridge = {
       case 'byok_review_turn_meta': {
         const item = reviewQueue.shift();
         if (item && typeof item === 'object' && item.__throw) throw item.__throw;
-        return item;
+        return item === undefined ? undefined : JSON.parse(JSON.stringify(item));
       }
       case 'byok_cancel_turn':
         return true;
@@ -261,6 +264,18 @@ function click(selector) {
   assert.equal(el.click(), true, 'click should dispatch ' + selector);
 }
 function answerDiv(answer) { return '<div class="msg assistant"><p>' + answer + '</p></div>'; }
+function visiblePreviewText() {
+  const pre = query('#byok-round-preview-text');
+  if (!pre) return null;
+  const raw = pre.textContent;
+  return raw.startsWith('\n') ? raw.slice(1) : raw;
+}
+function togglePrevious(checked) {
+  const cb = query('#byok-use-previous');
+  assert.ok(cb, 'previous-round checkbox should exist');
+  cb.checked = checked;
+  cb.dispatchEvent(makeEvent('change', { target: cb }));
+}
 
 test('startup capability true drives real api and chat through one meta review path with exact calls and no legacy fallback', async () => {
   chat.clearChat();
@@ -342,4 +357,462 @@ test('startup capability true drives real api and chat through one meta review p
   const stable = calls.length;
   await settle();
   assert.equal(calls.length, stable, 'no retry or second review after failure');
+});
+
+test('meta invoke JSON wire preserves mixed non-ASCII whitespace-truncated answer and excludes notices from next request', async () => {
+  chat.clearChat();
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  i18n.setLanguage('en');
+  calls.length = 0;
+  prepared.length = 0;
+  reviewQueue = [];
+  ticketSeq = 0;
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL_DRAFT' } });
+  await api.probeReviewCapabilities();
+  calls.length = 0;
+  prepared.length = 0;
+  reviewQueue = [];
+  ticketSeq = 0;
+  await chat.actions['chat-byok']();
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target']);
+
+  const partial = '  第一轮回答\r\n第二行\r第三行\n字面\\r不是回车 😼  ';
+  const notices = [
+    en['chat.turn_truncated'], zh['chat.turn_truncated'],
+    en['chat.round_truncated'], zh['chat.round_truncated'],
+  ];
+  assert.equal(partial.includes('\r\n'), true);
+  assert.equal(partial.includes('\r'), true);
+  assert.equal(partial.includes('\n'), true);
+  assert.equal(partial.includes('\\r'), true);
+  assert.equal(partial.trim().length > 0, true);
+  assert.equal(partial.startsWith('  ') && partial.endsWith('  '), true);
+  for (const notice of notices) assert.equal(partial.includes(notice), false);
+
+  reviewQueue.push({ answer: partial, finishReason: 'length' });
+  typeDraft('第一轮问题');
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[2].req, { keyRef: profile.keyRef, text: '第一轮问题' });
+  assert.deepEqual(calls[3].req, { id: 'sim-ticket-1' });
+  assert.equal(calls.some((c) => c.cmd === 'byok_review_turn'), false);
+  assert.equal(prepared[0].text, '第一轮问题');
+  assert.equal(prepared[0].referenced, profile.keyRef);
+  assert.equal(root.innerHTML.includes(answerDiv(partial)), true);
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(statusTexts.includes(en['chat.turn_reply']), true);
+  assert.equal(statusTexts.includes(en['chat.turn_truncated']), true);
+
+  const nextDraft = '  第二轮正文\n第二行\t';
+  typeDraft(nextDraft);
+  togglePrevious(true);
+  const expectedPreview =
+    'Previous round (selected Q&A)\n' +
+    'User:\n第一轮问题\n' +
+    'Assistant:\n' + partial + '\n' +
+    'Current message (round 2):\n' + nextDraft;
+  assert.equal(visiblePreviewText(), expectedPreview);
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
+  assert.equal(calls.length, 4, 'selection makes no bridge call');
+  for (const notice of notices) assert.equal(expectedPreview.includes(notice), false);
+
+  reviewQueue.push({ answer: '第二轮最终回答' });
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[4].req, { keyRef: profile.keyRef, text: expectedPreview });
+  assert.deepEqual(calls[5].req, { id: 'sim-ticket-2' });
+  assert.equal(prepared.length, 2);
+  assert.equal(prepared[1].text, expectedPreview);
+  const expectedBytes = Buffer.from(expectedPreview, 'utf8');
+  const preparedBytes = Buffer.from(prepared[1].text, 'utf8');
+  assert.equal(Buffer.compare(preparedBytes, expectedBytes), 0, 'next prepare UTF-8 bytes preserve mixed endings and non-ASCII');
+  assert.equal(preparedBytes.includes(0x0d), true);
+  assert.equal(preparedBytes.includes(0x0a), true);
+  assert.equal(prepared[1].text.includes('\r\n'), true);
+  assert.equal(prepared[1].text.replace(/\r\n/g, '').includes('\r'), true);
+  for (const notice of notices) {
+    assert.equal(prepared[1].text.includes(notice), false, 'notice must not enter next prepare payload');
+    assert.equal(calls[4].req.text.includes(notice), false);
+  }
+  assert.equal(root.innerHTML.includes(answerDiv('第二轮最终回答')), true);
+  assert.equal(noteText('byok-turn-truncated'), null, 'normal reply clears current note');
+  assert.equal(noteText('byok-round-truncated'), null, 'normal reply clears selected note');
+  assert.equal(query('#byok-use-previous').checked, false);
+
+  // Real host mapping for empty/whitespace-only content with finish_reason
+  // length: the backend parser rejects it, and because the request was already
+  // handed off, HostTurns::finish exposes byok_after_handoff. The frontend does
+  // not parse responses; it only maps that raw host error to chat.turn_discarded.
+  // No answer, truncation note, or completed round appears.
+  const beforeErrorCalls = calls.length;
+  const draftBeforeError = '  空白截断后保留的草稿  ';
+  typeDraft(draftBeforeError);
+  const expectedErrorPreview =
+    'Previous round (selected Q&A)\n' +
+    'User:\n' + nextDraft + '\n' +
+    'Assistant:\n第二轮最终回答\n' +
+    'Current message (round 3):\n' + draftBeforeError;
+  reviewQueue.push({ __throw: 'byok_after_handoff' });
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.slice(beforeErrorCalls).map((c) => c.cmd), ['byok_prepare_turn', 'byok_review_turn_meta']);
+  assert.deepEqual(calls[beforeErrorCalls].req, { keyRef: profile.keyRef, text: draftBeforeError });
+  assert.deepEqual(calls[beforeErrorCalls + 1].req, { id: 'sim-ticket-3' });
+  assert.equal(prepared.length, 3);
+  assert.equal(prepared[2].id, 'sim-ticket-3');
+  assert.equal(prepared[2].text, draftBeforeError);
+  assert.equal(calls.some((c) => c.cmd === 'byok_review_turn'), false);
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), true, 'actual post-handoff blank-truncation warning');
+  assert.equal(statusTexts.includes(en['chat.turn_failed']), false, 'not the generic byok_request_failed warning');
+  assert.equal(statusTexts.includes(en['chat.turn_wait']), false);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(root.innerHTML.includes(en['chat.turn_truncated']), false);
+  assert.equal(root.innerHTML.includes(en['chat.round_truncated']), false);
+  assert.equal(query('#byok-text').value, draftBeforeError);
+  assert.equal(query('#byok-use-previous').checked, false);
+  assert.equal(calls.length, 8, 'no automatic retry or fallback after byok_after_handoff');
+  await settle();
+  assert.equal(calls.length, 8, 'no later retry after byok_after_handoff');
+
+  // The error created no completed round: the still-previous normal round 2
+  // builds the preview from its original ask/answer plus the retained draft;
+  // selection itself makes no bridge call.
+  togglePrevious(true);
+  assert.equal(visiblePreviewText(), expectedErrorPreview, 'error did not create a completed round or lose draft');
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(query('#byok-use-previous').checked, true);
+  assert.equal(calls.length, 8, 'selection after error makes no bridge call');
+  togglePrevious(false);
+  assert.equal(visiblePreviewText(), null);
+  assert.equal(calls.length, 8);
+
+  // Independent ordinary error control: keep byok_request_failed as the
+  // unrelated generic failure mapping to chat.turn_failed, proving the actual
+  // post-handoff blank-truncation path above is not conflated with it.
+  const beforeOrdinaryError = calls.length;
+  reviewQueue.push({ __throw: 'byok_request_failed' });
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.slice(beforeOrdinaryError).map((c) => c.cmd), ['byok_prepare_turn', 'byok_review_turn_meta']);
+  assert.deepEqual(calls[beforeOrdinaryError].req, { keyRef: profile.keyRef, text: draftBeforeError });
+  assert.deepEqual(calls[beforeOrdinaryError + 1].req, { id: 'sim-ticket-4' });
+  assert.equal(prepared.length, 4);
+  assert.equal(prepared[3].id, 'sim-ticket-4');
+  assert.notEqual(prepared[3].id, prepared[2].id, 'ticket ids remain isolated across errors');
+  assert.equal(prepared[3].text, draftBeforeError);
+  assert.equal(statusTexts.includes(en['chat.turn_failed']), true, 'independent generic byok_request_failed warning');
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), false, 'generic failure must not reuse post-handoff warning');
+  assert.equal(statusTexts.includes(en['chat.turn_wait']), false);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(root.innerHTML.includes(en['chat.turn_truncated']), false);
+  assert.equal(root.innerHTML.includes(en['chat.round_truncated']), false);
+  assert.equal(query('#byok-text').value, draftBeforeError);
+  assert.equal(query('#byok-use-previous').checked, false);
+  assert.equal(calls.length, 10, 'no automatic retry or fallback after byok_request_failed');
+  await settle();
+  assert.equal(calls.length, 10, 'no later retry after byok_request_failed');
+
+  // Both errors leave the same prior completed round 2 available; the ordinary
+  // error also created no completed round and kept the editable draft/preview.
+  togglePrevious(true);
+  assert.equal(visiblePreviewText(), expectedErrorPreview, 'generic error also leaves no completed round');
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(calls.length, 10, 'selection after generic error makes no bridge call');
+  togglePrevious(false);
+  assert.equal(visiblePreviewText(), null);
+
+  // Capability singleton stayed on the one probed meta command path; ticket
+  // ids 1..4 are distinct and no legacy/cancel/hidden call occurred.
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_capabilities').length, 0, 'no extra capability probe');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn_meta').length, 4, 'exactly one meta review per explicit attempt');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_prepare_turn').length, 4, 'exactly one prepare per explicit attempt');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn').length, 0, 'legacy command never used');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_cancel_turn').length, 0, 'no automatic cancel');
+  assert.deepEqual(prepared.map((p) => p.id), ['sim-ticket-1', 'sim-ticket-2', 'sim-ticket-3', 'sim-ticket-4']);
+  assert.equal(calls.some((c) => c.cmd.startsWith('chat_') || ['byok_save', 'byok_delete', 'set_settings'].includes(c.cmd)), false, 'no hidden submit or settings call');
+});
+
+test('after third meta failure explicit fresh-ticket resend keeps original draft and selected truncated previous round with exact calls and no duplicate or cancel', async () => {
+  await api.probeReviewCapabilities();
+  chat.clearChat();
+  await settle();
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  i18n.setLanguage('en');
+  calls.length = 0;
+  prepared.length = 0;
+  reviewQueue = [];
+  ticketSeq = 0;
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL_DRAFT' } });
+  await chat.actions['chat-byok']();
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_capabilities').length, 0, 'capability probe settled before this scenario');
+
+  reviewQueue.push({ answer: 'META R1 NORMAL' });
+  typeDraft('Round 1 draft');
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[2].req, { keyRef: profile.keyRef, text: 'Round 1 draft' });
+  assert.deepEqual(calls[3].req, { id: 'sim-ticket-1' });
+  assert.ok(root.innerHTML.includes(answerDiv('META R1 NORMAL')));
+  assert.equal(noteText('byok-turn-truncated'), null);
+
+  reviewQueue.push({ answer: 'META R2 PARTIAL', finishReason: 'length' });
+  typeDraft('Round 2 draft');
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[4].req, { keyRef: profile.keyRef, text: 'Round 2 draft' });
+  assert.deepEqual(calls[5].req, { id: 'sim-ticket-2' });
+  assert.ok(root.innerHTML.includes(answerDiv('META R2 PARTIAL')));
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
+
+  typeDraft('Round 3 draft');
+  togglePrevious(true);
+  const expectedR3Preview = `Previous round (selected Q&A)
+User:
+Round 2 draft
+Assistant:
+META R2 PARTIAL
+Current message (round 3):
+Round 3 draft`;
+  assert.equal(visiblePreviewText(), expectedR3Preview);
+  assert.equal(query('#byok-use-previous').checked, true);
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(calls.length, 6, 'selection only previews with no bridge call');
+
+  reviewQueue.push({ __throw: 'byok_after_handoff' });
+  click('#byok-review');
+  await settle();
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[6].req, { keyRef: profile.keyRef, text: expectedR3Preview });
+  assert.deepEqual(calls[7].req, { id: 'sim-ticket-3' });
+  assert.equal(prepared.length, 3);
+  assert.equal(prepared[2].id, 'sim-ticket-3');
+  assert.equal(prepared[2].text, expectedR3Preview);
+  assert.equal(query('#byok-text').value, 'Round 3 draft');
+  assert.equal(query('#byok-text').readOnly !== true, true);
+  assert.equal(query('#byok-use-previous').checked, true);
+  assert.equal(query('#byok-use-previous').disabled, false);
+  assert.equal(visiblePreviewText(), expectedR3Preview, 'selected truncated previous preview survives failure');
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), true);
+  assert.equal(statusTexts.includes(en['chat.turn_wait']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_cancelled']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_not_sent']), false);
+  assert.equal(chat.draftText(), 'LOCAL_DRAFT');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn_meta').length, 3, 'one meta review per explicit attempt');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_prepare_turn').length, 3, 'no automatic prepare resend');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_cancel_turn').length, 0, 'no automatic cancel');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn').length, 0, 'never falls back to legacy command');
+  const afterFailure = calls.length;
+  await settle();
+  assert.equal(calls.length, afterFailure, 'no automatic resend or duplicate call after failure');
+
+  reviewQueue.push({ answer: 'META R3 RESENT NORMAL' });
+  const beforeResend = calls.length;
+  click('#byok-review');
+  await settle();
+  await settle();
+  assert.equal(calls.length, beforeResend + 2);
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[8].req, { keyRef: profile.keyRef, text: expectedR3Preview });
+  assert.deepEqual(calls[9].req, { id: 'sim-ticket-4' });
+  assert.equal(prepared.length, 4);
+  assert.equal(prepared[3].id, 'sim-ticket-4');
+  assert.notEqual(prepared[3].id, prepared[2].id, 'explicit resend uses a fresh ticket');
+  assert.equal(prepared[3].text, expectedR3Preview);
+  assert.equal(prepared[3].referenced, profile.keyRef);
+  assert.ok(root.innerHTML.includes(answerDiv('META R3 RESENT NORMAL')));
+  assert.equal(query('#byok-text').value, '');
+  assert.equal(query('#byok-use-previous').checked, false);
+  assert.equal(query('#byok-use-previous').disabled, false);
+  assert.equal(query('#byok-round-preview-text'), null);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(statusTexts.includes(en['chat.turn_reply']), true);
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_truncated']), false);
+  assert.equal(chat.draftText(), 'LOCAL_DRAFT');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn_meta').length, 4, 'exactly four meta reviews for four explicit attempts');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_prepare_turn').length, 4, 'exactly four prepares for four explicit attempts');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn').length, 0, 'never falls back to legacy command');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_cancel_turn').length, 0, 'no cancel or duplicate call on resend');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_capabilities').length, 0, 'no extra probe during resend');
+  assert.equal(calls.some((c) => c.cmd.startsWith('chat_') || ['byok_save', 'byok_delete', 'set_settings'].includes(c.cmd)), false, 'no hidden submit or settings call');
+  const finalStable = calls.length;
+  await settle();
+  assert.equal(calls.length, finalStable, 'no duplicate call after explicit resend completes');
+});
+
+test('explicit native-confirm cancel on third meta review keeps selected truncated round and original draft without uncertain warning; resend uses fresh ticket', async () => {
+  await api.probeReviewCapabilities();
+  chat.clearChat();
+  await settle();
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  i18n.setLanguage('en');
+  calls.length = 0;
+  prepared.length = 0;
+  reviewQueue = [];
+  ticketSeq = 0;
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL_DRAFT' } });
+  await chat.actions['chat-byok']();
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_capabilities').length, 0, 'capability probe settled before this scenario');
+
+  reviewQueue.push({ answer: 'META CANCEL R1 NORMAL' });
+  typeDraft('Round 1 cancel draft');
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[2].req, { keyRef: profile.keyRef, text: 'Round 1 cancel draft' });
+  assert.deepEqual(calls[3].req, { id: 'sim-ticket-1' });
+  assert.ok(root.innerHTML.includes(answerDiv('META CANCEL R1 NORMAL')));
+  assert.equal(noteText('byok-turn-truncated'), null);
+
+  reviewQueue.push({ answer: 'META CANCEL R2 PARTIAL', finishReason: 'length' });
+  typeDraft('Round 2 cancel draft');
+  click('#byok-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[4].req, { keyRef: profile.keyRef, text: 'Round 2 cancel draft' });
+  assert.deepEqual(calls[5].req, { id: 'sim-ticket-2' });
+  assert.ok(root.innerHTML.includes(answerDiv('META CANCEL R2 PARTIAL')));
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
+
+  typeDraft('Round 3 cancel draft');
+  togglePrevious(true);
+  const expectedR3Preview = `Previous round (selected Q&A)
+User:
+Round 2 cancel draft
+Assistant:
+META CANCEL R2 PARTIAL
+Current message (round 3):
+Round 3 cancel draft`;
+  assert.equal(visiblePreviewText(), expectedR3Preview);
+  assert.equal(query('#byok-use-previous').checked, true);
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(calls.length, 6, 'selection makes no bridge call');
+
+  // Native confirmation cancel returns raw byok_cancelled; this cancel is before handoff and definitely unsent.
+  reviewQueue.push({ __throw: 'byok_cancelled' });
+  click('#byok-review');
+  await settle();
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[6].req, { keyRef: profile.keyRef, text: expectedR3Preview });
+  assert.deepEqual(calls[7].req, { id: 'sim-ticket-3' });
+  assert.equal(prepared.length, 3);
+  assert.equal(prepared[2].id, 'sim-ticket-3');
+  assert.equal(prepared[2].text, expectedR3Preview);
+  assert.equal(query('#byok-text').value, 'Round 3 cancel draft');
+  assert.equal(query('#byok-text').readOnly !== true, true);
+  assert.equal(query('#byok-use-previous').checked, true);
+  assert.equal(query('#byok-use-previous').disabled, false);
+  assert.equal(visiblePreviewText(), expectedR3Preview, 'selected truncated previous round and original answer text survive explicit cancel');
+  assert.equal(root.innerHTML.includes('META CANCEL R2 PARTIAL'), true);
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(statusTexts.includes(en['chat.turn_cancelled']), true, 'explicit native-confirm cancel maps to ordinary cancelled status');
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), false, 'explicit cancel is not the third-round uncertain failure warning');
+  assert.equal(statusTexts.includes(en['chat.turn_failed']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_stopped']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_wait']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_not_sent']), false);
+  assert.equal(statusTexts.includes(en['chat.byok_cancelled_after_uncertain']), false, 'no prior-uncertain cancellation warning false positive');
+  assert.equal(statusTexts.includes(en['chat.byok_prior_uncertain']), false, 'no prior-uncertain warning false positive');
+  assert.equal(root.innerHTML.includes(en['chat.turn_discarded']), false);
+  assert.equal(root.innerHTML.includes(en['chat.turn_failed']), false);
+  assert.equal(root.innerHTML.includes(en['chat.byok_cancelled_after_uncertain']), false);
+  assert.equal(root.innerHTML.includes(en['chat.byok_prior_uncertain']), false);
+  assert.equal(chat.draftText(), 'LOCAL_DRAFT');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn_meta').length, 3, 'one meta review per explicit attempt including cancelled confirmation');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_prepare_turn').length, 3, 'no automatic prepare or retry after cancel');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_cancel_turn').length, 0, 'native dialog cancellation does not send a cancel command');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn').length, 0, 'never falls back to legacy command');
+  const afterCancel = calls.length;
+  await settle();
+  assert.equal(calls.length, afterCancel, 'no automatic retry or duplicate call after explicit cancel');
+
+  reviewQueue.push({ answer: 'META CANCEL R3 RESENT NORMAL' });
+  const beforeResend = calls.length;
+  click('#byok-review');
+  await settle();
+  await settle();
+  assert.equal(calls.length, beforeResend + 2);
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target', 'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+    'byok_prepare_turn', 'byok_review_turn_meta',
+  ]);
+  assert.deepEqual(calls[8].req, { keyRef: profile.keyRef, text: expectedR3Preview });
+  assert.deepEqual(calls[9].req, { id: 'sim-ticket-4' });
+  assert.equal(prepared.length, 4);
+  assert.equal(prepared[3].id, 'sim-ticket-4');
+  assert.notEqual(prepared[3].id, prepared[2].id, 'explicit resend after cancel uses a fresh ticket');
+  assert.equal(prepared[3].text, expectedR3Preview);
+  assert.equal(prepared[3].referenced, profile.keyRef);
+  assert.ok(root.innerHTML.includes(answerDiv('META CANCEL R3 RESENT NORMAL')));
+  assert.equal(query('#byok-text').value, '');
+  assert.equal(query('#byok-use-previous').checked, false);
+  assert.equal(query('#byok-use-previous').disabled, false);
+  assert.equal(query('#byok-round-preview-text'), null);
+  assert.equal(noteText('byok-turn-truncated'), null);
+  assert.equal(noteText('byok-round-truncated'), null);
+  assert.equal(statusTexts.includes(en['chat.turn_reply']), true);
+  assert.equal(statusTexts.includes(en['chat.turn_cancelled']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_discarded']), false);
+  assert.equal(statusTexts.includes(en['chat.turn_truncated']), false);
+  assert.equal(chat.draftText(), 'LOCAL_DRAFT');
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn_meta').length, 4);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_prepare_turn').length, 4);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_turn').length, 0);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_cancel_turn').length, 0);
+  assert.equal(calls.filter((c) => c.cmd === 'byok_review_capabilities').length, 0);
+  assert.equal(calls.some((c) => c.cmd.startsWith('chat_') || ['byok_save', 'byok_delete', 'set_settings'].includes(c.cmd)), false);
+  const finalStable = calls.length;
+  await settle();
+  assert.equal(calls.length, finalStable, 'no duplicate call after explicit resend completes');
 });
