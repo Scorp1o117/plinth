@@ -2613,6 +2613,19 @@ fn cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter() {
     assert_eq!(*session.generation.borrow(), generation + 2);
     assert_eq!(instance.cancel(&id), Err(STALE));
     assert_eq!(*session.generation.borrow(), generation + 2);
+    let generation_before_ab = *session.generation.borrow();
+    let ticket_a = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }).unwrap();
+    assert_eq!(ticket_a.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 1);
+    let ticket_b = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }).unwrap();
+    assert_eq!(ticket_b.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_a), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_b), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
+    assert_eq!(instance.cancel(&ticket_b), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
     assert!(host.current().is_some());
     assert!(!instance.owner().destroyed());
 }
