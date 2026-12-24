@@ -276,6 +276,7 @@
   "byok.key": "API 密钥",
   "byok.loading": "正在读取配置…",
   "byok.configured": "已保存在 Windows 凭据管理器。更改配置时请重新输入密钥。",
+  "byok.draft_warning": "保存或移除此配置可能清掉尚未发送的外发预览草稿，即使保存或移除没有成功也可能清掉；请先保留需要的内容。本地聊天草稿仍保留在本机。",
   "byok.empty": "配置和密钥将一起保存在 Windows 凭据管理器。",
   "byok.save": "保存配置",
   "byok.replace": "替换配置",

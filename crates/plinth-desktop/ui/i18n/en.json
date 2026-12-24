@@ -276,6 +276,7 @@
   "byok.key": "API key",
   "byok.loading": "Reading profile…",
   "byok.configured": "Saved in Windows Credential Manager. Enter the key again to replace this profile.",
+  "byok.draft_warning": "Saving or removing this profile may clear an unsent external preview draft, even if saving or removing fails; keep anything you need first. Your local chat draft stays here.",
   "byok.empty": "The profile and key will be saved together in Windows Credential Manager.",
   "byok.save": "Save profile",
   "byok.replace": "Replace profile",
