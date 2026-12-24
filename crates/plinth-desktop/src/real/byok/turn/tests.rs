@@ -2013,3 +2013,289 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     );
     assert_eq!(reply, Ok("ok".into()));
 }
+
+#[test]
+fn round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket() {
+    struct ConfirmationState {
+        expected: Option<Vec<u16>>,
+        mode: u8,
+        last_approved: Option<Vec<u16>>,
+        seen: Vec<Vec<u16>>,
+        tampered: Option<Vec<u16>>,
+        confirm_calls: usize,
+        tamper_calls: usize,
+    }
+
+    fn check_request(body: &[u8], expected_content: &str) {
+        assert!(!body.contains(&b'\r'));
+        assert!(!body.contains(&b'\n'));
+        let decoded: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(decoded["model"], "Model-A");
+        assert_eq!(decoded["stream"].as_bool(), Some(false));
+        assert_eq!(decoded["messages"][0]["role"], "user");
+        let content = decoded["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(content, expected_content);
+        assert_eq!(content.as_bytes(), expected_content.as_bytes());
+    }
+
+    const ROUND1_TEXT: &str = "第一轮问题";
+    const ROUND2_CURRENT: &str = "第二轮正文";
+    const ROUND1_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
+    const ROUND2_REPLY: &str = "第二轮最终回答";
+
+    let expected_round1: Vec<u16> = [
+        "POST https://synthetic.invalid/v1/chat/completions",
+        "模型 / Model: \"Model-A\"",
+        "单条文本 / Only this text:",
+        ROUND1_TEXT,
+        "--- 全文结束 / END ---",
+    ]
+    .join("\r\n")
+    .encode_utf16()
+    .collect();
+
+    let expected_round2: Vec<u16> = [
+        "POST https://synthetic.invalid/v1/chat/completions",
+        "模型 / Model: \"Model-A\"",
+        "单条文本 / Only this text:",
+        "Previous round (selected Q&A)",
+        "User:",
+        ROUND1_TEXT,
+        "Assistant:",
+        "第一轮回答\\r",
+        "第二行\\r第三行",
+        "字面\\\\r不是回车",
+        "Current message (round 2):",
+        ROUND2_CURRENT,
+        "--- 全文结束 / END ---",
+    ]
+    .join("\r\n")
+    .encode_utf16()
+    .collect();
+
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+
+    let state = Arc::new(Mutex::new(ConfirmationState {
+        expected: None,
+        mode: 0,
+        last_approved: None,
+        seen: Vec::new(),
+        tampered: None,
+        confirm_calls: 0,
+        tamper_calls: 0,
+    }));
+    let presenter_state = state.clone();
+    let host = HostTurns::new(main.clone(), move |_owner: usize, units: &[u16], live: Live| {
+        assert!(live());
+        let mut st = presenter_state.lock().unwrap();
+        st.confirm_calls += 1;
+        st.seen.push(units.to_vec());
+        let matches = match st.expected.as_ref() {
+            Some(expected) => units == expected.as_slice(),
+            None => false,
+        };
+        match st.mode {
+            0 => {
+                if !matches {
+                    return None;
+                }
+                let receipt = units.to_vec();
+                st.last_approved = Some(receipt.clone());
+                Some(receipt)
+            }
+            1 => {
+                assert!(st.last_approved.is_some(), "old receipt must exist");
+                st.last_approved.clone()
+            }
+            2 => {
+                if !matches {
+                    return None;
+                }
+                let needle: Vec<u16> = "第一轮回答".encode_utf16().collect();
+                let pos = units
+                    .windows(needle.len())
+                    .position(|window| window == needle.as_slice())
+                    .expect("round 2 reply prefix must exist");
+                let slash = pos + needle.len();
+                assert_eq!(units[slash], b'\\' as u16);
+                assert_eq!(units[slash + 1], b'r' as u16);
+                let mut tampered = units.to_vec();
+                tampered[slash + 1] = b'n' as u16;
+                st.tampered = Some(tampered.clone());
+                st.tamper_calls += 1;
+                Some(tampered)
+            }
+            _ => panic!("unknown confirmation mode"),
+        }
+    });
+
+    let posts = Arc::new(AtomicUsize::new(0));
+    let waits = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+
+    // Round 1: HostTurns + fake transport returns the actual reply used below.
+    {
+        let mut st = state.lock().unwrap();
+        st.expected = Some(expected_round1.clone());
+        st.mode = 0;
+    }
+    host.stage(&owner, summary_draft(&profile, ROUND1_TEXT), "round-1".into()).unwrap();
+    let post1 = posts.clone();
+    let wait1 = waits.clone();
+    let bodies1 = bodies.clone();
+    let round1_reply = host
+        .review_with(&owner, "round-1", move |endpoint, key, body| {
+            assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+            assert_eq!(key, KEY);
+            post1.fetch_add(1, Ordering::SeqCst);
+            bodies1.lock().unwrap().push(body.to_vec());
+            Ok(move || {
+                wait1.fetch_add(1, Ordering::SeqCst);
+                Ok((200, answer(ROUND1_REPLY).into_bytes()))
+            })
+        })
+        .unwrap();
+    assert_eq!(round1_reply, ROUND1_REPLY);
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert_eq!(waits.load(Ordering::SeqCst), 1);
+    check_request(&bodies.lock().unwrap()[0], ROUND1_TEXT);
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.confirm_calls, 1);
+        assert_eq!(st.seen.len(), 1);
+        assert_eq!(st.seen[0].as_slice(), expected_round1.as_slice());
+        assert_eq!(st.last_approved.as_deref(), Some(expected_round1.as_slice()));
+    }
+
+    // Round 2 explicitly selects the completed round; expected text is independent.
+    let round2_text = format!(
+        "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{round1_reply}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
+    );
+    let expected_round2_text = format!(
+        "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{ROUND1_REPLY}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
+    );
+    assert_eq!(round2_text.as_bytes(), expected_round2_text.as_bytes());
+
+    // Misuse the previous round's confirmation receipt on this second round.
+    {
+        let mut st = state.lock().unwrap();
+        st.expected = Some(expected_round2.clone());
+        st.mode = 1;
+    }
+    host.stage(&owner, summary_draft(&profile, round2_text.as_str()), "round-2-old-receipt".into()).unwrap();
+    let before_posts = posts.load(Ordering::SeqCst);
+    let before_waits = waits.load(Ordering::SeqCst);
+    let reject_post = posts.clone();
+    let reject_wait = waits.clone();
+    let result = host.review_with(&owner, "round-2-old-receipt", move |_, _, _| {
+        reject_post.fetch_add(1, Ordering::SeqCst);
+        Ok(move || {
+            reject_wait.fetch_add(1, Ordering::SeqCst);
+            Ok((200, answer("must-not-send").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err(CANCELLED));
+    assert_eq!(posts.load(Ordering::SeqCst), before_posts);
+    assert_eq!(waits.load(Ordering::SeqCst), before_waits);
+    assert_eq!(host.review_with(&owner, "round-2-old-receipt", never), Err(STALE));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.confirm_calls, 2);
+        assert_eq!(st.seen[1].as_slice(), expected_round2.as_slice());
+        assert_eq!(st.last_approved.as_deref(), Some(expected_round1.as_slice()));
+    }
+
+    // Change exactly one UTF-16 code unit: the 'r' in the escaped CR of the second-round receipt.
+    {
+        let mut st = state.lock().unwrap();
+        st.expected = Some(expected_round2.clone());
+        st.mode = 2;
+    }
+    host.stage(&owner, summary_draft(&profile, round2_text.as_str()), "round-2-cr-tamper".into()).unwrap();
+    let reject_post = posts.clone();
+    let reject_wait = waits.clone();
+    let result = host.review_with(&owner, "round-2-cr-tamper", move |_, _, _| {
+        reject_post.fetch_add(1, Ordering::SeqCst);
+        Ok(move || {
+            reject_wait.fetch_add(1, Ordering::SeqCst);
+            Ok((200, answer("must-not-send").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err(CANCELLED));
+    assert_eq!(posts.load(Ordering::SeqCst), before_posts);
+    assert_eq!(waits.load(Ordering::SeqCst), before_waits);
+    assert_eq!(host.review_with(&owner, "round-2-cr-tamper", never), Err(STALE));
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.confirm_calls, 3);
+        assert_eq!(st.tamper_calls, 1);
+        let tampered = st.tampered.clone().expect("tamper presenter must run");
+        assert_eq!(tampered.len(), expected_round2.len());
+        let diffs: Vec<usize> = tampered
+            .iter()
+            .zip(expected_round2.iter())
+            .enumerate()
+            .filter_map(|(i, (a, b))| if a != b { Some(i) } else { None })
+            .collect();
+        assert_eq!(diffs.len(), 1, "exactly one UTF-16 code unit changed");
+        let idx = diffs[0];
+        assert_eq!(expected_round2[idx], b'r' as u16);
+        assert_eq!(tampered[idx], b'n' as u16);
+    }
+
+    // Cancelling a prepared ticket makes the old ticket unusable.
+    host.stage(&owner, summary_draft(&profile, round2_text.as_str()), "round-2-cancel".into()).unwrap();
+    assert_eq!(host.cancel(&owner, "round-2-cancel").unwrap(), false);
+    assert_eq!(host.cancel(&owner, "round-2-cancel"), Err(STALE));
+    assert_eq!(host.review_with(&owner, "round-2-cancel", never), Err(STALE));
+    assert_eq!(posts.load(Ordering::SeqCst), before_posts);
+    assert_eq!(waits.load(Ordering::SeqCst), before_waits);
+    assert_eq!(state.lock().unwrap().confirm_calls, 3);
+
+    // A newly prepared ticket needs an exact fresh receipt and may submit once.
+    {
+        let mut st = state.lock().unwrap();
+        st.expected = Some(expected_round2.clone());
+        st.mode = 0;
+    }
+    host.stage(&owner, summary_draft(&profile, round2_text.as_str()), "round-2-reprepared".into()).unwrap();
+    let post2 = posts.clone();
+    let wait2 = waits.clone();
+    let bodies2 = bodies.clone();
+    let result = host.review_with(&owner, "round-2-reprepared", move |endpoint, key, body| {
+        assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+        assert_eq!(key, KEY);
+        post2.fetch_add(1, Ordering::SeqCst);
+        bodies2.lock().unwrap().push(body.to_vec());
+        Ok(move || {
+            wait2.fetch_add(1, Ordering::SeqCst);
+            Ok((200, answer(ROUND2_REPLY).into_bytes()))
+        })
+    });
+    assert_eq!(result, Ok(ROUND2_REPLY.to_string()));
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    assert_eq!(waits.load(Ordering::SeqCst), 2);
+    {
+        let captured = bodies.lock().unwrap();
+        assert_eq!(captured.len(), 2);
+        check_request(&captured[0], ROUND1_TEXT);
+        check_request(&captured[1], round2_text.as_str());
+    }
+    {
+        let st = state.lock().unwrap();
+        assert_eq!(st.confirm_calls, 4);
+        assert_eq!(st.seen.len(), 4);
+        assert_eq!(st.seen[0].as_slice(), expected_round1.as_slice());
+        assert_eq!(st.seen[1].as_slice(), expected_round2.as_slice());
+        assert_eq!(st.seen[2].as_slice(), expected_round2.as_slice());
+        assert_eq!(st.seen[3].as_slice(), expected_round2.as_slice());
+        assert_eq!(st.last_approved.as_deref(), Some(expected_round2.as_slice()));
+        assert_eq!(st.tamper_calls, 1);
+    }
+    assert_eq!(host.review_with(&owner, "round-2-reprepared", never), Err(STALE));
+    assert_eq!(host.cancel(&owner, "round-2-reprepared"), Err(STALE));
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    assert_eq!(waits.load(Ordering::SeqCst), 2);
+}
