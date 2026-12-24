@@ -199,6 +199,7 @@ jobs:
               'host_turns_wiring_keeps_listing_lifecycle_isolated',
               'host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it',
               'completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works',
+              'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
             ].map(name => 'real::byok::turn::tests::' + name))
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
