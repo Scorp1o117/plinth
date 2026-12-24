@@ -180,6 +180,7 @@ jobs:
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_post',
               'real::byok::turn::https::wire_tls::selected_previous_round_fixed_vector_display_and_single_json_post_body_match',
+              'real::byok::turn::https::wire_tls::round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_ticket_exact_bytes',
               'real::byok::turn::confirmation::tests::prewritten_previous_qa_confirmation_matches_utf16_units',
               'real::byok::turn::confirmation::tests::prewritten_cleared_selection_confirmation_matches_utf16_units',
               'real::byok::turn::confirmation::tests::prewritten_cancel_old_confirmation_matches_utf16_units',
