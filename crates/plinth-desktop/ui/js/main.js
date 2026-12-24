@@ -2,7 +2,7 @@
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
 import { pillStart, settlePill, followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
 import { S, liveDownloads, init, refresh, subscribe, running, saveFailureDetail } from './store.js';
-import { inTauri, api } from './api.js';
+import { inTauri, api, probeReviewCapabilities } from './api.js';
 import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
 import * as instances from './screens/instances.js';
@@ -417,6 +417,8 @@ async function boot() {
     document.body.innerHTML = t('app.plinth_open_this_page_inside');
     return;
   }
+  // Start the one-shot capability probe without blocking app initialization.
+  void probeReviewCapabilities();
   try { await init(); } catch (e) {
     $('#main').removeAttribute('aria-busy');
     $('#status-text').textContent = t('app.the_backend_isnt_responding', { message: e.message });

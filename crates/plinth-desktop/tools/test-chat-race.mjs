@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs', 'compose.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -850,6 +850,7 @@ test('BYOK possibly-sent text keeps its warning across navigation and is never a
     assert.equal(f.html.includes('late edit answer'), false);
   } finally {
     chat.destroy();
+    chat.clearChat();
     f.restore();
   }
 });
@@ -1524,7 +1525,8 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
         ['byok_review_turn', { id: 'ticket-2' }],
       ], `${lang}: retry needs an explicit click and a fresh confirmation ticket`);
       assert.notEqual(retry[1][1].id, 'ticket-1');
-      assert.equal(html.includes(catalog['chat.turn_cancelled']), true, `${lang}: cancelling the fresh confirmation sends nothing`);
+      assert.equal(html.includes(catalog['chat.byok_cancelled_after_uncertain']), true, `${lang}: cancelling the fresh confirmation sends nothing this attempt; scoped reminder shown`);
+      assert.equal(html.includes(catalog['chat.turn_cancelled']), false, `${lang}: ordinary first-cancel copy must not claim nothing was sent`);
       assert.equal(html.includes(catalog['chat.turn_reply']), false);
       assert.equal(box.value, edited, `${lang}: edited draft survives cancelled retry confirmation`);
       assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, `${lang}: exactly two explicit review requests`);

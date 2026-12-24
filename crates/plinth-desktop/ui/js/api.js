@@ -38,6 +38,29 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 // Even a failed readback can follow a successful mutation. Invalidate previews
 // before the operation and invalidate any selection started while it was pending.
 export const byokChanges = new EventTarget();
+/** Select exactly one review command from an explicit capability input.
+ * Formal host capability discovery is still pending; absent/false keeps the legacy path. */
+export function reviewCommandFor(capability) {
+  return capability && capability.reviewTurnMeta === true
+    ? 'byok_review_turn_meta'
+    : 'byok_review_turn';
+}
+// One startup probe; before it resolves, or on old hosts/errors, stay on legacy path.
+let reviewCapability = { reviewTurnMeta: false };
+let reviewCapabilityProbe = null;
+export function probeReviewCapabilities() {
+  if (!reviewCapabilityProbe) {
+    reviewCapabilityProbe = (async () => {
+      try {
+        const value = await call('byok_review_capabilities');
+        reviewCapability = { reviewTurnMeta: value?.reviewTurnMeta === true };
+      } catch {
+        reviewCapability = { reviewTurnMeta: false };
+      }
+    })();
+  }
+  return reviewCapabilityProbe;
+}
 async function mutateByok(cmd, req) {
   byokChanges.dispatchEvent(new Event('change'));
   try { return await call(cmd, req); }
@@ -112,7 +135,7 @@ export const api = {
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
   prepareTurn: (keyRef, text) => call('byok_prepare_turn', { keyRef, text }),
-  reviewTurn: (id) => call('byok_review_turn', { id }),
+  reviewTurn: (id, capability) => call(reviewCommandFor(capability === undefined ? reviewCapability : capability), { id }),
   cancelTurn: (id) => call('byok_cancel_turn', { id }),
   checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
   saveByok: (req) => mutateByok('byok_save', req),

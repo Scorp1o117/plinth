@@ -61,7 +61,7 @@ globalThis.window.__TAURI__ = {
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-byok-handoff-warning-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
-for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs', 'compose.js']) {
   writeFileSync(path.join(dir, file), readFileSync(path.join(js, file)));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -396,7 +396,8 @@ test('manual retry after an uncertain warning needs an explicit fresh ticket, ne
         ['byok_review_turn', { id: 'ticket-2' }],
       ], `${lang}/${firstError}: manual retry uses fresh explicit prepare/review ticket`);
       assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${firstError}: manual retry never calls chat_send`);
-      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}/${firstError}: fresh attempt reaches cancelled state`);
+      assert.equal(active.html.includes(catalog['chat.byok_cancelled_after_uncertain']), true, `${lang}/${firstError}: fresh cancelled attempt shows the scoped prior-uncertain reminder`);
+      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}/${firstError}: ordinary first-cancel copy must not claim nothing was sent`);
       assert.equal(active.html.includes(catalog[firstKey]), false, `${lang}/${firstError}: old warning replaced by explicit attempt result`);
       assert.equal(active.box.value, edited);
       assert.equal(chat.draftText(), 'local draft stays');
