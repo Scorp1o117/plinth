@@ -275,7 +275,8 @@ function forgetTurn() {
   byokRounds.invalidatePreview();
   const old = external;
   external = { text: '' };
-  if (old.id) void api.cancelTurn(old.id).catch(() => {});
+  const canceling = old.id ? api.cancelTurn(old.id).catch(() => true) : null;
+  return canceling;
 }
 
 export function destroy() {
@@ -296,16 +297,30 @@ export function destroy() {
   target.local();
 }
 
-async function cancelTurn() {
+function cancelTurn() {
   const old = external;
   if (!old.busy) return;
   const prior = old.priorUncertain === true;
-  const stopped = external = { text: old.text, status: prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled' };
+  const stopped = external = {
+    text: old.text,
+    status: old.id ? 'chat.turn_stopped' : (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled'),
+    ...(prior ? { priorUncertain: true } : {}),
+  };
+  // Keep the editable draft and explicit actions available without waiting for
+  // the cancel RPC to settle. A ticket-bearing Stop is conservatively marked as
+  // possibly handed until a background receipt proves pre-handoff cancellation.
+  render();
   if (old.id) {
-    stopped.status = 'chat.turn_stopped';
-    if (!await api.cancelTurn(old.id).catch(() => true)) stopped.status = prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
+    void api.cancelTurn(old.id).then((handed) => {
+      if (external !== stopped) return;
+      if (!handed) {
+        stopped.status = prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
+        updateTurnStatusOnly();
+      }
+    }).catch(() => {
+      // A rejected cancel cannot prove pre-handoff; keep the possible-send warning.
+    });
   }
-  if (external === stopped) render();
 }
 
 async function reviewTurn() {
@@ -340,7 +355,9 @@ async function reviewTurn() {
   try {
     const id = await api.prepareTurn(profile.keyRef, text);
     if (!same()) {
-      await api.cancelTurn(id);
+      // A late prepare for a retired intent cleans only its own ticket; it never
+      // waits on, cancels, or rewrites any newer intent or target.
+      void api.cancelTurn(id).catch(() => {});
       return;
     }
     job.id = id;
@@ -359,6 +376,51 @@ async function reviewTurn() {
     external = { text: draftText, status, ...(prior ? { priorUncertain: true } : {}) };
   }
   if (target.state === profile) render();
+}
+
+function turnStatusText(state) {
+  return [state.status ? t(state.status) : '', showPriorWarning(state) ? t(PRIOR_UNCERTAIN) : '']
+    .filter(Boolean).join(' ');
+}
+
+function findTurnStatus(root) {
+  if (!root || typeof root.querySelector !== 'function') return null;
+  const marked = root.querySelector('[data-byok-turn-status="turn"]');
+  if (marked) return marked;
+  const review = root.querySelector('#byok-review');
+  const sibling = review?.nextElementSibling;
+  if (sibling && sibling.tagName === 'P' && sibling.id === ''
+    && sibling.getAttribute?.('role') === 'status') {
+    sibling.setAttribute?.('data-byok-turn-status', 'turn');
+    return sibling;
+  }
+  return null;
+}
+
+function updateTurnStatusOnly() {
+  const text = turnStatusText(external);
+  const root = el();
+  if (!root || typeof root.querySelector !== 'function') return false;
+  let status = findTurnStatus(root);
+  if (status) {
+    status.textContent = text;
+    return true;
+  }
+  // Missing status: repair beside the existing review control inside this exact
+  // Chat root only; never query document-global nodes or rebuild active controls.
+  const review = root.querySelector('#byok-review');
+  const parent = review?.parentNode;
+  if (!review || !parent || typeof parent.insertBefore !== 'function') {
+    const active = document.activeElement;
+    if (!(active && el()?.contains?.(active))) render();
+    return false;
+  }
+  status = document.createElement('p');
+  status.setAttribute?.('role', 'status');
+  status.setAttribute?.('data-byok-turn-status', 'turn');
+  status.textContent = text;
+  parent.insertBefore(status, review.nextSibling || null);
+  return true;
 }
 
 function turnHtml(url) {
@@ -380,7 +442,7 @@ function turnHtml(url) {
     ${pick}
     ${preview}
     <button type="button" class="btn btn-primary" id="byok-review">${t(busy ? 'chat.turn_stop' : 'chat.turn_review')}</button>
-    <p role="status">${[status ? t(status) : '', prior ? t(PRIOR_UNCERTAIN) : ''].filter(Boolean).join(' ')}</p>
+    <p role="status" data-byok-turn-status="turn">${[status ? t(status) : '', prior ? t(PRIOR_UNCERTAIN) : ''].filter(Boolean).join(' ')}</p>
     ${truncatedNote}
     ${answer == null ? '' : `<div class="msg assistant"><p>${esc(answer)}</p></div>`}`;
 }
@@ -800,11 +862,12 @@ export const actions = {
     // A verified recheck or a return from navigation requires the same keyRef, URL and model
     // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
     let draft = null;
-    if (target.state.kind === 'verified' && !external.busy) {
-      draft = external.text ? {
-        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-        status: cautionStatus(external.status),
-        ...(hasPriorUncertain(external) ? { priorUncertain: true } : {}),
+    const before = external;
+    if (target.state.kind === 'verified') {
+      draft = before.text ? {
+        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
+        status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
+        ...(hasPriorUncertain(before) ? { priorUncertain: true } : {}),
       } : null;
       parked = draft;
       parkedEpoch++;
@@ -814,8 +877,22 @@ export const actions = {
       dropParked();
     }
     const revision = parkedEpoch;
-    forgetTurn();
+    const canceling = forgetTurn();
     const cleared = external;
+    if (canceling && draft && before.busy && before.id) {
+      // Update the parked draft only if that exact recheck intent is still current;
+      // never wait for the old cancel receipt before restoring the draft/actions.
+      void canceling.then((handed) => {
+        if (external !== cleared || parked !== draft) return;
+        if (!handed) {
+          draft.status = before.priorUncertain === true ? CANCELLED_AFTER_UNCERTAIN : null;
+        } else {
+          draft.status = 'chat.turn_stopped';
+        }
+      }).catch(() => {
+        // Rejected old-ticket cancel keeps the conservative possible-send warning.
+      });
+    }
     const pending = target.preview();
     render();
     await pending;
@@ -828,6 +905,11 @@ export const actions = {
         if (draft.priorUncertain) external.priorUncertain = true;
         dropParked();
       } else if (target.state.kind === 'verified') {
+        // No parked draft survived to this target (including an explicit return to
+        // local chat). Keep byokRounds.draft in step with the visible external draft
+        // so canPreview/preview button cannot stay enabled for an empty textarea,
+        // while the same-target parked-draft branch above still preserves drafts.
+        byokRounds.editDraft(external.text);
         dropParked();
       } else if (target.state.kind !== 'unavailable' && !(draft && summaryProtected === draft)) {
         dropParked();

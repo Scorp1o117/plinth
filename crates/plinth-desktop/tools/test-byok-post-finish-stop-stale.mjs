@@ -255,11 +255,18 @@ async function runScenario(lang, order) {
   const oldReply = state.reviewControls['ticket-1'];
 
   // Page Stop while old success is still in flight; cancel will return byok_stale.
+  const busyBox = active.box;
+  const busyButton = active.button;
   active.button.click();
   await flush();
   assert.deepEqual(state.cancels, ['ticket-1'], `${context}: Stop calls cancel on old ticket`);
   assert.equal(typeof state.cancelControls['ticket-1']?.reject, 'function');
-  assert.equal(controlsOperable(active, catalog), false, `${context}: Stop receipt not yet delivered, DOM still busy`);
+  assert.notEqual(active.box, busyBox, `${context}: Stop retires the old busy textarea DOM before receipt`);
+  assert.notEqual(active.button, busyButton, `${context}: Stop retires the old busy review button before receipt`);
+  assert.equal(controlsOperable(active, catalog), true, `${context}: new stopped DOM is editable/reviewable before receipt`);
+  assert.equal(active.box.value, oldDraft, `${context}: stopped draft stays visible/editable before receipt`);
+  assert.equal(active.html.includes(catalog['chat.turn_stopped']), true, `${context}: possible-send warning shown before receipt`);
+  assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${context}: not marked definitely unsent before receipt`);
   const stopReceipt = state.cancelControls['ticket-1'];
   const callsBeforeStopEvents = calls.length;
 
