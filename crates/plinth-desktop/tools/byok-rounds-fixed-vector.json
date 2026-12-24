@@ -1,0 +1,10 @@
+{
+  "previousAsk": "第一轮问题：\"引号里的问法\" 保留 C:\\synthetic\\round\\path\n第二行：𠮷😼 多字节",
+  "previousAnswer": "第一轮回答：保留 LF 与 \"引号\"、\\反斜线\\ 及字面\\n序列\n末行：中文😼𠮷",
+  "currentText": "  当前轮：首行 LF 文本 😼𠮷\n第二行 \"双引号\" 与 C:\\synthetic\\current\\path\\file.txt\n第三行字面\\n不是换行、反斜线\\\\结尾和引号\"  \n第四行 尾空格  ",
+  "unselectedHistorySentinel": "UNSELECTED-HISTORY-SENTINEL-530-554-DO-NOT-SEND",
+  "unselectedOlderRoundAsk": "UNSELECTED-OLDER-ROUND-ASK-SENTINEL-530-554",
+  "unselectedOlderRoundAnswer": "UNSELECTED-OLDER-ROUND-ANSWER-SENTINEL-530-554",
+  "expectedPreview": "Previous round (selected Q&A)\nUser:\n第一轮问题：\"引号里的问法\" 保留 C:\\synthetic\\round\\path\n第二行：𠮷😼 多字节\nAssistant:\n第一轮回答：保留 LF 与 \"引号\"、\\反斜线\\ 及字面\\n序列\n末行：中文😼𠮷\nCurrent message (round 3):\n  当前轮：首行 LF 文本 😼𠮷\n第二行 \"双引号\" 与 C:\\synthetic\\current\\path\\file.txt\n第三行字面\\n不是换行、反斜线\\\\结尾和引号\"  \n第四行 尾空格  ",
+  "expectedDisplayBody": "Previous round (selected Q&A)\r\nUser:\r\n第一轮问题：\\\"引号里的问法\\\" 保留 C:\\\\synthetic\\\\round\\\\path\r\n第二行：𠮷😼 多字节\r\nAssistant:\r\n第一轮回答：保留 LF 与 \\\"引号\\\"、\\\\反斜线\\\\ 及字面\\\\n序列\r\n末行：中文😼𠮷\r\nCurrent message (round 3):\r\n  当前轮：首行 LF 文本 😼𠮷\r\n第二行 \\\"双引号\\\" 与 C:\\\\synthetic\\\\current\\\\path\\\\file.txt\r\n第三行字面\\\\n不是换行、反斜线\\\\\\\\结尾和引号\\\"  \r\n第四行 尾空格  "
+}
