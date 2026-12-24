@@ -8,6 +8,15 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
   let busy = false;
   let session = 0;
   const dialog = () => $('#dlg-byok');
+  const warning = () => $('#byok-warning');
+  function hideWarning() {
+    const el = warning();
+    if (el) { el.hidden = true; el.textContent = ''; }
+  }
+  function showWarning() {
+    const el = warning();
+    if (el) { el.textContent = t('byok.draft_warning'); el.hidden = false; }
+  }
   function lock(value) {
     busy = value;
     dialog().dataset.busy = String(value);
@@ -58,7 +67,7 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
     lock(true);
     try {
       if (remove) {
-        const approved = await confirmDialog({ title: t('byok.remove'), body: t('byok.confirm'), ok: t('common.remove'), danger: true });
+        const approved = await confirmDialog({ title: t('byok.remove'), body: t('byok.confirm') + ' ' + t('byok.draft_warning'), ok: t('common.remove'), danger: true });
         if (session !== current) return;
         if (!approved) {
           lock(false);
@@ -74,6 +83,7 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
         await request;
       }
       if (session !== current) return;
+      hideWarning();
       clear();
       closeDlg(dialog());
       toast(remove ? t('byok.removed') : t('common.saved'));
@@ -88,8 +98,9 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
     async 'byok-open'() {
       if (busy || dialog().open) return;
       clear();
+      hideWarning();
       const current = ++session;
-      dialog().onclose = () => { session++; clear(); lock(false); };
+      dialog().onclose = () => { session++; clear(); hideWarning(); lock(false); };
       lock(true);
       $('#byok-status').textContent = t('byok.loading');
       openDlg(dialog());
@@ -100,6 +111,7 @@ export function byokActions({ $, api, t, openDlg, closeDlg, confirmDialog, toast
         $('#byok-base').value = profile?.baseUrl ?? '';
         $('#byok-model').value = profile?.model ?? '';
         $('#byok-status').textContent = profile ? t('byok.configured') : t('byok.empty');
+        if (profile) showWarning(); else hideWarning();
         $('#byok-remove').hidden = !profile;
         $('#byok-save').textContent = profile ? t('byok.replace') : t('byok.save');
         lock(false);
