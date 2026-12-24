@@ -172,6 +172,9 @@ impl Turn<'_> {
             if message["role"] != "assistant" || diag::contains_known_secret(answer) {
                 return Err(FAILED);
             }
+            if answer.trim().is_empty() {
+                return Err(FAILED);
+            }
             Ok(answer.to_owned())
         });
         self.session.locked(|store| {

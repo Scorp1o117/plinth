@@ -1891,6 +1891,29 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     assert!(response_json.as_bytes().windows(2).any(|w| w == b"\\n"));
     assert!(response_json.as_bytes().windows(3).any(|w| w == b"\\\\r"));
 
+    // Empty and whitespace-only replies take the existing opaque no-usable-content
+    // failure path; non-empty replies keep leading/trailing whitespace and bytes verbatim.
+    for blank in ["", " ", "\t\r\n", " \u{3000}\n"] {
+        let turn = session.prepare(&target, "Blank probe".into()).unwrap();
+        assert_eq!(
+            turn.send_verified(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, answer(blank).into_bytes()))),
+            ),
+            Err(FAILED)
+        );
+    }
+    const KEPT: &str = "  前后空白\t与换行😼\r\n尾随  ";
+    let kept_turn = session.prepare(&target, "Kept probe".into()).unwrap();
+    let kept = kept_turn
+        .send_verified(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, answer(KEPT).into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(kept, KEPT);
+    assert_eq!(kept.as_bytes(), KEPT.as_bytes());
+
     // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
     let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
     let returned = first_turn
