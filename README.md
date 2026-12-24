@@ -381,6 +381,7 @@ Plinth's engines are unsigned builds, and Windows' security policy refuses to st
 | `site/` | the static website, <https://plinth.sc117.org/> |
 | `docs/` | architecture notes, the CLI contract, release notes |
 | `docs/roadmap.md` | the version document: what shipped, what the next version plans, deferred work and known limits |
+| [`docs/byok-chat-guide.md`](docs/byok-chat-guide.md) | using your own API key in Plinth; the section on including the previous round is not yet released |
 | `design/` | tokens, icons, brand marks, mockups |
 
 ## License

@@ -332,6 +332,7 @@ Plinth 的引擎都是未签名的构建，而 Windows 的安全策略会拒绝�
 | `site/` | 静态网站，<https://plinth.sc117.org/> |
 | `docs/` | 架构说明、命令行契约、发布说明 |
 | `docs/roadmap.md` | 版本文档：已发布版本、下一版本计划、推迟事项与已知限制 |
+| [`docs/byok-chat-guide.md`](docs/byok-chat-guide.md) | 在 Plinth 中使用自带 API 密钥；其中选入上一轮问答的章节尚未发布 |
 | `design/` | 令牌、图标、品牌标记、模拟图 |
 
 ## 许可证
