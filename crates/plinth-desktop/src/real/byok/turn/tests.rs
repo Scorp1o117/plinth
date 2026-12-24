@@ -1859,3 +1859,157 @@ fn native_dialog_shows_full_lf_unicode_snapshot_and_cancel_sends_nothing() {
         "Cancel before Send must never call post_once"
     );
 }
+
+#[test]
+fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
+    // Provider response content with CRLF, lone CR, LF and a literal backslash-r
+    // (two characters: '\\' and 'r') must survive the real response parser byte-for-byte.
+    const RETURNED_REPLY: &str = "第一行\r\n第二行\r第三行\n字面\\r不是回车";
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/turn-mixed-line-endings").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://synthetic.invalid/v1".into(),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let target = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    };
+
+    // Existing fake response JSON helper encodes the mixed line endings into JSON
+    // escapes; verify the input really contains the intended escapes, not raw bytes.
+    let response_json = answer(RETURNED_REPLY);
+    assert!(!response_json.as_bytes().contains(&b'\r'));
+    assert!(!response_json.as_bytes().contains(&b'\n'));
+    assert!(response_json.as_bytes().windows(4).any(|w| w == b"\\r\\n"));
+    assert!(response_json.as_bytes().windows(2).any(|w| w == b"\\r"));
+    assert!(response_json.as_bytes().windows(2).any(|w| w == b"\\n"));
+    assert!(response_json.as_bytes().windows(3).any(|w| w == b"\\\\r"));
+
+    // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
+    let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
+    let returned = first_turn
+        .send_verified(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, answer(RETURNED_REPLY).into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(returned, RETURNED_REPLY);
+    assert_eq!(returned.as_bytes(), RETURNED_REPLY.as_bytes());
+    assert_eq!(
+        returned.as_bytes().iter().filter(|&&b| b == b'\r').count(),
+        2
+    );
+    assert_eq!(
+        returned.as_bytes().iter().filter(|&&b| b == b'\n').count(),
+        2
+    );
+    assert!(returned.contains("\\r"));
+
+    // Build the next round from the actual returned value. Independent expected text
+    // uses the literal RETURNED_REPLY constant, not the parser/Document output.
+    let next_text = format!(
+        "Previous round (selected Q&A)\nUser:\nInitial question\nAssistant:\n{returned}\nCurrent message (round 2):\nEdited draft\nline 2"
+    );
+    let expected_next = format!(
+        "Previous round (selected Q&A)\nUser:\nInitial question\nAssistant:\n{RETURNED_REPLY}\nCurrent message (round 2):\nEdited draft\nline 2"
+    );
+    assert_eq!(next_text.as_bytes(), expected_next.as_bytes());
+
+    let raw_lf = next_text.matches('\n').count();
+    let raw_cr = next_text.matches('\r').count();
+    let raw_crlf = next_text.matches("\r\n").count();
+    assert_eq!((raw_lf, raw_cr, raw_crlf), (9, 2, 1));
+    assert_eq!(
+        raw_cr - raw_crlf,
+        1,
+        "exactly one lone CR in the composed text"
+    );
+
+    // Independent confirmation expectation transcribed from the display rules:
+    // split only on LF, escape each line (CR -> literal backslash-r), join with CRLF.
+    let expected_lines = [
+        "POST https://synthetic.invalid/v1/chat/completions",
+        "模型 / Model: \"Model-A\"",
+        "单条文本 / Only this text:",
+        "Previous round (selected Q&A)",
+        "User:",
+        "Initial question",
+        "Assistant:",
+        "第一行\\r",
+        "第二行\\r第三行",
+        "字面\\\\r不是回车",
+        "Current message (round 2):",
+        "Edited draft",
+        "line 2",
+        "--- 全文结束 / END ---",
+    ];
+    let expected_display = expected_lines.join("\r\n");
+    assert_eq!(
+        expected_lines.len(),
+        raw_lf + 5,
+        "body has LF+1 lines; lone CR adds no confirmation line"
+    );
+    assert_eq!(
+        expected_display.matches("\r\n").count(),
+        raw_lf + 4,
+        "each LF (including CRLF's LF) adds one visual line plus four wrapper breaks"
+    );
+    assert!(
+        !expected_display.replace("\r\n", "").contains('\r'),
+        "no raw lone CR control in confirmation"
+    );
+    assert!(expected_display.contains("第一行\\r\r\n"));
+    assert!(expected_display.contains("第二行\\r第三行\r\n"));
+    assert!(expected_display.contains("字面\\\\r不是回车"));
+    let expected_units: Vec<u16> = expected_display.encode_utf16().collect();
+
+    let next_turn = session.prepare(&target, next_text.clone()).unwrap();
+    assert_eq!(
+        next_turn.endpoint,
+        "https://synthetic.invalid/v1/chat/completions"
+    );
+    let reply = next_turn.send_verified(
+        |doc| {
+            assert_eq!(
+                doc.units, expected_units,
+                "confirmation display must match independent mixed-ending expectation"
+            );
+            assert_eq!(doc.units.iter().filter(|&&u| u == 0).count(), 0);
+            Some(doc.units.clone())
+        },
+        |endpoint, key, bytes| {
+            assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+            assert_eq!(key, KEY);
+            // In-memory fake transport exposes raw request-body bytes. Assert them here;
+            // this is not a TLS/network wire, receive_one_request, or wire_tls execution.
+            assert!(!bytes.contains(&b'\r'));
+            assert!(!bytes.contains(&b'\n'));
+            assert!(bytes.windows(2).any(|w| w == b"\\r"));
+            assert!(bytes.windows(2).any(|w| w == b"\\n"));
+            assert!(bytes.windows(2).any(|w| w == b"\\\\"));
+            let decoded: Value = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(decoded["model"], "Model-A");
+            assert_eq!(decoded["stream"].as_bool(), Some(false));
+            assert_eq!(decoded["messages"][0]["role"], "user");
+            let content = decoded["messages"][0]["content"].as_str().unwrap();
+            assert_eq!(content, expected_next.as_str());
+            assert_eq!(content.as_bytes(), expected_next.as_bytes());
+            assert_eq!(
+                content.as_bytes().iter().filter(|&&b| b == b'\r').count(),
+                2
+            );
+            assert_eq!(
+                content.as_bytes().iter().filter(|&&b| b == b'\n').count(),
+                9
+            );
+            Ok(|| Ok((200, answer("ok").into_bytes())))
+        },
+    );
+    assert_eq!(reply, Ok("ok".into()));
+}
