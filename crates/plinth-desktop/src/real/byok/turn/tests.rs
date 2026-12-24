@@ -778,6 +778,33 @@ fn host_turns_invalidation_during_confirmation_and_late_reply_discarded() {
 }
 
 #[test]
+fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works() {
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+
+    host.stage(&owner, turn_draft(&profile), "completed".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "completed", |_, _, _| Ok(|| Ok((200, answer("completed-ok").into_bytes())))),
+        Ok("completed-ok".into())
+    );
+
+    // A successful review clears the matching slot in finish; cancelling the
+    // completed ticket must report stale rather than handed-off/not-sent.
+    let generation = *session.generation.borrow();
+    assert_eq!(host.cancel(&owner, "completed"), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation);
+
+    // The stale cancel must not disturb a later ticket on the same host.
+    host.stage(&owner, turn_draft(&profile), "next".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "next", |_, _, _| Ok(|| Ok((200, answer("next-ok").into_bytes())))),
+        Ok("next-ok".into())
+    );
+}
+
+#[test]
 fn host_turns_and_listing_tickets_are_isolated() {
     let (_listing_dir, listing_session, listing_profile) = lifecycle_session();
     let (_turn_dir, turn_session, turn_profile) = lifecycle_session();
