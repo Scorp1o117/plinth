@@ -12,6 +12,35 @@ pub(crate) type Live = Arc<dyn Fn() -> bool + Send + Sync>;
 const CANCELLED: &str = "byok_cancelled";
 const FAILED: &str = "byok_request_failed";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FinishReason {
+    Length,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TurnReply {
+    pub(crate) answer: String,
+    pub(crate) finish_reason: Option<FinishReason>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnReplyWire {
+    pub(crate) answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<FinishReason>,
+}
+
+impl TurnReply {
+    pub(crate) fn wire(&self) -> TurnReplyWire {
+        TurnReplyWire {
+            answer: self.answer.clone(),
+            finish_reason: self.finish_reason,
+        }
+    }
+}
+
 mod window;
 pub(crate) use window::Main;
 pub(crate) use window::Window;
@@ -130,6 +159,17 @@ impl Turn<'_> {
     where
         Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
     {
+        self.send_verified_reply(confirm, post_once).map(|reply| reply.answer)
+    }
+
+    fn send_verified_reply<Wait>(
+        self,
+        confirm: impl FnOnce(&confirmation::Document) -> Option<Vec<u16>>,
+        post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
+    ) -> Result<TurnReply>
+    where
+        Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
+    {
         drop(self.current()?);
         if Instant::now() >= self.expires {
             return Err(STALE);
@@ -167,7 +207,8 @@ impl Turn<'_> {
                 return Err(FAILED);
             }
             let reply: Value = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-            let message = &reply["choices"][0]["message"];
+            let choice = &reply["choices"][0];
+            let message = &choice["message"];
             let answer = message["content"].as_str().ok_or(FAILED)?;
             if message["role"] != "assistant" || diag::contains_known_secret(answer) {
                 return Err(FAILED);
@@ -175,17 +216,24 @@ impl Turn<'_> {
             if answer.trim().is_empty() {
                 return Err(FAILED);
             }
-            Ok(answer.to_owned())
+            let finish_reason = match choice["finish_reason"].as_str() {
+                Some("length") => Some(FinishReason::Length),
+                _ => None,
+            };
+            Ok(TurnReply {
+                answer: answer.to_owned(),
+                finish_reason,
+            })
         });
         self.session.locked(|store| {
             let _active = self.current()?;
             let latest = checked(store, &self.target, &self.text)?;
-            let answer = response.map_err(|_| FAILED)?;
+            let reply = response.map_err(|_| FAILED)?;
             // Short credentials are deliberately absent from the diagnostics registry.
-            if answer.contains(&latest.api_key) {
+            if reply.answer.contains(&latest.api_key) {
                 return Err(FAILED);
             }
-            Ok(answer)
+            Ok(reply)
         })
     }
 }
@@ -382,7 +430,7 @@ where
         Ok((pending, slot.handed.clone()))
     }
 
-    fn finish(&self, id: &str, handed: Arc<AtomicBool>, result: Result<String>) -> Result<String> {
+    fn finish<T>(&self, id: &str, handed: Arc<AtomicBool>, result: Result<T>) -> Result<T> {
         let mut state = self.state.lock().map_err(|_| STORE)?;
         let still_current = state.slot.as_ref().is_some_and(|s| s.id == id);
         let closed = state.closed || self.main.owner.destroyed();
@@ -400,6 +448,10 @@ where
     }
 
     pub(crate) fn review(&self, caller: &Window, id: &str) -> Result<String> {
+        self.review_reply(caller, id).map(|reply| reply.answer)
+    }
+
+    pub(crate) fn review_reply(&self, caller: &Window, id: &str) -> Result<TurnReply> {
         let (pending, handed) = self.take(caller, id)?;
         let live_owner = self.main.owner.clone();
         let deadline = pending.expires;
@@ -418,7 +470,7 @@ where
             text: pending.text,
             handed: handed.clone(),
         };
-        let result = turn.send_https(|doc| (self.present)(hwnd, &doc.units, alive));
+        let result = turn.send_https_reply(|doc| (self.present)(hwnd, &doc.units, alive));
         self.finish(id, handed, result)
     }
 

@@ -69,18 +69,22 @@ async fn receive(mut response: Response, expected: &Url) -> Result<(u16, Vec<u8>
 
 impl Turn<'_> {
     pub(super) fn send_https(self, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
-        let client = builder().build().map_err(|_| FAILED)?;
-        self.dispatch(client, confirm)
+        self.send_https_reply(confirm).map(|reply| reply.answer)
     }
 
-    fn dispatch(self, client: Client, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
+    pub(super) fn send_https_reply(self, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<super::TurnReply> {
+        let client = builder().build().map_err(|_| FAILED)?;
+        self.dispatch_reply(client, confirm)
+    }
+
+    fn dispatch_reply(self, client: Client, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<super::TurnReply> {
         let expected = destination(&self.endpoint)?;
         let mut cancelled = self.session.generation.subscribe();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
-        self.send_verified(confirm, move |endpoint, key, body| {
+        self.send_verified_reply(confirm, move |endpoint, key, body| {
             if endpoint != expected.as_str() {
                 return Err(FAILED);
             }

@@ -53,6 +53,10 @@ where
         self.turns.review(&self.main.owner, id)
     }
 
+    pub(crate) fn review_reply(&self, id: &str) -> Result<super::TurnReply> {
+        self.turns.review_reply(&self.main.owner, id)
+    }
+
     pub(crate) fn cancel(&self, id: &str) -> Result<bool> {
         self.turns.cancel(&self.main.owner, id)
     }

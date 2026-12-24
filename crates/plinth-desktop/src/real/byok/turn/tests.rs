@@ -98,6 +98,10 @@ fn answer(content: &str) -> String {
     json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string()
 }
 
+fn answer_with_finish(content: &str, finish_reason: Value) -> String {
+    json!({"choices":[{"finish_reason":finish_reason,"message":{"role":"assistant","content":content}}]}).to_string()
+}
+
 #[test]
 fn one_confirmed_post_no_redirect_retry_or_secret_echo() {
     fixture(|s, target, server| {
@@ -793,6 +797,7 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
     // A successful review clears the matching slot in finish; cancelling the
     // completed ticket must report stale rather than handed-off/not-sent.
     let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "completed", never), Err(STALE));
     assert_eq!(host.cancel(&owner, "completed"), Err(STALE));
     assert_eq!(*session.generation.borrow(), generation);
 
@@ -1913,6 +1918,145 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
         .unwrap();
     assert_eq!(kept, KEPT);
     assert_eq!(kept.as_bytes(), KEPT.as_bytes());
+
+    // finish_reason is retained internally only for exact "length"; missing, null,
+    // non-string and unknown values remain compatible without altering the answer.
+    const LENGTH_TEXT: &str = "  partial\r\n尾随😼  ";
+    let length_json = answer_with_finish(LENGTH_TEXT, json!("length"));
+    let turn = session.prepare(&target, "Length probe".into()).unwrap();
+    let reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, length_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(reply.answer, LENGTH_TEXT);
+    assert_eq!(reply.answer.as_bytes(), LENGTH_TEXT.as_bytes());
+    assert_eq!(reply.finish_reason, Some(FinishReason::Length));
+    let wire = reply.wire();
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        json!({"answer": LENGTH_TEXT, "finishReason": "length"})
+    );
+    assert_eq!(
+        serde_json::to_string(&wire).unwrap(),
+        r#"{"answer":"  partial\r\n尾随😼  ","finishReason":"length"}"#
+    );
+
+    for (content, raw) in [
+        ("missing finish", answer("missing finish")),
+        ("null finish", answer_with_finish("null finish", Value::Null)),
+        ("stop finish", answer_with_finish("stop finish", json!("stop"))),
+        ("unknown finish", answer_with_finish("unknown finish", json!("content_filter"))),
+        ("number finish", answer_with_finish("number finish", json!(7))),
+    ] {
+        let turn = session.prepare(&target, "Compatible finish probe".into()).unwrap();
+        let reply = turn
+            .send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            )
+            .unwrap();
+        assert_eq!(reply.answer, content);
+        assert_eq!(reply.answer.as_bytes(), content.as_bytes());
+        assert_eq!(reply.finish_reason, None);
+        let wire = reply.wire();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            json!({"answer": content})
+        );
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            format!(r#"{{"answer":"{content}"}}"#)
+        );
+    }
+
+    for raw in [
+        answer_with_finish("", json!("length")),
+        answer_with_finish(" \t\r\n", json!("length")),
+        answer_with_finish(KEY, json!("length")),
+    ] {
+        let turn = session.prepare(&target, "Error priority probe".into()).unwrap();
+        assert_eq!(
+            turn.send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            ),
+            Err(FAILED)
+        );
+    }
+
+    // Exact wire JSON for ordinary mixed line endings/Unicode, plus confirmation
+    // cancellation/expiry remaining ahead of any parsed reply metadata.
+    let mixed_json = answer_with_finish(RETURNED_REPLY, json!("stop"));
+    let turn = session.prepare(&target, "Mixed wire probe".into()).unwrap();
+    let mixed_reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, mixed_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(mixed_reply.answer, RETURNED_REPLY);
+    assert_eq!(mixed_reply.answer.as_bytes(), RETURNED_REPLY.as_bytes());
+    assert_eq!(mixed_reply.finish_reason, None);
+    let mixed_wire = mixed_reply.wire();
+    assert_eq!(
+        serde_json::to_value(&mixed_wire).unwrap(),
+        json!({"answer": RETURNED_REPLY})
+    );
+    assert_eq!(
+        serde_json::to_string(&mixed_wire).unwrap(),
+        r#"{"answer":"第一行\r\n第二行\r第三行\n字面\\r不是回车"}"#
+    );
+
+    let cancelled = session.prepare(&target, "Confirmation cancel probe".into()).unwrap();
+    assert_eq!(
+        cancelled.send_verified_reply(|_| None, never),
+        Err(CANCELLED)
+    );
+    let mut expired = session.prepare(&target, "Confirmation expiry probe".into()).unwrap();
+    expired.expires = Instant::now();
+    assert_eq!(
+        expired.send_verified_reply(|_| panic!("expired"), never),
+        Err(STALE)
+    );
+
+    // Fixed capability JSON and the exact production build/registration relation.
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(true)).unwrap(),
+        r#"{"reviewTurnMeta":true}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(false)).unwrap(),
+        r#"{"reviewTurnMeta":false}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::byok_review_capabilities()).unwrap(),
+        r#"{"reviewTurnMeta":false}"#,
+        "unit-test builds must report the unavailable branch"
+    );
+    const CMDS_SRC: &str = include_str!("../../cmds.rs");
+    const MOD_SRC: &str = include_str!("../../mod.rs");
+    assert!(CMDS_SRC.contains("review_capabilities(cfg!(all(windows, not(test))))"));
+    let meta_src = CMDS_SRC
+        .split_once("pub async fn byok_review_turn_meta(")
+        .and_then(|(_, rest)| rest.split_once("#[tauri::command]\npub fn byok_review_capabilities()"))
+        .map(|(meta, _)| meta)
+        .expect("meta command source");
+    assert!(meta_src.contains("#[cfg(all(windows, not(test)))]"));
+    assert!(meta_src.contains("#[cfg(any(not(windows), test))]"));
+    assert!(meta_src.contains("instance.review_reply(&req.id)"));
+    assert!(meta_src.contains("Err(\"byok_unavailable\".into())"));
+    let handler = MOD_SRC
+        .split_once("tauri::generate_handler![")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .map(|(list, _)| list)
+        .expect("real desktop invoke_handler list");
+    assert!(handler.contains("cmds::byok_review_capabilities,"));
+    assert!(handler.contains("cmds::byok_review_turn_meta,"));
+    const DEMO_LIB: &str = include_str!("../../../lib.rs");
+    assert!(!DEMO_LIB.contains("byok_review_capabilities"));
+    assert!(!DEMO_LIB.contains("byok_review_turn_meta"));
 
     // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
     let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
