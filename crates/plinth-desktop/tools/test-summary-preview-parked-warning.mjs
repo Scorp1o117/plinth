@@ -46,6 +46,7 @@ globalThis.window.__TAURI__ = {
     invoke: async (cmd, args) => {
       const req = args?.req;
       calls.push([cmd, req === undefined ? undefined : structuredClone(req)]);
+      if (cmd === 'byok_get_turn_version') assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
       return handler(cmd, req);
     },
   },
@@ -54,7 +55,7 @@ globalThis.window.__TAURI__ = {
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-summary-parked-warning-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
-for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'compose.js', 'service-discovery.mjs']) {
   writeFileSync(path.join(dir, file), readFileSync(path.join(js, file)));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -136,9 +137,28 @@ function previewOnly(profile) {
 // Creates a parked draft whose destroy() status is cautionStatus(turn_stopped): cancel returns true.
 async function parkPossiblySent(active, text, profile) {
   let releaseReview;
-  handler = async (cmd) => {
+  let versionSeq = 0;
+  let lastVersion = null;
+  let versionReads = 0;
+  let prepareVersion = null;
+  const usedVersions = new Set();
+  handler = async (cmd, req) => {
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-old-caution';
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, undefined, 'version read carries no request fields');
+      versionSeq += 1;
+      lastVersion = `opaque-version-${versionSeq}`;
+      versionReads += 1;
+      return lastVersion;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request carries exact keyRef, text, expectedVersion fields');
+      assert.equal(req.expectedVersion, lastVersion, 'prepare must use the immediately preceding per-transaction version');
+      assert.equal(usedVersions.has(req.expectedVersion), false, 'opaque version is single-use per transaction');
+      usedVersions.add(req.expectedVersion);
+      prepareVersion = req.expectedVersion;
+      return 'ticket-old-caution';
+    }
     if (cmd === 'byok_review_turn') return new Promise((resolve) => { releaseReview = resolve; });
     if (cmd === 'byok_cancel_turn') return true;
     throw new Error(`unexpected bridge call ${cmd}`);
@@ -150,6 +170,8 @@ async function parkPossiblySent(active, text, profile) {
   active.button.click();
   await flush();
   assert.ok(releaseReview, 'old review reached synthetic bridge wait');
+  assert.equal(versionReads, 1, 'old review reads exactly one opaque version before prepare');
+  assert.equal(prepareVersion, 'opaque-version-1', 'old prepare uses the immediately preceding opaque version');
   active.button.click();
   await flush();
   assert.equal(active.html.includes(en['chat.turn_stopped']), true);

@@ -53,6 +53,7 @@ globalThis.window.__TAURI__ = {
     invoke: async (cmd, args) => {
       const req = args?.req;
       calls.push([cmd, req === undefined ? undefined : structuredClone(req)]);
+      if (cmd === 'byok_get_turn_version') assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
       return handler(cmd, req);
     },
   },
@@ -61,7 +62,7 @@ globalThis.window.__TAURI__ = {
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-byok-handoff-warning-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
-for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs', 'compose.js']) {
   writeFileSync(path.join(dir, file), readFileSync(path.join(js, file)));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -129,10 +130,28 @@ function resetChat() {
 }
 
 async function openPreview(lang, nextHandler) {
-  handler = nextHandler || (async (cmd) => {
+  let versionSeq = 0;
+  let lastVersion = null;
+  const usedVersions = new Set();
+  const handlerImpl = nextHandler || (async (cmd) => {
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
     throw new Error(`unexpected bridge call ${cmd}`);
   });
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, undefined, 'version read carries no request fields');
+      versionSeq += 1;
+      lastVersion = `opaque-version-${versionSeq}`;
+      return lastVersion;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request carries exact keyRef, text, expectedVersion fields');
+      assert.equal(req.expectedVersion, lastVersion, 'prepare must use the immediately preceding per-transaction version');
+      assert.equal(usedVersions.has(req.expectedVersion), false, 'opaque version is single-use per transaction');
+      usedVersions.add(req.expectedVersion);
+    }
+    return handlerImpl(cmd, req);
+  };
   i18n.setLanguage(lang);
   const active = installView();
   await actions['chat-local']();
@@ -150,7 +169,7 @@ async function submitDraft(active, text) {
 }
 
 function turnCalls() {
-  return calls.filter(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
+  return calls.filter(([cmd]) => ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
 }
 
 test('uncertain post-ticket warnings cover service records and duplicate resend only for turn_stopped, turn_discarded, and turn_failed', () => {
@@ -221,7 +240,8 @@ test('byok_after_handoff shows turn_discarded warning, keeps an editable draft, 
     const catalog = lang === 'en' ? en : zh;
     const warning = catalog['chat.turn_discarded'];
     assert.deepEqual(attempt, [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-handoff' }],
     ], `${lang}: one explicit attempt only`);
     assert.equal(active.html.includes(warning), true, `${lang}: post-handoff warning rendered`);
@@ -268,7 +288,7 @@ test('ticket-less failures, pre-handoff rejections, and local chat do not show d
         throw new Error(`unexpected bridge call ${cmd}`);
       });
       const attempt = await submitDraft(active, draft);
-      assert.deepEqual(attempt.map(([cmd]) => cmd), ['byok_prepare_turn'], `${lang}/${raw}: only prepare called`);
+      assert.deepEqual(attempt.map(([cmd]) => cmd), ['byok_get_turn_version', 'byok_prepare_turn'], `${lang}/${raw}: version read then only prepare called`);
       assert.equal(active.html.includes(catalog['chat.turn_not_sent']), true, `${lang}/${raw}: not-sent copy shown`);
       assertNoWarning(active, raw);
       assert.equal(active.box.value, draft);
@@ -289,7 +309,8 @@ test('ticket-less failures, pre-handoff rejections, and local chat do not show d
       });
       const attempt = await submitDraft(active, draft);
       assert.deepEqual(attempt, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-pre-handoff' }],
       ], `${lang}/${raw}: explicit attempt`);
       assert.equal(active.html.includes(catalog[key]), true, `${lang}/${raw}: dedicated pre-handoff prompt shown`);
@@ -330,7 +351,8 @@ test('ticket-unknown review failures show turn_failed duplicate warning without 
       });
       const attempt = await submitDraft(active, draft);
       assert.deepEqual(attempt, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-unknown' }],
       ], `${lang}/${raw}: explicit attempt only`);
       assert.equal(active.html.includes(catalog['chat.turn_failed']), true, `${lang}/${raw}: turn_failed shown`);
@@ -380,7 +402,8 @@ test('manual retry after an uncertain warning needs an explicit fresh ticket, ne
       });
       const firstAttempt = await submitDraft(active, draft);
       assert.deepEqual(firstAttempt, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-1' }],
       ], `${lang}/${firstError}: first explicit attempt`);
       assert.equal(active.html.includes(catalog[firstKey]), true, `${lang}/${firstError}: initial warning shown`);
@@ -392,11 +415,13 @@ test('manual retry after an uncertain warning needs an explicit fresh ticket, ne
       active.button.click();
       await flush();
       assert.deepEqual(calls.slice(before), [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: edited }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: edited, expectedVersion: 'opaque-version-2' }],
         ['byok_review_turn', { id: 'ticket-2' }],
-      ], `${lang}/${firstError}: manual retry uses fresh explicit prepare/review ticket`);
+      ], `${lang}/${firstError}: manual retry reads a fresh opaque version then uses fresh explicit prepare/review ticket`);
       assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${firstError}: manual retry never calls chat_send`);
-      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}/${firstError}: fresh attempt reaches cancelled state`);
+      assert.equal(active.html.includes(catalog['chat.byok_cancelled_after_uncertain']), true, `${lang}/${firstError}: fresh cancelled attempt shows the scoped prior-uncertain reminder`);
+      assert.equal(active.html.includes(catalog['chat.turn_cancelled']), false, `${lang}/${firstError}: ordinary first-cancel copy must not claim nothing was sent`);
       assert.equal(active.html.includes(catalog[firstKey]), false, `${lang}/${firstError}: old warning replaced by explicit attempt result`);
       assert.equal(active.box.value, edited);
       assert.equal(chat.draftText(), 'local draft stays');
@@ -427,7 +452,8 @@ test('post-handoff stop and unknown cancel show turn_stopped warning; pre-handof
       });
       const first = await submitDraft(active, draft);
       assert.deepEqual(first, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: `ticket-stop-${String(behavior)}` }],
       ], `${lang}/${String(behavior)}: explicit start`);
       const beforeCancel = calls.length;

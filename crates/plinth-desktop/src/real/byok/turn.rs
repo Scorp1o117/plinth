@@ -3,7 +3,7 @@
 use super::super::{chat::CHAT_COMPLETIONS, diag};
 use super::{check_raw_url, read_binding, Binding, Profile, Result, SecretStore, STALE, STORE};
 use serde_json::{json, Value};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
@@ -11,6 +11,35 @@ pub(crate) type Live = Arc<dyn Fn() -> bool + Send + Sync>;
 
 const CANCELLED: &str = "byok_cancelled";
 const FAILED: &str = "byok_request_failed";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FinishReason {
+    Length,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TurnReply {
+    pub(crate) answer: String,
+    pub(crate) finish_reason: Option<FinishReason>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TurnReplyWire {
+    pub(crate) answer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) finish_reason: Option<FinishReason>,
+}
+
+impl TurnReply {
+    pub(crate) fn wire(&self) -> TurnReplyWire {
+        TurnReplyWire {
+            answer: self.answer.clone(),
+            finish_reason: self.finish_reason,
+        }
+    }
+}
 
 mod window;
 pub(crate) use window::Main;
@@ -130,6 +159,17 @@ impl Turn<'_> {
     where
         Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
     {
+        self.send_verified_reply(confirm, post_once).map(|reply| reply.answer)
+    }
+
+    fn send_verified_reply<Wait>(
+        self,
+        confirm: impl FnOnce(&confirmation::Document) -> Option<Vec<u16>>,
+        post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
+    ) -> Result<TurnReply>
+    where
+        Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
+    {
         drop(self.current()?);
         if Instant::now() >= self.expires {
             return Err(STALE);
@@ -167,7 +207,8 @@ impl Turn<'_> {
                 return Err(FAILED);
             }
             let reply: Value = serde_json::from_slice(&bytes).map_err(|_| FAILED)?;
-            let message = &reply["choices"][0]["message"];
+            let choice = &reply["choices"][0];
+            let message = &choice["message"];
             let answer = message["content"].as_str().ok_or(FAILED)?;
             if message["role"] != "assistant" || diag::contains_known_secret(answer) {
                 return Err(FAILED);
@@ -175,17 +216,24 @@ impl Turn<'_> {
             if answer.trim().is_empty() {
                 return Err(FAILED);
             }
-            Ok(answer.to_owned())
+            let finish_reason = match choice["finish_reason"].as_str() {
+                Some("length") => Some(FinishReason::Length),
+                _ => None,
+            };
+            Ok(TurnReply {
+                answer: answer.to_owned(),
+                finish_reason,
+            })
         });
         self.session.locked(|store| {
             let _active = self.current()?;
             let latest = checked(store, &self.target, &self.text)?;
-            let answer = response.map_err(|_| FAILED)?;
+            let reply = response.map_err(|_| FAILED)?;
             // Short credentials are deliberately absent from the diagnostics registry.
-            if answer.contains(&latest.api_key) {
+            if reply.answer.contains(&latest.api_key) {
                 return Err(FAILED);
             }
-            Ok(answer)
+            Ok(reply)
         })
     }
 }
@@ -305,16 +353,65 @@ struct TurnSlot {
     pending: Option<PendingTurn>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SlotVersion {
+    instance: u64,
+    sequence: u64,
+}
+
+// Backend-internal encoding of the opaque non-empty string returned directly by
+// byok_get_turn_version. Frontend must treat it as opaque and never construct it.
+fn encode_version(instance: u64, sequence: u64) -> String {
+    format!("sv1-{:016x}-{:016x}", instance, sequence)
+}
+
+fn decode_version(token: &str) -> Option<SlotVersion> {
+    let rest = token.strip_prefix("sv1-")?;
+    if rest.len() != 33 || rest.as_bytes()[16] != b'-' {
+        return None;
+    }
+    let (left, right) = rest.split_at(16);
+    if !left.bytes().chain(right[1..].bytes()).all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let instance = u64::from_str_radix(left, 16).ok()?;
+    let sequence = u64::from_str_radix(&right[1..], 16).ok()?;
+    if instance == 0 {
+        return None;
+    }
+    Some(SlotVersion { instance, sequence })
+}
+
+enum VersionGuard {
+    #[cfg(test)]
+    Legacy,
+    Required,
+}
+
+// Process-unique per-host instance epoch; never reset to 0 on rebuild.
+static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
+
+fn allocate_instance() -> u64 {
+    NEXT_INSTANCE
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| current.checked_add(1))
+        .map(|previous| previous)
+        .unwrap_or(0) // 0 is a fail-closed sentinel, never a wrapped live epoch.
+}
+
 #[derive(Default)]
 struct TurnState {
     closed: bool,
     slot: Option<TurnSlot>,
+    // Instance-bound optimistic slot version. Checked and advanced under the
+    // same state mutex before any slot invalidation/clear/replacement.
+    slot_version: u64,
 }
 
 pub(crate) struct HostTurns<P> {
     main: Arc<Main>,
     state: Mutex<TurnState>,
     present: P,
+    instance: u64,
 }
 
 impl HostTurns<fn(usize, &[u16], Live) -> Option<Vec<u16>>> {
@@ -331,10 +428,27 @@ where
     P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
 {
     pub(crate) fn new(main: Arc<Main>, present: P) -> Self {
-        Self { main, state: Mutex::default(), present }
+        Self { main, state: Mutex::default(), present, instance: allocate_instance() }
+    }
+
+    fn next_version(state: &TurnState) -> Result<u64> {
+        state.slot_version.checked_add(1).ok_or(STORE)
+    }
+
+    // Read-only instance-bound version lookup matching byok_get_turn_version:
+    // directly returns an opaque non-empty string. Not wired to any IPC command;
+    // frontend treats it as opaque and every guarded write must carry it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn slot_version(&self, caller: &Window) -> Result<String> {
+        let state = self.authorize(caller)?;
+        Ok(encode_version(self.instance, state.slot_version))
     }
 
     fn authorize(&self, caller: &Window) -> Result<std::sync::MutexGuard<'_, TurnState>> {
+        // Exhausted instance epoch allocation is fail-closed, never wrapped.
+        if self.instance == 0 {
+            return Err(STORE);
+        }
         // A label, recycled HWND or current/focused window is not caller identity.
         if !self.main.owner.same(caller) || caller.destroyed() {
             return Err(STALE);
@@ -346,16 +460,58 @@ where
         Ok(state)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare(&self, caller: &Window, req: super::Draft) -> Result<String> {
         let id = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
         self.stage(caller, req, id)
     }
 
+    #[cfg(test)]
     pub(crate) fn stage(&self, caller: &Window, req: super::Draft, id: String) -> Result<String> {
+        self.stage_with_expected(caller, req, id, VersionGuard::Legacy)
+    }
+
+    // Guarded candidate entry matching byok_prepare_turn expectedVersion sibling
+    // in the original req object. Missing/None, empty, malformed or stale token is
+    // rejected with existing STALE before any session invalidation, slot clear,
+    // version change or other side effect; no legacy fallback is allowed here.
+    // Not wired to any IPC command yet; existing stage remains unguarded legacy.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn stage_expected(
+        &self,
+        caller: &Window,
+        req: super::Draft,
+        id: String,
+    ) -> Result<String> {
+        self.stage_with_expected(caller, req, id, VersionGuard::Required)
+    }
+
+    fn stage_with_expected(
+        &self,
+        caller: &Window,
+        req: super::Draft,
+        id: String,
+        guard: VersionGuard,
+    ) -> Result<String> {
         let mut state = self.authorize(caller)?;
+        match guard {
+            #[cfg(test)]
+            VersionGuard::Legacy => {}
+            VersionGuard::Required => {
+                // Missing/None expectedVersion is rejected before any state change.
+                let token = req.expected_version.as_deref().ok_or(STALE)?;
+                let expected = decode_version(token).ok_or(STALE)?;
+                if expected.instance != self.instance || expected.sequence != state.slot_version {
+                    return Err(STALE);
+                }
+            }
+        }
+        // Check overflow before session invalidation or any slot mutation.
+        let next_version = Self::next_version(&state)?;
         // An authorized replacement revokes any earlier confirmation before text validation or
         // the fallible profile read. Unauthorized callers return before touching the old slot.
         let generation = self.main.session.invalidate()?;
+        state.slot_version = next_version;
         state.slot = None;
         if req.text.contains('\0') || diag::contains_known_secret(&req.text) {
             return Err(super::INVALID);
@@ -377,16 +533,30 @@ where
 
     fn take(&self, caller: &Window, id: &str) -> Result<(PendingTurn, Arc<AtomicBool>)> {
         let mut state = self.authorize(caller)?;
+        let next_version = {
+            let slot = state.slot.as_ref().filter(|s| s.id == id).ok_or(STALE)?;
+            if slot.pending.is_none() {
+                return Err(STALE);
+            }
+            // At MAX no new stage can be accepted (checked_add fails); taking an
+            // already-staged ticket must still complete, staying at MAX without wrap.
+            state.slot_version.saturating_add(1)
+        };
         let slot = state.slot.as_mut().filter(|s| s.id == id).ok_or(STALE)?;
         let pending = slot.pending.take().ok_or(STALE)?;
-        Ok((pending, slot.handed.clone()))
+        let handed = slot.handed.clone();
+        state.slot_version = next_version;
+        Ok((pending, handed))
     }
 
-    fn finish(&self, id: &str, handed: Arc<AtomicBool>, result: Result<String>) -> Result<String> {
+    fn finish<T>(&self, id: &str, handed: Arc<AtomicBool>, result: Result<T>) -> Result<T> {
         let mut state = self.state.lock().map_err(|_| STORE)?;
         let still_current = state.slot.as_ref().is_some_and(|s| s.id == id);
         let closed = state.closed || self.main.owner.destroyed();
         if still_current {
+            // Clear even at MAX so finish cannot strand a slot that cancel/close/expire
+            // could not clean; saturation never wraps or revives an old ticket.
+            state.slot_version = state.slot_version.saturating_add(1);
             state.slot = None;
         }
         drop(state);
@@ -400,6 +570,10 @@ where
     }
 
     pub(crate) fn review(&self, caller: &Window, id: &str) -> Result<String> {
+        self.review_reply(caller, id).map(|reply| reply.answer)
+    }
+
+    pub(crate) fn review_reply(&self, caller: &Window, id: &str) -> Result<TurnReply> {
         let (pending, handed) = self.take(caller, id)?;
         let live_owner = self.main.owner.clone();
         let deadline = pending.expires;
@@ -418,7 +592,7 @@ where
             text: pending.text,
             handed: handed.clone(),
         };
-        let result = turn.send_https(|doc| (self.present)(hwnd, &doc.units, alive));
+        let result = turn.send_https_reply(|doc| (self.present)(hwnd, &doc.units, alive));
         self.finish(id, handed, result)
     }
 
@@ -459,35 +633,52 @@ where
         if !state.slot.as_ref().is_some_and(|s| s.id == id) {
             return Err(STALE);
         }
+        let next_version = state.slot_version.saturating_add(1);
         self.main.session.invalidate()?;
+        state.slot_version = next_version;
         let slot = state.slot.take().ok_or(STALE)?;
         Ok(slot.handed.load(Ordering::Acquire))
     }
 
     pub(crate) fn close(&self, caller: &Window) -> Result<()> {
         let mut state = self.authorize(caller)?;
+        let next_version = state.slot_version.saturating_add(1);
+        self.main.session.invalidate()?;
+        state.slot_version = next_version;
         state.closed = true;
         state.slot = None;
-        self.main.session.invalidate()?;
         Ok(())
     }
 
     pub(crate) fn expire(&self, id: &str) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| STORE)?;
-        if state.slot.as_ref().is_some_and(|s| {
+        let expired = state.slot.as_ref().is_some_and(|s| {
             s.id == id && s.pending.as_ref().is_some_and(|p| Instant::now() >= p.expires)
-        }) {
+        });
+        if expired {
+            state.slot_version = state.slot_version.saturating_add(1);
             state.slot = None;
         }
         Ok(())
     }
 
     pub(crate) fn destroy(&self) {
-        self.main.destroy();
-        if let Ok(mut state) = self.state.lock() {
-            state.closed = true;
-            state.slot = None;
+        // Acquire the state mutex before main.destroy/invalidate: same lock order
+        // TurnState -> credential/session locks as stage/cancel/close. No other
+        // thread can observe half-destroyed state or stage between destroy steps.
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let changed = !state.closed || state.slot.is_some();
+        state.closed = true;
+        state.slot = None;
+        if changed {
+            // Terminal state is fail-closed; saturating at MAX never wraps to 0.
+            state.slot_version = state.slot_version.saturating_add(1);
         }
+        self.main.destroy();
+        drop(state);
     }
 }
 

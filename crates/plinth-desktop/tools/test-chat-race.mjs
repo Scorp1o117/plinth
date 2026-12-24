@@ -78,7 +78,7 @@ const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
-for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs', 'compose.js']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
@@ -96,6 +96,31 @@ function reset() {
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [] };
   S.instance = { state: 'running' };
   calls.length = 0;
+  opaqueVersionSeq = 0;
+  lastOpaqueVersion = null;
+  usedOpaqueVersions.clear();
+}
+let opaqueVersionSeq = 0;
+let lastOpaqueVersion = null;
+const usedOpaqueVersions = new Set();
+function nextOpaqueVersion(args) {
+  assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
+  opaqueVersionSeq += 1;
+  lastOpaqueVersion = `opaque-version-${opaqueVersionSeq}`;
+  return lastOpaqueVersion;
+}
+function checkConditionalPrepare(args) {
+  const req = args?.req;
+  assert.deepEqual(Object.keys(req || {}).sort(), ['expectedVersion', 'keyRef', 'text'],
+    'conditional prepare request has exact keyRef/text/expectedVersion fields');
+  assert.equal(typeof req.expectedVersion, 'string');
+  assert.equal(req.expectedVersion, lastOpaqueVersion, 'prepare must use the immediately preceding per-transaction version');
+  assert.equal(usedOpaqueVersions.has(req.expectedVersion), false, 'each transaction uses an independent single-use version');
+  usedOpaqueVersions.add(req.expectedVersion);
+  return req;
+}
+function checkReviewEnvelope(args) {
+  assert.deepEqual(Object.keys(args?.req || {}), ['id'], 'review request remains exactly ticket id');
 }
 
 test('an early terminal error released busy and is not lost when it beats the id', async () => {
@@ -530,8 +555,9 @@ test('navigation keeps an unsent BYOK draft only for the same profile in this wi
     seen.push([cmd, args.req]);
     if (cmd === 'byok_get') return saved;
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return handed;
     throw new Error('unexpected bridge call');
   };
@@ -679,8 +705,9 @@ function byokTurnFixture() {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get') return saved();
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return cancel();
     throw new Error(`unexpected bridge call ${cmd}`);
   };
@@ -850,6 +877,7 @@ test('BYOK possibly-sent text keeps its warning across navigation and is never a
     assert.equal(f.html.includes('late edit answer'), false);
   } finally {
     chat.destroy();
+    chat.clearChat();
     f.restore();
   }
 });
@@ -1241,8 +1269,9 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     seen.push([cmd, args.req]);
     if (cmd === 'byok_get') return profile;
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return handed;
     throw new Error('unexpected bridge call');
   };
@@ -1264,12 +1293,14 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     prepare = () => new Promise(resolve => { release = resolve; });
     type('cancel first');
     button.click();
+    await settle();
     box.dispatchEvent(new Event('input'));
     release('edited');
     await settle();
     assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'edited' }]);
     type('cancel first');
     button.click();
+    await settle();
     button.click();
     release('old');
     await settle();
@@ -1281,8 +1312,10 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     type(text);
     button.click();
     await settle();
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: 'ref', text }], ['byok_review_turn', { id: 'ticket' }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: 'ref', text, expectedVersion: 'opaque-version-3' }],
+      ['byok_review_turn', { id: 'ticket' }],
     ]);
     assert.match(html, /&lt;reply&gt;/);
     assert.equal(box.value, '');
@@ -1317,7 +1350,7 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     release('retired answer');
     await settle();
     assert.doesNotMatch(html, /retired answer/);
-    assert.equal(box.value, '');
+    assert.equal(box.value, 'in progress');
 
     const rechecks = seen.length;
     for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
@@ -1382,11 +1415,14 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
     if (cmd === 'byok_prepare_turn') {
+      checkConditionalPrepare(args);
       if (failAt === 'prepare') throw 'byok_caller_unverified';
       return 'ticket-unverified';
     }
     if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
       if (failAt === 'review') throw 'byok_caller_unverified';
       return 'unreviewed-reply';
     }
@@ -1414,6 +1450,7 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
         failAt = stage;
         type(draft);
         const before = seen.length;
+        const versionNumber = opaqueVersionSeq + 1;
         button.click();
         await settle();
         await settle();
@@ -1423,7 +1460,12 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
         assert.equal(html.includes((lang === 'en' ? en : zh)['chat.turn_failed']), false, `${lang}/${stage}: must not use the generic failure text`);
         assert.equal(box.value, draft, `${lang}/${stage}: BYOK draft must remain`);
         assert.equal(chat.draftText(), localDraft, `${lang}/${stage}: local draft must remain`);
-        assert.deepEqual(seen.slice(before)[0], ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft }]);
+        const expectedSlice = [
+          ['byok_get_turn_version', undefined],
+          ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft, expectedVersion: `opaque-version-${versionNumber}` }],
+          ...(stage === 'review' ? [['byok_review_turn', { id: 'ticket-unverified' }]] : []),
+        ];
+        assert.deepEqual(seen.slice(before), expectedSlice);
         assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
         assert.equal(seen.some(([cmd]) => cmd === 'byok_cancel_turn'), false);
         if (stage === 'prepare') assert.equal(seen.slice(before).some(([cmd]) => cmd === 'byok_review_turn'), false);
@@ -1461,8 +1503,10 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
   document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
   window.__TAURI__.core.invoke = async (cmd, args) => {
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') { prepareSeq++; seen.push([cmd, args?.req]); return `ticket-${prepareSeq}`; }
+    if (cmd === 'byok_get_turn_version') { seen.push([cmd, args?.req]); return nextOpaqueVersion(args); }
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); prepareSeq++; seen.push([cmd, args?.req]); return `ticket-${prepareSeq}`; }
     if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
       reviewSeq++; seen.push([cmd, args?.req]);
       // The host maps an unavailable or timed-out send after native confirmation to byok_after_handoff.
       if (reviewSeq === 1) throw 'byok_after_handoff';
@@ -1481,6 +1525,7 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
   try {
     for (const lang of ['en', 'zh-CN']) {
       prepareSeq = 0; reviewSeq = 0;
+      opaqueVersionSeq = 0; lastOpaqueVersion = null; usedOpaqueVersions.clear();
       chat.destroy();
       i18n.setLanguage(lang);
       S.chat = {
@@ -1501,7 +1546,8 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       button.click();
       await settle(); await settle();
       assert.deepEqual(seen, [
-        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-1' }],
       ], `${lang}: one confirmed attempt only`);
       assert.equal(html.includes(warning), true, `${lang}: uncertain-outcome warning shown`);
@@ -1510,7 +1556,7 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       assert.equal(box.value, draft, `${lang}: draft remains`);
       assert.doesNotMatch(html, /id="byok-text"[^>]*readonly/, `${lang}: failed textarea is editable`);
       assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched`);
-      assert.equal(seen.length, 2, `${lang}: neither automatic resend nor automatic retry`);
+      assert.equal(seen.length, 3, `${lang}: neither automatic resend nor automatic retry`);
       assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
       const edited = draft + ' edited after failure';
       type(edited);
@@ -1520,11 +1566,15 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       await settle(); await settle();
       const retry = seen.slice(beforeRetry);
       assert.deepEqual(retry, [
-        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: edited }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: edited, expectedVersion: 'opaque-version-2' }],
         ['byok_review_turn', { id: 'ticket-2' }],
       ], `${lang}: retry needs an explicit click and a fresh confirmation ticket`);
-      assert.notEqual(retry[1][1].id, 'ticket-1');
-      assert.equal(html.includes(catalog['chat.turn_cancelled']), true, `${lang}: cancelling the fresh confirmation sends nothing`);
+      const retryReviews = retry.filter(([cmd]) => cmd === 'byok_review_turn');
+      assert.equal(retryReviews.length, 1);
+      assert.notEqual(retryReviews[0][1].id, 'ticket-1');
+      assert.equal(html.includes(catalog['chat.byok_cancelled_after_uncertain']), true, `${lang}: cancelling the fresh confirmation sends nothing this attempt; scoped reminder shown`);
+      assert.equal(html.includes(catalog['chat.turn_cancelled']), false, `${lang}: ordinary first-cancel copy must not claim nothing was sent`);
       assert.equal(html.includes(catalog['chat.turn_reply']), false);
       assert.equal(box.value, edited, `${lang}: edited draft survives cancelled retry confirmation`);
       assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, `${lang}: exactly two explicit review requests`);
@@ -1559,8 +1609,9 @@ test('summary BYOK preview carries only the chosen editable summary and never se
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary';
-    if (cmd === 'byok_review_turn') return 'summary reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-summary'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'summary reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1598,8 +1649,9 @@ test('summary BYOK preview carries only the chosen editable summary and never se
     button.click();
     await settle();
     await settle();
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: 'ref-summary', text: summary + ' edited' }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: 'ref-summary', text: summary + ' edited', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-summary' }],
     ]);
     assert.match(html, /summary reply/);
@@ -1635,8 +1687,12 @@ test('summary BYOK preview cancels on return and ignores a late reply', async ()
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-cancel';
-    if (cmd === 'byok_review_turn') return new Promise(resolve => { releaseReview = resolve; });
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-cancel'; }
+    if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
+      return new Promise(resolve => { releaseReview = resolve; });
+    }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1704,8 +1760,9 @@ test('a selected local summary keeps CR/LF bytes through the editable BYOK previ
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary-bytes';
-    if (cmd === 'byok_review_turn') return 'summary-bytes reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-summary-bytes'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'summary-bytes reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1730,8 +1787,9 @@ test('a selected local summary keeps CR/LF bytes through the editable BYOK previ
     assert.equal(prepare[1].keyRef, profile.keyRef);
     assert.equal(prepare[1].text, summary, 'untouched local summary must reach confirmation byte-for-byte');
     assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(summary, 'utf8')), true);
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary, expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-summary-bytes' }],
     ]);
     assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
@@ -1849,8 +1907,9 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SUMMARY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
     assert.equal(reviews, 1);
@@ -1870,7 +1929,8 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     await f.settle();
     await f.settle();
     assert.deepEqual(f.seen.slice(beforeFresh), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  EDITED-SUMMARY  ' }],
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  EDITED-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2);
@@ -1915,8 +1975,9 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: oldProfile.keyRef, text: '  OLD-TARGET-ONLY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: oldProfile.keyRef, text: '  OLD-TARGET-ONLY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
 
@@ -1941,8 +2002,9 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: newProfile.keyRef, text: '  OLD-TARGET-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: newProfile.keyRef, text: '  OLD-TARGET-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     releaseOldReview('OLD-TARGET-LATE-REPLY');
@@ -1991,8 +2053,9 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SESSION-ONLY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SESSION-ONLY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
 
@@ -2016,8 +2079,9 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  NEW-SESSION-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  NEW-SESSION-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     releaseOldReview('OLD-SESSION-LATE-REPLY');
@@ -2068,8 +2132,9 @@ test('actively edited summary reaches confirmation as the visible textarea text 
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-edit-bytes';
-    if (cmd === 'byok_review_turn') return 'edit-bytes reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-edit-bytes'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'edit-bytes reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -2110,8 +2175,9 @@ test('actively edited summary reaches confirmation as the visible textarea text 
     assert.equal(prepare[1].text.includes('\u00e4'), false);
     assert.equal(prepare[1].text.includes('𠮷'), true, 'non-BMP CJK preserved');
     assert.equal(prepare[1].text.includes('😼'), true, 'non-BMP emoji preserved');
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited, expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-edit-bytes' }],
     ]);
     assert.match(html, /edit-bytes reply/);

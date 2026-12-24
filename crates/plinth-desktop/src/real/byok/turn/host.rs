@@ -41,16 +41,35 @@ impl<P> TurnInstance<P>
 where
     P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
 {
+    #[cfg(test)]
     pub(crate) fn prepare(&self, req: super::super::Draft) -> Result<String> {
         self.turns.prepare(&self.main.owner, req)
     }
 
+    #[cfg(test)]
     pub(crate) fn stage(&self, req: super::super::Draft, id: String) -> Result<String> {
         self.turns.stage(&self.main.owner, req, id)
     }
 
+    // byok_get_turn_version backing: directly returns the opaque non-empty string.
+    pub(crate) fn turn_version(&self) -> Result<String> {
+        self.turns.slot_version(&self.main.owner)
+    }
+
+    // byok_prepare_turn backing: passes the original Draft (with sibling
+    // expectedVersion) into the guarded state transition; missing/stale token
+    // returns STALE before any state change and preserves the existing ticket.
+    pub(crate) fn prepare_versioned(&self, req: super::super::Draft) -> Result<String> {
+        let id = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
+        self.turns.stage_expected(&self.main.owner, req, id)
+    }
+
     pub(crate) fn review(&self, id: &str) -> Result<String> {
         self.turns.review(&self.main.owner, id)
+    }
+
+    pub(crate) fn review_reply(&self, id: &str) -> Result<super::TurnReply> {
+        self.turns.review_reply(&self.main.owner, id)
     }
 
     pub(crate) fn cancel(&self, id: &str) -> Result<bool> {
