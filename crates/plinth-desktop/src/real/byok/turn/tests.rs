@@ -2592,3 +2592,27 @@ fn fixed_vector_memory_confirmation_and_request_wire_match() {
     assert_eq!(second_result.answer, R2_REPLY);
     assert_eq!(second_result.finish_reason, None);
 }
+
+#[test]
+fn cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter() {
+    // Test-only host path: reuse the existing MemorySecrets/Gate lifecycle fixture
+    // and fake presenter. No real credential store, environment, socket/TLS, native
+    // dialog window, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("prepare/cancel must not invoke the native presenter or send");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let draft = super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() };
+    let generation = *session.generation.borrow();
+    let id = instance.prepare(draft).unwrap();
+    assert_eq!(id.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(instance.cancel(&id), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(instance.cancel(&id), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
+}

@@ -1346,6 +1346,14 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     const ROUND2_CURRENT: &str = "第二轮正文";
     const ROUND1_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
     const ROUND2_REPLY: &str = "第二轮最终回答";
+    const A2_FIXED_SHA256: &str = "74f06d63f64a93ae99359344cb313750feb609457e201ecb30f606c09f379ade";
+    const A3_FIXED_SHA256: &str = "2de672ca4aca1766704d0577df79a8cf4a8a4d9d618864ff2fefb9fa6ee1c8cf";
+    const A5_FIXED_SHA256: &str = "e256b609252bc86662ca7bcc9a4144318a226e5d4eccfef9045b30373180f7e5";
+    const FIXED_DISPLAY_ENDPOINT: &str = "https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions";
+    const A7_FIXED_DISPLAY: &str = "POST https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n第一轮问题\r\n--- 全文结束 / END ---";
+    const A8_FIXED_DISPLAY: &str = "POST https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n第一轮问题\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n第二轮正文\r\n--- 全文结束 / END ---";
+    const A7_FIXED_SHA256: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
+    const A8_FIXED_SHA256: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
     const TRUNCATION_NOTICES: [&str; 4] = [
         "The service marked this reply as truncated, so it may be incomplete. The text shown is exactly what was returned; nothing was continued automatically.",
         "服务已标记此回复被截断，内容可能不完整。以上文本按返回原文显示，未自动续写。",
@@ -1354,6 +1362,29 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     ];
     assert!(ROUND1_REPLY.contains("\r"));
     assert!(ROUND1_REPLY.contains("\n"));
+    // Fixed v163 expectations for the two-round sample; the request wire is still
+    // read and decoded by the existing real loopback TLS helper below.
+    assert_eq!(ROUND1_TEXT.as_bytes().len(), 15);
+    assert_eq!(plinth_core::hash::sha256_bytes(ROUND1_TEXT.as_bytes()), A5_FIXED_SHA256);
+    assert_eq!(ROUND1_REPLY.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(ROUND1_REPLY.as_bytes()), A2_FIXED_SHA256);
+    fn utf16le_stats(units: &[u16]) -> (usize, usize, String) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (units.len(), bytes.len(), plinth_core::hash::sha256_bytes(&bytes))
+    }
+    let fixed_first_units: Vec<u16> = A7_FIXED_DISPLAY.encode_utf16().collect();
+    let fixed_second_units: Vec<u16> = A8_FIXED_DISPLAY.encode_utf16().collect();
+    let fixed_first_stats = utf16le_stats(&fixed_first_units);
+    let fixed_second_stats = utf16le_stats(&fixed_second_units);
+    assert_eq!(fixed_first_stats.0, 139);
+    assert_eq!(fixed_first_stats.1, 278);
+    assert_eq!(fixed_first_stats.2, A7_FIXED_SHA256);
+    assert_eq!(fixed_second_stats.0, 254);
+    assert_eq!(fixed_second_stats.1, 508);
+    assert_eq!(fixed_second_stats.2, A8_FIXED_SHA256);
 
     let (ca, cfg) = super::models::tickets::wire_tls::identity();
     let cfg = Arc::new(cfg);
@@ -1374,12 +1405,21 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     };
     let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
 
-    let expected_first_display = format!(
-        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n{ROUND1_TEXT}\r\n--- 全文结束 / END ---"
-    );
-    let expected_second_display = format!(
-        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n{ROUND1_TEXT}\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n{ROUND2_CURRENT}\r\n--- 全文结束 / END ---"
-    );
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    assert_ne!(addr.port(), 0);
+    let expected_for_bound_port = |fixed: &str, port: u16| -> String {
+        let fixed_line = format!("POST {}\r\n", FIXED_DISPLAY_ENDPOINT);
+        assert!(fixed.starts_with(&fixed_line));
+        assert_eq!(fixed.matches(&fixed_line).count(), 1);
+        assert_eq!(fixed.matches(":9443").count(), 1);
+        let bound_line = format!("POST https://127.0.0.1:{port}/team/%E7%94%B2/v1/chat/completions\r\n");
+        let derived = fixed.replacen(&fixed_line, &bound_line, 1);
+        assert!(derived.starts_with(&bound_line));
+        assert_eq!(&derived[bound_line.len()..], &fixed[fixed_line.len()..]);
+        derived
+    };
+    let expected_first_display = expected_for_bound_port(A7_FIXED_DISPLAY, addr.port());
+    let expected_second_display = expected_for_bound_port(A8_FIXED_DISPLAY, addr.port());
     let expected_first_units: Arc<Vec<u16>> = Arc::new(expected_first_display.encode_utf16().collect());
     let expected_second_units: Arc<Vec<u16>> = Arc::new(expected_second_display.encode_utf16().collect());
     let expected_first_wire = serde_json::to_vec(&serde_json::json!({
@@ -1387,6 +1427,9 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "messages": [{"role": "user", "content": ROUND1_TEXT}]
     })).unwrap();
     let first_wire_len = expected_first_wire.len();
+    assert_eq!(first_wire_len, 100, "fixed v163 round-1 compact JSON wire length");
+    assert!(!expected_first_wire.contains(&b'\r'));
+    assert!(!expected_first_wire.contains(&b'\n'));
 
     let mut current = None;
     let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
@@ -1459,6 +1502,8 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     let round1_reply = first_result.unwrap();
     assert_eq!(round1_reply, ROUND1_REPLY);
     assert_eq!(round1_reply.as_bytes(), ROUND1_REPLY.as_bytes());
+    assert_eq!(round1_reply.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(round1_reply.as_bytes()), A2_FIXED_SHA256);
     assert_eq!(presented.load(Ordering::SeqCst), 1);
     assert_eq!(confirmations.lock().unwrap().clone(), vec![expected_first_display.clone()]);
     assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
@@ -1475,6 +1520,12 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{ROUND1_REPLY}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
     );
     assert_eq!(round2_text.as_bytes(), expected_round2_text.as_bytes());
+    assert_eq!(expected_round2_text.as_bytes().len(), 163, "fixed v163 round-2 selected text length");
+    assert_eq!(plinth_core::hash::sha256_bytes(expected_round2_text.as_bytes()), A3_FIXED_SHA256);
+    assert_eq!(expected_round2_text.as_bytes().iter().filter(|&&b| b == b'\r').count(), 2);
+    assert_eq!(expected_round2_text.as_bytes().iter().filter(|&&b| b == b'\n').count(), 8);
+    assert_eq!(round2_text.as_bytes().len(), 163);
+    assert_eq!(plinth_core::hash::sha256_bytes(round2_text.as_bytes()), A3_FIXED_SHA256);
     for notice in TRUNCATION_NOTICES {
         assert!(!round1_reply.contains(notice), "truncation notice must stay out of the parsed answer");
         assert!(!round2_text.contains(notice), "truncation notice must stay out of the next request");
@@ -1572,9 +1623,12 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     no_connections(&listener);
     let expected_second_wire = serde_json::to_vec(&serde_json::json!({
         "model": MODEL, "stream": false,
-        "messages": [{"role": "user", "content": round2_text}]
+        "messages": [{"role": "user", "content": expected_round2_text.as_str()}]
     })).unwrap();
     let second_wire_len = expected_second_wire.len();
+    assert_eq!(second_wire_len, 259, "fixed v163 round-2 compact JSON wire length");
+    assert!(!expected_second_wire.contains(&b'\r'));
+    assert!(!expected_second_wire.contains(&b'\n'));
     let second_reply_json = serde_json::to_string(&serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": ROUND2_REPLY}}]
     })).unwrap();
@@ -1583,7 +1637,7 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     let second_result = std::thread::scope(|scope| {
         let server_cfg = cfg.clone();
         let server_listener = &listener;
-        let original = round2_text.clone();
+        let original = expected_round2_text.clone();
         let reply_json = second_reply_json.clone();
         let server_counts = counts.clone();
         let server = scope.spawn(move || {
