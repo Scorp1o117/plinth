@@ -1,7 +1,7 @@
 //! Opt in only in a network-isolated sandbox. PLINTH_BYOK_TEST_TLS_DIR must
 //! contain disposable ca.pem, leaf.pem and leaf.key for IP SAN 127.0.0.1.
 use super::super::super::{gate::Gate, remove, save, Draft, KeyRef, Save, STALE};
-use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, CANCELLED};
+use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, TurnReply, CANCELLED};
 use plinth_runtime::secrets::MemorySecrets;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::io::{ErrorKind, Read, Write};
@@ -268,7 +268,7 @@ fn confirmed_document_reaches_private_tls_once() {
         let id = bridge.stage(draft, ticket.into()).unwrap();
         bridge.take(&id).unwrap()
     };
-    let cancelled = take("cancel").dispatch(client.clone(), |doc| {
+    let cancelled = take("cancel").dispatch_reply(client.clone(), |doc| {
         assert!(doc.units == expected);
         assert!(!bridge.cancel("cancel").unwrap());
         Some(expected.clone())
@@ -279,17 +279,17 @@ fn confirmed_document_reaches_private_tls_once() {
     let turn = take("once");
     std::thread::scope(|scope| {
         let server = scope.spawn(|| receive_one(&listener, Arc::new(cfg), &text));
-        let reply = turn.dispatch(client.clone(), |doc| {
+        let reply = turn.dispatch_reply(client.clone(), |doc| {
             assert!(doc.units == expected);
             assert!(bridge.take("once").is_err());
             Some(expected.clone())
         });
         server.join().unwrap();
-        assert_eq!(reply, Ok("received".into()));
+        assert_eq!(reply, Ok(TurnReply { answer: "received".into(), finish_reason: None }));
     });
     assert!(bridge.take("once").is_err());
     no_connections(&listener);
-    let revoked = take("revoke").dispatch(client, |doc| {
+    let revoked = take("revoke").dispatch_reply(client, |doc| {
         assert!(doc.units == expected);
         session
             .locked(|v| {
