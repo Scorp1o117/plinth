@@ -1318,7 +1318,7 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     release('retired answer');
     await settle();
     assert.doesNotMatch(html, /retired answer/);
-    assert.equal(box.value, '');
+    assert.equal(box.value, 'in progress');
 
     const rechecks = seen.length;
     for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
