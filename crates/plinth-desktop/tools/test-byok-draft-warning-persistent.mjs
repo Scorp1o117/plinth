@@ -309,3 +309,20 @@ test('persistent draft warning survives missing-key, save failure, edit/retry an
   assert.equal(totalSaveAttempts, 2, 'one fake failed save attempt per language');
   assert.equal(totalDeleteAttempts, 2, 'one fake failed remove attempt per language; no successful delete');
 });
+
+test('actual index.html keeps one hidden BYOK warning bound to its catalog key between status and actions', () => {
+  const index = readFileSync(new URL('index.html', ui), 'utf8');
+  const warningTags = [...index.matchAll(/<p\b[^>]*\bid="byok-warning"[^>]*>/g)];
+  assert.equal(warningTags.length, 1, 'one #byok-warning element in the real index.html');
+  assert.equal((index.match(/\bid="byok-warning"/g) || []).length, 1, 'warning id occurs exactly once');
+  const tag = warningTags[0][0];
+  assert.match(tag, /\bclass="[^"]*\bt-meta\b/, 'warning uses the existing t-meta style');
+  assert.match(tag, /\bdata-i18n="byok\.draft_warning"/, 'warning binds the expected catalog key');
+  assert.match(tag, /\bhidden(?:\s|>)/, 'warning starts hidden');
+  assert.ok(en['byok.draft_warning'] && zh['byok.draft_warning'], 'both catalogs define the bound warning key');
+  const anchors = ['id="byok-status"', 'id="byok-warning"', 'id="byok-remove"', 'id="byok-save"'];
+  const positions = anchors.map((needle) => index.indexOf(needle));
+  assert.ok(positions.every((pos) => pos >= 0), 'status, warning, remove and save anchors exist in the real index.html');
+  assert.ok(positions[0] < positions[1] && positions[1] < positions[2] && positions[1] < positions[3],
+    'warning sits after the status line and before the remove/save buttons');
+});
