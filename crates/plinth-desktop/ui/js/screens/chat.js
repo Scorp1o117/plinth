@@ -239,6 +239,41 @@ const CANCELLED_AFTER_UNCERTAIN = 'chat.byok_cancelled_after_uncertain';
 const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
 let parked = null;
 let parkedEpoch = 0;
+// Content-free identity tag for pending cancel callbacks. Module-level factories receive
+// only empty marker values and return callbacks whose lexical scope has no draft/stopped body.
+const CANCEL_MARK = Symbol('byokCancelMark');
+function attachCancelMark(holder, mark) {
+  Object.defineProperty(holder, CANCEL_MARK, { value: mark, configurable: true, enumerable: false });
+  return mark;
+}
+function reuseCancelMark(holder) {
+  const existing = holder[CANCEL_MARK];
+  return existing !== undefined ? existing : attachCancelMark(holder, {});
+}
+function cancelMarkOf(holder) {
+  return holder ? holder[CANCEL_MARK] : undefined;
+}
+function ignoreCancelError() {}
+function cancelStopReceipt(mark) {
+  return (handed) => {
+    if (cancelMarkOf(external) !== mark) return;
+    if (!handed) {
+      external.status = (external.sources && external.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
+      updateTurnStatusOnly();
+    }
+  };
+}
+function cancelDraftReceipt(clearedMark, draftMark) {
+  return (handed) => {
+    if (cancelMarkOf(external) !== clearedMark || cancelMarkOf(parked) !== draftMark) return;
+    if (!handed) {
+      parked.status = parked.sources && parked.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
+      if (!parked.sources && parked.tokenWarning) delete parked.tokenWarning;
+    } else {
+      parked.status = 'chat.turn_stopped';
+    }
+  };
+}
 // Page-local, in-memory only explicit-Review intent counter. Allocated once per
 // valid Review before its first await; never sent to the host, persisted or clocked.
 let reviewSeq = 0;
@@ -358,20 +393,13 @@ function cancelTurn() {
     status: old.id ? 'chat.turn_stopped' : (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled'),
     ...(sources.length ? { sources } : {}),
   };
+  const stopMark = attachCancelMark(stopped, {});
   // Keep the editable draft and explicit actions available without waiting for
   // the cancel RPC to settle. A ticket-bearing Stop is conservatively marked as
   // possibly handed until a background receipt proves pre-handoff cancellation.
   render();
   if (old.id) {
-    void api.cancelTurn(old.id).then((handed) => {
-      if (external !== stopped) return;
-      if (!handed) {
-        stopped.status = (stopped.sources && stopped.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
-        updateTurnStatusOnly();
-      }
-    }).catch(() => {
-      // A rejected cancel cannot prove pre-handoff; keep the possible-send warning.
-    });
+    void api.cancelTurn(old.id).then(cancelStopReceipt(stopMark)).catch(ignoreCancelError);
   }
 }
 
@@ -1055,19 +1083,11 @@ export const actions = {
     const canceling = forgetTurn();
     const cleared = external;
     if (canceling && draft && before.busy && before.id) {
+      const draftMark = reuseCancelMark(draft);
+      const clearedMark = attachCancelMark(cleared, {});
       // Update the parked draft only if that exact recheck intent is still current;
       // never wait for the old cancel receipt before restoring the draft/actions.
-      void canceling.then((handed) => {
-        if (external !== cleared || parked !== draft) return;
-        if (!handed) {
-          draft.status = draft.sources && draft.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
-          if (!draft.sources && draft.tokenWarning) delete draft.tokenWarning;
-        } else {
-          draft.status = 'chat.turn_stopped';
-        }
-      }).catch(() => {
-        // Rejected old-ticket cancel keeps the conservative possible-send warning.
-      });
+      void canceling.then(cancelDraftReceipt(clearedMark, draftMark)).catch(ignoreCancelError);
     }
     const pending = target.preview();
     render();

@@ -967,3 +967,207 @@ test('historical possible-sent warning survives repeated Stop, old-DOM input, ne
     assert.deepEqual(S.chat.messages, [localHistory], `${lang}: local history untouched`);
   }
 });
+
+// Pure-append synthetic regression: late old chat-byok/Stop callbacks after
+// chat-local or clearChat cleanup and same-profile re-entry with a fresh idle draft.
+// Fixture is fake-DOM/bridge only; asserts externally visible state, never GC.
+const lateOldDraft = 'OLD-LATE-CALLBACK-DRAFT-MUST-NOT-RETURN';
+const lateFreshDraft = 'FRESH-IDLE-DRAFT-MUST-STAY';
+
+for (const cleanup of ['chat-local', 'clearChat']) {
+  for (const oldCallback of ['chat-byok', 'stop']) {
+    test(`late old ${oldCallback} callback after ${cleanup} cleanup is inert with a fresh idle draft`, async () => {
+      resetFixture();
+      const oldReview = deferred();
+      const oldCancel = deferred();
+      const oldPreview = deferred();
+      const state = { checks: 0, prepares: [], reviews: [], cancels: [] };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get') return profileA;
+        if (cmd === 'byok_check_target') {
+          state.checks += 1;
+          if (oldCallback === 'chat-byok' && state.checks === 2) return oldPreview.promise;
+          return profileA;
+        }
+        if (cmd === 'byok_prepare_turn') {
+          state.prepares.push(req.text);
+          return 'ticket-1';
+        }
+        if (cmd === 'byok_review_turn') {
+          state.reviews.push(req.id);
+          if (req.id === 'ticket-1') return oldReview.promise;
+          throw new Error('unexpected review ticket');
+        }
+        if (cmd === 'byok_cancel_turn') {
+          state.cancels.push(req.id);
+          return oldCancel.promise;
+        }
+        throw new Error('unexpected bridge call');
+      };
+      let receiptSettled = false;
+      void oldCancel.promise.then(() => { receiptSettled = true; }, () => { receiptSettled = true; });
+      let previewSettled = false;
+      void oldPreview.promise.then(() => { previewSettled = true; });
+
+      const active = await openPreview('en', handler);
+      await flush();
+      typeInBox(active, lateOldDraft);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.prepares, [lateOldDraft]);
+      assert.deepEqual(state.reviews, ['ticket-1']);
+      assert.deepEqual(state.cancels, []);
+
+      let pendingOld = null;
+      if (oldCallback === 'chat-byok') {
+        pendingOld = actions['chat-byok']();
+        await flush();
+        assert.equal(state.checks, 2, 'old chat-byok recheck is waiting on the deferred preview');
+        assert.deepEqual(state.cancels, ['ticket-1'], 'old chat-byok cancels its own busy ticket before cleanup');
+      } else {
+        active.button.click();
+        await flush();
+        assert.equal(state.checks, 1, 'Stop does not run a target recheck');
+        assert.deepEqual(state.cancels, ['ticket-1'], 'Stop sends one pending cancel receipt');
+        assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'Stop warns while the receipt is pending');
+      }
+
+      const expectedMessages = cleanup === 'chat-local' ? [localHistory] : [];
+      const expectedLocalDraft = cleanup === 'chat-local' ? localDraft : '';
+      const callsBeforeCleanup = calls.length;
+      if (cleanup === 'chat-local') {
+        await actions['chat-local']();
+      } else {
+        chat.clearChat();
+        chat.render();
+      }
+      await flush();
+      const callsAfterCleanup = calls.length;
+      assert.equal(callsAfterCleanup, callsBeforeCleanup, 'session cleanup adds zero bridge calls');
+
+      await actions['chat-byok']();
+      await flush();
+      assert.equal(calls.length, callsAfterCleanup + 2, 'same-profile re-entry adds only byok_get and one target check call');
+      assert.equal(state.checks, oldCallback === 'chat-byok' ? 3 : 2, 'same-profile re-entry performs one fresh target check');
+      assert.equal(state.prepares.length, 1, 'cleanup and re-entry do not prepare the old draft');
+      assert.equal(state.reviews.length, 1, 'cleanup and re-entry do not review the old ticket');
+      assert.equal(state.cancels.length, 1, 'cleanup and re-entry do not add cancel calls');
+
+      typeInBox(active, lateFreshDraft);
+      await flush();
+      const callsAfterFresh = calls.length;
+      assert.equal(callsAfterFresh, callsAfterCleanup + 2, 'fresh idle draft input adds zero bridge calls');
+      assert.equal(active.box.value, lateFreshDraft, 'fresh idle draft is in the new textarea');
+      assert.equal(active.html.includes(lateOldDraft), false, 'old draft is not restored on re-entry');
+      assert.equal(active.status.textContent, '', 'fresh idle draft has no old turn warning');
+      assert.equal(active.html.includes(en['chat.turn_stopped']), false);
+      assert.equal(active.html.includes(en['chat.turn_cancelled']), false);
+      assert.equal(active.html.includes(en['chat.byok_prior_uncertain']), false);
+      assert.equal(chat.draftText(), expectedLocalDraft, 'local chat draft is untouched or cleared only by clearChat');
+      assert.deepEqual(S.chat.messages, expectedMessages, 'local history is untouched or cleared only by clearChat');
+      assert.equal(noSendOrSettings(), true, 'no send or settings call before releasing the old callback');
+
+      const boxBeforeRelease = active.box;
+      const statusBeforeRelease = active.status;
+      const htmlBeforeRelease = active.html;
+      const statusTextBeforeRelease = active.status.textContent;
+      const messagesBeforeRelease = S.chat.messages;
+      const localDraftBeforeRelease = chat.draftText();
+
+      oldCancel.resolve(false);
+      await flush();
+      assert.equal(receiptSettled, true, 'old cancel promise settles before final assertions');
+      if (oldCallback === 'chat-byok') {
+        oldPreview.resolve(profileA);
+        await flush();
+        assert.equal(previewSettled, true, 'old chat-byok preview promise settles before final assertions');
+        await pendingOld;
+        await flush();
+      }
+
+      assert.equal(active.box, boxBeforeRelease, 'late old callback does not replace the fresh textarea');
+      assert.equal(active.status, statusBeforeRelease, 'late old callback does not replace the fresh status node');
+      assert.equal(active.box.value, lateFreshDraft, 'fresh draft survives the late old callback');
+      assert.equal(active.status.textContent, statusTextBeforeRelease, 'fresh idle status stays without old warning');
+      assert.equal(active.html, htmlBeforeRelease, 'late old callback does not redraw the visible preview');
+      assert.equal(active.html.includes(lateOldDraft), false, 'old draft never resurrects');
+      assert.equal(chat.draftText(), localDraftBeforeRelease, 'late old callback does not change the local draft');
+      assert.equal(S.chat.messages, messagesBeforeRelease, 'late old callback does not replace local history');
+      assert.deepEqual(S.chat.messages, expectedMessages, 'late old callback leaves local history in its cleanup state');
+      assert.equal(calls.length, callsAfterFresh, 'late old callback sends zero incremental bridge calls');
+      assert.deepEqual(state.prepares, [lateOldDraft]);
+      assert.deepEqual(state.reviews, ['ticket-1']);
+      assert.deepEqual(state.cancels, ['ticket-1']);
+      assert.equal(noSendOrSettings(), true, 'no automatic request or settings call after releasing the old callback');
+    });
+  }
+}
+
+test('control: released old cancel callbacks are observably wired for Stop and chat-byok', async () => {
+  // Stop control: while the same stopped context is current, a false receipt
+  // changes the visible status in place, proving the deferred release reaches the callback.
+  resetFixture();
+  const stopCancel = deferred();
+  const stopReview = deferred();
+  const stopState = { prepares: [], reviews: [], cancels: [] };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') { stopState.prepares.push(req.text); return 'ticket-1'; }
+    if (cmd === 'byok_review_turn') { stopState.reviews.push(req.id); return stopReview.promise; }
+    if (cmd === 'byok_cancel_turn') { stopState.cancels.push(req.id); return stopCancel.promise; }
+    throw new Error('unexpected bridge call');
+  };
+  const stopView = await openPreview('en', handler);
+  await flush();
+  typeInBox(stopView, 'CONTROL STOP DRAFT');
+  stopView.button.click();
+  await flush();
+  stopView.button.click();
+  await flush();
+  assert.deepEqual(stopState.cancels, ['ticket-1']);
+  assert.equal(stopView.html.includes(en['chat.turn_stopped']), true);
+  stopCancel.resolve(false);
+  await flush();
+  assert.equal(stopView.status.textContent.includes(en['chat.turn_cancelled']), true, 'same-context false Stop receipt visibly clears the warning');
+  assert.equal(stopView.status.textContent.includes(en['chat.turn_stopped']), false);
+  assert.equal(stopView.box.value, 'CONTROL STOP DRAFT');
+
+  // chat-byok control: with the old recheck intent still current, a false receipt
+  // clears the initially stopped parked-draft warning, proving this callback is wired too.
+  resetFixture();
+  const byokCancel = deferred();
+  const byokPreview = deferred();
+  const byokReview = deferred();
+  const byokState = { checks: 0, prepares: [], reviews: [], cancels: [] };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get') return profileA;
+    if (cmd === 'byok_check_target') {
+      byokState.checks += 1;
+      if (byokState.checks === 2) return byokPreview.promise;
+      return profileA;
+    }
+    if (cmd === 'byok_prepare_turn') { byokState.prepares.push(req.text); return 'ticket-1'; }
+    if (cmd === 'byok_review_turn') { byokState.reviews.push(req.id); return byokReview.promise; }
+    if (cmd === 'byok_cancel_turn') { byokState.cancels.push(req.id); return byokCancel.promise; }
+    throw new Error('unexpected bridge call');
+  };
+  const byokView = await openPreview('en', handler);
+  await flush();
+  typeInBox(byokView, 'CONTROL BYOK DRAFT');
+  byokView.button.click();
+  await flush();
+  const pendingControl = actions['chat-byok']();
+  await flush();
+  assert.equal(byokState.checks, 2);
+  assert.deepEqual(byokState.cancels, ['ticket-1']);
+  byokCancel.resolve(false);
+  await flush();
+  byokPreview.resolve(profileA);
+  await flush();
+  await pendingControl;
+  await flush();
+  assert.equal(byokView.box.value, 'CONTROL BYOK DRAFT');
+  assert.equal(byokView.status.textContent, '', 'same-intent false chat-byok receipt clears the initial stopped warning');
+  assert.equal(byokView.html.includes(en['chat.turn_stopped']), false);
+  assert.equal(noSendOrSettings(), true);
+});
