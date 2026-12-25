@@ -275,7 +275,7 @@ impl LlamaCppEngine {
     /// caches' files apply to a build that does answer. A remembered list with no device for this
     /// build's own backend is asked again at the next start and the new answer replaces it.
     fn probe_build(&self, prepared: &Prepared, runner: &dyn ProbeRunner) {
-        if prepared.build.backend == Backend::Cpu || super::gpu_warning::cpu_chosen(&prepared.options) {
+        if prepared.build.backend == Backend::Cpu || prepared.options.force_cpu {
             return;
         }
         let dir = &prepared.build.build_dir;
@@ -892,24 +892,16 @@ mod tests {
         assert_eq!(std::env::var_os("LD_LIBRARY_PATH"), before);
     }
 
-    /// An explicit CPU choice runs no `--help`/`--list-devices` probe, even when an empty device list was
-    /// remembered and a runner is available.
+    /// `force_cpu` skips the bridge's `--help`/`--list-devices` probe even when an empty device list was
+    /// remembered and a runner is available. A zero-layer start is allowed to ask again.
     #[test]
     fn an_explicit_cpu_choice_runs_no_device_probe() {
-        for options in [
-            LaunchOptions { force_cpu: true, ..Default::default() },
-            LaunchOptions { tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() },
-            LaunchOptions { gpu_layers: Some(0), ..Default::default() },
-            LaunchOptions { extra_args: vec!["-ngl".into(), "0".into()], ..Default::default() },
-            LaunchOptions { extra_args: vec!["--device".into(), "none".into()], ..Default::default() },
-        ] {
-            let probe = StubProbe::answering();
-            let mut f = fixture(Devices::Auto, Some(probe.clone()));
-            f.prepared.options = options;
-            crate::devices::remember_devices_answer(&f.prepared.build.build_dir, &f.prepared.build.executable, Vec::new());
-            let _ = f.engine.device_set(&f.prepared, &f.hw);
-            assert!(probe.asked().is_empty(), "explicit CPU choice must not probe: {:?}", probe.asked());
-        }
+        let probe = StubProbe::answering();
+        let mut f = fixture(Devices::Auto, Some(probe.clone()));
+        f.prepared.options.force_cpu = true;
+        crate::devices::remember_devices_answer(&f.prepared.build.build_dir, &f.prepared.build.executable, Vec::new());
+        let _ = f.engine.device_set(&f.prepared, &f.hw);
+        assert!(probe.asked().is_empty(), "force_cpu must not probe: {:?}", probe.asked());
     }
 
     /// A launch with no runner behind it (a read-only value) runs nothing and passes no `--device`,
