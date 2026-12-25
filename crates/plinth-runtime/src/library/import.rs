@@ -3974,7 +3974,8 @@ mod issue_652_tests {
         assert_eq!(first.files[0].placement, ImportPlacement::AlreadyInStore);
         let sha256 = first.files[0].sha256.clone();
         let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
-        assert_eq!(digests::recorded(lib.root(), &source).as_deref(), Some(sha256.as_str()));
+        let recorded_source = first.source.join("synthetic-Q4_K_M.gguf");
+        assert_eq!(digests::recorded(lib.root(), &recorded_source).as_deref(), Some(sha256.as_str()));
         assert_eq!(digests::recorded(lib.root(), &destination), None, "the fixture needs a destination cache miss");
 
         // The miss forces a complete destination read. Once its SHA-256 matches the manifest,
@@ -4021,23 +4022,21 @@ mod issue_652_tests {
         lib.import_folder(&seed_dir, &NullSink).unwrap();
 
         let root = temp.path().join("source").join("collection");
-        let mut sources = Vec::new();
-        let mut destinations = Vec::new();
         for i in 0..11 {
             write_model(&root, &model_name(i), &payloads[i]);
-            sources.push(root.join(model_name(i)).join("weights.gguf"));
-            destinations.push(lib.model_dir("local", &model_name(i), "imported").unwrap().join("weights.gguf"));
         }
         let scan = lib.import_scan(&root).unwrap();
         assert_eq!(scan.candidates.len(), 11);
         let first = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
         assert_eq!(first.len(), 11);
         assert!(first.iter().all(|r| r.files.len() == 1 && r.files[0].placement == ImportPlacement::AlreadyInStore));
-        for dest in &destinations {
+        let old_sources: Vec<_> = first.iter().map(|r| r.source.join("weights.gguf")).collect();
+        let old_destinations: Vec<_> = first.iter().map(|r| r.model_dir.join("weights.gguf")).collect();
+        for dest in &old_destinations {
             assert_eq!(digests::recorded(lib.root(), dest), None, "fixture: the destination has no digest record yet");
             plinth_core::hash::test_hooks::reset_file_hashes(dest);
         }
-        for source in &sources {
+        for source in &old_sources {
             plinth_core::hash::test_hooks::reset_file_hashes(source);
         }
 
@@ -4045,22 +4044,25 @@ mod issue_652_tests {
         // hashes each once and must keep the digests it verified.
         for i in 11..13 {
             write_model(&root, &model_name(i), &payloads[i]);
-            sources.push(root.join(model_name(i)).join("weights.gguf"));
-            destinations.push(lib.model_dir("local", &model_name(i), "imported").unwrap().join("weights.gguf"));
         }
         let scan = lib.import_scan(&root).unwrap();
         assert_eq!(scan.candidates.len(), 13);
         let grown = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
         assert_eq!(grown.len(), 13);
         assert_eq!(grown.iter().filter(|r| r.refreshed).count(), 11);
+        for (i, report) in grown.iter().enumerate() {
+            assert_eq!(report.manifest_id, model_id(i));
+        }
         for i in 0..11 {
             assert_eq!(
-                plinth_core::hash::test_hooks::file_hashes(&destinations[i]),
+                plinth_core::hash::test_hooks::file_hashes(&old_destinations[i]),
                 1,
                 "the first pass after the missing record must fully verify model-{i:02} once",
             );
-            assert_eq!(plinth_core::hash::test_hooks::file_hashes(&sources[i]), 0, "the source digest was already recorded");
+            assert_eq!(plinth_core::hash::test_hooks::file_hashes(&old_sources[i]), 0, "the source digest was already recorded");
         }
+        let sources: Vec<_> = grown.iter().map(|r| r.source.join("weights.gguf")).collect();
+        let destinations: Vec<_> = grown.iter().map(|r| r.model_dir.join("weights.gguf")).collect();
 
         // Import the same 13 again: every destination now has a valid record, so no unchanged file is read in full.
         for path in sources.iter().chain(destinations.iter()) {
@@ -4082,7 +4084,6 @@ mod issue_652_tests {
             assert_eq!(plinth_core::hash::test_hooks::file_hashes(path), 0, "unchanged source {} was fully read again", path.display());
         }
         for (i, report) in grown.iter().enumerate() {
-            assert_eq!(report.manifest_id, model_id(i));
             assert_eq!(
                 digests::recorded(lib.root(), &destinations[i]).as_deref(),
                 Some(report.files[0].sha256.as_str()),
