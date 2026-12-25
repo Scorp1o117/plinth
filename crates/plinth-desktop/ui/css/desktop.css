@@ -775,8 +775,10 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .reply-stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
 .reply-stats strong { color: var(--color-ink); font-weight: 500; }
 .chat-layout .composer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
-.chat-limit { display: flex; justify-content: space-between; align-items: center; gap: var(--space-8); }
-.chat-limit .input { width: 12ch; }
+.chat-limit { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-8); min-width: 0; }
+/* the 16ch box leaves room for the whole English placeholder (or seven digits) beside its padding, border and native
+   spinner; a narrow card wraps the field under the caption instead of squeezing the text (issue #587) */
+.chat-limit .input { width: 16ch; max-width: 100%; }
 .chat-name { max-width: 40vw; overflow-wrap: anywhere; white-space: normal; height: auto; }
 @media (max-width: 1040px) {
   .chat-layout, .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
