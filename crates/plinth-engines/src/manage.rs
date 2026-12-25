@@ -811,6 +811,20 @@ fn review_instance_draft(
     Ok(Some(path))
 }
 
+/// Whether a saved instance of `engine` can be started through the instance registry in this
+/// release. Keep this in step with the engine match in [`prepare_launch`]: engines without a
+/// launch bridge still start directly from the workbench, but a normal start must not be
+/// adopted by a saved definition that cannot launch.
+pub fn instance_launch_supported(engine: EngineId) -> bool {
+    matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt)
+}
+
+fn unsupported_instance_engine(engine: EngineId) -> ManageError {
+    ManageError::new(400, Code::InstanceEngineUnavailable,
+        format!("{} cannot start from a saved instance in this release. Start the model from Studio instead; the saved instance is unchanged.", engine.label()))
+        .with("engine", engine.as_str())
+}
+
 /// Turns one definition into a launch, from the files as they are now: the model the record's
 /// `model.library_id` names, the adapter for its engine, this PC's hardware, and the model's own
 /// locks. A record that cannot be prepared is refused before any child process exists.
@@ -821,8 +835,8 @@ fn review_instance_draft(
 /// structural block `instance_model_mismatch` and is answered here, before any child process.
 ///
 /// The registry's runner speaks the engine contract. The existing llama.cpp, PolyStrata and Basalt
-/// adapters have bridges; an instance of another engine is refused with `engine_unavailable` rather
-/// than started through a second, older path.
+/// adapters have bridges; an instance of another engine is refused with
+/// `instance_engine_unavailable` rather than started through a second, older path.
 fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<crate::instances::InstanceLaunch, ManageError> {
     let engine_id = def.engine.id;
     // What the record selects, resolved against the builds installed now: a pinned build is used
@@ -892,9 +906,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
             adapter.clone(),
             &build,
         )),
-        other => {
-            return Err(ManageError::new(400, Code::EngineUnavailable, format!("{} has no launch bridge yet: in this release an instance can start llama.cpp, PolyStrata or Basalt only", other.label())).with("engine", other.as_str()));
-        }
+        other => return Err(unsupported_instance_engine(other)),
     };
     let preset = adapter
         .presets()
@@ -1522,6 +1534,20 @@ mod tests {
         let e = review_instance_draft(&lib, EngineId::Strata, id, false, auto, &approved, "default").unwrap_err();
         assert_eq!((e.status, e.code.as_str()), (409, "plan_input_changed"), "{e:?}");
         assert!(e.message.contains("structured drafter"), "{}", e.message);
+    }
+
+    #[test]
+    fn only_engines_with_a_launch_bridge_can_start_as_saved_instances() {
+        for id in [EngineId::LlamaCpp, EngineId::Polystrata, EngineId::Basalt] {
+            assert!(instance_launch_supported(id), "{id} has an instance launch bridge");
+        }
+        for id in [EngineId::Strata, EngineId::Ninfer] {
+            assert!(!instance_launch_supported(id), "{id} has no instance launch bridge");
+            let e = unsupported_instance_engine(id);
+            assert_eq!((e.status, e.code.as_str()), (400, "instance_engine_unavailable"));
+            assert_eq!(e.params.get("engine").and_then(Value::as_str), Some(id.as_str()));
+            assert!(e.message.contains(id.label()) && e.message.contains("Studio"), "{}", e.message);
+        }
     }
 
 }
