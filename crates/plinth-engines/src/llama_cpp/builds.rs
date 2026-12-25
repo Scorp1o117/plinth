@@ -171,6 +171,9 @@ fn cuda_major_in_binary(path: &Path) -> Option<u32> {
                 if has13 {
                     break Some(13);
                 }
+                if has12 {
+                    break Some(12);
+                }
                 let keep = end.min(OVERLAP);
                 buf.copy_within(end - keep..end, 0);
                 filled = keep;
@@ -818,6 +821,21 @@ mod tests {
         std::fs::create_dir(&vulkan).unwrap();
         std::fs::write(vulkan.join("ggml-vulkan.dll"), b"x").unwrap();
         assert_eq!(backend_of(&vulkan), Backend::Vulkan);
+    }
+
+    #[test]
+    fn cuda_binary_reading_stops_at_the_first_major_found() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("cuda-first");
+        std::fs::create_dir(&dir).unwrap();
+        let mut bytes = vec![0u8; (1 << 20) + 128];
+        let early = b"\x00cublas64_12.dll\x00";
+        bytes[..early.len()].copy_from_slice(early);
+        let late = b"\x00cublas64_13.dll\x00";
+        let start = bytes.len() - late.len();
+        bytes[start..].copy_from_slice(late);
+        std::fs::write(dir.join("ggml-cuda.dll"), &bytes).unwrap();
+        assert_eq!(backend_of(&dir), Backend::Cuda12, "CUDA 12 appears earlier in the binary, so scanning stops there");
     }
 
     #[test]

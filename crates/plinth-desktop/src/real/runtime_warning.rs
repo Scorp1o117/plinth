@@ -1,7 +1,7 @@
-//! Post-start notice for the running page: a CUDA llama.cpp build that loaded no layers on the GPU.
+//! Post-start notice for the running page: a CUDA llama.cpp build that reports no CUDA device.
 //!
-//! It reads only what already exists when a start becomes ready: the installed build, the launch options and
-//! argv actually used, and the engine's own startup log. It never runs anything, changes a build or installs.
+//! It reads only what already exists when a start becomes ready: the installed build and its remembered
+//! `--list-devices` answer, plus the launch options. It never runs anything, changes a build or installs.
 
 use std::path::Path;
 
@@ -11,36 +11,21 @@ use plinth_engines::{
     BuildRef, EngineId, LaunchOptions, Library,
 };
 
-/// The warning for a start that just became ready, or `None` when nothing reliable or surprising is known.
-/// Other engines, an explicit CPU choice, partial/full offload, non-CUDA builds and logs without offload
-/// evidence all return `None`.
+/// The warning for a running launch, or `None` when nothing reliable or surprising is known. Other engines,
+/// an explicit CPU choice, a remembered list with a CUDA device, an unknown list, and non-CUDA builds all
+/// return `None`.
 pub(super) fn for_running(
     library_root: &Path,
     engine: EngineId,
     build: Option<&BuildRef>,
     options: &LaunchOptions,
-    args: &[String],
-    run_dir: Option<&Path>,
 ) -> Option<Coded> {
     if engine != EngineId::LlamaCpp {
         return None;
     }
     let build = build?;
-    let run_dir = run_dir?;
-    let log = plinth_engines::supervisor::startup_lines(run_dir).join("\n");
     let installed = builds::installed(&Library::new(library_root)).into_iter().find(|b| b.build == *build)?;
-    let saved_args;
-    let args = if args.is_empty() {
-        saved_args = std::fs::read(run_dir.join("launch.json"))
-            .ok()
-            .and_then(|b| serde_json::from_slice::<plinth_engines::LaunchSpec>(&b).ok())
-            .map(|s| s.args)
-            .unwrap_or_default();
-        saved_args.as_slice()
-    } else {
-        args
-    };
-    cpu_fallback_warning(&installed, options, args, &log)
+    cpu_fallback_warning(&installed, options)
 }
 
 #[cfg(test)]
@@ -49,7 +34,7 @@ mod tests {
     use plinth_engines::{Backend, FoundBuild, InstallMode, NoProgress};
     use std::collections::BTreeMap;
 
-    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, BuildRef) {
+    fn fixture() -> (tempfile::TempDir, std::path::PathBuf, BuildRef, std::path::PathBuf) {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("b13132-cuda13.5");
         std::fs::create_dir_all(&src).unwrap();
@@ -70,29 +55,59 @@ mod tests {
         };
         let lib = t.path().join("lib");
         let installed = builds::import(&Library::new(&lib), &found, &NoProgress).unwrap();
-        (t, lib, installed.build)
+        (t, lib, installed.build, installed.root)
+    }
+
+    fn remember_devices(root: &Path, exe: &Path, devices: &[(&str, &str)]) {
+        let meta = std::fs::metadata(exe).unwrap();
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos().min(u128::from(u64::MAX)) as u64);
+        let name: String = exe.file_name().unwrap().to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
+        let answer = serde_json::json!({
+            "exe": exe,
+            "bytes": meta.len(),
+            "modified_ns": modified_ns,
+            "devices": devices.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        });
+        std::fs::write(root.join(format!("plinth-devices-{name}.json")), answer.to_string()).unwrap();
     }
 
     #[test]
-    fn running_page_warns_only_for_a_cuda_start_that_fell_back_and_stays_silent_for_cpu() {
-        let (_t, lib, build) = fixture();
-        let run = tempfile::tempdir().unwrap();
-        std::fs::write(run.path().join("stderr.log"), "load_tensors: offloaded 0/32 layers to GPU\n").unwrap();
-        let args = vec!["-ngl".to_string(), "99".to_string()];
-        let warning = for_running(&lib, EngineId::LlamaCpp, Some(&build), &LaunchOptions::default(), &args, Some(run.path()))
-            .expect("CUDA build with zero offloaded layers is a fallback");
-        assert_eq!(warning.code, plinth_core::msg::Code::EngineCudaCpuFallback);
-        assert!(warning.english().contains("cudart64_13.dll"), "{}", warning.english());
+    fn running_page_warns_only_for_a_cuda_build_with_no_listed_device_and_stays_silent_for_cpu() {
+        // No remembered list yet: nothing is claimed.
+        let (_t, lib, build, root) = fixture();
+        let exe = plinth_engines::llama_cpp::builds::installed(&Library::new(&lib))[0].server_exe.clone();
+        assert!(for_running(&lib, EngineId::LlamaCpp, Some(&build), &LaunchOptions::default()).is_none());
 
-        std::fs::write(run.path().join("stderr.log"), "load_tensors: offloaded 16/32 layers to GPU\n").unwrap();
-        assert!(for_running(&lib, EngineId::LlamaCpp, Some(&build), &LaunchOptions::default(), &args, Some(run.path())).is_none());
-        std::fs::write(run.path().join("stderr.log"), "load_tensors: offloaded 0/32 layers to GPU\n").unwrap();
+        // Known empty list warns for a CUDA build that did not choose CPU.
+        let (_t2, lib2, build2, root2) = fixture();
+        let exe2 = plinth_engines::llama_cpp::builds::installed(&Library::new(&lib2))[0].server_exe.clone();
+        remember_devices(&root2, &exe2, &[]);
+        let warning = for_running(&lib2, EngineId::LlamaCpp, Some(&build2), &LaunchOptions::default())
+            .expect("known empty device list warns for a CUDA build that did not choose CPU");
+        assert_eq!(warning.code, plinth_core::msg::Code::EngineCudaCpuFallback);
+        assert!(warning.english().contains(plinth_engines::llama_cpp::gpu_warning::cuda_runtime_files(13)[0]), "{}", warning.english());
+        let _ = (&root, &exe);
+
+        // A listed CUDA device is silent, and so is an explicit CPU choice.
+        let (_t3, lib3, build3, root3) = fixture();
+        let exe3 = plinth_engines::llama_cpp::builds::installed(&Library::new(&lib3))[0].server_exe.clone();
+        remember_devices(&root3, &exe3, &[("CUDA0", "NVIDIA GeForce RTX 5070 Ti")]);
+        assert!(for_running(&lib3, EngineId::LlamaCpp, Some(&build3), &LaunchOptions::default()).is_none());
         let cpu = LaunchOptions { force_cpu: true, ..Default::default() };
-        assert!(for_running(&lib, EngineId::LlamaCpp, Some(&build), &cpu, &args, Some(run.path())).is_none());
+        let zero = LaunchOptions { gpu_layers: Some(0), ..Default::default() };
+        let (_t4, lib4, build4, root4) = fixture();
+        let exe4 = plinth_engines::llama_cpp::builds::installed(&Library::new(&lib4))[0].server_exe.clone();
+        remember_devices(&root4, &exe4, &[]);
+        assert!(for_running(&lib4, EngineId::LlamaCpp, Some(&build4), &cpu).is_none());
+        assert!(for_running(&lib4, EngineId::LlamaCpp, Some(&build4), &zero).is_none());
+        // Another engine's build and a Vulkan record never receive the CUDA notice.
         let vulkan = BuildRef { engine: EngineId::LlamaCpp, version: "b13132".into(), backend: Backend::Vulkan };
-        assert!(for_running(&lib, EngineId::LlamaCpp, Some(&vulkan), &LaunchOptions::default(), &args, Some(run.path())).is_none());
-        assert!(for_running(&lib, EngineId::Strata, Some(&build), &LaunchOptions::default(), &args, Some(run.path())).is_none());
-        assert!(for_running(&lib, EngineId::LlamaCpp, Some(&build), &LaunchOptions::default(), &args, Some(&run.path().join("missing"))).is_none());
+        assert!(for_running(&lib4, EngineId::LlamaCpp, Some(&vulkan), &LaunchOptions::default()).is_none());
+        assert!(for_running(&lib4, EngineId::Strata, Some(&build4), &LaunchOptions::default()).is_none());
         let _ = InstallMode::Hardlinked;
     }
 }

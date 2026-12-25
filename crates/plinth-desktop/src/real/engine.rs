@@ -997,8 +997,6 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         rep.spec.engine,
         actual_build.as_ref(),
         &rep.options,
-        &rep.spec.args,
-        Some(&rep.status.run_dir),
     );
     if let Some(w) = &runtime_warning {
         app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));

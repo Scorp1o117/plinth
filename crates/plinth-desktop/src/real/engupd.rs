@@ -490,8 +490,6 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
             info.engine,
             Some(&info.build),
             &info.options,
-            &[],
-            run_dir.as_deref(),
         );
         if let Some(w) = &runtime_warning {
             app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
@@ -528,7 +526,7 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         match status {
             Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
                 let runtime_warning = known.as_ref().and_then(|(b, options)| {
-                    super::runtime_warning::for_running(host.library.root(), st.engine, Some(b), options, &[], Some(&st.run_dir))
+                    super::runtime_warning::for_running(host.library.root(), st.engine, Some(b), options)
                 });
                 if let Some(w) = &runtime_warning {
                     app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));

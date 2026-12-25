@@ -12,8 +12,9 @@
 //!   `device_set` wrote down; `device_set` is the one place a build program (its `--help` and
 //!   `--list-devices`) may run, through the [`ProbeRunner`](crate::contract::ProbeRunner) Plinth
 //!   supplies. A launch whose definition names its own cards (`launch.devices: "0"`) asks that
-//!   answer first — once per build file, never once per start — so its argv carries the build's own
-//!   `--device`; a build that cannot answer still starts, without the flag.
+//!   answer first — once per build file while the remembered answer has a device of its own backend,
+//!   and again at the next start when it has none — so its argv carries the build's own `--device`;
+//!   a build that cannot answer still starts, without the flag.
 //! * the adapter's own `llama-server --help`/`--list-devices` answers are parsed by the existing
 //!   `multigpu`/`devices` code and written with the existing answer helpers, so the preview that
 //!   `launch` uses names the same `--device CUDA<n>` a real start would;
@@ -271,9 +272,10 @@ impl LlamaCppEngine {
     ///
     /// A build this process already asked and that answered nothing is not asked again: the probe
     /// timeout is paid once per build file, not once per start, which is the same rule the answer
-    /// caches' files apply to a build that does answer.
+    /// caches' files apply to a build that does answer. A remembered list with no device for this
+    /// build's own backend is asked again at the next start and the new answer replaces it.
     fn probe_build(&self, prepared: &Prepared, runner: &dyn ProbeRunner) {
-        if prepared.build.backend == Backend::Cpu || prepared.options.force_cpu {
+        if prepared.build.backend == Backend::Cpu || super::gpu_warning::cpu_chosen(&prepared.options) {
             return;
         }
         let dir = &prepared.build.build_dir;
@@ -297,7 +299,11 @@ impl LlamaCppEngine {
                 None => {}
             }
         }
-        if crate::devices::known_devices_in(dir, exe).is_none() {
+        let needs_devices = match crate::devices::known_devices_in(dir, exe) {
+            Some(list) => !crate::devices::list_has_backend_device(&list, prepared.build.backend),
+            None => true,
+        };
+        if needs_devices {
             match self.probe_text(prepared, runner, &["--list-devices"]) {
                 Some((text, true)) => {
                     let devices = crate::devices::parse_list_devices(&text);
@@ -817,6 +823,24 @@ mod tests {
         assert_eq!(probe.asked(), ["--help", "--list-devices"], "one `--help` and one `--list-devices` for the build, not per start");
     }
 
+    /// An empty remembered device list is asked again on the next start, and the new answer replaces it.
+    #[test]
+    fn a_remembered_empty_device_list_is_asked_again_and_the_new_answer_is_saved() {
+        let probe = StubProbe::answering();
+        let f = fixture(Devices::Cards(vec![0]), Some(probe.clone()));
+        crate::devices::remember_devices_answer(&f.prepared.build.build_dir, &f.prepared.build.executable, Vec::new());
+        // The runtime files beside the executable change; the executable's own metadata does not.
+        std::fs::write(f.prepared.build.build_dir.join(super::super::gpu_warning::cuda_runtime_files(12)[0]), b"dll").unwrap();
+        let spec = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_080).unwrap();
+        assert_eq!(device_arg(&spec.args), Some("CUDA0"));
+        assert_eq!(probe.asked(), ["--help", "--list-devices"], "the empty remembered list asks again");
+        let saved = crate::devices::known_devices_in(&f.prepared.build.build_dir, &f.prepared.build.executable).unwrap();
+        assert_eq!(saved[0].id, "CUDA0", "the new answer is saved");
+        let again = f.engine.launch(&f.prepared, &f.preset, &f.hw, 18_081).unwrap();
+        assert_eq!(device_arg(&again.args), Some("CUDA0"));
+        assert_eq!(probe.asked(), ["--help", "--list-devices"], "a list with CUDA0 is reused");
+    }
+
     /// A build that cannot answer is never a refusal: the start proceeds, the argv carries no
     /// `--device`, the requested cards are not replaced by `auto`, and the log line says both.
     #[test]
@@ -866,6 +890,26 @@ mod tests {
             assert_eq!(env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
         }
         assert_eq!(std::env::var_os("LD_LIBRARY_PATH"), before);
+    }
+
+    /// An explicit CPU choice runs no `--help`/`--list-devices` probe, even when an empty device list was
+    /// remembered and a runner is available.
+    #[test]
+    fn an_explicit_cpu_choice_runs_no_device_probe() {
+        for options in [
+            LaunchOptions { force_cpu: true, ..Default::default() },
+            LaunchOptions { tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() },
+            LaunchOptions { gpu_layers: Some(0), ..Default::default() },
+            LaunchOptions { extra_args: vec!["-ngl".into(), "0".into()], ..Default::default() },
+            LaunchOptions { extra_args: vec!["--device".into(), "none".into()], ..Default::default() },
+        ] {
+            let probe = StubProbe::answering();
+            let mut f = fixture(Devices::Auto, Some(probe.clone()));
+            f.prepared.options = options;
+            crate::devices::remember_devices_answer(&f.prepared.build.build_dir, &f.prepared.build.executable, Vec::new());
+            let _ = f.engine.device_set(&f.prepared, &f.hw);
+            assert!(probe.asked().is_empty(), "explicit CPU choice must not probe: {:?}", probe.asked());
+        }
     }
 
     /// A launch with no runner behind it (a read-only value) runs nothing and passes no `--device`,

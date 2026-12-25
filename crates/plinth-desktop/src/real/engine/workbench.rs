@@ -521,8 +521,6 @@ impl Restart {
             report.spec.engine,
             page.build.as_ref(),
             &report.options,
-            &report.spec.args,
-            Some(&report.status.run_dir),
         );
         // Serialize Stop with the page handoff. A queued Stop sees a stopping
         // page for the verified runner, never a new serving page.

@@ -1,7 +1,7 @@
 //! Advisory warnings for a CUDA llama.cpp build that cannot use the graphics card.
 //!
 //! These notices never block a start, switch a build or install anything. They only read the build's own
-//! files, its cached or freshly asked `--list-devices` answer and the startup log.
+//! files and its remembered `--list-devices` answer.
 
 use plinth_core::msg::{Code, Coded};
 
@@ -51,33 +51,25 @@ pub fn effective_cuda_backend(build: &InstalledBuild) -> Option<Backend> {
     build.build.backend.is_cuda().then_some(build.build.backend)
 }
 
-/// The runtime library names to show in a warning: the ones not beside the executable when any are absent,
-/// otherwise the full expected list for that CUDA version.
-fn runtime_files_text(build: &InstalledBuild, major: u32) -> String {
-    let expected = cuda_runtime_files(major);
-    let missing = crate::engine_build::missing_runtime_dlls(build, expected);
-    let names: Vec<String> = if missing.is_empty() {
-        expected.iter().map(|n| (*n).to_string()).collect()
-    } else {
-        missing
-    };
-    if names.is_empty() {
-        "CUDA runtime libraries".into()
-    } else {
-        names.join(", ")
-    }
-}
-
-fn no_device_warning_for(build: &InstalledBuild, backend: Backend, listed: &[BackendDevice]) -> Option<Coded> {
+fn warning_for_no_device(build: &InstalledBuild, backend: Backend, listed: &[BackendDevice], after_start: bool) -> Option<Coded> {
     let major = cuda_major(backend)?;
-    if listed.iter().any(|d| d.id.to_ascii_uppercase().starts_with("CUDA")) {
+    if devices::list_has_backend_device(listed, backend) {
         return None;
     }
+    let missing = crate::engine_build::missing_runtime_dlls(build, cuda_runtime_files(major));
+    if missing.is_empty() {
+        return Some(
+            Coded::new(Code::EngineCudaNoDeviceRuntimePresent)
+                .with("version", build.build.version.clone())
+                .with("cuda", major.to_string()),
+        );
+    }
+    let code = if after_start { Code::EngineCudaCpuFallback } else { Code::EngineCudaNoDevice };
     Some(
-        Coded::new(Code::EngineCudaNoDevice)
+        Coded::new(code)
             .with("version", build.build.version.clone())
             .with("cuda", major.to_string())
-            .with("files", runtime_files_text(build, major)),
+            .with("files", missing.join(", ")),
     )
 }
 
@@ -86,7 +78,7 @@ fn no_device_warning_for(build: &InstalledBuild, backend: Backend, listed: &[Bac
 pub fn no_device_warning_from_output(build: &InstalledBuild, devices_text: &str) -> Option<Coded> {
     let backend = effective_cuda_backend(build)?;
     let listed = devices::parse_list_devices(devices_text);
-    no_device_warning_for(build, backend, &listed)
+    warning_for_no_device(build, backend, &listed, false)
 }
 
 /// The warning for a CUDA build whose device list is already known (a cached `--list-devices` answer from a
@@ -94,19 +86,21 @@ pub fn no_device_warning_from_output(build: &InstalledBuild, devices_text: &str)
 pub fn known_no_device_warning(build: &InstalledBuild) -> Option<Coded> {
     let backend = effective_cuda_backend(build)?;
     let listed = devices::known_devices_in(&build.root, &build.server_exe)?;
-    no_device_warning_for(build, backend, &listed)
+    warning_for_no_device(build, backend, &listed, false)
 }
 
-/// The warning for a CUDA build, asking its own `--list-devices` when `probe` is true and no answer is known
-/// yet. Used at import/enable; scan and engine listings call [`known_no_device_warning`] instead.
+/// The warning for a CUDA build, asking its own `--list-devices` when `probe` is true and the remembered
+/// answer is missing or names no device for this backend (an import asks again after runtime files were
+/// added). Scan and engine listings call [`known_no_device_warning`] instead and run nothing.
 pub fn build_no_device_warning(build: &InstalledBuild, probe: bool) -> Option<Coded> {
     let backend = effective_cuda_backend(build)?;
     let listed = match devices::known_devices_in(&build.root, &build.server_exe) {
+        Some(list) if !probe || devices::list_has_backend_device(&list, backend) => list,
+        _ if probe => devices::list_devices_in(backend, &build.root, &build.server_exe).ok()?,
         Some(list) => list,
-        None if probe => devices::list_devices_in(&build.root, &build.server_exe).ok()?,
         None => return None,
     };
-    no_device_warning_for(build, backend, &listed)
+    warning_for_no_device(build, backend, &listed, false)
 }
 
 fn arg_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
@@ -131,75 +125,29 @@ fn arg_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
     found
 }
 
-/// Whether the person asked for the processor on purpose, in which case a CPU run is never warned about.
-fn cpu_chosen(options: &LaunchOptions, args: &[String]) -> bool {
-    if options.force_cpu || options.tuning.devices.as_ref().is_some_and(Devices::is_cpu) {
+/// Whether the person asked for the processor on purpose, so a CPU run is not warned about and no device
+/// probe is needed for it. Reads the launch options themselves: `force_cpu`, `Devices::Cpu`, `gpu_layers = 0`,
+/// and an `-ngl 0` or `--device none` in the extra arguments.
+pub fn cpu_chosen(options: &LaunchOptions) -> bool {
+    if options.force_cpu || options.tuning.devices.as_ref().is_some_and(Devices::is_cpu) || options.gpu_layers == Some(0) {
         return true;
     }
-    if arg_value(args, &["-ngl", "--n-gpu-layers", "--gpu-layers"]).is_some_and(|v| v.trim() == "0") {
+    if arg_value(&options.extra_args, &["-ngl", "--n-gpu-layers", "--gpu-layers"]).is_some_and(|v| v.trim() == "0") {
         return true;
     }
-    arg_value(args, &["--device", "-dev"]).is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    arg_value(&options.extra_args, &["--device", "-dev"]).is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
 }
 
-fn leading_u32(text: &str) -> Option<u32> {
-    let digits: String = text.trim_start().chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
-}
-
-/// Whether the engine's startup log shows that no layer went to the GPU, or that CUDA failed to initialize.
-fn ran_without_gpu(log_text: &str) -> bool {
-    for line in log_text.lines() {
-        let low = line.to_ascii_lowercase();
-        if let Some(at) = low.find("offloaded ") {
-            let rest = &rest_after(&low, at + "offloaded ".len());
-            if leading_u32(rest) == Some(0) && rest.contains("layers") {
-                return true;
-            }
-        }
-        if let Some(at) = low.find("offloading ") {
-            let rest = &rest_after(&low, at + "offloading ".len());
-            if leading_u32(rest) == Some(0) && rest.contains("repeating") {
-                return true;
-            }
-        }
-        for marker in [
-            "ggml_cuda_init: failed",
-            "failed to initialize cuda",
-            "cuda initialization failed",
-            "failed to load cuda backend",
-            "could not initialize cuda",
-            "could not load cuda backend",
-            "no cuda-capable device",
-            "found 0 cuda devices",
-        ] {
-            if low.contains(marker) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn rest_after<'a>(s: &'a str, at: usize) -> &'a str {
-    s.get(at..).unwrap_or("")
-}
-
-/// The warning after a start where CUDA was requested but the model loaded no layers on the GPU and ran on
-/// the CPU. Silent for non-CUDA builds, an explicit CPU choice, a real offload (full or partial), or a log
-/// with no reliable evidence.
-pub fn cpu_fallback_warning(build: &InstalledBuild, options: &LaunchOptions, args: &[String], log_text: &str) -> Option<Coded> {
-    let backend = effective_cuda_backend(build)?;
-    let major = cuda_major(backend)?;
-    if cpu_chosen(options, args) || !ran_without_gpu(log_text) {
+/// The warning after a start where CUDA was requested but the build's remembered device list names no CUDA
+/// device and the person did not choose the CPU. Silent for non-CUDA builds, an explicit CPU choice, a
+/// device list with a CUDA device, or an unknown device list.
+pub fn cpu_fallback_warning(build: &InstalledBuild, options: &LaunchOptions) -> Option<Coded> {
+    if cpu_chosen(options) {
         return None;
     }
-    Some(
-        Coded::new(Code::EngineCudaCpuFallback)
-            .with("version", build.build.version.clone())
-            .with("cuda", major.to_string())
-            .with("files", runtime_files_text(build, major)),
-    )
+    let backend = effective_cuda_backend(build)?;
+    let listed = devices::known_devices_in(&build.root, &build.server_exe)?;
+    warning_for_no_device(build, backend, &listed, true)
 }
 
 #[cfg(test)]
@@ -228,6 +176,16 @@ mod tests {
         }
     }
 
+    fn runtime_files(dir: &Path, major: u32) {
+        for name in cuda_runtime_files(major) {
+            write(&dir.join(name), b"dll");
+        }
+    }
+
+    fn cuda_device() -> BackendDevice {
+        BackendDevice { id: "CUDA0".into(), name: "NVIDIA GeForce RTX 5070 Ti".into() }
+    }
+
     #[test]
     fn a_cuda_build_with_no_listed_device_warns_and_a_present_device_is_silent() {
         let t = tempfile::tempdir().unwrap();
@@ -239,14 +197,15 @@ mod tests {
         let w = no_device_warning_from_output(&b, empty).expect("a CUDA build with no CUDA device warns");
         assert_eq!(w.code, Code::EngineCudaNoDevice);
         let en = w.english();
-        assert!(en.contains("cudart64_13.dll") && en.contains("CUDA 13") && en.contains("cudart archive"), "{en}");
+        let first = cuda_runtime_files(13)[0];
+        assert!(en.contains(first) && en.contains("CUDA 13") && en.contains("cudart archive"), "{en}");
         assert!(no_device_warning_from_output(&b, present).is_none());
 
         // An old record that says CUDA 12 still shows the CUDA 13 runtime files the binary needs.
         let old = build(t.path(), Backend::Cuda12);
         let w = no_device_warning_from_output(&old, empty).expect("a CUDA record still warns");
         assert_eq!(w.params["cuda"], "13");
-        assert!(w.english().contains("cudart64_13.dll"), "{}", w.english());
+        assert!(w.english().contains(first), "{}", w.english());
 
         // A Vulkan or CPU build is not warned about as a CUDA fallback.
         let plain = tempfile::tempdir().unwrap();
@@ -255,33 +214,92 @@ mod tests {
     }
 
     #[test]
+    fn all_runtime_files_present_says_to_check_the_driver_instead_of_blaming_files() {
+        let t = tempfile::tempdir().unwrap();
+        let b = build(t.path(), Backend::Cuda13);
+        write(&t.path().join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00");
+        runtime_files(t.path(), 13);
+        let empty = "Available devices:\n";
+        let w = no_device_warning_from_output(&b, empty).expect("no device still warns");
+        assert_eq!(w.code, Code::EngineCudaNoDeviceRuntimePresent);
+        let en = w.english();
+        assert!(en.contains("runtime files are present") && en.contains("NVIDIA driver"), "{en}");
+        assert!(!en.contains("probably missing"), "no missing-file blame: {en}");
+
+        // The after-start notice uses the same present-files wording when the remembered list is empty.
+        write(&b.server_exe, b"exe");
+        devices::remember_devices_answer(t.path(), &b.server_exe, Vec::new());
+        let w = cpu_fallback_warning(&b, &LaunchOptions::default()).expect("no device at start warns");
+        assert_eq!(w.code, Code::EngineCudaNoDeviceRuntimePresent);
+        assert!(w.english().contains("NVIDIA driver"), "{}", w.english());
+    }
+
+    #[test]
     fn cpu_fallback_warns_only_when_gpu_use_was_asked_for_and_not_chosen_as_cpu() {
         let t = tempfile::tempdir().unwrap();
         let b = build(t.path(), Backend::Cuda13);
         write(&t.path().join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00");
+        write(&b.server_exe, b"exe");
+        devices::remember_devices_answer(t.path(), &b.server_exe, Vec::new());
         let opts = LaunchOptions::default();
-        let args = vec!["-ngl".to_string(), "99".to_string()];
-        let log0 = "load_tensors: offloaded 0/32 layers to GPU\n";
-        let w = cpu_fallback_warning(&b, &opts, &args, log0).expect("GPU requested but 0 layers loaded warns");
+        let first = cuda_runtime_files(13)[0];
+        let w = cpu_fallback_warning(&b, &opts).expect("known empty CUDA device list warns after a GPU start");
         assert_eq!(w.code, Code::EngineCudaCpuFallback);
-        assert!(w.english().contains("cudart64_13.dll") && w.english().contains("running on the CPU"), "{}", w.english());
+        assert!(w.english().contains(first) && w.english().contains("running on the CPU"), "{}", w.english());
 
-        // Partial or full offload is use of the GPU, and an explicit CPU choice must stay silent.
-        assert!(cpu_fallback_warning(&b, &opts, &args, "load_tensors: offloaded 16/32 layers to GPU\n").is_none());
-        assert!(cpu_fallback_warning(&b, &opts, &args, "load_tensors: offloaded 32/32 layers to GPU\n").is_none());
+        // A listed CUDA device is silent, and so is an unknown device list.
+        devices::remember_devices_answer(t.path(), &b.server_exe, vec![cuda_device()]);
+        assert!(cpu_fallback_warning(&b, &opts).is_none());
+        let unknown = tempfile::tempdir().unwrap();
+        let u = build(unknown.path(), Backend::Cuda13);
+        write(&unknown.path().join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00");
+        assert!(cpu_fallback_warning(&u, &opts).is_none());
+
+        // Explicit CPU choices stay silent: force_cpu, Devices::Cpu, gpu_layers = 0, and extra arguments.
+        devices::remember_devices_answer(t.path(), &b.server_exe, Vec::new());
         let force_cpu = LaunchOptions { force_cpu: true, ..Default::default() };
-        assert!(cpu_fallback_warning(&b, &force_cpu, &args, log0).is_none());
+        assert!(cpu_fallback_warning(&b, &force_cpu).is_none());
         let cpu_devices = LaunchOptions { tuning: crate::types::Tuning { devices: Some(Devices::Cpu), ..Default::default() }, ..Default::default() };
-        assert!(cpu_fallback_warning(&b, &cpu_devices, &args, log0).is_none());
-        let cpu_args = vec!["-ngl".to_string(), "0".to_string()];
-        assert!(cpu_fallback_warning(&b, &opts, &cpu_args, log0).is_none());
-        let dev_none = vec!["--device".to_string(), "none".to_string()];
-        assert!(cpu_fallback_warning(&b, &opts, &dev_none, log0).is_none());
-        // A non-CUDA build and a log with no placement evidence are silent too.
+        assert!(cpu_fallback_warning(&b, &cpu_devices).is_none());
+        let zero_layers = LaunchOptions { gpu_layers: Some(0), ..Default::default() };
+        assert!(cpu_fallback_warning(&b, &zero_layers).is_none());
+        for args in [
+            vec!["-ngl".to_string(), "0".to_string()],
+            vec!["-ngl=0".to_string()],
+            vec!["--device".to_string(), "none".to_string()],
+            vec!["--device=none".to_string()],
+        ] {
+            let cpu_args = LaunchOptions { extra_args: args, ..Default::default() };
+            assert!(cpu_chosen(&cpu_args));
+            assert!(cpu_fallback_warning(&b, &cpu_args).is_none());
+        }
+        // A non-CUDA build is silent too.
         let plain = tempfile::tempdir().unwrap();
-        assert!(cpu_fallback_warning(&build(plain.path(), Backend::Vulkan), &opts, &args, log0).is_none());
-        assert!(cpu_fallback_warning(&b, &opts, &args, "nothing about placement\n").is_none());
-        // A CUDA initialization failure line is enough without an offload count.
-        assert!(cpu_fallback_warning(&b, &opts, &args, "ggml_cuda_init: failed to initialize CUDA\n").is_some());
+        assert!(cpu_fallback_warning(&build(plain.path(), Backend::Vulkan), &opts).is_none());
+    }
+
+    #[test]
+    fn an_empty_remembered_list_reasks_and_the_warning_clears_when_a_cuda_device_appears() {
+        let t = tempfile::tempdir().unwrap();
+        let b = build(t.path(), Backend::Cuda13);
+        write(&t.path().join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00");
+        write(&b.server_exe, b"exe");
+        devices::remember_devices_answer(t.path(), &b.server_exe, Vec::new());
+        assert!(known_no_device_warning(&b).is_some(), "empty remembered list warns before the fix");
+
+        // Add the runtime files beside the executable; its own metadata does not change.
+        runtime_files(t.path(), 13);
+        let calls = std::cell::Cell::new(0);
+        let listed = devices::cached_or_probe(Backend::Cuda13, t.path(), &b.server_exe, || {
+            calls.set(calls.get() + 1);
+            Ok(vec![cuda_device()])
+        })
+        .expect("the next start asks again");
+        assert_eq!(calls.get(), 1, "the empty remembered list is not reused");
+        assert_eq!(listed[0].id, "CUDA0");
+        assert!(known_no_device_warning(&b).is_none(), "saved CUDA0 clears the warning");
+        assert!(cpu_fallback_warning(&b, &LaunchOptions::default()).is_none(), "and the start notice");
+        let again = devices::cached_or_probe(Backend::Cuda13, t.path(), &b.server_exe, || panic!("CUDA0 is remembered")).unwrap();
+        assert_eq!(again[0].id, "CUDA0");
     }
 }

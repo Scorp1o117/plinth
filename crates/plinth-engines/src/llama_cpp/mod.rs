@@ -441,6 +441,11 @@ impl LlamaCppAdapter {
         use crate::multigpu::{self, Help, Policy, Route};
         let backend = build.build.backend;
         let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
+        // An explicit CPU choice runs no `--help`/`--list-devices` probe at all: it uses no graphics card.
+        if gpu_warning::cpu_chosen(opts) {
+            let user = multigpu::user_device_args(&opts.extra_args);
+            return GpuPlan::cpu(requested, Supported::Unknown).with_user_args(hw, &user);
+        }
         let (cards, _) = hw.launch_gpus(&requested, backend.gpu_vendor(), backend == Backend::Cpu || opts.force_cpu, false);
         let help = if mode == ProbeMode::Start { multigpu::read_help_in(&build.root, &build.server_exe) } else { multigpu::known_help_in(&build.root, &build.server_exe) };
         let answered = help.as_ref();
