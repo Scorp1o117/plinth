@@ -272,6 +272,10 @@ codes! {
     // definition resolves does not hold the content its `model.sha256` records, so nothing is started
     // and nothing is rewritten. Both digests are shown, so a person can see which file changed.
     InstanceModelMismatch = "instance_model_mismatch" ["path", "expected", "found"] Text;
+    // A saved instance of an engine that has no instance launch bridge in this release (for
+    // example Strata or NInfer): the saved record is kept and the model can still start normally
+    // from the workbench's direct path.
+    InstanceEngineUnavailable = "instance_engine_unavailable" ["engine"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;
