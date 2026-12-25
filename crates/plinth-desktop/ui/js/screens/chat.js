@@ -239,6 +239,9 @@ const CANCELLED_AFTER_UNCERTAIN = 'chat.byok_cancelled_after_uncertain';
 const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
 let parked = null;
 let parkedEpoch = 0;
+// Identifies a conservative possible-send warning carried out of a busy destroy.
+// It holds only the same-target identity binding, never the submitted text, ticket or reply.
+let handoffWarning = null;
 // Page-local, in-memory only explicit-Review intent counter. Allocated once per
 // valid Review before its first await; never sent to the host, persisted or clocked.
 let reviewSeq = 0;
@@ -250,6 +253,8 @@ let summaryCheck = null;
 function dropParked(redraw = false) {
   parked = null;
   parkedEpoch++;
+  handoffWarning = null;
+  if (external.handoffWarning) delete external.handoffWarning;
   summaryProtected = null;
   summaryCheck = null;
   if (summaryReplace) {
@@ -285,17 +290,63 @@ function forgetTurn() {
 export function destroy() {
   summaryReplace = null;
   summaryCheck = null;
+  let handoff = null;
   // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
-  // or unknown outcome also keeps its warning across navigation.
+  // or unknown outcome also keeps its warning across navigation. A busy destroy keeps
+  // only that conservative warning (never the submitted text as an unsent draft).
   if (target.state.kind === 'verified') {
-    parked = !external.busy && external.text ? {
-      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-      status: cautionStatus(external.status),
-      ...(hasPriorUncertain(external) ? { priorUncertain: true } : {}),
-    } : null;
+    const state = target.state;
+    const prior = hasPriorUncertain(external);
+    const busy = external.busy === true;
+    const possibleSent = busy && !!external.id;
+    // A ticketless retry after an earlier uncertain outcome is definitely not sent,
+    // but it must still carry the earlier conservative reminder across navigation.
+    const priorOnly = busy && !external.id && prior;
+    const keep = possibleSent || priorOnly || (!busy && (external.text || cautionStatus(external.status) || prior));
+    if (keep) {
+      handoff = possibleSent
+        ? (handoffWarning = {})
+        : (external.handoffWarning && external.handoffWarning === handoffWarning ? external.handoffWarning : null);
+      parked = {
+        keyRef: state.keyRef, baseUrl: state.baseUrl, model: state.model,
+        text: possibleSent || priorOnly ? '' : external.text,
+        status: possibleSent ? 'chat.turn_stopped' : priorOnly ? null : cautionStatus(external.status),
+        ...(prior ? { priorUncertain: true } : {}),
+        ...(handoff ? { handoff } : {}),
+      };
+    } else {
+      parked = null;
+    }
     parkedEpoch++;
   }
-  forgetTurn();
+  const canceling = forgetTurn();
+  if (handoff && canceling) {
+    void canceling.then((handed) => {
+      if (handoffWarning !== handoff || handed !== false) return;
+      // A pre-handoff cancel proves this attempt was not sent: clear only its warning.
+      if (parked?.handoff === handoff) {
+        const prior = parked.priorUncertain === true;
+        if (parked.text) {
+          parked.status = prior ? CANCELLED_AFTER_UNCERTAIN : null;
+          delete parked.handoff;
+        } else if (prior) {
+          parked.status = CANCELLED_AFTER_UNCERTAIN;
+          delete parked.handoff;
+        } else {
+          parked = null;
+          parkedEpoch++;
+        }
+      }
+      if (external.handoffWarning === handoff) {
+        external.status = external.priorUncertain === true ? CANCELLED_AFTER_UNCERTAIN : null;
+        delete external.handoffWarning;
+        updateTurnStatusOnly();
+      }
+      if (handoffWarning === handoff) handoffWarning = null;
+    }).catch(() => {
+      // A rejected cancel cannot prove pre-handoff; keep the conservative warning.
+    });
+  }
   if (!local()) el()?.replaceChildren?.();
   target.local();
 }
@@ -387,6 +438,7 @@ async function reviewTurn() {
     settleReviewNotSent(draftText, prior);
     return;
   }
+  handoffWarning = null;
   const job = external = {
     text: draftText,
     busy: true,
@@ -969,11 +1021,16 @@ export const actions = {
     if (external !== cleared) return;
     if (parkedEpoch === revision) {
       if (sameParked(target.state, draft)) {
+        const handoff = draft.handoff && draft.handoff === handoffWarning ? draft.handoff : null;
         external.text = draft.text;
         byokRounds.editDraft(external.text);
         if (draft.status) external.status = draft.status;
         if (draft.priorUncertain) external.priorUncertain = true;
         dropParked();
+        if (handoff) {
+          handoffWarning = handoff;
+          external.handoffWarning = handoff;
+        }
       } else if (target.state.kind === 'verified') {
         // No parked draft survived to this target (including an explicit return to
         // local chat). Keep byokRounds.draft in step with the visible external draft

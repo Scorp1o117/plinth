@@ -438,3 +438,167 @@ for (const lang of ['en', 'zh-CN']) {
     await runScenario(lang, 'old-success-after-stop-receipt');
   });
 }
+
+function makeTrackedDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+for (const oldMode of ['resolve', 'reject']) {
+  for (const oldTiming of ['during-new-confirmation', 'after-new-reply']) {
+    test(`Delayed old review ${oldMode} ${oldTiming}: old callback cannot replace new reply, next-round history or draft`, async () => {
+      const context = `${oldMode}/${oldTiming}`;
+      const nextDraft = 'NEXT-ROUND-DRAFT-MUST-SURVIVE';
+      resetFixture();
+      const state = createPostFinishHandler();
+      const oldDeferred = makeTrackedDeferred();
+      const newDeferred = makeTrackedDeferred();
+      const baseHandler = state.handler;
+      const handler = async (cmd, req) => {
+        if (cmd === 'byok_review_turn') {
+          state.reviews.push(req.id);
+          if (req.id === 'ticket-1') return oldDeferred.promise;
+          if (req.id === 'ticket-2') return newDeferred.promise;
+          throw new Error(`unexpected review ticket ${req.id}`);
+        }
+        return baseHandler(cmd, req);
+      };
+      const active = await openPreview('en', handler);
+
+      // Old explicit confirmation is still pending when the host has handed it off.
+      typeInBox(active, oldDraft);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.versions, ['opaque-version-1'], `${context}: one version read for old confirmation`);
+      assert.equal(state.prepared.length, 1);
+      assert.equal(state.prepared[0].ticket, 'ticket-1');
+      assert.equal(state.prepared[0].text, oldDraft);
+      assert.deepEqual(state.reviews, ['ticket-1']);
+      assert.equal(active.html.includes(en['chat.turn_wait']), true);
+
+      // Same page and same target: page Stop after handoff, then explicit fresh resend.
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-1'], `${context}: Stop cancels old ticket`);
+      assert.equal(typeof state.cancelControls['ticket-1']?.resolve, 'function');
+      const callsBeforeStopReceipt = calls.length;
+      state.cancelControls['ticket-1'].resolve(true);
+      await flush();
+      assert.equal(calls.length, callsBeforeStopReceipt, `${context}: stop receipt makes no bridge calls`);
+      assert.equal(active.html.includes(en['chat.turn_stopped']), true);
+      assert.equal(active.box.value, oldDraft);
+
+      typeInBox(active, finalDraft);
+      assert.equal(active.box.value, finalDraft);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${context}: explicit resend reads fresh version only`);
+      assert.equal(state.prepared.length, 2);
+      assert.equal(state.prepared[1].ticket, 'ticket-2');
+      assert.equal(state.prepared[1].text, finalDraft);
+      assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+      assert.deepEqual(state.cancels, ['ticket-1']);
+      assert.equal(active.html.includes(en['chat.turn_wait']), true);
+      assert.equal(active.box.value, finalDraft);
+
+      const settleOld = async () => {
+        const observed = oldDeferred.promise.then(() => 'resolve', () => 'reject');
+        if (oldMode === 'resolve') oldDeferred.resolve(oldSuccessAnswer);
+        else oldDeferred.reject('byok_request_failed');
+        assert.equal(await observed, oldMode, `${context}: old deferred callback actually settled and observed`);
+        await flush();
+      };
+      const settleNew = async () => {
+        const observed = newDeferred.promise.then(() => 'resolve', () => 'reject');
+        newDeferred.resolve(newAnswer);
+        assert.equal(await observed, 'resolve', `${context}: new deferred reply actually settled and observed`);
+        await flush();
+      };
+      const assertNoThirdCalls = async () => {
+        const callsAfterReply = calls.length;
+        await flush(12);
+        assert.equal(calls.length, callsAfterReply, `${context}: no automatic third call after old/new callbacks`);
+        assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${context}: no third version read`);
+        assert.equal(state.prepared.length, 2, `${context}: no third prepare`);
+        assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2'], `${context}: no third review`);
+        assert.deepEqual(state.cancels, ['ticket-1'], `${context}: no third cancel`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_get_turn_version').length, 2);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_review_turn').length, 2);
+        assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false, `${context}: no chat_send`);
+        noSendOrSettings();
+      };
+
+      if (oldTiming === 'during-new-confirmation') {
+        const pendingBox = active.box;
+        const callsBeforeOld = calls.length;
+        await settleOld();
+        assert.equal(calls.length, callsBeforeOld, `${context}: delayed old callback makes no bridge calls during new confirmation`);
+        assert.equal(active.box, pendingBox, `${context}: delayed old callback does not replace pending box`);
+        assert.equal(active.html.includes(en['chat.turn_wait']), true, `${context}: new confirmation remains pending`);
+        assert.equal(active.html.includes(en['chat.turn_failed']), false, `${context}: old failure does not replace pending status`);
+        assert.equal(active.html.includes(oldSuccessAnswer), false, `${context}: old success does not surface while new confirmation pending`);
+        assert.equal(active.box.value, finalDraft, `${context}: new draft survives old callback while pending`);
+        assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2']);
+        assert.equal(state.prepared.length, 2);
+        assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+
+        await settleNew();
+        assert.equal(active.html.includes(newAnswer), true, `${context}: new reply displayed after old callback`);
+        assert.equal(active.html.includes(oldSuccessAnswer), false, `${context}: old success absent after new reply`);
+        assert.equal(active.html.includes(en['chat.turn_failed']), false, `${context}: old failure status absent after new reply`);
+        assert.equal(active.html.includes(en['chat.turn_reply']), true, `${context}: new reply status shown after old callback`);
+        assert.equal(active.html.includes(en['chat.turn_stopped']), false, `${context}: stopped warning cleared by new reply`);
+        assert.equal(active.box.value, '', `${context}: completed new round clears consumed draft`);
+        typeInBox(active, nextDraft);
+        assert.equal(active.box.value, nextDraft);
+      } else {
+        await settleNew();
+        assert.equal(active.html.includes(newAnswer), true, `${context}: new reply displayed before old callback`);
+        assert.equal(active.html.includes(en['chat.turn_reply']), true, `${context}: new reply status shown before old callback`);
+        assert.equal(active.html.includes(en['chat.turn_stopped']), false, `${context}: stopped warning cleared before old callback`);
+        assert.equal(active.box.value, '', `${context}: completed new round clears consumed draft`);
+        typeInBox(active, nextDraft);
+        assert.equal(active.box.value, nextDraft);
+
+        const replyBox = active.box;
+        const callsBeforeOld = calls.length;
+        await settleOld();
+        assert.equal(calls.length, callsBeforeOld, `${context}: delayed old callback makes no bridge calls after new reply`);
+        assert.equal(active.box, replyBox, `${context}: delayed old callback does not replace reply box`);
+        assert.equal(active.html.includes(newAnswer), true, `${context}: old callback cannot replace new answer`);
+        assert.equal(active.html.includes(oldSuccessAnswer), false, `${context}: old success cannot surface after new reply`);
+        assert.equal(active.html.includes(en['chat.turn_failed']), false, `${context}: old failure status cannot replace new reply`);
+        assert.equal(active.html.includes(en['chat.turn_reply']), true, `${context}: new reply status preserved`);
+        assert.equal(active.html.includes(en['chat.turn_stopped']), false, `${context}: stopped warning remains cleared after old callback`);
+        assert.equal(active.box.value, nextDraft, `${context}: delayed old callback cannot alter new draft`);
+        assert.equal(active.html.includes(oldDraft), false, `${context}: old draft absent from new reply`);
+        assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2']);
+        assert.equal(state.prepared.length, 2);
+        assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+      }
+
+      // Next-round selectable history must be exactly the completed new round, never old callback data.
+      assert.equal(active.box.value, nextDraft);
+      assert.ok(active.checkbox, `${context}: previous-round checkbox is available for next round`);
+      active.checkbox.checked = true;
+      active.checkbox.dispatchEvent(new Event('change'));
+      const selectedPreview = previewText(active);
+      assert.equal(selectedPreview,
+        `Previous round (selected Q&A)\nUser:\n${finalDraft}\nAssistant:\n${newAnswer}\nCurrent message (round 2):\n${nextDraft}`,
+        `${context}: next-round selectable history is the new round plus new draft`);
+      assert.equal(selectedPreview.includes(oldDraft), false, `${context}: old draft excluded from next-round history`);
+      assert.equal(selectedPreview.includes(oldSuccessAnswer), false, `${context}: old answer excluded from next-round history`);
+      assert.equal(selectedPreview.includes(localDraft), false, `${context}: local draft excluded from next-round history`);
+      assert.equal(selectedPreview.includes(localHistory.content), false, `${context}: local history excluded from next-round history`);
+      assert.equal(selectedPreview.includes('\r'), false, `${context}: preview contains LF only`);
+      assert.equal(active.box.value, nextDraft, `${context}: next-round draft remains intact after history selection`);
+
+      await assertNoThirdCalls();
+      assert.equal(chat.draftText(), localDraft);
+      assert.deepEqual(S.chat.messages, [localHistory]);
+    });
+  }
+}

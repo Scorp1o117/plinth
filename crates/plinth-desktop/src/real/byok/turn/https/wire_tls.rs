@@ -1064,6 +1064,329 @@ fn edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_po
 }
 
 #[test]
+fn post_handoff_cancel_delayed_first_response_then_explicit_reconfirm_sends_only_new_post() {
+    fn classify_io(result: std::io::Result<()>) -> (&'static str, Option<ErrorKind>) {
+        match result {
+            Ok(()) => ("ok", None),
+            Err(error) => {
+                let kind = error.kind();
+                if matches!(
+                    kind,
+                    ErrorKind::BrokenPipe
+                        | ErrorKind::ConnectionReset
+                        | ErrorKind::ConnectionAborted
+                        | ErrorKind::UnexpectedEof
+                        | ErrorKind::WriteZero
+                        | ErrorKind::NotConnected
+                ) {
+                    ("closed", Some(kind))
+                } else {
+                    ("unexpected", Some(kind))
+                }
+            }
+        }
+    }
+
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/post-handoff-cancel-delayed").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let first = edited_lf_unicode_summary();
+    let edited = reconfirmed_lf_unicode_summary();
+    assert_ne!(first, edited, "second attempt must carry a genuinely changed body");
+    let expected_first_units = Arc::new(edited_lf_unicode_confirmation(addr));
+    let expected_second_units = Arc::new(reconfirmed_lf_unicode_confirmation(addr));
+    let expected_first_display = String::from_utf16(expected_first_units.as_slice()).unwrap();
+    let expected_second_display = String::from_utf16(expected_second_units.as_slice()).unwrap();
+    assert_ne!(expected_first_display, expected_second_display);
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let presented = Arc::new(AtomicUsize::new(0));
+    let confirmations = Arc::new(Mutex::new(Vec::<String>::new()));
+    let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+    let (second_confirm_entered_tx, second_confirm_entered_rx) = std::sync::mpsc::channel::<()>();
+    let (allow_second_confirm_tx, allow_second_confirm_rx) = std::sync::mpsc::channel::<()>();
+    let allow_second_confirm_rx = Arc::new(Mutex::new(allow_second_confirm_rx));
+    let expected_first_presenter = expected_first_units.clone();
+    let expected_second_presenter = expected_second_units.clone();
+    let presented_presenter = presented.clone();
+    let confirmations_presenter = confirmations.clone();
+    let events_presenter = events.clone();
+    let host = Arc::new(HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        let expected_first = expected_first_presenter.clone();
+        let expected_second = expected_second_presenter.clone();
+        let presented = presented_presenter.clone();
+        let confirmations = confirmations_presenter.clone();
+        let events = events_presenter.clone();
+        let confirm_entered = second_confirm_entered_tx.clone();
+        let allow_confirm = allow_second_confirm_rx.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let is_first = doc.units.as_slice() == expected_first.as_slice();
+            let is_second = doc.units.as_slice() == expected_second.as_slice();
+            assert!(is_first || is_second, "confirmation snapshot must match first or edited text");
+            assert!(!(is_first && is_second), "first and edited confirmation snapshots must stay distinct");
+            if is_second {
+                if confirm_entered.send(()).is_err() {
+                    return None;
+                }
+                if allow_confirm.lock().unwrap().recv_timeout(TIMEOUT).is_err() {
+                    return None;
+                }
+            }
+            confirmations.lock().unwrap().push(String::from_utf16(&doc.units).unwrap());
+            presented.fetch_add(1, Ordering::SeqCst);
+            events.lock().unwrap().push(if is_first { "confirm-first" } else { "confirm-second" });
+            Some(doc.units.clone())
+        })
+    }));
+
+    let (first_request_read_tx, first_request_read_rx) = std::sync::mpsc::channel::<()>();
+    let (release_first_response_tx, release_first_response_rx) = std::sync::mpsc::channel::<()>();
+    let (first_write_done_tx, first_write_done_rx) = std::sync::mpsc::channel::<()>();
+    let (second_request_read_tx, second_request_read_rx) = std::sync::mpsc::channel::<()>();
+    let (release_second_response_tx, release_second_response_rx) = std::sync::mpsc::channel::<()>();
+    let (second_write_done_tx, second_write_done_rx) = std::sync::mpsc::channel::<()>();
+    let (review1_done_tx, review1_done_rx) = std::sync::mpsc::channel::<()>();
+    let (review2_done_tx, review2_done_rx) = std::sync::mpsc::channel::<()>();
+    let first_counts = Arc::new(Counts::default());
+    let second_counts = Arc::new(Counts::default());
+    let wait_done = Duration::from_secs(10);
+
+    let v1 = host.slot_version(&owner).unwrap();
+    host.stage_expected(
+        &owner,
+        Draft { key_ref: profile.key_ref.clone(), text: first.clone(), expected_version: Some(v1.clone()) },
+        "ticket-first".into(),
+    ).unwrap();
+
+    std::thread::scope(|scope| {
+        let host_review1 = host.clone();
+        let owner_review1 = owner.clone();
+        let ca_review1 = ca.clone();
+        let review1_done = review1_done_tx;
+        let review1 = scope.spawn(move || {
+            super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca_review1)));
+            let result = host_review1.review(&owner_review1, "ticket-first");
+            let _ = review1_done.send(());
+            result
+        });
+
+        let first_text = first.clone();
+        let server_cfg1 = cfg.clone();
+        let server_listener1 = &listener;
+        let server_counts1 = first_counts.clone();
+        let server_events1 = events.clone();
+        let server1 = scope.spawn(move || -> (&'static str, &'static str, Option<ErrorKind>, Option<ErrorKind>) {
+            let (mut tls, size) = receive_one_request(server_listener1, server_cfg1, &first_text, 65536, &server_counts1);
+            assert!(size > 65536);
+            server_events1.lock().unwrap().push("first-request-read");
+            if first_request_read_tx.send(()).is_err() {
+                return ("skipped", "skipped", None, None);
+            }
+            if release_first_response_rx.recv_timeout(TIMEOUT).is_err() {
+                return ("skipped", "skipped", None, None);
+            }
+            let old_reply = r#"{"choices":[{"message":{"role":"assistant","content":"late-first-response-must-not-surface"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{old_reply}",
+                old_reply.len()
+            );
+            // Record the actual write and flush outcomes. Ok only means this old
+            // TLS stream accepted bytes locally; it does not prove delivery. A
+            // closed-connection error only records this old socket failing at
+            // this observation point; it does not prove cancellation caused it.
+            let write_result = tls.write_all(response.as_bytes());
+            let flush_result = tls.flush();
+            drop(tls);
+            let (write_kind, write_err) = classify_io(write_result);
+            let (flush_kind, flush_err) = classify_io(flush_result);
+            server_events1.lock().unwrap().push("late-first-response-attempted");
+            let _ = first_write_done_tx.send(());
+            (write_kind, flush_kind, write_err, flush_err)
+        });
+
+        first_request_read_rx.recv_timeout(wait_done).expect("first TLS POST was not received in time");
+        let handed = host.cancel(&owner, "ticket-first").expect("post-handoff cancel must succeed");
+        assert!(handed, "cancel after handoff must report handed true");
+        events.lock().unwrap().push("cancel-after-handoff-true");
+        // Immediately allow the old endpoint to attempt its response, without
+        // waiting for or joining review1.
+        release_first_response_tx.send(()).expect("first server exited before delayed write release");
+        first_write_done_rx.recv_timeout(wait_done).expect("old delayed response write did not finish");
+        let (write_kind, flush_kind, write_err, flush_err) = server1.join().expect("first TLS server thread panicked");
+        assert!(matches!(write_kind, "ok" | "closed"), "unexpected old response write error kind: {:?}", write_err);
+        assert!(matches!(flush_kind, "ok" | "closed"), "unexpected old response flush error kind: {:?}", flush_err);
+        events.lock().unwrap().push("late-first-write-result-recorded");
+        review1_done_rx.recv_timeout(wait_done).expect("first review did not return after cancel");
+        let first_result = review1.join().expect("first review thread panicked");
+        assert_eq!(first_result, Err("byok_after_handoff"));
+        events.lock().unwrap().push("first-after-handoff");
+        assert_eq!(presented.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(host.review(&owner, "ticket-first"), Err(STALE));
+        assert_eq!(host.cancel(&owner, "ticket-first"), Err(STALE));
+        no_connections(&listener);
+
+        let v2 = host.slot_version(&owner).unwrap();
+        assert_ne!(v1, v2, "post-handoff cancel must advance the slot version");
+        assert_eq!(
+            host.stage_expected(
+                &owner,
+                Draft { key_ref: profile.key_ref.clone(), text: edited.clone(), expected_version: Some(v1.clone()) },
+                "stale-version".into(),
+            ),
+            Err(STALE)
+        );
+        no_connections(&listener);
+        assert_eq!(presented.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.connections.load(Ordering::SeqCst), 0);
+        assert_eq!(second_counts.posts.load(Ordering::SeqCst), 0);
+        host.stage_expected(
+            &owner,
+            Draft { key_ref: profile.key_ref.clone(), text: edited.clone(), expected_version: Some(v2) },
+            "ticket-edited".into(),
+        ).unwrap();
+        events.lock().unwrap().push("edited-staged");
+        assert_eq!(host.review(&owner, "ticket-first"), Err(STALE));
+        assert_eq!(host.cancel(&owner, "ticket-first"), Err(STALE));
+        no_connections(&listener);
+        assert_eq!(presented.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.connections.load(Ordering::SeqCst), 0);
+        assert_eq!(second_counts.posts.load(Ordering::SeqCst), 0);
+
+        let host_review2 = host.clone();
+        let owner_review2 = owner.clone();
+        let ca_review2 = ca.clone();
+        let review2_done = review2_done_tx;
+        let review2 = scope.spawn(move || {
+            super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca_review2)));
+            let result = host_review2.review(&owner_review2, "ticket-edited");
+            let _ = review2_done.send(());
+            result
+        });
+
+        let edited_text = edited.clone();
+        let server_cfg2 = cfg.clone();
+        let server_listener2 = &listener;
+        let server_counts2 = second_counts.clone();
+        let server_events2 = events.clone();
+        let server2 = scope.spawn(move || {
+            let (mut tls, size) = receive_one_request(server_listener2, server_cfg2, &edited_text, 65536, &server_counts2);
+            assert!(size > 65536);
+            server_events2.lock().unwrap().push("second-request-read");
+            if second_request_read_tx.send(()).is_err() {
+                return;
+            }
+            if release_second_response_rx.recv_timeout(TIMEOUT).is_err() {
+                return;
+            }
+            let reply = r#"{"choices":[{"message":{"role":"assistant","content":"second-reconfirmed-ok"}}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                reply.len()
+            );
+            tls.write_all(response.as_bytes()).expect("second response must write");
+            tls.flush().expect("second response must flush");
+            assert!(match tls.read(&mut [0]) {
+                Ok(n) => n == 0,
+                Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+            });
+            drop(tls);
+            server_events2.lock().unwrap().push("second-200");
+            let _ = second_write_done_tx.send(());
+        });
+
+        second_confirm_entered_rx.recv_timeout(wait_done).expect("second confirmation was not presented in time");
+        // Deterministic sync point before the second explicit confirmation is approved:
+        // no second connection/POST may exist yet.
+        assert_eq!(presented.load(Ordering::SeqCst), 1);
+        assert_eq!(confirmations.lock().unwrap().len(), 1);
+        assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.connections.load(Ordering::SeqCst), 0);
+        assert_eq!(second_counts.posts.load(Ordering::SeqCst), 0);
+        no_connections(&listener);
+        events.lock().unwrap().push("second-confirm-waiting");
+        allow_second_confirm_tx.send(()).expect("second confirmation waiter gone");
+        second_request_read_rx.recv_timeout(wait_done).expect("second TLS POST was not received in time");
+        assert_eq!(second_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            first_counts.connections.load(Ordering::SeqCst) + second_counts.connections.load(Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            first_counts.posts.load(Ordering::SeqCst) + second_counts.posts.load(Ordering::SeqCst),
+            2
+        );
+        no_connections(&listener);
+        release_second_response_tx.send(()).expect("second server exited before response release");
+        second_write_done_rx.recv_timeout(wait_done).expect("second response write timed out");
+        server2.join().expect("second TLS server thread panicked");
+        review2_done_rx.recv_timeout(wait_done).expect("second review did not return after response");
+        let second_result = review2.join().expect("second review thread panicked");
+        assert_eq!(second_result, Ok("second-reconfirmed-ok".into()));
+        events.lock().unwrap().push("second-success-returned");
+        assert_eq!(presented.load(Ordering::SeqCst), 2);
+        let confirmed = confirmations.lock().unwrap().clone();
+        assert_eq!(confirmed.len(), 2);
+        assert_eq!(confirmed[0], expected_first_display);
+        assert_eq!(confirmed[1], expected_second_display);
+        assert_ne!(confirmed[0], confirmed[1]);
+        assert_eq!(first_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(first_counts.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.connections.load(Ordering::SeqCst), 1);
+        assert_eq!(second_counts.posts.load(Ordering::SeqCst), 1);
+        assert!(host.review(&owner, "ticket-edited").is_err());
+        assert!(host.cancel(&owner, "ticket-edited").is_err());
+        assert!(host.review(&owner, "ticket-first").is_err());
+        assert!(host.cancel(&owner, "ticket-first").is_err());
+        no_connections(&listener);
+        events.lock().unwrap().push("post-success-replay-rejected");
+
+        assert_eq!(
+            events.lock().unwrap().clone(),
+            vec![
+                "confirm-first",
+                "first-request-read",
+                "cancel-after-handoff-true",
+                "late-first-response-attempted",
+                "late-first-write-result-recorded",
+                "first-after-handoff",
+                "edited-staged",
+                "second-confirm-waiting",
+                "confirm-second",
+                "second-request-read",
+                "second-200",
+                "second-success-returned",
+                "post-success-replay-rejected",
+            ]
+        );
+    });
+}
+
+#[test]
 fn controlled_tls_failures_count_connections_posts_and_never_retry() {
     let (ca, cfg) = super::models::tickets::wire_tls::identity();
     let cfg = Arc::new(cfg);
