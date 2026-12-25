@@ -14,7 +14,7 @@
 
 - It is for the installed Windows desktop version of Plinth. If the app says no usable system credential store is available, or that the key cannot be saved, do not fall back to saving it in a plaintext file.
 - Plinth stores **one** profile: the service address, model ID, and API key are saved together in Windows Credential Manager. Saving again replaces the old profile. The saved key is never shown again; to replace it, enter the full key again.
-- **Saving and checking the target are offline operations**: they do not contact the service, do not use your provider quota, and do not switch your local model. A request is sent only after you choose Send in the Windows confirmation dialog.
+- **Saving and checking the target are offline operations**: they do not contact the service, do not use your provider quota, and do not switch your local model. A BYOK message request to your provider is sent only after you choose Send in the Windows confirmation dialog. Other app features can use the network independently: the first-run welcome check and a manual network check in Settings contact model, engine, and update sources; they do not send your BYOK message or use your provider account.
 - External content is separate from your local conversations: local chat history, attachments, ordinary system messages, and the composer draft are not sent automatically. The one exception is when you explicitly choose **Preview this summary with BYOK** to put that summary into the external message box.
 - A confirmed request is a real model call and **may use your provider quota or cost you money**.
 
@@ -111,7 +111,7 @@
 
 - 适用于已安装的 Windows 桌面版 Plinth。如果应用提示没有可用的系统凭据库或无法保存密钥，请不要改用明文文件保存。
 - Plinth 只保存**一组**配置：服务地址、模型 ID 和 API 密钥一起保存在 Windows 凭据管理器里。再次保存会替换旧配置；已保存的密钥不会显示出来，替换时需重新输入完整密钥。
-- **保存和核对都是离线操作**：不会连接服务、不会消耗服务商额度，也不会切换你正在用的本地模型。只有你在 Windows 确认框中点“发送”，才会真正发出请求。
+- **保存和核对都是离线操作**：不会连接服务、不会消耗服务商额度，也不会切换你正在用的本地模型。只有你在 Windows 确认框中点“发送”，才会真正发出给服务商的 BYOK 消息请求。其他应用功能可能独立使用网络：首次启动欢迎检查以及设置中的手动网络检查会访问模型、引擎和更新来源，它们不会发送你的 BYOK 消息，也不会使用你的服务商账户。
 - 外发内容和你本机的日常对话是分开的：不会自动发送本机聊天记录、附件、系统消息或输入框草稿。唯一例外是你主动点“用这份摘要预览自带 API”，把那段摘要放进外发输入框。
 - 确认发送的请求是真实的模型请求，**可能消耗服务商额度或产生费用**。
 

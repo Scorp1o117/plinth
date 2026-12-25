@@ -3130,10 +3130,11 @@ fn timing_cancel_during_confirmation_completes_before_post_once_without_send() {
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let live_slot: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
     let live_slot_presenter = live_slot.clone();
+    let release_rx = Mutex::new(release_rx);
     let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
         *live_slot_presenter.lock().unwrap() = Some(live);
         let _ = entered_tx.send(());
-        release_rx.recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
         Some(doc.to_vec())
     }));
     host.stage(&owner, turn_draft(&profile), "cancel-first".into()).unwrap();
@@ -3184,9 +3185,10 @@ fn timing_target_change_during_confirmation_fails_before_post_once() {
     let owner = main.owner.clone();
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
     let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], _live: Live| {
         let _ = entered_tx.send(());
-        release_rx.recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
         Some(doc.to_vec())
     }));
     host.stage(&owner, turn_draft(&profile), "target-confirm".into()).unwrap();
