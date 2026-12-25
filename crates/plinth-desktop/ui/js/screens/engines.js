@@ -95,6 +95,9 @@ function engineRows() {
       installPackages(e),
     ].join('');
     const cannotPick = lock || !cur;
+    const warning = e.warning
+      ? `<div class="notice caution eng-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(e.warning))}</p></div></div>`
+      : '';
     return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
       <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${cannotPick ? 'aria-disabled="true"' : ''}>
         <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
@@ -110,6 +113,7 @@ function engineRows() {
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
       ${busy ? installProgress(e) : ''}
+      ${warning}
       ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
     </div>`;
   }).join('') + engineInstallError();
@@ -139,7 +143,10 @@ function foundTestPanel(root) {
     return `<div class="notice" id="found-test" data-state="running" data-stage="${esc(v.stage)}" role="status" aria-live="polite">${ico('loader').replace('class="icon', 'class="icon spin')}<div class="grow"><p class="t-item">${esc(t('studio.found_test_running'))} · <span id="found-elapsed">${esc(t('studio.found_elapsed', { s: raw(v.elapsed_s) }))}</span></p><p class="t-meta">${esc(stage)}</p>${steps}${bar}<p class="t-meta">${esc(t('studio.found_test_note'))}</p></div></div>`;
   }
   if (v.state === 'passed') {
-    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke, 'found-')}</div></div>`;
+    const warning = v.result?.warning
+      ? `<div class="notice caution" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(v.result.warning))}</p></div></div>`
+      : '';
+    return `<div class="notice ok-note" id="found-test" data-state="passed" role="status">${ico('success')}<div class="grow"><p class="t-item">${esc(t('studio.found_passed'))}</p><p class="t-meta">${esc(t('studio.found_passed_note'))}</p>${smokeHtml(v.smoke, 'found-')}</div></div>${warning}`;
   }
   const title = v.smoke?.passed ? t('studio.found_activate_failed') : sampleFailed(v.smoke) ? t('engupd.sample_failed_title') : t('studio.found_failed');
   const why = v.error ? `<p class="t-meta">${esc(msgText(v.error))}</p>` : '';

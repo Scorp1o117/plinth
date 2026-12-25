@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod builds;
 pub mod catalog;
+pub mod gpu_warning;
 pub(crate) mod extra;
 
 use std::collections::BTreeMap;

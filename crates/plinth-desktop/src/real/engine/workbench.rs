@@ -455,6 +455,7 @@ impl Restart {
         let _op = host.operation().await;
         let _library = app.library_switch.lock().await;
         let original = adopted_page_token(&self.ad);
+        let page_build = build.clone();
         if self.stopped_by_user(app) {
             return Ok(Resume::Stopped);
         }
@@ -514,6 +515,15 @@ impl Restart {
         page.started_ms = now_ms();
         page.vram_mb = 0;
         page.ram_mb = proc_mem_mb(page.pid);
+        page.build = report.options.build.clone().or(page_build).or_else(|| page.build.clone());
+        page.runtime_warning = crate::real::runtime_warning::for_running(
+            library.root(),
+            report.spec.engine,
+            page.build.as_ref(),
+            &report.options,
+            &report.spec.args,
+            Some(&report.status.run_dir),
+        );
         // Serialize Stop with the page handoff. A queued Stop sees a stopping
         // page for the verified runner, never a new serving page.
         let cancelled = {
