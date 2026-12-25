@@ -19,7 +19,7 @@
 ### Scope, verification limits and known limits
 
 - This release freeze contains only the ten changes in **#635–#644** and targets **v0.2.3**. **#650 and later unmerged work are not included.**
-- Existing CI evidence on the matching source trees covers the Windows BYOK exact list (**47/47**) and UI Node tests (**1063** on Windows, **1056** on Linux); #644 changed only `docs/byok-chat-guide.md`, so its focused BYOK step was not rerun. Local verification status is recorded separately in the task evidence.
+- The Windows CI focused BYOK list for #643 passed **47/47**, with UI Node tests passing **1063** on Windows and **1056** on Linux at that time; #644 changed only `docs/byok-chat-guide.md`, so its focused BYOK step was filtered out (skipped). The isolated v0.2.3 candidate was separately tested on the workstation: Windows BYOK **47/47** passed with 0 ignored; this is not CI for the release commit.
 - The tests use synthetic credentials, temporary test data, in-memory TLS identities and test-only `127.0.0.1` loopback. No real Windows user profile, system credential store, system trust store, production service or external network was used.
 - Real native desktop window interaction, real model runs, and real external HTTPS/provider calls were **not verified** for this candidate, and this does not claim that the complete multi-round flow has been verified.
 - Packaging, signing, publication, and end-to-end update verification are outside this release-notes candidate.
@@ -43,7 +43,7 @@
 ### 范围、验证局限与已知限制
 
 - 本发布冻结仅包含 **#635–#644** 十项改动，目标版本为 **v0.2.3**。**不包含 #650 及之后未合并的改动。**
-- 既有同树 CI 证据覆盖 Windows BYOK 精确列表（**47/47**）和 UI Node 测试（Windows **1063** 项、Linux **1056** 项）；#644 仅修改 `docs/byok-chat-guide.md`，因此该树未重跑 BYOK 聚焦步骤。本机验证状态另行记录在任务证据中。
+- #643 的 Windows CI 专项 BYOK 精确列表通过 **47/47**，当时的 UI Node 测试为 Windows **1063** 项、Linux **1056** 项；#644 仅修改 `docs/byok-chat-guide.md`，其专项 BYOK 步骤被过滤（跳过）。隔离的 v0.2.3 候选在工作站另行实测 Windows BYOK **47/47**，无忽略；这不是发布提交的 CI。
 - 测试仅使用合成凭据、临时测试数据、内存 TLS 身份和测试专用 `127.0.0.1` 回环。未接触真实 Windows 用户配置、系统凭据库、系统信任库、生产服务或外网。
 - 本候选**未验证**真实原生桌面窗口交互、真实模型运行，也未验证真实外部 HTTPS/服务商调用；不声称完整多轮流程已经验证。
 - 打包、签名、发布与端到端升级验证不在本发布说明候选范围内。
