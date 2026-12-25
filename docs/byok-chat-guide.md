@@ -40,6 +40,7 @@
 - **Plinth cannot confirm the credential state or says the profile changed:** a write may have taken effect even though reading it back was not confirmed. Close and reopen the dialog to check, and confirm Windows Credential Manager is usable; do not submit repeatedly.
 - **Removing the profile:** choosing **Remove** opens a confirmation; after you confirm, the profile and key are removed from this PC's credential manager and conversations are kept. If removal fails, close, reopen, and check rather than assuming it is gone.
 - Once a save is submitted or a removal is confirmed, it may clear an unsent external preview draft, even if the save or removal fails; keep anything you need first. Your local chat draft stays here. It also invalidates an open external preview, so finish or cancel a waiting confirmation first.
+- After you replace a saved profile, the previous check no longer applies. Saving does not automatically check the new target. Return to Chat and select **Preview BYOK target** in local Chat or **Check again** if the external preview is still open. Once the check passes, verify the displayed address and model ID against the new profile.
 
 ### 4. Checking the target offline
 
@@ -138,6 +139,7 @@
 - **提示无法确认凭据状态或配置已更改**：写入可能已经生效、只是读回没确认。请关闭对话框再重新打开核对，检查 Windows 凭据管理器是否可用；不要连续重复提交。
 - **移除配置**：点**移除**后会出现确认框，确认后从本机凭据管理器移除配置和密钥，聊天记录保留。移除失败时也请关闭重开核对，不要直接认定已删除。
 - 提交保存或确认移除后，可能清掉尚未发送的外发预览草稿，即使保存或移除失败也可能清掉；请先保留需要的内容。本地聊天草稿仍保留在本机。它也会让正在显示的外发预览失效，所以操作前请先处理或取消正在等待的确认。
+- 替换已保存的配置后，旧核对结果不再适用，保存也不会自动核对新目标。回到对话页，在本地聊天中点**预览自带 API 目标**，若仍在外发预览中则点**重新核对**。核对通过后，请确认显示的地址和模型 ID 与新配置相符。
 
 ### 4. 离线核对目标
 
