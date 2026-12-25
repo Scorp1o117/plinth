@@ -205,9 +205,9 @@ function syncByokTarget() {
   byokRounds.setTarget(byokTargetKey());
 }
 function roundPreviewHtml(text) {
-  // HTML ignores one LF immediately after a <pre> start tag. Prefix one extra LF
-  // only when the snapshot starts with LF so the visible full text keeps it too.
-  const leadingLf = text.startsWith('\n') ? '\n' : '';
+  // HTML ignores one LF immediately after a <pre> start tag. CR, LF, and CRLF
+  // all normalize to that leading LF, so prefix one extra LF for any of them.
+  const leadingLf = text.startsWith('\n') || text.startsWith('\r') ? '\n' : '';
   return `<pre class="round-preview" id="byok-round-preview-text" role="region" tabindex="0" aria-label="${esc(t('chat.turn_text'))}">${leadingLf}${esc(text)}</pre>`;
 }
 function explainRounds() {

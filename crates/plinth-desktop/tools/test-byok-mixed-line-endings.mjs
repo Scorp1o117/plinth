@@ -529,3 +529,61 @@ test('current_only_preview_preserves_leading_lf_and_consecutive_lf_visible_text'
   assert.equal(calls.some((c) => c.cmd === 'byok_review_turn'), false);
   assert.equal(clickAttempts.every((c) => c.disabledAtClick === false && c.dispatched === true), true);
 });
+
+test('R1 current-only raw draft with leading LF, CR, CRLF, consecutive blank lines, or normal text keeps preview and prepare boundary', async () => {
+  const chat = await import(chatUrl);
+  const { S } = await import(new URL('../ui/js/store.js', import.meta.url).href);
+  const cases = [
+    { label: 'normal text', raw: '普通文本\n第二行' },
+    { label: 'leading LF', raw: '\nLF首行\n尾行' },
+    { label: 'leading CR', raw: '\rCR首行\r尾行' },
+    { label: 'leading CRLF', raw: '\r\nCRLF首行\r\n尾行' },
+    { label: 'consecutive blank lines LF', raw: '\n\n连续空行LF首行' },
+    { label: 'consecutive blank lines CR', raw: '\r\r连续空行CR首行' },
+    { label: 'consecutive blank lines CRLF', raw: '\r\n\r\n连续空行CRLF首行\n尾行' },
+  ];
+  for (const { label, raw } of cases) {
+    resetTestState(chat);
+    S.instance = { state: 'stopped' };
+    S.settings = { chat: {} };
+    S.chat.messages = [{ role: 'system', content: raw, done: true }];
+    assert.equal(raw.trim().length > 0, true, `${label}: fixture reaches raw summary gate`);
+    // Raw ingress: summary m.content reaches previewSummary/previewRound without
+    // being read from textarea.value. Real textarea readback would normalize CR/CRLF
+    // to LF; this fixture intentionally exercises the raw external draft path.
+    await chat.actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await settle();
+    assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], `${label}: only target preview checks ran`);
+    assert.equal(S.chat.messages[0].content, raw, `${label}: raw summary source unchanged before preview`);
+    const previewButton = query('#byok-round-preview');
+    assert.ok(previewButton, `${label}: preview button exists`);
+    assert.equal(previewButton.disabled, false, `${label}: preview button enabled`);
+    assert.equal(previewButton.click(), true, `${label}: explicit preview clicked`);
+    const preview = query('#byok-round-preview-text');
+    assert.ok(preview, `${label}: preview node rendered`);
+    const expectedVisible = normalizeHtmlNewlines(raw);
+    const expectedCompensation = expectedVisible.startsWith('\n') ? '\n' : '';
+    assert.equal(lastRawPreviewInner, expectedCompensation + escHtml(raw), `${label}: raw preview HTML inner`);
+    assert.equal(lastRawPreviewInner.includes(escHtml(raw)), true, `${label}: raw CR/LF bytes retained in HTML after compensation`);
+    assert.equal(preview.textContent, expectedVisible, `${label}: simulated visible preview equals normalized raw snapshot`);
+    assert.equal(preview.textContent.startsWith('\n'), expectedVisible.startsWith('\n'), `${label}: leading newline visibility`);
+    assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], `${label}: preview click sends/prepares nothing`);
+    const reviewButton = query('#byok-review');
+    assert.ok(reviewButton, `${label}: review button exists`);
+    assert.equal(reviewButton.click(), true, `${label}: explicit review clicked`);
+    await settle();
+    assert.deepEqual(calls.map((c) => c.cmd), [
+      'byok_get', 'byok_check_target',
+      'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
+    ], `${label}: exactly one explicit review transaction`);
+    const prepares = callsOf('byok_prepare_turn');
+    assert.equal(prepares.length, 1, `${label}: one prepare call`);
+    assert.deepEqual(Object.keys(prepares[0].req || {}).sort(), ['expectedVersion', 'keyRef', 'text'], `${label}: prepare request fields`);
+    assert.equal(prepares[0].req.keyRef, profile.keyRef, `${label}: prepare keyRef`);
+    assert.equal(prepares[0].req.text, raw, `${label}: prepare text equals raw snapshot`);
+    assert.equal(Buffer.compare(Buffer.from(prepares[0].req.text, 'utf8'), Buffer.from(raw, 'utf8')), 0, `${label}: prepare UTF-8 bytes unchanged`);
+    assert.equal(callsOf('byok_review_turn').length, 1, `${label}: one review`);
+    assert.equal(calls.some((c) => c.cmd === 'chat_send'), false, `${label}: no local chat_send`);
+    assert.equal(S.chat.messages[0].content, raw, `${label}: raw summary source unchanged after prepare/review`);
+  }
+});
