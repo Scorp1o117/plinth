@@ -8,7 +8,7 @@ let strips = [], on = false, open = false, running = false, last = 0;
 function language() {
   frame.querySelectorAll('source, img').forEach(el => {
     const name = el.tagName === 'IMG' ? 'src' : 'srcset';
-    const next = el.getAttribute(name).replace(/workspace-\w+/, isEn() ? 'workspace-en' : 'workspace-zh');
+    const next = el.getAttribute(name).replace(/chat-\w+/, isEn() ? 'chat-en' : 'chat-zh');
     if (el.getAttribute(name) !== next) el.setAttribute(name, next);
   });
 }

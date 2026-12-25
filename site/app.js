@@ -64,8 +64,8 @@ const EN = {
   'engines.more': 'More',
 
   'show.title': 'Open it and go<br>No commands',
-  'show.body': 'Status, video memory, speed and chat share one window. This is a real screenshot of the app.',
-  'show.alt': 'Plinth Studio: the running model, video memory, speed and engine',
+  'show.body': 'Chat right in the app. Each reply shows its time to first token and its speed, with generation controls alongside. This is a real screenshot.',
+  'show.alt': 'The Plinth chat page: two questions and answers, each reply with its time to first token and speed, and generation controls on the right',
 
   'home.title': 'Your data stays<br>on this PC',
   'home.body': 'No telemetry. Only this PC can connect by default, and the source is public on GitHub. Stir the dots on the screen and see if any get out.',
