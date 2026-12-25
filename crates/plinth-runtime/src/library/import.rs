@@ -483,7 +483,17 @@ fn refresh_placement(root: &Path, cas: &mut Cas, target: &ImportTarget, abs: &Pa
         if m.is_file() && m.len() == f.size {
             let digest = match digests::recorded(root, dest) {
                 Some(hash) => hash,
-                None => sha256_file(dest)?.0,
+                None => {
+                    // Capture the version before the read so a file changed during it is never recorded.
+                    let at = digests::stat(dest);
+                    let (hash, _) = sha256_file(dest)?;
+                    if hash == f.sha256 {
+                        if let Some(at) = at {
+                            let _ = digests::record_at(root, dest, &hash, digests::Origin::Import, at);
+                        }
+                    }
+                    hash
+                }
             };
             if digest == f.sha256 {
                 return Ok((ImportPlacement::AlreadyInStore, None));
@@ -3930,5 +3940,265 @@ mod single_group_not_listed_tests {
         without.not_listed_shard_parts = None;
         let v2 = serde_json::to_value(&without).unwrap();
         assert!(v2.get("not_listed_shard_parts").is_none());
+    }
+}
+
+/// Regression coverage for repeated local imports (issue #652), using synthetic bytes in throw-away folders.
+#[cfg(test)]
+mod issue_652_tests {
+    use super::*;
+    use crate::progress::NullSink;
+
+    fn write_model(root: &Path, name: &str, payload: &[u8]) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("weights.gguf"), payload).unwrap();
+    }
+
+    #[test]
+    fn issue_652_refresh_backfills_a_destination_digest_after_the_verifying_full_read() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        let seed = temp.path().join("seed-source").join("Seed").join("seed.gguf");
+        let src = temp.path().join("source").join("Model");
+        let source = src.join("synthetic-Q4_K_M.gguf");
+        fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&seed, &payload).unwrap();
+        fs::write(&source, &payload).unwrap();
+
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(seed.parent().unwrap(), &NullSink).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        assert_eq!(first.files[0].placement, ImportPlacement::AlreadyInStore);
+        let sha256 = first.files[0].sha256.clone();
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        assert_eq!(digests::recorded(lib.root(), &source).as_deref(), Some(sha256.as_str()));
+        assert_eq!(digests::recorded(lib.root(), &destination), None, "the fixture needs a destination cache miss");
+
+        // The miss forces a complete destination read. Once its SHA-256 matches the manifest,
+        // that verified digest must be recorded or every later refresh repeats the complete read.
+        let second = lib.import_folder(&src, &NullSink).unwrap();
+        assert!(second.refreshed);
+        assert_eq!(second.files[0].sha256, sha256);
+        assert_eq!(
+            digests::recorded(lib.root(), &destination).as_deref(),
+            Some(sha256.as_str()),
+            "the matching full destination read was not backfilled",
+        );
+
+        let third = lib.import_folder(&src, &NullSink).unwrap();
+        assert!(third.refreshed);
+        assert_eq!(third.files[0].sha256, sha256);
+        assert_eq!(fs::read(source).unwrap(), payload);
+    }
+
+    #[test]
+    fn issue_652_adding_two_models_does_not_rehash_unchanged_files_on_the_next_import_of_the_same_13() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payloads: Vec<Vec<u8>> = (0..13u8)
+            .map(|i| {
+                let mut bytes = vec![i; 64 * 1024 + usize::from(i) * 13 + 1];
+                bytes[..4].copy_from_slice(&u32::from(i).to_le_bytes());
+                bytes
+            })
+            .collect();
+        let model_name = |i: usize| format!("model-{i:02}");
+        let model_id = |i: usize| format!("local/{}", model_name(i));
+
+        // Seed the throw-away store with the first 11 payloads under another synthetic model, so the
+        // first import of the 11 model files takes the natural "already in store" path: their
+        // destinations are linked but get no digest record yet.
+        let seed_dir = temp.path().join("seed").join("Seed");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::write(seed_dir.join("seed-00.gguf"), &payloads[0]).unwrap();
+        for (i, payload) in payloads.iter().enumerate().take(11).skip(1) {
+            fs::write(seed_dir.join(format!("seed-{i:02}.bin")), payload).unwrap();
+        }
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(&seed_dir, &NullSink).unwrap();
+
+        let root = temp.path().join("source").join("collection");
+        let mut sources = Vec::new();
+        let mut destinations = Vec::new();
+        for i in 0..11 {
+            write_model(&root, &model_name(i), &payloads[i]);
+            sources.push(root.join(model_name(i)).join("weights.gguf"));
+            destinations.push(lib.model_dir("local", &model_name(i), "imported").unwrap().join("weights.gguf"));
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 11);
+        let first = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(first.len(), 11);
+        assert!(first.iter().all(|r| r.files.len() == 1 && r.files[0].placement == ImportPlacement::AlreadyInStore));
+        for dest in &destinations {
+            assert_eq!(digests::recorded(lib.root(), dest), None, "fixture: the destination has no digest record yet");
+            plinth_core::hash::test_hooks::reset_file_hashes(dest);
+        }
+        for source in &sources {
+            plinth_core::hash::test_hooks::reset_file_hashes(source);
+        }
+
+        // Add two models and import all 13. The old destinations had no record, so this pass fully
+        // hashes each once and must keep the digests it verified.
+        for i in 11..13 {
+            write_model(&root, &model_name(i), &payloads[i]);
+            sources.push(root.join(model_name(i)).join("weights.gguf"));
+            destinations.push(lib.model_dir("local", &model_name(i), "imported").unwrap().join("weights.gguf"));
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 13);
+        let grown = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(grown.len(), 13);
+        assert_eq!(grown.iter().filter(|r| r.refreshed).count(), 11);
+        for i in 0..11 {
+            assert_eq!(
+                plinth_core::hash::test_hooks::file_hashes(&destinations[i]),
+                1,
+                "the first pass after the missing record must fully verify model-{i:02} once",
+            );
+            assert_eq!(plinth_core::hash::test_hooks::file_hashes(&sources[i]), 0, "the source digest was already recorded");
+        }
+
+        // Import the same 13 again: every destination now has a valid record, so no unchanged file is read in full.
+        for path in sources.iter().chain(destinations.iter()) {
+            plinth_core::hash::test_hooks::reset_file_hashes(path);
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 13);
+        let again = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(again.len(), 13);
+        assert!(again.iter().all(|r| r.refreshed));
+        for (i, path) in destinations.iter().enumerate() {
+            assert_eq!(
+                plinth_core::hash::test_hooks::file_hashes(path),
+                0,
+                "unchanged destination {i} was fully read again on the second import of the same 13",
+            );
+        }
+        for path in &sources {
+            assert_eq!(plinth_core::hash::test_hooks::file_hashes(path), 0, "unchanged source {} was fully read again", path.display());
+        }
+        for (i, report) in grown.iter().enumerate() {
+            assert_eq!(report.manifest_id, model_id(i));
+            assert_eq!(
+                digests::recorded(lib.root(), &destinations[i]).as_deref(),
+                Some(report.files[0].sha256.as_str()),
+                "the verified destination digest for model-{i:02} was not recorded",
+            );
+        }
+        for (i, payload) in payloads.iter().enumerate() {
+            assert_eq!(&fs::read(&sources[i]).unwrap(), payload);
+            assert_eq!(&fs::read(&destinations[i]).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn issue_652_refresh_does_not_backfill_a_mismatching_destination() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        let seed = temp.path().join("seed-source").join("Seed").join("seed.gguf");
+        let src = temp.path().join("source").join("Model");
+        fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&seed, &payload).unwrap();
+        fs::write(src.join("synthetic-Q4_K_M.gguf"), &payload).unwrap();
+
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(seed.parent().unwrap(), &NullSink).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        assert_eq!(first.files[0].placement, ImportPlacement::AlreadyInStore);
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // This synthetic destination is a hard link to the throw-away CAS blob. Changing it does not
+        // touch any real data; its digest now differs from the target manifest and must not be cached.
+        fs::write(&destination, vec![0x6b; payload.len()]).unwrap();
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+    }
+
+    #[test]
+    fn issue_652_a_changed_or_replaced_destination_is_still_fully_verified() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 128 * 1024 + 17];
+        let src = temp.path().join("source").join("Model");
+        fs::create_dir_all(&src).unwrap();
+        let source = src.join("synthetic-Q4_K_M.gguf");
+        fs::write(&source, &payload).unwrap();
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        let original_time = fs::metadata(&destination).unwrap().modified().unwrap();
+        assert!(digests::recorded(lib.root(), &destination).is_some());
+
+        // Break the hard link with a different file of the same size: the stale record no longer
+        // covers this version, so refresh must read it in full and refuse it.
+        fs::remove_file(&destination).unwrap();
+        fs::write(&destination, vec![0x6b; payload.len()]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&destination)
+            .unwrap()
+            .set_modified(original_time + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        plinth_core::hash::test_hooks::reset_file_hashes(&destination);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&destination), 1, "a changed destination must be fully hashed");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // A replacement with the same size and the old modification time is still another file; the
+        // recorded file identity no longer matches, so it is verified in full too.
+        let other = temp.path().join("replacement.gguf");
+        fs::write(&other, vec![0x6c; payload.len()]).unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(original_time).unwrap();
+        fs::rename(&other, &destination).unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        plinth_core::hash::test_hooks::reset_file_hashes(&destination);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&destination), 1, "a replaced destination must be fully hashed");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // A resized replacement is refused without trusting the old record.
+        fs::write(&destination, vec![0x6d; payload.len() - 1]).unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        assert_eq!(fs::read(&source).unwrap(), payload);
+    }
+
+    #[test]
+    fn issue_652_a_version_changed_after_the_full_read_is_not_backfilled() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let file = temp.path().join("destination.gguf");
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        fs::write(&file, &payload).unwrap();
+        let before = digests::stat(&file).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let (hash, _) = plinth_core::hash::sha256_file(&file).unwrap();
+
+        // Keep the size unchanged but make the post-read version unambiguously different.
+        fs::write(&file, vec![0x6b; payload.len()]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_ne!(digests::stat(&file), Some(before));
+        assert!(digests::record_at(&root, &file, &hash, digests::Origin::Import, before).is_err());
+        assert_eq!(digests::recorded(&root, &file), None);
+        assert!(!digests::cache_path(&root).exists());
     }
 }
