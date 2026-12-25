@@ -54,9 +54,14 @@ const EN = {
   'check.idle': 'Each square is a small piece of the file. None are downloaded yet.',
 
   'engines.title': 'Swap the engine<br>Keep the model',
-  'engines.body': 'Plinth recommends an engine for your graphics card, and you can choose another. After an update it runs a start-up test first. If that fails, you stay on the old version.',
+  'engines.body': 'Plinth recommends an engine for your graphics card, and you can choose another. After an update it runs a start-up test first. If that fails, you stay on the old version. Speech to text, text to speech and image generation are on the way.',
   'engines.alt': 'A new engine slides in from the right and pushes the old one out while the model on top stays put',
   'engines.group': 'Engines',
+  'engines.soon': 'Coming soon',
+  'engines.asr': 'Speech<br>to text',
+  'engines.tts': 'Text<br>to speech',
+  'engines.image': 'Image<br>generation',
+  'engines.more': 'More',
 
   'show.title': 'Open it and go<br>No commands',
   'show.body': 'Status, video memory, speed and chat share one window. This is a real screenshot of the app.',

@@ -99,6 +99,16 @@ header nav{margin-right:-14px}
 .eng svg{width:26px;height:26px;flex:none}
 .eng button:hover{background:#34373a}
 .eng button[aria-pressed=true]{background:var(--w);color:#111}
+/* not available yet: outlines only, never filled like the engines above */
+#engines{padding-top:clamp(72px,7vw,120px);padding-bottom:clamp(72px,7vw,120px)}
+.sec .soon-title{margin-top:24px;font-size:14px;line-height:20px;font-weight:500;color:#a9adb0}
+.soon{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:10px;max-width:430px}
+.soon button{display:flex;flex-direction:column;align-items:center;gap:7px;min-height:88px;padding:13px 2px 9px;border:1.5px dashed #6d7276;border-radius:16px;background:none;color:#b4b8ba;font-size:14px;line-height:1.3;font-weight:500;cursor:pointer;transition:background .3s,color .3s,border-color .3s}
+.soon svg{width:24px;height:24px;flex:none}
+.soon small{display:block;font-size:12px;font-weight:400}
+.soon button:hover{color:#ecece9;border-color:#a9adb0}
+.soon button[aria-pressed=true]{color:#fff;border-color:#ecece9;background:rgba(255,255,255,.07)}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .give{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:30px}
 .give a{display:inline-flex;align-items:center;gap:10px;height:52px;padding:0 28px;border-radius:999px;background:var(--ink);color:#fff;font-weight:700;font-size:16px;text-decoration:none;transition:background .3s}
 .give a:hover{background:#3b3e41}
@@ -200,7 +210,13 @@ footer nav{margin-right:-14px;flex-wrap:wrap}
   .sec.r .s{order:2}
   .sec canvas{height:340px}
   .strips{width:165%}
-  .eng button{padding:0 14px;font-size:16px}
+  .eng button{padding:0 14px;font-size:16px;height:56px}
+  .sec .soon-title{margin-top:18px}
+  .soon{gap:7px;margin-top:8px}
+  .soon button{font-size:13.5px}
+  /* the stack stays on one screen with its buttons */
+  #engines{gap:22px;padding-bottom:56px}
+  #engines canvas{height:300px}
   .dl a{width:100%}
   summary{flex-wrap:wrap;position:relative;padding:18px 36px 18px 0}
   summary b{flex:1 0 100%;font-size:18px}
@@ -217,6 +233,7 @@ footer nav{margin-right:-14px;flex-wrap:wrap}
 @media(max-width:380px){
   .get{padding:0 18px;gap:10px;font-size:16px}
   .get span{font-size:14px}
+  [data-lang=en] .soon button{font-size:12.5px}
 }
 
 /* ---------- without JavaScript nothing is left to explain an empty canvas */
@@ -224,7 +241,7 @@ html:not(.js) .loom{height:auto;display:grid;gap:36px}
 html:not(.js) .loom canvas{display:none}
 html:not(.js) .rowx{position:static;margin:0 var(--pad)}
 html:not(.js) .sec{grid-template-columns:1fr;min-height:0}
-html:not(.js) .rowx button,html:not(.js) .eng button{pointer-events:none}
+html:not(.js) .rowx button,html:not(.js) .eng button,html:not(.js) .soon button{pointer-events:none}
 @media(prefers-reduced-motion:reduce){
   *,::before,::after{transition:none!important;animation:none!important}
   html{scroll-behavior:auto}

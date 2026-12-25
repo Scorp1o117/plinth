@@ -43,5 +43,5 @@ The site in `site/` serves everything itself and carries these third-party files
 | Ko-fi icon | symbol in `site/index.html` | `simple-icons` 16.41.0, CC0 1.0 |
 | Resource Han Rounded, subset | `site/assets/fonts/` | SIL Open Font License 1.1. Text in `site/assets/fonts/OFL.txt` |
 
-The Plinth marks, the engine icons and the chat bubble are Plinth's own. Product names and logos belong to their owners
+The Plinth marks, the engine and coming-soon icons and the chat bubble are Plinth's own. Product names and logos belong to their owners
 and only show that the app or model works with Plinth.
