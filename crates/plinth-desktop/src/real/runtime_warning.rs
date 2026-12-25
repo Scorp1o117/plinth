@@ -38,14 +38,15 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let src = t.path().join("b13132-cuda13.5");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("llama-server.exe"), b"exe").unwrap();
+        let exe_name = builds::server_exe_name();
+        std::fs::write(src.join(&exe_name), b"exe").unwrap();
         std::fs::write(src.join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00cublasLt64_13.dll\x00").unwrap();
         let found = FoundBuild {
             engine: EngineId::LlamaCpp,
             version: "b13132".into(),
             backend: Backend::Cuda13,
             root: src.clone(),
-            server_exe: src.join("llama-server.exe"),
+            server_exe: src.join(exe_name),
             commit: None,
             origin: "test".into(),
             size_bytes: 3,

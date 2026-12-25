@@ -379,7 +379,7 @@ codes! {
     EngineCudaNoDevice = "engine_cuda_no_device" ["version", "cuda", "files"] Text;
     // A CUDA llama.cpp start that was asked to use CUDA but loaded no layers on the GPU and ran on the CPU: a notice only.
     EngineCudaCpuFallback = "engine_cuda_cpu_fallback" ["version", "cuda", "files"] Text;
-    // A CUDA llama.cpp build that reports no CUDA device although all expected runtime files are beside llama-server.exe.
+    // A CUDA llama.cpp build that reports no CUDA device although all expected runtime files are beside the llama-server executable.
     EngineCudaNoDeviceRuntimePresent = "engine_cuda_no_device_runtime_present" ["version", "cuda"] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.

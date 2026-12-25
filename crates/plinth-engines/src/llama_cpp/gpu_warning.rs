@@ -103,39 +103,23 @@ pub fn build_no_device_warning(build: &InstalledBuild, probe: bool) -> Option<Co
     warning_for_no_device(build, backend, &listed, false)
 }
 
-fn arg_value<'a>(args: &'a [String], names: &[&str]) -> Option<&'a str> {
-    let mut found = None;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if names.contains(&arg) {
-            if let Some(value) = args.get(i + 1) {
-                found = Some(value.as_str());
-            }
-            i += 2;
-            continue;
-        }
-        for name in names {
-            if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
-                found = Some(value);
-            }
-        }
-        i += 1;
-    }
-    found
-}
-
-/// Whether the person asked for the processor on purpose, so a CPU run is not warned about and no device
-/// probe is needed for it. Reads the launch options themselves: `force_cpu`, `Devices::Cpu`, `gpu_layers = 0`,
-/// and an `-ngl 0` or `--device none` in the extra arguments.
+/// Whether the person asked for the processor on purpose, so the fallback notice stays silent. This is for the
+/// notice only; it does not decide whether a start probes or plans a device. Reads `force_cpu`, `Devices::Cpu`, the
+/// effective `-ngl`/`--gpu-layers`/`--n-gpu-layers` value (extra arguments win over `gpu_layers`) and `--device none`.
 pub fn cpu_chosen(options: &LaunchOptions) -> bool {
-    if options.force_cpu || options.tuning.devices.as_ref().is_some_and(Devices::is_cpu) || options.gpu_layers == Some(0) {
+    if options.force_cpu || options.tuning.devices.as_ref().is_some_and(Devices::is_cpu) {
         return true;
     }
-    if arg_value(&options.extra_args, &["-ngl", "--n-gpu-layers", "--gpu-layers"]).is_some_and(|v| v.trim() == "0") {
+    let user = super::extra::parse(&options.extra_args);
+    let zero_layers = match user.gpu_layers {
+        Some(super::extra::Layers::N(0)) => true,
+        Some(_) => false,
+        None => options.gpu_layers == Some(0),
+    };
+    if zero_layers {
         return true;
     }
-    arg_value(&options.extra_args, &["--device", "-dev"]).is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
+    user.device.as_deref().is_some_and(|v| v.trim().eq_ignore_ascii_case("none"))
 }
 
 /// The warning after a start where CUDA was requested but the build's remembered device list names no CUDA
@@ -169,7 +153,7 @@ mod tests {
             build: BuildRef { engine: EngineId::LlamaCpp, version: "b13132".into(), backend },
             root: dir.to_path_buf(),
             bin_dir: dir.to_path_buf(),
-            server_exe: dir.join("llama-server.exe"),
+            server_exe: dir.join(builds::server_exe_name()),
             mode: InstallMode::Hardlinked,
             commit: None,
             components: BTreeMap::new(),
@@ -276,6 +260,19 @@ mod tests {
         // A non-CUDA build is silent too.
         let plain = tempfile::tempdir().unwrap();
         assert!(cpu_fallback_warning(&build(plain.path(), Backend::Vulkan), &opts).is_none());
+    }
+
+    #[test]
+    fn extra_gpu_layers_win_over_options_gpu_layers_for_the_cpu_choice() {
+        let opts = |gpu_layers: Option<u32>, extra: &[&str]| LaunchOptions {
+            gpu_layers,
+            extra_args: extra.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        assert!(!cpu_chosen(&opts(Some(0), &["-ngl", "20"])), "an extra -ngl 20 wins over gpu_layers = 0");
+        assert!(cpu_chosen(&opts(Some(20), &["-ngl", "0"])), "an extra -ngl 0 wins over gpu_layers = 20");
+        assert!(cpu_chosen(&opts(Some(0), &[])), "gpu_layers = 0 alone is a CPU choice");
+        assert!(!cpu_chosen(&opts(Some(0), &["--gpu-layers=20"])), "the --gpu-layers alias also wins");
     }
 
     #[test]
