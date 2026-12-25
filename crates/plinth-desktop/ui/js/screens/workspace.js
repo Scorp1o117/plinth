@@ -196,6 +196,9 @@ export function render() {
   ensureModels(); ensureRunning(); ensureBench();
   const attention = [];
   const local = haveFiles(cur);
+  const runtimeWarning = on && i.runtime_warning
+    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(i.runtime_warning))}</p></div></div>`
+    : '';
   const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
     ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
   // A finding with `severity: 'warn'` (a support list, an estimate, a free-RAM note) is advice beside Start: it never
@@ -239,6 +242,7 @@ export function render() {
       ${transfer || !cur && !on ? '' : `<div class="meta">${meta(h)}</div>${slabTags()}`}
       ${on ? stripHtml() : ''}
       ${slabLoad()}
+      ${runtimeWarning}
       ${h.retry ? `<p class="launch-check" role="alert">${esc(msgText(i.message))}</p>` : blocking ? launchNotice(blocking, { preview: !h.err }) : ''}
       ${advice ? launchAdvice(advice) : ''}
       <div class="acts">

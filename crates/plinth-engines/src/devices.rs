@@ -143,10 +143,23 @@ pub fn bind_llama_build(backend: Backend, build_dir: &Path, server_exe: &Path, h
     if set.is_empty() || backend == Backend::Cpu {
         return GpuBinding::Unneeded;
     }
-    match list_devices_in(build_dir, server_exe) {
+    match list_devices_in(backend, build_dir, server_exe) {
         Ok(listed) => bind_from(backend, &listed, hw, set),
         Err(why) => GpuBinding::Unmappable(format!("Plinth could not list the graphics devices of this llama.cpp build ({why}), so it cannot tell which one is the card whose free video memory it read.")),
     }
+}
+
+/// Whether a device list contains a device of `backend`'s own kind (`CUDA0` for CUDA builds, `Vulkan0` for Vulkan).
+/// A backend with no device list of its own keeps any remembered answer.
+pub fn list_has_backend_device(devices: &[BackendDevice], backend: Backend) -> bool {
+    let prefix = match backend {
+        Backend::Cuda12 | Backend::Cuda13 => "CUDA",
+        Backend::Vulkan => "Vulkan",
+        _ => return true,
+    };
+    devices.iter().any(|d| {
+        d.id.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    })
 }
 
 /// [`bind_llama_build`] from what a start already wrote down, without running anything: `None` when this build's device list has
@@ -251,13 +264,34 @@ pub(crate) fn remember_devices_answer(build_dir: &Path, server_exe: &Path, devic
     }
 }
 
-/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) and writes the answer into the build's folder for a
-/// later preview. A good answer is remembered per file.
-pub fn list_devices_in(build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
-    std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
-    if let Some(v) = known_devices_in(build_dir, server_exe) {
-        return Ok(v);
+/// A remembered answer is reused while it names a device of the build's own backend. An empty or other-backend
+/// list is asked again and replaces the saved answer (adding the CUDA runtime files beside the executable does not
+/// change the executable's own metadata, so an old empty answer must not be kept forever).
+pub(crate) fn cached_or_probe(
+    backend: Backend,
+    build_dir: &Path,
+    server_exe: &Path,
+    probe: impl FnOnce() -> Result<Vec<BackendDevice>, String>,
+) -> Result<Vec<BackendDevice>, String> {
+    if let Some(known) = known_devices_in(build_dir, server_exe) {
+        if list_has_backend_device(&known, backend) {
+            return Ok(known);
+        }
     }
+    let devices = probe()?;
+    remember_devices_answer(build_dir, server_exe, devices.clone());
+    Ok(devices)
+}
+
+/// Runs `<server> --list-devices` (a few seconds at most, no model is loaded) and writes the answer into the build's folder for a
+/// later preview. A good answer is remembered per file; a list with no device for the build's own backend is asked
+/// again at the next start/import and the new answer is saved.
+pub fn list_devices_in(backend: Backend, build_dir: &Path, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+    std::fs::metadata(server_exe).map_err(|e| format!("{}: {e}", server_exe.display()))?;
+    cached_or_probe(backend, build_dir, server_exe, || probe_list_devices(server_exe))
+}
+
+fn probe_list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(server_exe);
     cmd.arg("--list-devices").env(CUDA_ORDER.0, CUDA_ORDER.1).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -311,14 +345,12 @@ pub fn list_devices_in(build_dir: &Path, server_exe: &Path) -> Result<Vec<Backen
     if !status.success() {
         return Err(format!("it exited with {status}"));
     }
-    let devices = parse_list_devices(&text);
-    remember_devices_answer(build_dir, server_exe, devices.clone());
-    Ok(devices)
+    Ok(parse_list_devices(&text))
 }
 
 /// [`list_devices_in`] with the answer written beside the executable (a build with no library folder at hand).
-pub fn list_devices(server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
-    list_devices_in(server_exe.parent().unwrap_or(Path::new(".")), server_exe)
+pub fn list_devices(backend: Backend, server_exe: &Path) -> Result<Vec<BackendDevice>, String> {
+    list_devices_in(backend, server_exe.parent().unwrap_or(Path::new(".")), server_exe)
 }
 
 #[cfg(test)]
@@ -348,6 +380,34 @@ mod tests {
             ]
         );
         assert!(parse_list_devices("Available devices:\n").is_empty());
+    }
+
+    #[test]
+    fn an_empty_remembered_list_is_asked_again_and_replaced_when_a_device_appears() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        remember_devices_answer(t.path(), &exe, Vec::new());
+        assert!(known_devices_in(t.path(), &exe).is_some_and(|v| v.is_empty()));
+        // Adding the CUDA runtime files beside the executable does not change the executable's own metadata.
+        for name in crate::llama_cpp::gpu_warning::cuda_runtime_files(13) {
+            std::fs::write(t.path().join(name), b"dll").unwrap();
+        }
+        let calls = std::cell::Cell::new(0);
+        let got = cached_or_probe(Backend::Cuda13, t.path(), &exe, || {
+            calls.set(calls.get() + 1);
+            Ok(vec![BackendDevice { id: "CUDA0".into(), name: "RTX 5070 Ti".into() }])
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1, "an empty remembered list asks again");
+        assert_eq!(got[0].id, "CUDA0");
+        assert_eq!(known_devices_in(t.path(), &exe).unwrap()[0].id, "CUDA0", "the new answer is saved");
+        let got_again = cached_or_probe(Backend::Cuda13, t.path(), &exe, || panic!("a list with CUDA0 is reused")).unwrap();
+        assert_eq!(got_again[0].id, "CUDA0");
+        assert!(list_has_backend_device(&got, Backend::Cuda13));
+        assert!(!list_has_backend_device(&got, Backend::Vulkan));
+        assert!(!list_has_backend_device(&[], Backend::Cuda12));
+        assert!(list_has_backend_device(&[BackendDevice { id: "Vulkan1".into(), name: "Intel".into() }], Backend::Vulkan));
     }
 
     #[test]

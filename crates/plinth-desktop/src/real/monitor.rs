@@ -367,6 +367,7 @@ async fn instance_from_host(app: &Arc<App>, info: &RunInfo, st: &metrics::ModelS
     // away (or a newer publish) ends it, and a metrics event of an older engine cannot act on it.
     i.owner = Owner::Monitor { generation: info.generation };
     i.instance_id = info.instance.clone();
+    i.runtime_warning = super::runtime_warning::for_running(&root, info.engine, Some(&info.build), &info.options);
     i
 }
 
