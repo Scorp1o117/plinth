@@ -5,13 +5,13 @@ was deferred. The release notes of a version say what its installer does; this p
 versions visible, so work that slips does not quietly disappear.
 
 **Policy:** after every release, add that version here with its release-notes link and write the next
-version's scope at the top of "Planned". A deferred item moves to "Backlog" with the reason it waits; it is
+version's scope at the top of "Planned" once it is public. A deferred item moves to "Backlog" with the reason it waits; it is
 not deleted.
 
-- Current main: **0.1.8 is shipped** (tag `v0.1.8`, [release notes](release-notes-0.1.8.md)); its branch
-  `release/0.1.8` is merged back to main
-- In preparation: **0.1.9**, the two-instance work (merged to main, not yet released; then **0.2.0**)
-- Release notes: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md) · [0.1.8](release-notes-0.1.8.md)
+- Current release: **0.2.2** (tag `v0.2.2`, 2026-12-24, [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.2.2)). `main` may hold later work that
+  is not released yet.
+- Release notes in this folder: [0.1.0](release-notes-0.1.0.md) · [0.1.1](release-notes-0.1.1.md) · [0.1.2](release-notes-0.1.2.md) · [0.1.5](release-notes-0.1.5.md) · [0.1.6](release-notes-0.1.6.md) · [0.1.7](release-notes-0.1.7.md) · [0.1.8](release-notes-0.1.8.md) · [0.1.9](release-notes-0.1.9.md) · [0.1.10](release-notes-0.1.10.md) · [0.1.11](release-notes-0.1.11.md).
+  From 0.1.12 on they are on the [releases page](https://github.com/Scorp1o117/plinth/releases) only.
 
 ## Shipped
 
@@ -191,14 +191,17 @@ ModelScope as a full model source, and one screen that checks every network sour
   list, a real blocked-network run of the network check, real-hardware `nvfp4`, the MXFP8 Basalt catalog,
   and macOS.
 
-## Planned
+### 0.1.9 — [release notes](release-notes-0.1.9.md)
 
-### 0.1.9 — Nexus, phase 1: two instances at once (in progress)
+Each model keeps its own launch settings, a guide leads to the first reply, and two llama.cpp instances can run behind
+one gateway (preview). The instance called `default` keeps the 0.1.7 behaviour, so a request or page written for 0.1.7
+still means the same thing.
 
-Two engine instances run behind one gateway at the same time, each on its own port, and `/v1` is routed by the
-request's `model` field. The instance called `default` keeps the 0.1.7 behaviour, so a request or page written for
-0.1.7 still means the same thing.
-
+- **Launch settings per model.** Models > Parameters searches, edits and saves settings in one `.launch.json` file per
+  model, with a preview of the command ([guide](params-file-0.1.9.md)).
+- **First-reply guide**, which can also be replayed for one page.
+- **Instances page.** Definitions are created with `plinth instance create`; the page starts, stops and restarts them and
+  shows their logs. `plinth serve --instances` puts them behind one address.
 - **Engine contract v1 (`plinth.engine/v1`).** `docs/engine-contract-v1.md` and
   `crates/plinth-engines/src/contract/`: the `Engine` trait, its values, and the manifest and version rules; a
   fake engine (`contract/fake.rs`) with its own helper process (`src/bin/plinth_fake_engine.rs`); and a contract
@@ -228,33 +231,109 @@ request's `model` field. The instance called `default` keeps the 0.1.7 behaviour
   `instance_model_mismatch` before any child exists.
   Auto-load is a field of each instance, the 0.1.7 routes (`/plinth/v1/models/load`, `/plinth/v1/stop`) drive
   `default` and nothing else, and a second gateway on one library is refused with `gateway_locked`.
-- **Desktop shell.** The 0.1.8 object-first shell starts and stops through the instance commands; the
-  运行管理 (runs) page is not built.
 - **CUDA architecture warning for manually imported builds.** A build's compiler targets are read from the build's own
   metadata (`BUILD.json` / `engine-component.json` `archs`) or, for llama.cpp, from the nvcc record and PTX `.target` in the
   fatbin sections of its `ggml-cuda.dll` / `libggml-cuda.so`; the answer is kept in the build's capability record. A start on a
   card the build has no kernels for says so before it starts, naming both sides, and still starts it when asked — the engine's
   own error stays the final word. A build that states nothing says nothing.
-- **Not in 0.1.9.** N-instance scheduling (two is the cap), a new UI beyond the shell, and ASR/TTS in the installer.
+- **Limits of this version.** Two llama.cpp instances; desktop chat used the Workbench model only.
 
-### 0.2.0 — Nexus
+### 0.1.10 — [release notes](release-notes-0.1.10.md)
 
-The owner's decision of 2026-12-11: the first Nexus release includes a minimal ASR/TTS.
+A download manager, checks before a start, chat from a phone, and finer control of the four engines.
 
-- **Minimal ASR/TTS, in the installer.** File transcription and speech synthesis through `sherpa-onnx`, wired into
-  the installer and into the gateway's `/v1/audio/transcriptions` and `/v1/audio/speech`. `crates/plinth-audio-host`
-  is the prototype the contract was written against: it serves `/v1/audio/transcriptions` and `/health` today. Real-
-  time voice conversation is not in 0.2.0.
-- **N instances.** The two-instance cap of 0.1.9 goes away; scheduling decides what the machine holds, and no start
-  is refused on an estimate.
-- **PEC v1 for the other three engines.** Strata, PolyStrata and Basalt launch through the contract too, so an
-  instance can start any engine; 0.1.9 starts llama.cpp only (`engine_unavailable` for the others).
-- **Resource use shown, not enforced.** Memory and card use are reported per instance; nothing is refused, resized
-  or unloaded on that number.
-- **运行管理 (running instances) page.** Every instance with its state, port, pid, last exit and log tail, and the
-  start and stop buttons the commands already have.
+- **Downloads.** Pause, resume and retry across restarts with a history per library; peak disk space by drive before a
+  download; optional automatic choice between Hugging Face, ModelScope and mirrors after path, size and SHA-256 agree.
+- **Starting a model.** Possible problems are listed before the start, a failed start suggests a next step, and the last
+  settings that worked can be tried once. A memory estimate alone does not block a start.
+- **Chat.** `/chat` on the LAN for a phone, and older messages can be summarized when the context runs out.
+- **Engines.** Ten llama.cpp KV cache formats and YaRN; Strata memory reserves, expert mapping and image reader; PolyStrata
+  0.1.9 installs update in place; Basalt vision, `nvfp4` cache, `max-running` and MTP choices, and an engine folder can be
+  compared with the official release.
+- **Gateway.** The management key is separate from the access key.
 
-Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is not part of 0.1.9 or 0.2.0.
+### 0.1.11 to 0.1.26 — small fixes
+
+| Version | What changed |
+| --- | --- |
+| [0.1.11](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.11) | Importing a folder that is already inside the model library explains what to do next (#301). |
+| [0.1.12](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.12) | The desktop opens without waiting for engine discovery or log history. |
+| [0.1.13](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.13) | Model search tries more results when an earlier candidate cannot be read. |
+| [0.1.14](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.14) | Switching GGUF files honors the saved engine of the target file; choosing the running file again no longer restarts it. |
+| [0.1.15](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.15) | Unlisted architectures and models without an estimate can be tried with a warning; explicit cache, context and reserve options win; an instance can follow the active engine build or pin one. |
+| [0.1.16](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.16) | Engine settings name the missing hardware or driver requirement when no package fits. |
+| [0.1.17](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.17) | A reused Strata archive is verified against the release that first published it. |
+| [0.1.18](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.18) | A first llama.cpp install uses the configured proxy and gives each source one time-limited attempt. |
+| [0.1.19](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.19) | The Radeon 8065S name is matched to the Strata HIP (RDNA 3) package on Windows; no physical card was tested. |
+| [0.1.20](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.20) | A converted Strata GGUF starts with a 256-token prefill chunk when none is set. |
+| [0.1.21](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.21) | The engine's own message is shown when Strata refuses to start for missing arguments. |
+| [0.1.22](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.22) | The command line describes a gateway that answers but does not own the library; two upstream AMD archive names are recognized on Linux. |
+| [0.1.23](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.23) | Typing extra engine arguments keeps focus and input-method text; clearer missing-shard and PLE messages (#336, #339). |
+| [0.1.24](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.24) | Draft companions are told apart from full MTP models by GGUF structure; a changed launch engine asks before it is saved (#340, #341, #349). |
+| [0.1.25](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.25) | PolyStrata diagnostics show real sizes and free space; a missing Strata conversion helper is named (#352, #330). |
+| [0.1.26](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.26) | Settings saved from two Plinth processes no longer overwrite each other; client reasoning settings are kept; better llama.cpp placement estimates (#358, #321, #320). |
+
+### 0.1.27 — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.27)
+
+- **Models.** The first start shows where models are stored and lets you choose; search loads more results; LoRA adapters
+  and split files beside a model no longer block its import; profiles follow the model the library lists (#324, #337, #335,
+  #318).
+- **Preparing and engines.** The Strata PLE table is checked against the model; the Basalt Python environment is verified
+  before switching; an engine install retries when Windows still holds a file (#346, #356, #367, #366, #372).
+- **Windows.** Hardware discovery at start skips mapped network drives (#298).
+
+### 0.1.28 — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.28)
+
+- Importing a Strata build whose package shape conflicts with an installed one is refused before anything is written, and
+  `plinth engine import` finishes the rest of a batch and reports what failed (#371).
+
+### 0.1.29 — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.1.29)
+
+- **Basalt.** Inputs and the Python environment are checked before the running instance is stopped (#379).
+- **Linux.** Strata AMD HIP packages for RDNA 2, 3, 4 and Strix Halo, and engine folders can be imported; not verified on a
+  physical AMD machine (#350).
+- **Engine records.** Unified Strata `q4_lite` packages are recognized, and an interrupted change to a build's records is
+  completed or rolled back (#378, #383, #387).
+- **Desktop.** Download buttons stay in place while progress updates, and saved device choices display as saved (#385, #388).
+
+### 0.2.0 Nexus — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.2.0)
+
+- **Basalt and Strata join the instance registry.** An approved launch is bound to the model, the build and the choices that
+  were approved, and is rechecked before it starts (#420, #532, #427, #528).
+- **Strata packages** are installed as a verified engine and Control pair (#526, #529, #530).
+- **Several instances from the command line.** Requests are routed by the `model` field, and a failure names the instance it
+  belongs to (#527, #531).
+- **External inference services** can be registered. They are entries only: Plinth does not contact them (#533).
+- **Chat with your own API key**, with a native confirmation before every message (#441).
+- Not run on real hardware for this release: Basalt and Strata starts and conversions, and routing between several instances.
+
+### 0.2.1 — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.2.1)
+
+- **NInfer.** A build you already have runs `.ninfer` packs in place; Plinth does not download the engine (#437).
+- **Engines page.** Installed builds are listed with the exact active and previous one (#546 and others).
+- **Import and preview guidance** for split GGUFs, mixed folders and files placed by hand (#538 and others).
+- **Own API key.** Uncertain outcomes are stated as uncertain, and nothing is resent automatically (#535, #595 and others).
+- **First built-in MCP tool**, which lists models, asks before each call (#534).
+- Inkling 2 Strata packs are recognized in an isolated preview; that is not support for running them (#605).
+
+### 0.2.2 — [release notes](https://github.com/Scorp1o117/plinth/releases/tag/v0.2.2)
+
+- **Import and prepare messages** say what was checked and no longer guess from file names (#608, #610, #612, #622 and others).
+- **Prepare** offers a manual replan after a failed plan (#632).
+- **Basalt** builds that declare single-file format 2 can reuse packs already converted to it (#552).
+- **Strata updates** match the unified Windows HIP `q4_lite` packages (#554).
+- **Own API key.** The text warns that a manual resend may send a message twice (#614).
+
+## Planned
+
+No dates and no version numbers. These three are announced on the website as coming soon:
+
+- **Speech to text.**
+- **Text to speech.**
+- **Image generation.**
+
+For speech, the gateway routes and a local audio workbench are already in the code (#405), but the installer brings no audio
+host or model, so it is not a finished feature.
 
 ## Backlog (deferred; must not be forgotten)
 
@@ -263,6 +342,7 @@ Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is
   table for later v0.7 builds. The goal is to ask the build itself — the way Strata capability probing
   replaced version checks in #33/#37 — and refuse only what it really cannot read. **Wait until the Basalt
   format is stable**; the table is still the safer answer while packs are tied to the build that made them.
+  Since 0.2.2 a build is asked which single-file pack formats it reads (#552); the pair table still goes by version.
 - **Pair table for later Basalt builds** (release-readiness, RC5.4): the v0.7.0/v0.7.1 pair table is reused
   for any later v0.7 build. Re-read it (or replace it with the capability probe above) when a new Basalt
   build ships.
@@ -274,19 +354,18 @@ Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is
   a forced-English build, not on an English Windows.
 - **Basalt temperature-0 determinism**: whether the same settings give the same answer with the MTP draft
   model on and off could not be shown on the test PC (the engine differs between fresh starts on its own).
-- **More download sources and external downloaders** (#80): ModelScope landed in the second stage
-  (0.1.7) as an opt-in download source — Hugging Face stays the default and the plan's authority,
-  the fallback order is explicit in Settings, native packs and engine builds stay on Hugging Face /
-  GitHub, and Thunder/迅雷 remains unimplemented pending a compliance review (no integration, no link
-  is handed to an external download manager).
-- **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when
-  run): the installer proof on an empty profile and an in-place 0.1.2 → 0.1.5 upgrade keeping models and
-  settings; the window proof at 125% and 175% display scaling — **done** in the 0.1.5 acceptance on build
-  `080c776`: 17/17 checks at each scaling, the window fully on screen and nothing clipped at the 720x400
-  minimum. The scaling was set through the Windows Settings UI (`ms-settings:display`, the scale
-  combobox) because a registry/API change does not take effect live on Windows 11, then restored to
-  100% with the registry byte-identical to the pre-run snapshot; and Linux x86_64 on real hardware (install,
-  engine start, one real inference — CI proves the build and the unit tests only).
+- **External download managers** (#80). ModelScope, mirrors and an automatic choice of source have shipped (0.1.7, 0.1.8,
+  0.1.10). Thunder/迅雷 remains unimplemented pending a compliance review: no integration, and no link is handed to an
+  external download manager.
+- **0.1.5 release acceptance checks** (carried over from the 0.1.5 checklist; record the result here when run): the
+  installer proof on an empty profile, an in-place 0.1.2 → 0.1.5 upgrade keeping models and settings, and Linux x86_64 on
+  real hardware (install, engine start, one real inference — CI proves the build and the unit tests only). The window proof
+  at 125% and 175% display scaling is done (build `080c776`, 17/17 checks at each scaling).
+- **Left from the 0.2.0 scope as it was written before that release** (not rechecked against 0.2.2): scheduling for more than
+  two instances by what the machine can hold, the engine contract for PolyStrata, and memory and card use shown per
+  instance without enforcing it. Real-time voice conversation was never in that scope.
+- **China no-VPN audit** (#141): mirrors, full ModelScope support and the network check came out of it in 0.1.8; a run on a
+  really blocked network is not recorded.
 
 ## Known limitations
 
@@ -294,7 +373,7 @@ Nothing else is scoped. The China no-VPN audit (#141) is still unassigned and is
   installation, because the refusal lives in the setup itself and an old package cannot be changed
   retroactively. 0.1.2 and later refuse and change nothing. The fix cannot be backported to shipped
   installers.
-- **Release notes are bilingual.** Every `docs/release-notes-<version>.md` carries an English section and a
+- **Release notes are bilingual.** The notes of a version carry an English section and a
   Chinese section with the same facts (download, SHA-256, what changed, verified, not verified/known
   limits). A fact added to one language goes into the other in the same change; the site's download card
   points at the same installer.
