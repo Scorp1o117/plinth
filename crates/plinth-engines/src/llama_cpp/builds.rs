@@ -807,7 +807,8 @@ mod tests {
         std::fs::write(misleading.join("ggml-cuda.dll"), b"MZ\x00cublas64_12.dll\x00cudart64_12.dll\x00").unwrap();
         assert_eq!(backend_of(&misleading), Backend::Cuda12);
         // The binary's own runtime imports decide even when no runtime DLL sits beside it.
-        std::fs::write(misleading.join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00").unwrap();
+        // (The extra byte changes the size too, so the per-file detection cache cannot reuse the 12 answer.)
+        std::fs::write(misleading.join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00!").unwrap();
         assert_eq!(backend_of(&misleading), Backend::Cuda13);
         // Without readable binary evidence, actual runtime files decide.
         let runtime = d.path().join("cuda13.5");
