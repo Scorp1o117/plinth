@@ -603,3 +603,58 @@ test('adding a file focuses the composer once and read completion does not steal
   await tick();
   assert.equal(dom.box.focusCount, before + 1, 'read completion does not focus again');
 });
+
+test('clearChat releases the pending refusal recovery record after a successful send with an attachment', async () => {
+  reset();
+  const attached = textFile('record.txt');
+  await attach([attached.file]);
+  attached.resolve('private attachment text');
+  await tick();
+  typeDraft('SENT WITH ATTACHMENT');
+  chatBehavior = () => 'ok-1';
+  await actions['chat-send'](dom.sendBtn);
+  assert.equal(chatRequests().length, 1);
+  const sentChat = S.chat;
+  assert.deepEqual(sentChat.attachments, []);
+  assert.equal(chat.refusalRecoveryChat(), sentChat, 'the ordinary send keeps a record until cleared or answered');
+  emit({ id: 'ok-1', delta: 'reply done', done: true });
+  chat.update('chat');
+  assert.equal(S.chat.busy, false, 'the turn finished successfully');
+  assert.equal(chat.refusalRecoveryChat(), sentChat, 'a successful turn left no refusal to consume');
+  chat.clearChat();
+  assert.equal(chat.refusalRecoveryChat(), null, 'clearChat releases the record');
+});
+
+test('a late refusal of a cleared send never touches the new draft or clears the new recovery record', async () => {
+  reset();
+  let rejectOld;
+  chatBehavior = () => new Promise((_, reject) => { rejectOld = reject; });
+  typeDraft('OLD DRAFT');
+  const oldAction = actions['chat-send'](dom.sendBtn);
+  await tick(2);
+  const oldChat = S.chat;
+  assert.equal(chat.refusalRecoveryChat(), oldChat);
+  chat.clearChat();
+  assert.equal(chat.refusalRecoveryChat(), null);
+  assert.notEqual(S.chat, oldChat);
+
+  chatBehavior = () => 'new-1';
+  typeDraft('NEW DRAFT');
+  await actions['chat-send'](dom.sendBtn);
+  const newChat = S.chat;
+  assert.equal(chat.refusalRecoveryChat(), newChat);
+  assert.equal(chat.draftText(), '');
+
+  rejectOld(JSON.stringify({ code: 'chat_vision_required', params: {} }));
+  await oldAction;
+  assert.equal(oldChat.messages[0].refused, true, 'the old detached message is the only one marked');
+  assert.equal(chat.draftText(), '', 'late old refusal does not write into the new draft');
+  assert.equal(chat.refusalRecoveryChat(), newChat, 'late old refusal does not clear the new recovery');
+  assert.equal(newChat.messages[0].refused, undefined);
+
+  emit({ id: 'new-1', delta: '', done: true, error: { code: 'chat_vision_required', params: {} } });
+  chat.update('chat');
+  assert.equal(newChat.messages[0].refused, true);
+  assert.equal(chat.draftText(), 'NEW DRAFT', 'the newer send still restores its own words in time');
+  assert.equal(chat.refusalRecoveryChat(), null);
+});

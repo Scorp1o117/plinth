@@ -198,6 +198,9 @@ export function adoptRefusal(c) {
 /** The words in the composer, kept across a redraw. The page writes it through `onInput`; a test reads it here. */
 export function draftText() { return draft; }
 
+/** The chat whose ordinary-send refusal can still be restored, or null once consumed or cleared. Tests read it here. */
+export function refusalRecoveryChat() { return refusalRecovery?.chat ?? null; }
+
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
 function attachmentsHtml(m) {
   return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
@@ -559,6 +562,7 @@ export function stopChat() {
 /** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
+  refusalRecovery = null;
   cancelAttachSession(S.chat);
   destroy();
   dropParked();
