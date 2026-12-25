@@ -61,7 +61,7 @@ globalThis.window.__TAURI__ = {
 
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-byok-handoff-warning-'));
 process.on('exit', () => { try { rmSync(dir, { recursive: true, force: true }); } catch {} });
-for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'service-discovery.mjs']) {
+for (const file of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'compose.js', 'service-discovery.mjs']) {
   writeFileSync(path.join(dir, file), readFileSync(path.join(js, file)));
 }
 cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true });
