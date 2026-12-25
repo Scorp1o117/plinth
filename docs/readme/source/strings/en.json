@@ -1,0 +1,5 @@
+{
+  "banner": ["Ready when", "your model is"],
+  "windowsButton": "Download for Windows",
+  "check": { "header": "Header", "fits": "It fits: about 14.3 of 15.9 GB" }
+}
