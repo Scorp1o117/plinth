@@ -1,0 +1,6 @@
+{
+  "font": "../fonts/ResourceHanRoundedTW-{weight}.woff2",
+  "banner": ["石台備好了", "就等你的模型"],
+  "windowsButton": "下載 Windows 版",
+  "check": { "header": "檔案標頭", "fits": "放得下：約 14.3 / 15.9 GB" }
+}

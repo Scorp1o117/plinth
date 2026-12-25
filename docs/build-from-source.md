@@ -30,6 +30,7 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 | `crates/plinth-hub` | judge a Hugging Face model from file lists and GGUF/safetensors headers: fit, VRAM estimate, quantization |
 | `crates/plinth-runtime` | hardware profile, resumable downloader, data root and settings |
 | `crates/plinth-engines` | engine adapters, process supervisor, unified local gateway, engine updates |
+| `crates/plinth-audio-host` | a separate process for local speech (sherpa-onnx); not in the installer |
 | `crates/plinth-cli` | `plinth.exe`, the command line, built for people and for agents |
 | `crates/plinth-desktop` | the Tauri 2 desktop app (plain HTML, CSS and ES modules, no front-end framework) |
 | `site/` | the static website, <https://plinth.sc117.org/> |

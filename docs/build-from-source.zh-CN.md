@@ -30,6 +30,7 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 | `crates/plinth-hub` | 只读文件列表和 GGUF / safetensors 文件头判断 Hugging Face 模型：兼容性、显存估算、量化 |
 | `crates/plinth-runtime` | 硬件信息、断点续传下载器、数据目录与设置 |
 | `crates/plinth-engines` | 引擎适配、进程托管、统一本机网关、引擎更新 |
+| `crates/plinth-audio-host` | 本地语音用的独立进程（sherpa-onnx），安装包里没有 |
 | `crates/plinth-cli` | `plinth.exe`，给人也给 Agent 用的命令行 |
 | `crates/plinth-desktop` | Tauri 2 桌面应用（纯 HTML、CSS 和 ES 模块，不用前端框架） |
 | `site/` | 静态网站，<https://plinth.sc117.org/> |

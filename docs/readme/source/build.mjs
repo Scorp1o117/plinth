@@ -91,8 +91,8 @@ const svg = (w, h, title, css, body, card) =>
 
 // ---- 1. the header is read, then the verdict ----
 function check(c, words) {
-  const W = 1200, H = 620, P = 12, x0 = 60, s = 60, cols = 18, rows = 5, top = 136;
-  const full = cols * s, by = 482, bh = 92, share = 14.3 / 15.9, mid = [x0 + s / 2, top + s / 2];
+  const W = 1200, H = 446, P = 12, x0 = 60, s = 54, cols = 20, rows = 3, top = 112, q = s - 6;
+  const full = cols * s, by = 306, bh = 92, share = 14.3 / 15.9, mid = [x0 + s / 2, top + s / 2];
   // starts on the finished picture, rewinds at 5 s, reads again
   const css = [
     keyframes('cell', P, [[0, 1], [5, 1], ...spring(1, 0, 120, 22, .6, 5), ...spring(0, 1, 170, 11, 1.2, 7.1), [P, 1]], v => `transform:scale(${n(Math.max(0, v), 3)})`, .012),
@@ -104,14 +104,14 @@ function check(c, words) {
     keyframes('tick', P, [[0, 1], [5, 1], ...spring(1, 0, 160, 26, .5, 5), [9.1, 0], ...spring(0, 1, 190, 11, 1.2, 9.1), [P, 1]], v => `transform:scale(${n(Math.max(0, v), 3)})`, .012),
     `.a{animation:${P}s linear infinite}.cell{animation-name:cell;transform-origin:${mid[0]}px ${mid[1]}px}.scan{animation-name:scan}.sweep{animation-name:sweep}.drop{animation-name:drop}.fill{animation-name:fill;transform-origin:${x0}px 0}.say{animation-name:say}.tick{animation-name:tick;transform-origin:${x0 + full - 54}px ${by + bh / 2}px}`
   ].join('');
-  const model = text('Qwen3.8 27B, 15.4 GB', x0 + full, 98, 46, { anchor: 'end', fill: c.ink });
+  const model = text('Qwen3.8 27B, 15.4 GB', x0 + full, 82, 46, { anchor: 'end', fill: c.ink });
   const line = `M${mid[0]} ${top + s}V${by}`, room = full * share - 68;
   const size = Math.min(48, room / text(words.fits, 0, 0, 1).width);
-  const body = `<defs><pattern id="g" x="${x0}" y="${top}" width="${s}" height="${s}" patternUnits="userSpaceOnUse"><rect x="3" y="3" width="54" height="54" rx="13" fill="${c.cell}"/></pattern><clipPath id="bar"><rect x="${x0}" y="${by}" width="${full}" height="${bh}" rx="24"/></clipPath></defs>`
-    + text(words.header, x0, 98, 46, { weight: 'Bold', fill: c.label }).svg
-    + icon('qwen-color', x0 + full - model.width - 66, 58, 50) + model.svg
+  const body = `<defs><pattern id="g" x="${x0}" y="${top}" width="${s}" height="${s}" patternUnits="userSpaceOnUse"><rect x="3" y="3" width="${q}" height="${q}" rx="12" fill="${c.cell}"/></pattern><clipPath id="bar"><rect x="${x0}" y="${by}" width="${full}" height="${bh}" rx="24"/></clipPath></defs>`
+    + text(words.header, x0, 82, 46, { weight: 'Bold', fill: c.label }).svg
+    + icon('qwen-color', x0 + full - model.width - 66, 42, 50) + model.svg
     + `<rect x="${x0}" y="${top}" width="${full}" height="${rows * s}" fill="url(#g)"/>`
-    + `<rect class="a cell" x="${x0 + 3}" y="${top + 3}" width="54" height="54" rx="13" fill="${c.sand}"/>`
+    + `<rect class="a cell" x="${x0 + 3}" y="${top + 3}" width="${q}" height="${q}" rx="12" fill="${c.sand}"/>`
     + `<g class="a scan" opacity="0"><rect class="a sweep" x="${x0 - 4}" y="${top - 12}" width="8" height="${s + 24}" rx="4" fill="${c.sand}"/></g>`
     + `<path class="a drop" d="${line}" pathLength="1" fill="none" stroke="${c.sand}" stroke-width="8" stroke-dasharray="1 1.1" opacity="0"/>`
     + `<g clip-path="url(#bar)"><rect x="${x0}" y="${by}" width="${full}" height="${bh}" fill="${c.cell}"/><rect class="a fill" x="${x0}" y="${by}" width="${n(full * share)}" height="${bh}" fill="${c.ink}"/></g>`
@@ -122,38 +122,38 @@ function check(c, words) {
 
 // ---- 2. the apps stay plugged in while the model underneath changes ----
 function plug(c) {
-  const W = 1200, H = 900, k = 2.3, ox = (W - 336 * k) / 2, oy = 326, P = 16;
+  const W = 1200, H = 640, k = 1.75, ox = (W - 336 * k) / 2, oy = 216, P = 16;
   const apps = [['cherrystudio-color', '#e5484d'], ['lobehub-color', '#c8589b'], ['openwebui', c.ink], ['chat', '#5b8fc4'], ['cline', '#4f9a71'], ['claudecode-color', '#d97757']];
   const sockets = [[8, 36], [88, 12], [116, 8], [144, 36], [222, 18], [260, 12]];
   const models = ['qwen-color', 'gemma-color', 'spark-color', 'ling-color'];
   const curve = (a, b, x, y) => `M${n(a)} ${n(b)}C${n(a)} ${n(b + (y - b) * .55)} ${n(x)} ${n(b + (y - b) * .45)} ${n(x)} ${n(y)}`;
-  const appX = i => 120 + i * 192, modX = i => 150 + i * 300, t = 124, modY = 722;
+  const appX = i => 150 + i * 180, modX = i => 210 + i * 260, t = 108, top = 36, modY = 498, m = 112;
   // held, let go at 3.0 s, back at 15.5 s; the four models are the same loop, a quarter apart
   const css = [
     `@keyframes run{to{stroke-dashoffset:-1}}.run{animation:run 5s linear infinite}`,
     `@keyframes link{0%,18.7%{stroke-dashoffset:0;animation-timing-function:cubic-bezier(.6,0,.8,.4)}22%,96%{stroke-dashoffset:1.06;animation-timing-function:cubic-bezier(.2,.7,.2,1)}100%{stroke-dashoffset:0}}.link{animation:link ${P}s infinite}`,
-    keyframes('rise', P, [[0, -22], [3.1, -22], ...spring(-22, 0, 120, 12, 1.2, 3.1), [14.8, 0], ...spring(0, -22, 130, 11, 1.2, 14.8)], v => `transform:translateY(${n(v)}px)`, .4),
+    keyframes('rise', P, [[0, -16], [3.1, -16], ...spring(-16, 0, 120, 12, 1.2, 3.1), [14.8, 0], ...spring(0, -16, 130, 11, 1.2, 14.8)], v => `transform:translateY(${n(v)}px)`, .4),
     `@keyframes dim{0%,19%{opacity:1}23%,93%{opacity:.42}97%,100%{opacity:1}}.rise{animation:rise ${P}s linear infinite}.dim{animation:dim ${P}s linear infinite}`,
     models.map((_, i) => `.m${i}{animation-delay:${-(P - i * P / 4) % P}s}`).join('')
   ].join('');
   let body = '';
   apps.forEach(([name, color], i) => {
-    const d = curve(appX(i), 60 + t, ox + sockets[i][0] * k, oy + sockets[i][1] * k + 4);
-    body += `<path d="${d}" fill="none" stroke="${color}" stroke-width="7" stroke-linecap="round"/><path class="run" style="animation-delay:${-i * .8}s" d="${d}" pathLength="1" fill="none" stroke="${color}" stroke-width="19" stroke-linecap="round" stroke-dasharray="0 .5"/>`
-      + `<rect x="${appX(i) - t / 2}" y="60" width="${t}" height="${t}" rx="30" fill="${c.tile}"/>` + icon(name, appX(i) - 34, 88, 68, name === 'openwebui' ? '#141516' : color);
+    const d = curve(appX(i), top + t, ox + sockets[i][0] * k, oy + sockets[i][1] * k + 4);
+    body += `<path d="${d}" fill="none" stroke="${color}" stroke-width="6" stroke-linecap="round"/><path class="run" style="animation-delay:${-i * .8}s" d="${d}" pathLength="1" fill="none" stroke="${color}" stroke-width="17" stroke-linecap="round" stroke-dasharray="0 .5"/>`
+      + `<rect x="${appX(i) - t / 2}" y="${top}" width="${t}" height="${t}" rx="27" fill="${c.tile}"/>` + icon(name, appX(i) - 31, top + 23, 62, name === 'openwebui' ? '#141516' : color);
   });
   body += wordmark(ox, oy, k, c.ink);
   models.forEach((name, i) => {
-    const d = curve(ox + 8 * k, oy + 120 * k - 2, modX(i), modY - 22), off = i ? 1.06 : 0;
-    body += `<path class="link m${i}" d="${d}" pathLength="1" fill="none" stroke="${c.sand}" stroke-width="10" stroke-dasharray="1 1.1" stroke-dashoffset="${off}"/>`
-      + `<g class="rise m${i}" transform="translate(0 ${i ? 0 : -22})"><g class="dim m${i}" opacity="${i ? .42 : 1}"><rect x="${modX(i) - 66}" y="${modY}" width="132" height="132" rx="32" fill="${c.tile}"/>${icon(name, modX(i) - 38, modY + 28, 76)}</g></g>`;
+    const d = curve(ox + 8 * k, oy + 120 * k - 2, modX(i), modY - 16), off = i ? 1.06 : 0;
+    body += `<path class="link m${i}" d="${d}" pathLength="1" fill="none" stroke="${c.sand}" stroke-width="9" stroke-dasharray="1 1.1" stroke-dashoffset="${off}"/>`
+      + `<g class="rise m${i}" transform="translate(0 ${i ? 0 : -16})"><g class="dim m${i}" opacity="${i ? .42 : 1}"><rect x="${modX(i) - m / 2}" y="${modY}" width="${m}" height="${m}" rx="28" fill="${c.tile}"/>${icon(name, modX(i) - 33, modY + 23, 66)}</g></g>`;
   });
   return svg(W, H, 'Six apps stay connected to plinth while the model below changes', css, body, c.card);
 }
 
 // ---- 3. engines push each other out, the model block only bobs ----
 function engines(c) {
-  const W = 1200, H = 720, slot = 4, P = slot * 4, w = 640, h = 124, y = 398, m = 280, cx = W / 2, START = 1.7, OFF = W / 2 + w / 2 + 20;
+  const W = 1200, H = 500, slot = 4, P = slot * 4, w = 600, h = 100, y = 240, m = 192, cx = W / 2, START = 1.7, OFF = W / 2 + w / 2 + 20;
   const names = [['llama.cpp', 'engine-llama'], ['Strata', 'engine-strata'], ['PolyStrata', 'engine-polystrata'], ['Basalt', 'engine-basalt']];
   // one hand-over, with the numbers of the website: springs, a collision, momentum passed on
   const dt = 1 / 240, come = [], go = [], bob = [];
@@ -181,18 +181,18 @@ function engines(c) {
   const grad = (id, [from, to]) => `<linearGradient id="${id}" x2="1" y2="1"><stop stop-color="${from}"/><stop offset="1" stop-color="${to}"/></linearGradient>`;
   const slab = (x, top, ww, hh, id) => `<rect x="${x}" y="${top}" width="${ww}" height="${hh}" rx="16" fill="url(#${id})"/><rect x="${x + 14}" y="${top}" width="${ww - 28}" height="2" fill="#fff" opacity=".22"/>`;
   let body = `<defs>${grad('b', c.block)}${grad('s', c.on)}${grad('p', c.base)}</defs>`
-    + `<g class="bob">${slab(cx - m / 2, y - m - 6, m, m, 'b')}${icon('qwen-color', cx - 74, y - m + 60, 148)}</g>`;
+    + `<g class="bob">${slab(cx - m / 2, y - m - 6, m, m, 'b')}${icon('qwen-color', cx - 52, y - m / 2 - 58, 104)}</g>`;
   names.forEach(([name, mark], i) => {
-    const label = text(name, 0, 0, 58).width, x = cx - (label + 76) / 2;
-    body += `<g class="pass e${i}" transform="translate(${i ? OFF : 0} 0)">${slab(cx - w / 2, y, w, h, 's')}${icon(mark, x, y + 34, 56, '#fff')}${text(name, x + 76, y + 82, 58, { fill: '#fff' }).svg}</g>`;
+    const label = text(name, 0, 0, 54).width, x = cx - (label + 70) / 2;
+    body += `<g class="pass e${i}" transform="translate(${i ? OFF : 0} 0)">${slab(cx - w / 2, y, w, h, 's')}${icon(mark, x, y + 24, 52, '#fff')}${text(name, x + 70, y + 69, 54, { fill: '#fff' }).svg}</g>`;
   });
-  body += slab(cx - 400, y + h + 6, 800, 150, 'p') + wordmark(cx - 121, y + h + 36, .72, '#f1f1ef');
+  body += slab(cx - 380, y + h + 6, 760, 106, 'p') + wordmark(cx - 96, y + h + 25, .57, '#f1f1ef');
   return svg(W, H, 'llama.cpp, Strata, PolyStrata and Basalt take turns under the same model', css, body, c.card);
 }
 
 // ---- 4. what is on the screen bounces off its edge ----
 function home(c) {
-  const W = 1200, H = 760, x0 = 220, y0 = 70, w = 760, h = 486, wall = 9;
+  const W = 1200, H = 532, w = 700, h = 372, x0 = (W - w) / 2, y0 = 46, wall = 9;
   let seed = 7;
   const random = () => { // mulberry32: the same dots on every build
     let t = seed = seed + 0x6d2b79f5 | 0;
@@ -202,7 +202,7 @@ function home(c) {
   };
   const css = ['@keyframes hit{0%{opacity:0}.4%{opacity:1}5%,100%{opacity:0}}.x,.y{animation:0s linear infinite alternate}.h{opacity:0;animation:hit 1s linear infinite}'];
   let body = '', sparks = '';
-  for (let i = 0; i < 34; i++) {
+  for (let i = 0; i < 28; i++) {
     const r = 9 + random() * 11, dx = w - 2 * (wall + r), dy = h - 2 * (wall + r), v = 34 + random() * 26, turn = .5 + random() * .55;
     const tx = dx / (v * Math.cos(turn)), ty = dy / (v * Math.sin(turn)), px = (i * .618 + .37) % 1 * 2, py = (i * .7549 + .21) % 1 * 2; // spread evenly
     const bounce = p => (p < 1 ? p : 2 - p), X = x0 + wall + r, Y = y0 + wall + r;
@@ -219,7 +219,7 @@ function home(c) {
   }
   body = `<g fill="${c.ink}">${body}</g><rect x="${x0}" y="${y0}" width="${w}" height="${h}" rx="24" fill="none" stroke="${c.ink}" stroke-width="18"/>`
     + `<clipPath id="edge"><rect x="${x0 - 9}" y="${y0 - 9}" width="${w + 18}" height="${h + 18}" rx="33"/></clipPath><g clip-path="url(#edge)" fill="none" stroke="${c.sand}" stroke-width="18" stroke-linecap="round">${sparks}</g>`
-    + `<path d="M560 ${y0 + h + 9}h80v78h-80z" fill="${c.ink}"/><rect x="450" y="${y0 + h + 82}" width="300" height="20" rx="10" fill="${c.ink}"/>`;
+    + `<path d="M560 ${y0 + h + 9}h80v48h-80z" fill="${c.ink}"/><rect x="450" y="${y0 + h + 52}" width="300" height="20" rx="10" fill="${c.ink}"/>`;
   return svg(W, H, 'Dots bounce off the inside of a screen and never leave it', css.join(''), body, c.card);
 }
 

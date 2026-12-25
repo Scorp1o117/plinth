@@ -1,5 +1,4 @@
-[English](README.md) · **简体中文**
-<!-- 还没完成的语言：README.zh-TW.md（繁體中文）、README.ja.md（日本語）、README.ko.md（한국어）。文件做好后，再加进每份 README 的这一行。 -->
+[English](README.md) · **简体中文** · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
 <p align="center"><img src="docs/readme/banner.zh-CN.webp" alt="Plinth：台子搭好了，等你的模型" width="100%"></p>
 
@@ -115,7 +114,7 @@ Claude Code 用同一个地址，去掉 `/v1`。它的完整设置，以及在�
 
 ## 即将上线
 
-语音识别、语音合成、图片生成。现在的版本里还没有。
+语音识别、语音合成、图片生成。现在还不能用。
 
 <a id="系统要求与现阶段说明"></a><a id="常见问题"></a>
 

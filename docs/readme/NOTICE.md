@@ -3,7 +3,7 @@
 | What | Where | Source and license |
 | --- | --- | --- |
 | App and model icons | `source/icons/`: `cherrystudio-color`, `claudecode-color`, `cline`, `gemma-color`, `ling-color`, `lobehub-color`, `openwebui`, `qwen`, `qwen-color`, `spark-color`; drawn into the banner and the `plug`, `check` and `engines` pictures | `@lobehub/icons-static-svg` 1.107.0, <https://github.com/lobehub/lobe-icons>, MIT, text below |
-| Lettering | outlines in the banner, buttons, `check` and `engines` pictures | Resource Han Rounded, SIL Open Font License 1.1, [`OFL.txt`](../../crates/plinth-desktop/ui/fonts/OFL.txt) |
+| Lettering | outlines in the banner, buttons, `check` and `engines` pictures | Resource Han Rounded (the app's font, and the TW, JP and KR editions in `source/fonts/`), SIL Open Font License 1.1, [`OFL.txt`](../../crates/plinth-desktop/ui/fonts/OFL.txt) |
 
 The Plinth wordmark, the engine icons, the chat bubble (used for Chatbox), the photograph of the hall in `source/art/` and the screenshots are Plinth's own. Product names and logos belong to their owners and only show that the app or model works with Plinth.
 

@@ -8,15 +8,18 @@ node build.mjs
 
 This redraws the banner, the buttons and the four animated pictures in `docs/readme/`. The script stops if an SVG is over 60 KB or if a character is missing from the font.
 
-## Add a language
+## Languages
 
-Planned: Traditional Chinese (`zh-TW`), Japanese (`ja`), Korean (`ko`).
+English, Simplified Chinese, Traditional Chinese (`zh-TW`), Japanese (`ja`) and Korean (`ko`). The words are in `strings/<language>.json`: two banner lines, one button, and two labels in `check`. Long lines shrink to fit. The other pictures have no words and are shared.
 
-1. Copy `strings/en.json` to `strings/<language>.json` and translate it. That is all the text there is in the pictures: two banner lines, one button, and two labels in `check`. Long lines shrink to fit. The other pictures have no words and are shared.
-2. The app's font covers English and Simplified Chinese. For the others add a font to that file, for example `"font": "../fonts/ResourceHanRoundedJP-{weight}.woff2"`. The path starts from the strings folder; `{weight}` becomes `Medium` and `Bold`. Resource Han Rounded has TW, JP and KR editions, [release v0.990](https://github.com/CyanoHao/Resource-Han-Rounded/releases/tag/v0.990), and the KR edition includes Hangul, so all five languages can share one typeface. Keep only the characters you need: `uvx --from "fonttools[woff]" pyftsubset <ttf> --text="..." --flavor=woff2`.
-3. Try it without touching the repository: `node build.mjs <strings folder> <output folder>`.
-4. Add `README.<language>.md` and its four screenshots, `chat`, `find`, `engines` and `monitor`. If the app has no screens in that language, use the English ones.
-5. Only then add the language to the first line of every README.
+English and Simplified Chinese use the app's own font. `fonts/` holds the TW, JP and KR editions of Resource Han Rounded, [release v0.990](https://github.com/CyanoHao/Resource-Han-Rounded/releases/tag/v0.990), cut down to the characters in these files. The build stops if a character is missing, so after changing words cut the font again from the full TTF:
+
+```bash
+uvx --from "fonttools[woff]" pyftsubset ResourceHanRoundedJP-Bold.ttf --flavor=woff2 \
+  --text="$(cat strings/ja.json) Qwen3.8 27B, 15.4 GB" --output-file=fonts/ResourceHanRoundedJP-Bold.woff2
+```
+
+To add a language, add its strings file and font, `README.<language>.md`, and the link in the first line of every README. If the app has no screens in that language, use the English screenshots. `node build.mjs <strings folder> <output folder>` tries words out without touching the repository.
 
 ## Rules for the pictures
 

@@ -1,5 +1,4 @@
-**English** · [简体中文](README.zh-CN.md)
-<!-- Languages still to come: README.zh-TW.md (繁體中文), README.ja.md (日本語), README.ko.md (한국어). Add each one to this line in every README when its file exists. -->
+**English** · [简体中文](README.zh-CN.md) · [繁體中文](README.zh-TW.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
 
 <p align="center"><img src="docs/readme/banner.en.webp" alt="Plinth. Ready when your model is." width="100%"></p>
 
@@ -115,7 +114,7 @@ Claude Code takes the same address without `/v1`. That setup, switching models f
 
 ## Coming soon
 
-Speech to text, text to speech and image generation. They are not in the app yet.
+Speech to text, text to speech and image generation. They are not ready to use yet.
 
 <a id="faq"></a>
 
