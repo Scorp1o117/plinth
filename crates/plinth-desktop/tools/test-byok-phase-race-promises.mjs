@@ -1171,3 +1171,167 @@ test('control: released old cancel callbacks are observably wired for Stop and c
   assert.equal(byokView.html.includes(en['chat.turn_stopped']), false);
   assert.equal(noSendOrSettings(), true);
 });
+
+// Pure-append synthetic regression: pending old BYOK callbacks stay inert across
+// visible chat-local (local history/draft preserved), then an enabled simulated
+// chat-clear action (synthetic local record and local draft cleared), then
+// same-profile re-entry with a fresh idle draft before releasing the old callback.
+// Fake DOM/bridge and synthetic local records only. The action functions are
+// invoked directly after asserting the rendered enabled control; this does not
+// exercise real main.js click dispatch, a real WebView2 click, or real clearing.
+// Direct chat.clearChat() is NOT called anywhere in this appended test.
+const actionOldDraft = 'OLD-ACTION-CLEAR-DRAFT-MUST-NOT-RETURN';
+const actionFreshDraft = 'NEW-ACTION-CLEAR-FRESH-DRAFT-MUST-STAY';
+
+for (const oldCallback of ['chat-byok', 'stop']) {
+  test(`old ${oldCallback} callback stays inert after chat-local then enabled chat-clear action and fresh draft`, async () => {
+    resetFixture();
+    assert.equal(S.chat.messages.length > 0, true, 'synthetic local history starts non-empty');
+    assert.equal(chat.draftText(), localDraft, 'synthetic local composer draft starts non-empty');
+    const oldReview = deferred();
+    const oldCancel = deferred();
+    const oldPreview = deferred();
+    const state = { checks: 0, prepares: [], reviews: [], cancels: [] };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get') return profileA;
+      if (cmd === 'byok_check_target') {
+        state.checks += 1;
+        if (oldCallback === 'chat-byok' && state.checks === 2) return oldPreview.promise;
+        return profileA;
+      }
+      if (cmd === 'byok_prepare_turn') {
+        state.prepares.push(req.text);
+        return 'ticket-1';
+      }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-1') return oldReview.promise;
+        throw new Error('unexpected review ticket');
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        return oldCancel.promise;
+      }
+      throw new Error('unexpected bridge call');
+    };
+    let receiptSettled = false;
+    void oldCancel.promise.then(() => { receiptSettled = true; }, () => { receiptSettled = true; });
+    let previewSettled = false;
+    void oldPreview.promise.then(() => { previewSettled = true; });
+
+    const active = await openPreview('en', handler);
+    await flush();
+    typeInBox(active, actionOldDraft);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.prepares, [actionOldDraft]);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, []);
+
+    let pendingOld = null;
+    if (oldCallback === 'chat-byok') {
+      pendingOld = actions['chat-byok']();
+      await flush();
+      assert.equal(state.checks, 2, 'old chat-byok recheck waits on deferred preview');
+      assert.deepEqual(state.cancels, ['ticket-1'], 'old chat-byok cancels its busy ticket before cleanup');
+    } else {
+      active.button.click();
+      await flush();
+      assert.equal(state.checks, 1, 'Stop does not run a target check');
+      assert.deepEqual(state.cancels, ['ticket-1'], 'Stop sends one pending cancel receipt');
+      assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'Stop warns while receipt is pending');
+    }
+    assert.equal(receiptSettled, false, 'old cancel receipt is still pending before chat-local');
+    if (oldCallback === 'chat-byok') assert.equal(previewSettled, false, 'old preview is still pending before chat-local');
+
+    // First transition: explicit public chat-local action (simulated action invocation;
+    // rendered preview control exists; no real click is dispatched by this fake DOM).
+    const previewLocalTag = active.html.match(/<button\b[^>]*\bdata-action="chat-local"[^>]*>/);
+    assert.ok(previewLocalTag, 'preview renders the visible chat-local control');
+    assert.equal(/\bdisabled\b/.test(previewLocalTag[0]), false, 'chat-local control is enabled');
+    const callsBeforeLocal = calls.length;
+    await actions['chat-local']();
+    await flush();
+    assert.equal(calls.length, callsBeforeLocal, 'chat-local action adds zero bridge calls');
+    assert.equal(active.box, null, 'local Chat view has no BYOK textarea');
+    assert.deepEqual(S.chat.messages, [localHistory], 'chat-local keeps synthetic local history non-empty');
+    assert.equal(chat.draftText(), localDraft, 'chat-local keeps synthetic local composer draft');
+    const localClearTag = active.html.match(/<button\b[^>]*\bdata-action="chat-clear"[^>]*>/);
+    assert.ok(localClearTag, 'local Chat renders the chat-clear control');
+    assert.equal(/\bdisabled\b/.test(localClearTag[0]), false, 'chat-clear control is enabled with non-empty local history');
+    assert.equal(receiptSettled, false, 'old cancel receipt stays pending through chat-local');
+    if (oldCallback === 'chat-byok') assert.equal(previewSettled, false, 'old preview stays pending through chat-local');
+
+    // Second transition: invoke the registered chat-clear action (not chat.clearChat).
+    // This simulates main.js dispatching the enabled [data-action=chat-clear] action;
+    // real click dispatch is not exercised here.
+    const callsBeforeClear = calls.length;
+    await actions['chat-clear']();
+    await flush();
+    assert.equal(calls.length, callsBeforeClear, 'chat-clear action adds zero bridge calls');
+    assert.deepEqual(S.chat.messages, [], 'chat-clear action clears only the synthetic local history record');
+    assert.equal(chat.draftText(), '', 'chat-clear action clears the synthetic local composer draft');
+    const clearedClearTag = active.html.match(/<button\b[^>]*\bdata-action="chat-clear"[^>]*>/);
+    assert.ok(clearedClearTag, 'local Chat still renders the chat-clear control after clearing');
+    assert.equal(/\bdisabled\b/.test(clearedClearTag[0]), true, 'chat-clear control is disabled after local history is empty');
+    assert.equal(receiptSettled, false, 'old cancel receipt stays pending through chat-clear');
+    if (oldCallback === 'chat-byok') assert.equal(previewSettled, false, 'old preview stays pending through chat-clear');
+
+    // Same-profile re-entry after the enabled chat-clear action, then fresh idle draft.
+    const callsBeforeReentry = calls.length;
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(calls.length, callsBeforeReentry + 2, 'same-profile re-entry adds only byok_get and one target check call');
+    assert.equal(state.checks, oldCallback === 'chat-byok' ? 3 : 2, 're-entry performs one fresh check');
+    assert.equal(state.prepares.length, 1, 're-entry does not prepare the old draft');
+    assert.equal(state.reviews.length, 1, 're-entry does not review the old ticket');
+    assert.equal(state.cancels.length, 1, 're-entry adds no cancel calls');
+
+    typeInBox(active, actionFreshDraft);
+    await flush();
+    const callsAfterFresh = calls.length;
+    assert.equal(callsAfterFresh, callsBeforeReentry + 2, 'typing fresh idle draft adds zero bridge calls');
+    assert.equal(active.box.value, actionFreshDraft, 'fresh idle draft is in the new textarea');
+    assert.equal(active.html.includes(actionOldDraft), false, 'old draft is not restored after clear and re-entry');
+    assert.equal(active.status.textContent, '', 'fresh idle status has no old turn warning');
+    assert.deepEqual(S.chat.messages, [], 'cleared synthetic local history does not reappear on re-entry');
+    assert.equal(chat.draftText(), '', 'cleared synthetic local draft does not reappear on re-entry');
+    assert.equal(noSendOrSettings(), true, 'no send or settings call before releasing old callback');
+
+    const boxBeforeRelease = active.box;
+    const statusBeforeRelease = active.status;
+    const htmlBeforeRelease = active.html;
+    const statusTextBeforeRelease = active.status.textContent;
+    const messagesBeforeRelease = S.chat.messages;
+    const localDraftBeforeRelease = chat.draftText();
+    const checksBeforeRelease = state.checks;
+
+    oldCancel.resolve(false);
+    await flush();
+    assert.equal(receiptSettled, true, 'old cancel promise settles before final assertions');
+    if (oldCallback === 'chat-byok') {
+      oldPreview.resolve(profileA);
+      await flush();
+      assert.equal(previewSettled, true, 'old preview promise settles before final assertions');
+      await pendingOld;
+      await flush();
+    }
+
+    assert.equal(active.box, boxBeforeRelease, 'late old callback does not replace fresh textarea');
+    assert.equal(active.status, statusBeforeRelease, 'late old callback does not replace fresh status node');
+    assert.equal(active.box.value, actionFreshDraft, 'fresh draft survives late old callback');
+    assert.equal(active.status.textContent, statusTextBeforeRelease, 'fresh status stays without old warning');
+    assert.equal(active.html, htmlBeforeRelease, 'late old callback does not redraw visible preview');
+    assert.equal(active.html.includes(actionOldDraft), false, 'old draft never resurrects');
+    assert.equal(S.chat.messages, messagesBeforeRelease, 'late old callback does not replace local history');
+    assert.deepEqual(S.chat.messages, [], 'cleared local history stays empty after old callback release');
+    assert.equal(chat.draftText(), localDraftBeforeRelease, 'late old callback does not change local draft');
+    assert.equal(chat.draftText(), '', 'cleared local draft stays empty after old callback release');
+    assert.equal(calls.length, callsAfterFresh, 'late old callback sends zero incremental bridge calls');
+    assert.equal(state.checks, checksBeforeRelease, 'late old callback performs no target check');
+    assert.deepEqual(state.prepares, [actionOldDraft]);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, ['ticket-1']);
+    assert.equal(noSendOrSettings(), true, 'no automatic outbound or settings call after old callback release');
+  });
+}
