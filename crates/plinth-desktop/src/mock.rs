@@ -90,11 +90,13 @@ pub struct Instance {
     pub started_ms: u64,
     pub tok_s_hint: f64,
     pub message: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_warning: Option<Value>,
 }
 
 impl Instance {
     pub fn stopped() -> Self {
-        Instance { state: "stopped", repo: String::new(), name: String::new(), file: String::new(), engine: String::new(), port: 0, pid: 0, vram_mb: 0, ram_mb: 0, ctx: 0, started_ms: 0, tok_s_hint: 0.0, message: Value::Null }
+        Instance { state: "stopped", repo: String::new(), name: String::new(), file: String::new(), engine: String::new(), port: 0, pid: 0, vram_mb: 0, ram_mb: 0, ctx: 0, started_ms: 0, tok_s_hint: 0.0, message: Value::Null, runtime_warning: None }
     }
 }
 
@@ -348,6 +350,8 @@ impl Mock {
             tok_s_hint: f64,
             #[serde(default)]
             message: Value,
+            #[serde(default)]
+            runtime_warning: Option<Value>,
         }
         fn default_state() -> String { "stopped".into() }
         let instance: Instance = std::fs::read_to_string(dir.join("instance.json"))
@@ -367,6 +371,7 @@ impl Mock {
                 started_ms: i.started_ms,
                 tok_s_hint: i.tok_s_hint,
                 message: i.message,
+                runtime_warning: i.runtime_warning,
             })
             .unwrap_or_else(Instance::stopped);
         Mock {

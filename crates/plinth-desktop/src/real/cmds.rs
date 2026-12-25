@@ -689,6 +689,19 @@ pub(super) fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -
     }
 }
 
+/// The saved instance a normal start adopts, if any: only without an explicit build, preset or
+/// profile, only for the exact selected live row, and only when its engine has a saved-instance
+/// launch path. Everything else keeps the ordinary direct start path.
+async fn normal_start_adopt_match(root: &std::path::Path, req: &StartReq, has_build: bool) -> Option<super::instance_adopt::AdoptMatch> {
+    let explicit_preset = !req.preset.is_null() && req.preset != json!({});
+    let explicit_profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
+    if has_build || explicit_preset || explicit_profile {
+        return None;
+    }
+    let matched = super::prepare::match_instance_for(root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()).await?;
+    super::instance_adopt::engine_choice_allows(Some(&req.engine), &matched.engine).then_some(matched)
+}
+
 #[tauri::command]
 pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
     if req.repo.is_empty() {
@@ -701,29 +714,23 @@ pub fn instance_start(handle: AppHandle, app: A<'_>, req: StartReq) -> R<()> {
         // but only when the caller did not make an explicit engine/preset/profile choice that differs
         // (explicit choices win, and a profile or preset names its own launch).
         let root = app.library_root().await;
-        let explicit_preset = !req.preset.is_null() && req.preset != json!({});
-        let explicit_profile = req.profile.as_deref().is_some_and(|p| !p.trim().is_empty());
-        if build.is_none() && !explicit_preset && !explicit_profile {
-            if let Some(matched) = super::prepare::match_instance_for(&root, &req.repo, &req.file, req.revision.as_deref(), req.library_id.as_deref()).await {
-                if req.engine.is_empty() || req.engine.eq_ignore_ascii_case(&matched.engine) {
-                    if let Err(u) = super::prepare::start_adopted(&app, &handle, &matched).await {
-                        let u = super::launch_check::redacted(u);
-                        app.log(&handle, "error", "engines", format!("Start failed: {}", u.english()));
-                        super::notify::send_coded(&app, &handle, "error", "model_failed", &u.coded);
-                        // A pre-stop refusal (CleanupStuck) restores the page to the current run;
-                        // keep its truthful running state and ownership token instead of painting error.
-                        if app.instance.lock().unwrap().state != "running" {
-                            let coded = u.coded.clone();
-                            engine::set_instance(&app, &handle, move |i| {
-                                i.state = "error";
-                                i.message = Some(coded.clone());
-                                i.owner = Owner::Ui;
-                            });
-                        }
-                    }
-                    return;
+        if let Some(matched) = normal_start_adopt_match(&root, &req, build.is_some()).await {
+            if let Err(u) = super::prepare::start_adopted(&app, &handle, &matched).await {
+                let u = super::launch_check::redacted(u);
+                app.log(&handle, "error", "engines", format!("Start failed: {}", u.english()));
+                super::notify::send_coded(&app, &handle, "error", "model_failed", &u.coded);
+                // A pre-stop refusal (CleanupStuck) restores the page to the current run;
+                // keep its truthful running state and ownership token instead of painting error.
+                if app.instance.lock().unwrap().state != "running" {
+                    let coded = u.coded.clone();
+                    engine::set_instance(&app, &handle, move |i| {
+                        i.state = "error";
+                        i.message = Some(coded.clone());
+                        i.owner = Owner::Ui;
+                    });
                 }
             }
+            return;
         }
         // On failure `start_instance` has already put the instance into the error state and written the log.
         let _ = engine::start_instance_approved_with_build(&app, &handle, &req.repo, &req.file, &req.engine, req.preset, req.profile, None, req.revision.as_deref(), req.library_id.as_deref(), build.as_ref()).await;
@@ -1625,6 +1632,67 @@ mod tests {
         assert_eq!(from_pack.engine, plinth_engines::EngineId::Ninfer, "a native pack file supplies the engine when the request omits it");
         let err = parse_start_build("ninfer", "m.ninfer", Some("not-a-build")).unwrap_err();
         assert!(err.contains("no_build"), "an unresolved explicit start build is refused, not dropped: {err}");
+    }
+
+    fn put_saved_start_fixture(root: &std::path::Path, alias: &str, engine: plinth_engines::EngineId) -> (String, String, u64, String) {
+        let repo = "acme/build";
+        let file = "model.gguf";
+        let dir = root.join("models/acme/build/main");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(file);
+        std::fs::write(&path, b"GGUF-build").unwrap();
+        let size = b"GGUF-build".len() as u64;
+        let sha = plinth_core::hash::sha256_file(&path).unwrap().0;
+        let id = format!("{repo}/main/{file}");
+        let lib = plinth_engines::Library::new(root);
+        let def = plinth_engines::instances::Instance::new(
+            alias,
+            None,
+            plinth_engines::instances::EngineRef::new(engine, "0.1.83", plinth_engines::types::Backend::Cpu, None),
+            plinth_engines::instances::ModelRef {
+                sha256: Some(sha.clone()),
+                library_id: id.clone(),
+                name: file.to_string(),
+                size_bytes: size,
+                shards: 1,
+            },
+            plinth_engines::instances::LaunchParams::default(),
+        );
+        plinth_engines::instances::InstanceStore::new(&lib).put(&def).unwrap();
+        (repo.to_string(), file.to_string(), size, sha)
+    }
+
+    fn normal_start_req(repo: &str, file: &str, engine: &str, library_id: &str) -> StartReq {
+        StartReq {
+            repo: repo.to_string(),
+            file: file.to_string(),
+            engine: engine.to_string(),
+            preset: Value::Null,
+            profile: None,
+            revision: None,
+            library_id: Some(library_id.to_string()),
+            build: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_normal_start_skips_a_saved_strata_or_ninfer_instance_and_keeps_llama_cpp_adoption() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        for (name, engine) in [("strata", plinth_engines::EngineId::Strata), ("ninfer", plinth_engines::EngineId::Ninfer)] {
+            let root = t.path().join(format!("lib-{name}"));
+            let (repo, file, _size, _sha) = put_saved_start_fixture(&root, &format!("saved-{name}"), engine);
+            let id = format!("{repo}/main/{file}");
+            let req = normal_start_req(&repo, &file, engine.as_str(), &id);
+            assert!(normal_start_adopt_match(&root, &req, false).await.is_none(),
+                "{name}: a saved instance whose engine has no launch path must not take over the normal start");
+        }
+        let root = t.path().join("lib-llama");
+        let (repo, file, _size, _sha) = put_saved_start_fixture(&root, "saved-llama", plinth_engines::EngineId::LlamaCpp);
+        let id = format!("{repo}/main/{file}");
+        let req = normal_start_req(&repo, &file, "llama_cpp", &id);
+        let matched = normal_start_adopt_match(&root, &req, false).await.expect("llama.cpp adoption still works as today");
+        assert_eq!(matched.alias, "saved-llama");
     }
 
     #[test]

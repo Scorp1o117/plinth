@@ -3,8 +3,10 @@
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -90,29 +92,148 @@ pub struct ProvenanceAsset {
     pub trust: Option<crate::update::ChecksumTrust>,
 }
 
+/// Names a CUDA kernel library imports from the CUDA runtime for one major version. A Windows PE import
+/// table and an ELF string table both store them as NUL-terminated ASCII strings.
+const CUDA13_RUNTIME_IMPORTS: &[&str] = &[
+    "cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvrtc64_130_0.dll",
+    "libcudart.so.13", "libcublas.so.13", "libcublasLt.so.13",
+];
+const CUDA12_RUNTIME_IMPORTS: &[&str] = &[
+    "cudart64_12.dll", "cublas64_12.dll", "cublasLt64_12.dll", "nvrtc64_120_0.dll",
+    "libcudart.so.12", "libcublas.so.12", "libcublasLt.so.12",
+];
+
+type CudaProbeKey = (PathBuf, u64, Option<SystemTime>);
+
+fn cuda_binary_cache() -> &'static Mutex<HashMap<CudaProbeKey, Option<u32>>> {
+    static C: OnceLock<Mutex<HashMap<CudaProbeKey, Option<u32>>>> = OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// Whether `bytes` holds `name` as a NUL-delimited ASCII string, the form a PE import table or an ELF
+/// string table uses. A folder name or a longer message containing the same letters is not evidence.
+fn contains_bounded_name(bytes: &[u8], name: &str) -> bool {
+    let needle = name.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    for i in 0..=bytes.len() - needle.len() {
+        if bytes[i].to_ascii_lowercase() != first {
+            continue;
+        }
+        let after = i + needle.len();
+        let before_ok = i == 0 || bytes[i - 1] == 0;
+        let after_ok = after == bytes.len() || bytes[after] == 0;
+        if before_ok && after_ok && bytes[i..after].eq_ignore_ascii_case(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn cuda_major_in_binary(path: &Path) -> Option<u32> {
+    let meta = std::fs::metadata(path).ok()?;
+    let key: CudaProbeKey = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(answer) = cuda_binary_cache().lock().ok().and_then(|m| m.get(&key).copied()) {
+        return answer;
+    }
+    // Read in bounded chunks with an overlap so a large ggml-cuda binary never has to fit in memory at once,
+    // while a string crossing a chunk boundary is still found.
+    const CHUNK: usize = 1 << 20;
+    const OVERLAP: usize = 64;
+    let mut buf = vec![0u8; CHUNK + OVERLAP];
+    let mut filled = 0usize;
+    let mut has13 = false;
+    let mut has12 = false;
+    let answer = match File::open(path) {
+        Ok(mut file) => {
+            loop {
+                let n = match file.read(&mut buf[filled..]) {
+                    Ok(n) => n,
+                    Err(_) => break None,
+                };
+                if n == 0 {
+                    break match (has13, has12) {
+                        (true, _) => Some(13),
+                        (false, true) => Some(12),
+                        (false, false) => None,
+                    };
+                }
+                let end = filled + n;
+                let slice = &buf[..end];
+                if !has13 && CUDA13_RUNTIME_IMPORTS.iter().any(|name| contains_bounded_name(slice, name)) {
+                    has13 = true;
+                }
+                if !has12 && CUDA12_RUNTIME_IMPORTS.iter().any(|name| contains_bounded_name(slice, name)) {
+                    has12 = true;
+                }
+                if has13 {
+                    break Some(13);
+                }
+                if has12 {
+                    break Some(12);
+                }
+                let keep = end.min(OVERLAP);
+                buf.copy_within(end - keep..end, 0);
+                filled = keep;
+            }
+        }
+        Err(_) => None,
+    };
+    if let Ok(mut m) = cuda_binary_cache().lock() {
+        m.insert(key, answer);
+    }
+    answer
+}
+
+fn cuda_major_in_runtime_files(dir: &Path) -> Option<u32> {
+    let mut has13 = false;
+    let mut has12 = false;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if name.contains("64_13.dll") || name.contains(".so.13") {
+                has13 = true;
+            }
+            if name.contains("64_12.dll") || name.contains(".so.12") {
+                has12 = true;
+            }
+        }
+    }
+    match (has13, has12) {
+        (true, _) => Some(13),
+        (false, true) => Some(12),
+        (false, false) => None,
+    }
+}
+
+/// The CUDA major version a llama.cpp build needs, read from the build's own files: first the runtime
+/// library names its `ggml-cuda` library imports, then the versioned CUDA runtime files beside it. The
+/// folder name is never consulted. `None` means there is no static evidence either way.
+pub(crate) fn cuda_major_from_dir(dir: &Path) -> Option<u32> {
+    for lib in ["ggml-cuda.dll", "ggml-cuda.so", "libggml-cuda.so"] {
+        let path = dir.join(lib);
+        if path.is_file() {
+            if let Some(major) = cuda_major_in_binary(&path) {
+                return Some(major);
+            }
+        }
+    }
+    cuda_major_in_runtime_files(dir)
+}
+
 fn backend_of(dir: &Path) -> Backend {
     let has = |n: &str| dir.join(n).is_file();
-    let any_with = |needle: &str| {
-        std::fs::read_dir(dir)
-            .map(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().contains(needle)))
-            .unwrap_or(false)
-    };
     // Windows DLLs and Linux shared objects name the same libraries differently (`ggml-cuda.dll` /
     // `libggml-cuda.so`, `cudart64_13.dll` / `libcudart.so.13`): either spelling identifies the build.
     if has("ggml-cuda.dll") || has("libggml-cuda.so") {
-        // The Windows engine ZIP and cudart ZIP are separate. An otherwise complete
-        // engine may resolve its CUDA libraries from PATH. Use the package label only
-        // as a fallback when the folder carries no versioned CUDA runtime.
-        let package_13 = [dir.file_name(), dir.parent().and_then(Path::file_name)]
-            .into_iter().flatten().any(|n| {
-                let n = n.to_string_lossy().to_ascii_lowercase();
-                n.starts_with("llama-b") && n.contains("-bin-win-cuda-13.") && n.ends_with("-x64")
-            });
-        if any_with("64_13.dll") || has("libcudart.so.13") || has("libggml-cuda.so.13")
-            || (package_13 && !any_with("64_12.dll")) {
-            Backend::Cuda13
-        } else {
-            Backend::Cuda12
+        match cuda_major_from_dir(dir) {
+            Some(13) => Backend::Cuda13,
+            _ => Backend::Cuda12,
         }
     } else if has("ggml-vulkan.dll") || has("libggml-vulkan.so") {
         Backend::Vulkan
@@ -677,20 +798,83 @@ mod tests {
     }
 
     #[test]
-    fn backend_from_files() {
+    fn backend_from_files_uses_file_evidence_not_the_folder_name() {
         let d = tempfile::tempdir().unwrap();
         assert_eq!(backend_of(d.path()), Backend::Cpu);
-        let standalone = d.path().join("llama-b12971-bin-win-cuda-13.5-x64");
-        std::fs::create_dir(&standalone).unwrap();
-        std::fs::write(standalone.join("ggml-cuda.dll"), b"x").unwrap();
-        assert_eq!(backend_of(&standalone), Backend::Cuda13);
-        std::fs::write(standalone.join("cudart64_12.dll"), b"x").unwrap();
-        assert_eq!(backend_of(&standalone), Backend::Cuda12);
-        std::fs::write(d.path().join("ggml-cuda.dll"), b"x").unwrap();
-        std::fs::write(d.path().join("cudart64_12.dll"), b"x").unwrap();
-        assert_eq!(backend_of(d.path()), Backend::Cuda12);
-        std::fs::write(d.path().join("cublas64_13.dll"), b"x").unwrap();
-        assert_eq!(backend_of(d.path()), Backend::Cuda13);
+        // A CUDA 13 folder name does not make a CUDA 12 binary CUDA 13.
+        let misleading = d.path().join("llama-b12971-bin-win-cuda-13.5-x64");
+        std::fs::create_dir(&misleading).unwrap();
+        std::fs::write(misleading.join("ggml-cuda.dll"), b"MZ\x00cublas64_12.dll\x00cudart64_12.dll\x00").unwrap();
+        assert_eq!(backend_of(&misleading), Backend::Cuda12);
+        // The binary's own runtime imports decide even when no runtime DLL sits beside it.
+        // (The extra byte changes the size too, so the per-file detection cache cannot reuse the 12 answer.)
+        std::fs::write(misleading.join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00!").unwrap();
+        assert_eq!(backend_of(&misleading), Backend::Cuda13);
+        // Without readable binary evidence, actual runtime files decide.
+        let runtime = d.path().join("cuda13.5");
+        std::fs::create_dir(&runtime).unwrap();
+        std::fs::write(runtime.join("ggml-cuda.dll"), b"inert").unwrap();
+        std::fs::write(runtime.join("cudart64_12.dll"), b"x").unwrap();
+        assert_eq!(backend_of(&runtime), Backend::Cuda12);
+        std::fs::write(runtime.join("cublas64_13.dll"), b"x").unwrap();
+        assert_eq!(backend_of(&runtime), Backend::Cuda13);
+        let vulkan = d.path().join("vulkan");
+        std::fs::create_dir(&vulkan).unwrap();
+        std::fs::write(vulkan.join("ggml-vulkan.dll"), b"x").unwrap();
+        assert_eq!(backend_of(&vulkan), Backend::Vulkan);
+    }
+
+    #[test]
+    fn cuda_binary_reading_stops_at_the_first_major_found() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("cuda-first");
+        std::fs::create_dir(&dir).unwrap();
+        let mut bytes = vec![0u8; (1 << 20) + 128];
+        let early = b"\x00cublas64_12.dll\x00";
+        bytes[..early.len()].copy_from_slice(early);
+        let late = b"\x00cublas64_13.dll\x00";
+        let start = bytes.len() - late.len();
+        bytes[start..].copy_from_slice(late);
+        std::fs::write(dir.join("ggml-cuda.dll"), &bytes).unwrap();
+        assert_eq!(backend_of(&dir), Backend::Cuda12, "CUDA 12 appears earlier in the binary, so scanning stops there");
+    }
+
+    #[test]
+    fn import_records_the_cuda_version_found_in_the_files() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        // CUDA 13 build in a folder named with cuda13.5: the missing runtime DLLs no longer turn 13 into 12.
+        let src13 = t.path().join("b13132-cuda13.5");
+        std::fs::create_dir_all(&src13).unwrap();
+        std::fs::write(src13.join(SERVER_EXE), b"exe").unwrap();
+        std::fs::write(src13.join("ggml-cuda.dll"), b"MZ\x00cublas64_13.dll\x00cudart64_13.dll\x00").unwrap();
+        let found13 = detect_static(&src13, "test").expect("a llama.cpp build");
+        assert_eq!((found13.version.as_str(), found13.backend), ("b13132", Backend::Cuda13));
+        let imported13 = import(&lib, &found13, &crate::adapter::NoProgress).unwrap();
+        let saved13: serde_json::Value = serde_json::from_slice(&std::fs::read(imported13.root.join(ENGINE_JSON)).unwrap()).unwrap();
+        assert_eq!(saved13["backend"], "cuda13");
+        assert_eq!(imported13.root.file_name().unwrap(), "b13132-cuda13");
+        assert_eq!(detect_static(&imported13.root, "library").unwrap().backend, Backend::Cuda13, "re-reading the library folder keeps CUDA 13");
+
+        // CUDA 12 build whose folder name says 13.5 is recorded as CUDA 12.
+        let src12 = t.path().join("llama-b13132-bin-win-cuda-13.5-x64");
+        std::fs::create_dir_all(&src12).unwrap();
+        std::fs::write(src12.join(SERVER_EXE), b"exe").unwrap();
+        std::fs::write(src12.join("ggml-cuda.dll"), b"MZ\x00cublas64_12.dll\x00cudart64_12.dll\x00").unwrap();
+        let found12 = detect_static(&src12, "test").expect("a llama.cpp build");
+        assert_eq!(found12.backend, Backend::Cuda12);
+        let imported12 = import(&lib, &found12, &crate::adapter::NoProgress).unwrap();
+        let saved12: serde_json::Value = serde_json::from_slice(&std::fs::read(imported12.root.join(ENGINE_JSON)).unwrap()).unwrap();
+        assert_eq!(saved12["backend"], "cuda12");
+        assert_eq!(imported12.root.file_name().unwrap(), "b13132-cuda12");
+
+        // A runtime DLL beside an unreadable binary is enough evidence too.
+        let src_dll = t.path().join("llama-b12971-bin-win-cuda-13.5-x64");
+        std::fs::create_dir_all(&src_dll).unwrap();
+        std::fs::write(src_dll.join(SERVER_EXE), b"exe").unwrap();
+        std::fs::write(src_dll.join("ggml-cuda.dll"), b"inert").unwrap();
+        std::fs::write(src_dll.join("cudart64_13.dll"), b"dll").unwrap();
+        assert_eq!(detect_static(&src_dll, "test").unwrap().backend, Backend::Cuda13);
     }
 
     fn fake_found(dir: &Path) -> FoundBuild {

@@ -857,10 +857,9 @@ async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_bu
                 adopt_live_hub_match(&root, &sel, selected_size, selected_sha.as_deref()).await
             };
             if let Some(adopted) = adopted {
-                // Explicit engine and build choices win: do not replace a different requested
-                // engine/build with an instance's recorded one.
-                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine)
-                    && adoption_allows_selected_build(&root, &adopted, selected_build) {
+                // Explicit engine and build choices win, and an engine without an instance launch
+                // path falls through to the ordinary direct plan instead of adopting a dead end.
+                if adoption_allowed_for_plan(&root, &adopted, req.engine.as_deref(), selected_build) {
                     // Bind the adoption approval to every live shard of the selected row. An
                     // incomplete split (for example a missing PLE-last part the Strata explicit
                     // table can pair, #356) is not adopted: it falls through to the ordinary plan
@@ -1079,6 +1078,14 @@ fn adopted_definition_build(root: &Path, adopted: &super::instance_adopt::AdoptM
         let configured = engine_ref.configured_build()?;
         installed.into_iter().find(|b| b.build == configured).map(|b| b.build)
     }
+}
+
+/// Whether this Prepare selection may adopt `adopted`: explicit engine/build choices win and an
+/// engine with no saved-instance launch path keeps the ordinary direct plan.
+fn adoption_allowed_for_plan(root: &Path, adopted: &super::instance_adopt::AdoptMatch, asked_engine: Option<&str>, selected_build: Option<&str>) -> bool {
+    super::instance_adopt::engine_choice_allows(asked_engine, &adopted.engine)
+        && super::instance_adopt::engine_can_start_instance(&adopted.engine)
+        && adoption_allows_selected_build(root, adopted, selected_build)
 }
 
 /// An explicit Prepare build choice wins over instance adoption: a saved instance pinned to
@@ -2235,6 +2242,10 @@ pub(crate) async fn match_instance_for(
     // Saved split-model records store the total shard bytes, not the selected first shard's size.
     let total_bytes = super::instance_adopt::row_total_bytes(&sel)?;
     let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(total_bytes), sha.as_deref())?;
+    // An engine with no saved-instance launch path starts through the ordinary direct path as before.
+    if !super::instance_adopt::engine_can_start_instance(&adopted.engine) {
+        return None;
+    }
     // A migrated record with no build selected (or not following the active build) cannot be
     // adopted by the workbench; letting the ordinary start path handle it avoids a dead end.
     let text = std::fs::read_to_string(root.join("instances").join(format!("{}.json", adopted.alias))).ok()?;
@@ -2969,6 +2980,33 @@ mod tests {
         plinth_engines::active::write(&lib, plinth_engines::EngineId::Ninfer, "2025.1-cuda13", None, "test").unwrap();
         assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.1-cuda13")));
         assert!(!adoption_allows_selected_build(&root, &adopted, Some("2025.2-cuda13")));
+    }
+
+    #[test]
+    fn prepare_adoption_skips_engines_with_no_saved_instance_launch_path() {
+        for (name, engine, expected) in [
+            ("strata", plinth_engines::EngineId::Strata, false),
+            ("ninfer", plinth_engines::EngineId::Ninfer, false),
+            ("llama_cpp", plinth_engines::EngineId::LlamaCpp, true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join(format!("lib-{name}"));
+            let (id, size, sha) = put_local_model_for_test(&root);
+            put_saved_engine_instance_for_test(
+                &root, &format!("saved-{name}"), id, "model.gguf", size, Some(&sha),
+                plinth_engines::instances::EngineRef::new(engine, "0.1.83", Backend::Cpu, None),
+            );
+            let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
+            assert_eq!(
+                adoption_allowed_for_plan(&root, &adopted, None, None),
+                expected,
+                "{name}: a saved instance is adopted only when its engine has an instance launch path"
+            );
+            if !expected {
+                assert!(!adoption_allowed_for_plan(&root, &adopted, Some(engine.as_str()), None),
+                    "{name}: an explicit engine choice must not adopt an engine with no launch path either");
+            }
+        }
     }
 
     #[test]

@@ -83,6 +83,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::ChatVisionRequired => &[CHOOSE_OTHER_MODEL],
         C::ChatAttachmentCount | C::ChatAttachmentType | C::ChatAttachmentSize => &[],
         C::QengNinferMissing => &[GO_ENGINES],
+        C::InstanceEngineUnavailable => &[GO_WORKSPACE],
         _ => &[OPEN_LOGS],
     };
     v.to_vec()

@@ -1,0 +1,5 @@
+{
+  "banner": ["台子搭好了", "等你的模型"],
+  "windowsButton": "下载 Windows 版",
+  "check": { "header": "文件头", "fits": "放得下：约 14.3 / 15.9 GB" }
+}

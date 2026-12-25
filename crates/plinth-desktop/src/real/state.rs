@@ -162,6 +162,10 @@ pub struct Instance {
     pub started_ms: u64,
     pub tok_s_hint: f64,
     pub message: Option<Coded>,
+    /// An advisory notice about this running launch (for example a CUDA llama.cpp build that fell back to the CPU
+    /// because its runtime libraries are missing). It never changes or blocks the launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_warning: Option<Coded>,
     /// One cleanup failure on the desktop. Never send the internal run identity to the UI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_retry: Option<String>,
@@ -219,6 +223,7 @@ impl Instance {
             started_ms: 0,
             tok_s_hint: 0.0,
             message: None,
+            runtime_warning: None,
             alias: String::new(),
             origin: "manual",
             profile: String::new(),

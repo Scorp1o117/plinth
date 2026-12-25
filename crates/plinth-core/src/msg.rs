@@ -272,6 +272,10 @@ codes! {
     // definition resolves does not hold the content its `model.sha256` records, so nothing is started
     // and nothing is rewritten. Both digests are shown, so a person can see which file changed.
     InstanceModelMismatch = "instance_model_mismatch" ["path", "expected", "found"] Text;
+    // A saved instance of an engine that has no instance launch bridge in this release (for
+    // example Strata or NInfer): the saved record is kept and the model can still start normally
+    // from the workbench's direct path.
+    InstanceEngineUnavailable = "instance_engine_unavailable" ["engine"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;
@@ -375,6 +379,12 @@ codes! {
     // A manually imported CUDA build whose kernels were compiled for another card (its `archs`, or its own fatbin): the start
     // says which targets the build has and what this card reports, and goes on — the engine's own error stays the last word.
     EngineBuildCudaArchMismatch = "engine_build_cuda_arch_mismatch" ["engine", "version", "archs", "compute_capability", "gpu", "source"] Text;
+    // A CUDA llama.cpp build that lists no CUDA device: advisory only, at import/enable, never a refusal.
+    EngineCudaNoDevice = "engine_cuda_no_device" ["version", "cuda", "files"] Text;
+    // A CUDA llama.cpp start that was asked to use CUDA but loaded no layers on the GPU and ran on the CPU: a notice only.
+    EngineCudaCpuFallback = "engine_cuda_cpu_fallback" ["version", "cuda", "files"] Text;
+    // A CUDA llama.cpp build that reports no CUDA device although all expected runtime files are beside the llama-server executable.
+    EngineCudaNoDeviceRuntimePresent = "engine_cuda_no_device_runtime_present" ["version", "cuda"] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;

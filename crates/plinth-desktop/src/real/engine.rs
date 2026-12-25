@@ -992,6 +992,15 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     let port = app.settings.lock().unwrap().gateway_port;
     let revision_page = super::library::loaded_revision(&root, &path);
     let actual_build = host.running().map(|r| r.build).or_else(|| rep.options.build.clone()).or_else(|| build.cloned());
+    let runtime_warning = super::runtime_warning::for_running(
+        &root,
+        rep.spec.engine,
+        actual_build.as_ref(),
+        &rep.options,
+    );
+    if let Some(w) = &runtime_warning {
+        app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+    }
     let successor = Instance {
         state: "running",
         repo: repo.to_string(),
@@ -1009,6 +1018,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         started_ms: now_ms(),
         tok_s_hint: 0.0,
         message: Some(Coded::new(Code::InstRunning)),
+        runtime_warning,
         alias: rep.spec.endpoint.alias.clone(),
         origin: "manual",
         profile: profile_used.clone().unwrap_or_default(),
@@ -1762,7 +1772,8 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
     }).collect();
     // Existing read-only scan result: versions/backends only, no paths or role claims.
     let llama_builds_json = llama_builds::rows(have.iter().map(|b| (b.build.version.as_str(), b.build.backend.as_str())));
-    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "builds": llama_builds_json, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "support": { "level": "works", "reasons": [] } })];
+    let llama_warning = have.first().and_then(plinth_engines::llama_cpp::gpu_warning::known_no_device_warning).map(|w| w.to_json());
+    let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "builds": llama_builds_json, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "warning": llama_warning, "support": { "level": "works", "reasons": [] } })];
     for id in qeng::Q4 {
         v.push(qeng::info(app, root, facts, id));
     }
@@ -2061,7 +2072,19 @@ fn use_found_blocking(app: &Arc<App>, handle: &AppHandle, id: EngineId, library:
         }
         staging.is_some()
     };
-    let out = switch_after_smoke(&lib, id, build, &smoke, previous, staged_for_switch);
+    let mut out = switch_after_smoke(&lib, id, build, &smoke, previous, staged_for_switch);
+    if id == EngineId::LlamaCpp && smoke.passed && out["ok"] == json!(true) {
+        let dir = out["dir"].as_str().unwrap_or_default();
+        let installed = plinth_engines::llama_cpp::builds::installed(&lib)
+            .into_iter()
+            .find(|b| plinth_engines::active::dir_name(b) == dir);
+        if let Some(b) = installed {
+            if let Some(w) = plinth_engines::llama_cpp::gpu_warning::build_no_device_warning(&b, true) {
+                app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+                out["warning"] = w.to_json();
+            }
+        }
+    }
     app.log(
         handle,
         if out["ok"] == json!(true) { "info" } else { "warn" },

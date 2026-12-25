@@ -243,6 +243,16 @@ pub(super) fn engine_choice_allows(asked: Option<&str>, adopted_engine: &str) ->
     asked.map(str::trim).filter(|e| !e.is_empty()).is_none_or(|e| e.eq_ignore_ascii_case(adopted_engine))
 }
 
+/// Whether a saved definition of this engine can start through the instance registry in this
+/// release. Unknown or custom engine ids are false: a saved instance only takes over a normal
+/// start when its engine has an instance launch path.
+pub(super) fn engine_can_start_instance(engine: &str) -> bool {
+    engine
+        .trim()
+        .parse::<plinth_engines::EngineId>()
+        .is_ok_and(plinth_engines::manage::instance_launch_supported)
+}
+
 /// The one recorded instance whose model is exactly the selected library row file. A named instance
 /// (`alias != "default"`) wins over the default; several named matches of the same row are
 /// ambiguous and adopt nothing rather than guessing which launch parameters were meant.
@@ -485,5 +495,15 @@ mod tests {
         assert!(engine_choice_allows(Some("Polystrata"), "polystrata"));
         assert!(!engine_choice_allows(Some("llama_cpp"), "polystrata"));
         assert!(!engine_choice_allows(Some("polystrata"), "llama_cpp"));
+    }
+
+    #[test]
+    fn only_engines_with_an_instance_launch_path_can_be_adopted() {
+        for engine in ["llama_cpp", "polystrata", "basalt", "  Polystrata  "] {
+            assert!(engine_can_start_instance(engine), "{engine:?} has an instance launch path");
+        }
+        for engine in ["strata", "ninfer", "custom-engine", ""] {
+            assert!(!engine_can_start_instance(engine), "{engine:?} must keep the direct start path");
+        }
     }
 }
