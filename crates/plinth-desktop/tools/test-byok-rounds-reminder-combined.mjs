@@ -243,7 +243,7 @@ test('merged catalogs keep both the 554 reminder key and 530 round keys in both 
     for (const key of ROUND_KEYS) assert.equal(typeof catalog[key], 'string', `${lang}: 530 key ${key} exists`);
     assert.equal(catalog['chat.turn_cancelled'], lang === 'en' ? 'Cancelled before handoff. Nothing was sent.' : '已在交接前取消，未发送。',
       `${lang}: old first-cancel copy remains unchanged`);
-    assert.match(catalog['chat.turn_not_sent'], lang === 'en' ? /^Not sent\./ : /^未发送。/,
+    assert.match(catalog['chat.turn_not_sent'], lang === 'en' ? /^This attempt was not sent\./ : /^本次尝试未发送。/,
       `${lang}: explicit not-sent copy remains unchanged`);
   }
 });

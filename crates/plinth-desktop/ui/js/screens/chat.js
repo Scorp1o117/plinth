@@ -239,9 +239,6 @@ const CANCELLED_AFTER_UNCERTAIN = 'chat.byok_cancelled_after_uncertain';
 const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
 let parked = null;
 let parkedEpoch = 0;
-// Identifies a conservative possible-send warning carried out of a busy destroy.
-// It holds only the same-target identity binding, never the submitted text, ticket or reply.
-let handoffWarning = null;
 // Page-local, in-memory only explicit-Review intent counter. Allocated once per
 // valid Review before its first await; never sent to the host, persisted or clocked.
 let reviewSeq = 0;
@@ -250,11 +247,13 @@ let summaryReplace = null;
 // A summary preview protects the parked draft/status until the same target verifies or the user consumes it.
 let summaryProtected = null;
 let summaryCheck = null;
-function dropParked(redraw = false) {
+function dropParked(redraw = false, keepTransferred = false) {
   parked = null;
   parkedEpoch++;
-  handoffWarning = null;
-  if (external.handoffWarning) delete external.handoffWarning;
+  if (!keepTransferred) {
+    if (external.sources) delete external.sources;
+    if (external.tokenWarning) delete external.tokenWarning;
+  }
   summaryProtected = null;
   summaryCheck = null;
   if (summaryReplace) {
@@ -266,11 +265,30 @@ function cautionStatus(status) {
   return MAYBE_SENT.has(status) || status === CANCELLED_AFTER_UNCERTAIN ? status : null;
 }
 function hasPriorUncertain(state) {
-  return !!state && (state.priorUncertain === true || cautionStatus(state.status) !== null);
+  return !!state && (((state.sources && state.sources.length) || 0) > 0 || cautionStatus(state.status) !== null);
 }
 function showPriorWarning(state) {
-  return !!state && state.priorUncertain === true &&
+  return !!state && ((state.sources && state.sources.length) || 0) > 0 &&
     !MAYBE_SENT.has(state.status) && state.status !== CANCELLED_AFTER_UNCERTAIN;
+}
+function statusIndependent(state) {
+  return !!state && state.tokenWarning !== true && state.status !== CANCELLED_AFTER_UNCERTAIN &&
+    cautionStatus(state.status) !== null;
+}
+function appendHard(sources) {
+  if (sources.length && sources[sources.length - 1].kind === 'hard') return sources;
+  return collapseSources(sources.concat([{ kind: 'hard' }]));
+}
+function stateSources(state) {
+  const out = state && state.sources ? state.sources.slice() : [];
+  if (statusIndependent(state)) return appendHard(out);
+  if (state && state.status === CANCELLED_AFTER_UNCERTAIN && !out.length) return appendHard(out);
+  return out;
+}
+function collapseSources(list) {
+  let lastHard = -1;
+  for (let i = 0; i < list.length; i += 1) if (list[i].kind === 'hard') lastHard = i;
+  return list.filter((source, i) => source.kind !== 'hard' || i === lastHard);
 }
 function sameParked(state, draft) {
   return !!draft && state.kind === 'verified' &&
@@ -290,29 +308,28 @@ function forgetTurn() {
 export function destroy() {
   summaryReplace = null;
   summaryCheck = null;
-  let handoff = null;
-  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
-  // or unknown outcome also keeps its warning across navigation. A busy destroy keeps
-  // only that conservative warning (never the submitted text as an unsent draft).
+  let newToken = null;
   if (target.state.kind === 'verified') {
     const state = target.state;
-    const prior = hasPriorUncertain(external);
     const busy = external.busy === true;
     const possibleSent = busy && !!external.id;
-    // A ticketless retry after an earlier uncertain outcome is definitely not sent,
-    // but it must still carry the earlier conservative reminder across navigation.
-    const priorOnly = busy && !external.id && prior;
-    const keep = possibleSent || priorOnly || (!busy && (external.text || cautionStatus(external.status) || prior));
+    const sources = external.sources ? external.sources.slice() : [];
+    const priorOnly = busy && !external.id &&
+      (sources.length > 0 || cautionStatus(external.status) !== null || external.tokenWarning === true);
+    const keep = possibleSent || priorOnly ||
+      (!busy && (external.text || cautionStatus(external.status) || sources.length > 0 || external.tokenWarning === true));
     if (keep) {
-      handoff = possibleSent
-        ? (handoffWarning = {})
-        : (external.handoffWarning && external.handoffWarning === handoffWarning ? external.handoffWarning : null);
+      let parkedSources = sources;
+      if (possibleSent) {
+        newToken = { kind: 'token' };
+        parkedSources = sources.concat([newToken]);
+      }
       parked = {
         keyRef: state.keyRef, baseUrl: state.baseUrl, model: state.model,
         text: possibleSent || priorOnly ? '' : external.text,
         status: possibleSent ? 'chat.turn_stopped' : priorOnly ? null : cautionStatus(external.status),
-        ...(prior ? { priorUncertain: true } : {}),
-        ...(handoff ? { handoff } : {}),
+        ...(parkedSources.length ? { sources: parkedSources } : {}),
+        ...((possibleSent || (!priorOnly && external.tokenWarning === true)) ? { tokenWarning: true } : {}),
       };
     } else {
       parked = null;
@@ -320,31 +337,11 @@ export function destroy() {
     parkedEpoch++;
   }
   const canceling = forgetTurn();
-  if (handoff && canceling) {
+  if (newToken && canceling) {
     void canceling.then((handed) => {
-      if (handoffWarning !== handoff || handed !== false) return;
-      // A pre-handoff cancel proves this attempt was not sent: clear only its warning.
-      if (parked?.handoff === handoff) {
-        const prior = parked.priorUncertain === true;
-        if (parked.text) {
-          parked.status = prior ? CANCELLED_AFTER_UNCERTAIN : null;
-          delete parked.handoff;
-        } else if (prior) {
-          parked.status = CANCELLED_AFTER_UNCERTAIN;
-          delete parked.handoff;
-        } else {
-          parked = null;
-          parkedEpoch++;
-        }
-      }
-      if (external.handoffWarning === handoff) {
-        external.status = external.priorUncertain === true ? CANCELLED_AFTER_UNCERTAIN : null;
-        delete external.handoffWarning;
-        updateTurnStatusOnly();
-      }
-      if (handoffWarning === handoff) handoffWarning = null;
+      applyCancelReceipt(newToken, handed !== false);
     }).catch(() => {
-      // A rejected cancel cannot prove pre-handoff; keep the conservative warning.
+      applyCancelReceipt(newToken, true);
     });
   }
   if (!local()) el()?.replaceChildren?.();
@@ -354,11 +351,12 @@ export function destroy() {
 function cancelTurn() {
   const old = external;
   if (!old.busy) return;
-  const prior = old.priorUncertain === true;
+  const sources = old.sources ? old.sources.slice() : [];
+  const prior = sources.length > 0;
   const stopped = external = {
     text: old.text,
     status: old.id ? 'chat.turn_stopped' : (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled'),
-    ...(prior ? { priorUncertain: true } : {}),
+    ...(sources.length ? { sources } : {}),
   };
   // Keep the editable draft and explicit actions available without waiting for
   // the cancel RPC to settle. A ticket-bearing Stop is conservatively marked as
@@ -368,13 +366,60 @@ function cancelTurn() {
     void api.cancelTurn(old.id).then((handed) => {
       if (external !== stopped) return;
       if (!handed) {
-        stopped.status = prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
+        stopped.status = (stopped.sources && stopped.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
         updateTurnStatusOnly();
       }
     }).catch(() => {
       // A rejected cancel cannot prove pre-handoff; keep the possible-send warning.
     });
   }
+}
+
+function applySourceRemoval(state, token, unknown, isParked) {
+  const idx = state.sources ? state.sources.indexOf(token) : -1;
+  if (idx < 0) return false;
+  const wasLatest = idx === state.sources.length - 1;
+  if (unknown) {
+    state.sources.splice(idx, 1, { kind: 'hard' });
+    state.sources = collapseSources(state.sources);
+    return true;
+  }
+  state.sources.splice(idx, 1);
+  if (!state.sources.length) delete state.sources;
+  const remaining = state.sources ? state.sources.length : 0;
+  if (state.tokenWarning === true) {
+    if (!remaining) {
+      delete state.tokenWarning;
+      if (isParked && !state.text) return 'clear-parked';
+      state.status = null;
+    } else if (wasLatest) {
+      state.status = CANCELLED_AFTER_UNCERTAIN;
+    } else {
+      state.status = 'chat.turn_stopped';
+    }
+  } else if (state.status === CANCELLED_AFTER_UNCERTAIN && !remaining) {
+    state.status = state.text ? 'chat.turn_cancelled' : null;
+    if (isParked && !state.status && !state.text) return 'clear-parked';
+  }
+  return true;
+}
+
+function applyCancelReceipt(token, unknown) {
+  let externalChanged = false;
+  if (parked && parked.sources && parked.sources.includes(token)) {
+    const result = applySourceRemoval(parked, token, unknown, true);
+    if (result === 'clear-parked') {
+      parked = null;
+      parkedEpoch++;
+    }
+  }
+  if (external.sources && external.sources.includes(token)) {
+    const beforeStatus = external.status;
+    const beforePrior = showPriorWarning(external);
+    applySourceRemoval(external, token, unknown, false);
+    externalChanged = beforeStatus !== external.status || beforePrior !== showPriorWarning(external);
+  }
+  if (externalChanged) updateTurnStatusOnly();
 }
 
 function validTurnVersion(value) {
@@ -390,11 +435,12 @@ function settleReviewNotSent(draftText, prior, job = null) {
   // restore editable controls and never retry/review automatically.
   if (job !== null && external !== job) return false;
   if (target.state.kind !== 'verified' || (external.busy === true && job === null)) return false;
+  const sources = stateSources(job || external);
   external = {
     text: draftText,
     busy: false,
     status: 'chat.turn_not_sent',
-    ...(prior ? { priorUncertain: true } : {}),
+    ...(sources.length ? { sources } : {}),
   };
   render();
   return true;
@@ -425,6 +471,7 @@ async function reviewTurn() {
     try { snapshot = byokRounds.previewRound(); } catch { render(); return; }
   }
   const text = snapshot.text;
+  const sources = stateSources(external);
   const prior = hasPriorUncertain(external);
   // INTERFACE PREMISE (evidence candidate; api.js candidate adds both wrappers,
   // official host wiring pending):
@@ -438,13 +485,12 @@ async function reviewTurn() {
     settleReviewNotSent(draftText, prior);
     return;
   }
-  handoffWarning = null;
   const job = external = {
     text: draftText,
     busy: true,
     status: 'chat.turn_wait',
     seq: ++reviewSeq,
-    ...(prior ? { priorUncertain: true } : {}),
+    ...(sources.length ? { sources } : {}),
   };
   const same = () => job === external && target.state === profile && byokRounds.isCurrentPreview(snapshot);
   render();
@@ -486,7 +532,9 @@ async function reviewTurn() {
   } catch (e) {
     if (!same()) return;
     const staleBeforeTicket = e?.raw === 'byok_stale' && job.id == null;
-    const status = e?.raw === 'byok_cancelled' ? (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled')
+    const remainingSources = job.sources ? job.sources.slice() : [];
+    const stillPrior = remainingSources.length > 0;
+    const status = e?.raw === 'byok_cancelled' ? (stillPrior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled')
       : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
       : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
       : e?.raw === 'byok_stale' ? (staleBeforeTicket ? 'chat.turn_not_sent' : 'chat.turn_stale')
@@ -495,7 +543,10 @@ async function reviewTurn() {
     // POST was handed off. Reuse the existing not-sent copy; do not call every STALE a
     // version conflict. STALE after a ticket keeps chat.turn_stale; priorPossibleSend
     // warning remains separate; no automatic retry.
-    external = { text: draftText, status, ...(prior ? { priorUncertain: true } : {}) };
+    external = {
+      text: draftText, status,
+      ...(remainingSources.length ? { sources: remainingSources } : {}),
+    };
   }
   if (target.state === profile) render();
 }
@@ -968,9 +1019,10 @@ async function previewSummary(text) {
       byokRounds.editDraft(text);
       if (draft && draft.text === text) {
         if (draft.status) external.status = draft.status;
-        if (draft.priorUncertain) external.priorUncertain = true;
+        if (draft.sources) external.sources = draft.sources.slice();
+        if (draft.tokenWarning === true) external.tokenWarning = true;
       }
-      if (parkedEpoch === revision) dropParked();
+      if (parkedEpoch === revision) dropParked(false, true);
       else if (summaryProtected === draft) summaryProtected = null;
     }
   }
@@ -989,7 +1041,8 @@ export const actions = {
       draft = before.text ? {
         keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
         status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
-        ...(hasPriorUncertain(before) ? { priorUncertain: true } : {}),
+        ...(before.sources && before.sources.length ? { sources: before.sources.slice() } : {}),
+        ...(!before.busy && before.tokenWarning === true ? { tokenWarning: true } : {}),
       } : null;
       parked = draft;
       parkedEpoch++;
@@ -1007,7 +1060,8 @@ export const actions = {
       void canceling.then((handed) => {
         if (external !== cleared || parked !== draft) return;
         if (!handed) {
-          draft.status = before.priorUncertain === true ? CANCELLED_AFTER_UNCERTAIN : null;
+          draft.status = draft.sources && draft.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
+          if (!draft.sources && draft.tokenWarning) delete draft.tokenWarning;
         } else {
           draft.status = 'chat.turn_stopped';
         }
@@ -1021,16 +1075,14 @@ export const actions = {
     if (external !== cleared) return;
     if (parkedEpoch === revision) {
       if (sameParked(target.state, draft)) {
-        const handoff = draft.handoff && draft.handoff === handoffWarning ? draft.handoff : null;
         external.text = draft.text;
         byokRounds.editDraft(external.text);
         if (draft.status) external.status = draft.status;
-        if (draft.priorUncertain) external.priorUncertain = true;
-        dropParked();
-        if (handoff) {
-          handoffWarning = handoff;
-          external.handoffWarning = handoff;
-        }
+        if (draft.sources && draft.sources.length) external.sources = draft.sources.slice();
+        if (draft.tokenWarning === true) external.tokenWarning = true;
+        // This branch consumed the parked stash into external; keep those just-transferred
+        // sources/tokenWarning. Default dropParked remains the real clear on leave/switch/config/clear.
+        dropParked(false, true);
       } else if (target.state.kind === 'verified') {
         // No parked draft survived to this target (including an explicit return to
         // local chat). Keep byokRounds.draft in step with the visible external draft

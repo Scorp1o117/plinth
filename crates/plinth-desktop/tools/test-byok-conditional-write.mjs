@@ -652,3 +652,406 @@ test('late old prepare STALE cannot overwrite new explicit input or restore old 
   assert.equal(calls.some((c) => c[0] === 'byok_review_turn'), false);
   assert.ok(view.html.includes(PROFILE_B.model));
 });
+// SYNTHETIC frontend-only stale-prepare / old-cancel-false cases (not native or real-machine timing).
+// Backend precondition annotation for all four cases: new Review reads version V_old
+// before old ticket A cancel effect C; C invalidates/clears A and bumps the slot version;
+// prepare with V_old then rejects byok_stale and must not reach review. C returns exact
+// false while A is pre-handoff; the old false JS receipt is delivered before or after the
+// prepare rejection. The fake bridge models JS receipt order only, not host slot state.
+const SYNTHETIC_EARLIER_DRAFT = 'earlier uncertain draft';
+const SYNTHETIC_OLD_DRAFT = 'A old draft';
+const SYNTHETIC_STALE_DRAFT = 'stale final draft';
+const SYNTHETIC_OLD_ANSWER = 'OLD A ANSWER MUST NOT SURFACE';
+
+async function syntheticWaitFor(predicate, label) {
+  for (let i = 0; i < 2048; i += 1) {
+    if (predicate()) return;
+    await Promise.resolve();
+  }
+  throw new Error('synthetic bounded async condition not reached: ' + label);
+}
+
+async function syntheticBounded(promise, label) {
+  let done = false;
+  let value;
+  let failure = null;
+  promise.then(
+    (settled) => { value = settled; done = true; },
+    (error) => { failure = { error }; done = true; },
+  );
+  await syntheticWaitFor(() => done, label);
+  if (failure !== null) throw failure.error;
+  return value;
+}
+
+function syntheticInstallStatusProbe(view) {
+  const originalQuery = view.querySelector.bind(view);
+  let lastHtml = null;
+  let node = null;
+  let sequence = 0;
+  const makeNode = (initial) => {
+    const next = {
+      nodeId: ++sequence,
+      tagName: 'P',
+      id: '',
+      attributes: { role: 'status', 'data-byok-turn-status': 'turn' },
+      textContent: initial,
+      writeCount: 0,
+      writes: [],
+      getAttribute(key) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, key) ? this.attributes[key] : null;
+      },
+      setAttribute(key, value) { this.attributes[key] = String(value); },
+    };
+    let text = initial;
+    Object.defineProperty(next, 'textContent', {
+      configurable: true,
+      get() { return text; },
+      set(value) {
+        text = String(value);
+        next.writes.push(text);
+        next.writeCount += 1;
+      },
+    });
+    return next;
+  };
+  const sync = () => {
+    if (view.html !== lastHtml || node === null) {
+      lastHtml = view.html;
+      const match = view.html.match(/<p\b[^>]*\bdata-byok-turn-status="turn"[^>]*>([\s\S]*?)<\/p>/);
+      node = makeNode(match ? decodeHtml(match[1]) : '');
+    }
+    return node;
+  };
+  view.querySelector = (selector) => {
+    if (selector === '[data-byok-turn-status="turn"]' || selector === '[data-byok-turn-status]') return sync();
+    return originalQuery(selector);
+  };
+  return {
+    text() { return sync().textContent; },
+    snapshot() {
+      const current = sync();
+      return {
+        nodeId: current.nodeId,
+        text: current.textContent,
+        writeCount: current.writeCount,
+        writeTexts: current.writes.slice(),
+        box: view.byokText,
+      };
+    },
+  };
+}
+
+async function syntheticStalePrepareCase(earlierPrior, oldFalseTiming) {
+  const context = `${earlierPrior ? 'earlier-prior' : 'no-earlier-prior'}/${oldFalseTiming}`;
+  const view = await setup();
+  const statusProbe = syntheticInstallStatusProbe(view);
+  const savedVersionImpl = versionImpl;
+  const savedPrepareImpl = prepareImpl;
+  const savedReviewImpl = reviewImpl;
+  await enterByok(view);
+  const localDraftBefore = chat.draftText();
+  const historyBefore = JSON.stringify(S.chat.messages);
+  assert.equal(localDraftBefore, LOCAL_DRAFT, `${context}: local draft sentinel before`);
+  assert.equal(S.chat.messages.some((m) => m.content === LOCAL_HISTORY_SENTINEL), true, `${context}: local history sentinel before`);
+  assert.equal(S.chat.messages.some((m) => m.content === LOCAL_ANSWER_SENTINEL), true, `${context}: local answer sentinel before`);
+
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  const originalCancelTurn = api.cancelTurn;
+  const expectedOldVersion = earlierPrior ? 'opaque-version-3' : 'opaque-version-2';
+  const events = [];
+  const versions = [];
+  const prepares = [];
+  const reviews = [];
+  const cancels = [];
+  const oldReview = deferred();
+  let oldReviewSettled = false;
+  const prepareGate = deferred();
+  prepareGate.promise.catch(() => {});
+  let prepareGateSettled = false;
+  const prepareReached = deferred();
+  const cancelReached = deferred();
+  let cancelTurnResult = null;
+  let oldCancel = null;
+  let oldCancelResolve = null;
+  let oldCancelSettled = false;
+  let cancelImpl = async () => false;
+  let versionCalls = 0;
+  let prepareCalls = 0;
+
+  versionImpl = async () => {
+    versionCalls += 1;
+    const token = `opaque-version-${versionCalls}`;
+    versions.push(token);
+    events.push(`version-${versionCalls}`);
+    return token;
+  };
+  prepareImpl = async (req) => {
+    prepareCalls += 1;
+    prepares.push({ text: req.text, expectedVersion: req.expectedVersion });
+    events.push(`prepare-${prepareCalls}`);
+    if (earlierPrior && prepareCalls === 1) {
+      assert.equal(req.text, SYNTHETIC_EARLIER_DRAFT, `${context}: earlier prior draft`);
+      assert.equal(req.expectedVersion, 'opaque-version-1', `${context}: earlier prior version`);
+      return 'ticket-0';
+    }
+    if ((earlierPrior && prepareCalls === 2) || (!earlierPrior && prepareCalls === 1)) {
+      assert.equal(req.text, SYNTHETIC_OLD_DRAFT, `${context}: old A draft`);
+      assert.equal(req.expectedVersion, earlierPrior ? 'opaque-version-2' : 'opaque-version-1', `${context}: old A version`);
+      return 'ticket-A';
+    }
+    if ((earlierPrior && prepareCalls === 3) || (!earlierPrior && prepareCalls === 2)) {
+      assert.equal(req.text, SYNTHETIC_STALE_DRAFT, `${context}: rewritten draft`);
+      assert.equal(req.expectedVersion, expectedOldVersion, `${context}: new prepare must use pre-cancel version`);
+      prepareReached.resolve();
+      return prepareGate.promise;
+    }
+    throw new Error(`${context}: unexpected prepare ${prepareCalls}`);
+  };
+  reviewImpl = async (id) => {
+    reviews.push(id);
+    events.push('review-' + id);
+    if (earlierPrior && id === 'ticket-0') throw 'byok_after_handoff';
+    if (id === 'ticket-A') return oldReview.promise;
+    throw new Error(`${context}: unexpected review ${id}`);
+  };
+  cancelImpl = async (req) => {
+    cancels.push(req.id);
+    events.push('cancel-' + req.id);
+    assert.equal(req.id, 'ticket-A', `${context}: cancel targets old ticket A`);
+    oldCancel = deferred();
+    oldCancelResolve = oldCancel.resolve;
+    cancelReached.resolve(req.id);
+    return oldCancel.promise;
+  };
+  api.cancelTurn = (id) => {
+    const pending = originalCancelTurn(id);
+    if (id === 'ticket-A') cancelTurnResult = pending;
+    return pending;
+  };
+  bridge.invoke = async (cmd, args) => {
+    if (cmd === 'byok_cancel_turn') {
+      const req = args && args.req !== undefined ? clone(args.req) : undefined;
+      calls.push([cmd, req]);
+      rawCalls.push([cmd, clone(args)]);
+      return await cancelImpl(req);
+    }
+    return originalInvoke(cmd, args);
+  };
+
+  try {
+    if (earlierPrior) {
+      typeInBox(view, SYNTHETIC_EARLIER_DRAFT);
+      view.byokReview.click();
+      await syntheticWaitFor(() => statusProbe.text().includes(en['chat.turn_discarded']), `${context}: earlier uncertain outcome displayed`);
+      assert.equal(view.byokText.value, SYNTHETIC_EARLIER_DRAFT, `${context}: earlier draft kept editable`);
+      assert.equal(textareaReadonly(view), false, `${context}: earlier draft not readonly`);
+      assert.equal(chat.draftText(), LOCAL_DRAFT, `${context}: local draft untouched after earlier attempt`);
+    }
+
+    typeInBox(view, SYNTHETIC_OLD_DRAFT);
+    view.byokReview.click();
+    await syntheticWaitFor(() => reviews.includes('ticket-A') && statusProbe.text().includes(en['chat.turn_wait']), `${context}: old A review pending`);
+    chat.destroy();
+    await syntheticBounded(cancelReached.promise, `${context}: cancel invocation reached`);
+    assert.ok(oldCancel, `${context}: old cancel deferred exists`);
+    await actions['chat-byok']();
+    await syntheticWaitFor(() => statusProbe.text().includes(en['chat.turn_stopped']), `${context}: old A warning restored on same-target return`);
+    assert.equal(view.byokText.value, '', `${context}: in-flight retry text not restored as unsent draft`);
+    typeInBox(view, SYNTHETIC_STALE_DRAFT);
+    assert.equal(textareaReadonly(view), false, `${context}: draft editable before new Review`);
+    assert.equal(chat.draftText(), LOCAL_DRAFT, `${context}: local draft untouched before new Review`);
+
+    view.byokReview.click();
+    await syntheticBounded(prepareReached.promise, `${context}: version read and prepare call reached`);
+    const expectedVersions = earlierPrior
+      ? ['opaque-version-1', 'opaque-version-2', 'opaque-version-3']
+      : ['opaque-version-1', 'opaque-version-2'];
+    const expectedPrepares = earlierPrior
+      ? [
+          { text: SYNTHETIC_EARLIER_DRAFT, expectedVersion: 'opaque-version-1' },
+          { text: SYNTHETIC_OLD_DRAFT, expectedVersion: 'opaque-version-2' },
+          { text: SYNTHETIC_STALE_DRAFT, expectedVersion: 'opaque-version-3' },
+        ]
+      : [
+          { text: SYNTHETIC_OLD_DRAFT, expectedVersion: 'opaque-version-1' },
+          { text: SYNTHETIC_STALE_DRAFT, expectedVersion: 'opaque-version-2' },
+        ];
+    assert.deepEqual(versions, expectedVersions, `${context}: exact version read order`);
+    assert.deepEqual(prepares, expectedPrepares, `${context}: exact prepare request sequence`);
+    const expectedPrefix = [
+      ...(earlierPrior ? ['version-1', 'prepare-1', 'review-ticket-0'] : []),
+      `version-${earlierPrior ? 2 : 1}`,
+      `prepare-${earlierPrior ? 2 : 1}`,
+      'review-ticket-A',
+      'cancel-ticket-A',
+      `version-${earlierPrior ? 3 : 2}`,
+      `prepare-${earlierPrior ? 3 : 2}`,
+    ];
+    assert.deepEqual(events, expectedPrefix, `${context}: exact bridge event order`);
+    events.push('cancel-effect-applied');
+    assert.equal(view.byokText.value, SYNTHETIC_STALE_DRAFT, `${context}: draft retained before receipt`);
+    assert.equal(textareaReadonly(view), true, `${context}: draft readonly while waiting before receipt`);
+
+    if (oldFalseTiming === 'before-prepare-reject') {
+      // Prior is present while new Review waits; old false receipt arrives before prepare STALE.
+      assert.ok(statusProbe.text().includes(en['chat.turn_wait']), `${context}: waiting status before old false receipt`);
+      assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), true, `${context}: prior present while waiting before old false receipt`);
+      const beforeReceipt = statusProbe.snapshot();
+      oldCancelSettled = true;
+      oldCancelResolve(false);
+      const cancelValue = await syntheticBounded(cancelTurnResult, `${context}: old cancel IPC settled before prepare rejection`);
+      assert.equal(cancelValue, false, `${context}: exact old cancel false`);
+      if (earlierPrior) {
+        await syntheticWaitFor(() => statusProbe.text().includes(en['chat.turn_wait']), `${context}: wait status remains after old false receipt`);
+      } else {
+        await syntheticWaitFor(
+          () => statusProbe.text().includes(en['chat.turn_wait']) && !statusProbe.text().includes(en['chat.byok_prior_uncertain']),
+          `${context}: old false receipt removes stale prior while wait remains before prepare rejection`,
+        );
+      }
+      await flush(16);
+      const afterReceipt = statusProbe.snapshot();
+      const inPlaceWrite = afterReceipt.nodeId === beforeReceipt.nodeId && afterReceipt.writeCount > beforeReceipt.writeCount;
+      if (inPlaceWrite) {
+        assert.equal(afterReceipt.box, beforeReceipt.box, `${context}: in-place status update keeps textarea node identity`);
+        assert.equal(afterReceipt.text, statusProbe.text(), `${context}: textContent write observed`);
+      }
+      if (!earlierPrior) {
+        assert.equal(inPlaceWrite || afterReceipt.nodeId !== beforeReceipt.nodeId, true, `${context}: visible status change consumed old false receipt`);
+      }
+      assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), earlierPrior, `${context}: reminder attribution after old false receipt while waiting`);
+      assert.equal(view.byokText.value, SYNTHETIC_STALE_DRAFT, `${context}: waiting draft preserved`);
+      assert.equal(textareaReadonly(view), true, `${context}: waiting draft remains readonly`);
+      events.push('prepare-rejected');
+      prepareGateSettled = true;
+      prepareGate.reject('byok_stale');
+      await syntheticWaitFor(() => statusProbe.text().includes(en['chat.turn_not_sent']), `${context}: prepare STALE rejection reaches UI`);
+    } else {
+      // Prepare STALE rejection arrives first; prove prior remains after rejection and before old false.
+      events.push('prepare-rejected');
+      prepareGateSettled = true;
+      prepareGate.reject('byok_stale');
+      await syntheticWaitFor(() => statusProbe.text().includes(en['chat.turn_not_sent']), `${context}: prepare STALE rejection reaches UI before old false receipt`);
+      assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), true, `${context}: prior remains after prepare STALE and before old false receipt`);
+      assert.equal(oldCancelSettled, false, `${context}: old cancel still pending before receipt`);
+      assert.equal(view.byokText.value, SYNTHETIC_STALE_DRAFT, `${context}: draft retained after rejection before old false receipt`);
+      assert.equal(textareaReadonly(view), false, `${context}: draft editable after rejection before old false receipt`);
+      assert.equal(statusProbe.text().includes(en['chat.turn_wait']), false, `${context}: wait retired before old false receipt`);
+      const beforeReceipt = statusProbe.snapshot();
+      oldCancelSettled = true;
+      oldCancelResolve(false);
+      const cancelValue = await syntheticBounded(cancelTurnResult, `${context}: late old cancel IPC settled after prepare rejection`);
+      assert.equal(cancelValue, false, `${context}: exact late old cancel false`);
+      if (earlierPrior) {
+        await flush(16);
+      } else {
+        await syntheticWaitFor(
+          () => statusProbe.text().includes(en['chat.turn_not_sent']) && !statusProbe.text().includes(en['chat.byok_prior_uncertain']),
+          `${context}: late old false receipt removes stale prior after prepare STALE`,
+        );
+        await flush(16);
+      }
+      const afterReceipt = statusProbe.snapshot();
+      const inPlaceWrite = afterReceipt.nodeId === beforeReceipt.nodeId && afterReceipt.writeCount > beforeReceipt.writeCount;
+      if (inPlaceWrite) {
+        assert.equal(afterReceipt.box, beforeReceipt.box, `${context}: late in-place status update keeps textarea node identity`);
+        assert.equal(afterReceipt.text, statusProbe.text(), `${context}: late textContent write observed`);
+      }
+      if (!earlierPrior) {
+        assert.equal(inPlaceWrite || afterReceipt.nodeId !== beforeReceipt.nodeId, true, `${context}: visible status change consumed late old false receipt`);
+      }
+      assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), earlierPrior, `${context}: final reminder attribution after late old false receipt`);
+    }
+    await flush(16);
+
+    assert.equal(statusProbe.text().includes(en['chat.turn_not_sent']), true, `${context}: current attempt definitely not sent`);
+    for (const forbidden of ['chat.turn_stale', 'chat.turn_failed', 'chat.turn_stopped', 'chat.turn_cancelled', 'chat.turn_discarded']) {
+      assert.equal(statusProbe.text().includes(en[forbidden]), false, `${context}: forbidden current status ${forbidden}`);
+    }
+    assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), earlierPrior, `${context}: final reminder attribution`);
+    assert.equal(statusProbe.text().includes(en['chat.turn_wait']), false, `${context}: wait status retired`);
+    assert.equal(view.byokText.value, SYNTHETIC_STALE_DRAFT, `${context}: draft preserved without old draft restoration`);
+    assert.equal(textareaReadonly(view), false, `${context}: draft remains editable`);
+    assert.equal(view.html.includes('ticket-B'), false, `${context}: no new ticket rendered`);
+
+    const expectedCalls = [
+      ...(earlierPrior ? [
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: PROFILE.keyRef, text: SYNTHETIC_EARLIER_DRAFT, expectedVersion: 'opaque-version-1' }],
+        ['byok_review_turn', { id: 'ticket-0' }],
+      ] : []),
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: PROFILE.keyRef, text: SYNTHETIC_OLD_DRAFT, expectedVersion: earlierPrior ? 'opaque-version-2' : 'opaque-version-1' }],
+      ['byok_review_turn', { id: 'ticket-A' }],
+      ['byok_cancel_turn', { id: 'ticket-A' }],
+      ['byok_get', undefined],
+      ['byok_check_target', { keyRef: PROFILE.keyRef }],
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: PROFILE.keyRef, text: SYNTHETIC_STALE_DRAFT, expectedVersion: expectedOldVersion }],
+    ];
+    assert.deepEqual(calls, expectedCalls, `${context}: exact full bridge calls including non-turn return calls`);
+    assert.equal(rawCalls.length, expectedCalls.length, `${context}: exact raw call count`);
+    assert.deepEqual(rawCalls.map(([cmd]) => cmd), expectedCalls.map(([cmd]) => cmd), `${context}: exact raw call command order`);
+    assert.deepEqual(reviews, earlierPrior ? ['ticket-0', 'ticket-A'] : ['ticket-A'], `${context}: review calls only for explicit attempts`);
+    assert.deepEqual(cancels, ['ticket-A'], `${context}: exactly one old cancel`);
+    assert.equal(calls.some(([cmd]) => cmd === 'chat_send' || cmd === 'settings_set'), false, `${context}: no send or settings calls`);
+    assert.equal(chat.draftText(), LOCAL_DRAFT, `${context}: local draft sentinel preserved`);
+    assert.equal(JSON.stringify(S.chat.messages), historyBefore, `${context}: local history and answer sentinels preserved`);
+
+    const callsBeforeOldReview = calls.length;
+    oldReviewSettled = true;
+    oldReview.resolve(SYNTHETIC_OLD_ANSWER);
+    await syntheticBounded(oldReview.promise, `${context}: old review promise settled`);
+    await flush(16);
+    assert.equal(view.html.includes(SYNTHETIC_OLD_ANSWER), false, `${context}: late old answer never surfaces`);
+    assert.equal(calls.length, callsBeforeOldReview, `${context}: no automatic retry or extra call after old review settlement`);
+    assert.deepEqual(calls, expectedCalls, `${context}: exact calls unchanged after old review drain`);
+    assert.equal(view.byokText.value, SYNTHETIC_STALE_DRAFT, `${context}: draft unchanged after old review drain`);
+    assert.equal(statusProbe.text().includes(en['chat.byok_prior_uncertain']), earlierPrior, `${context}: reminder attribution unchanged after old review drain`);
+    assert.equal(chat.draftText(), LOCAL_DRAFT, `${context}: local draft sentinel after old review drain`);
+    assert.equal(JSON.stringify(S.chat.messages), historyBefore, `${context}: local history sentinel after old review drain`);
+  } finally {
+    bridge.invoke = originalInvoke;
+    api.cancelTurn = originalCancelTurn;
+    versionImpl = savedVersionImpl;
+    prepareImpl = savedPrepareImpl;
+    reviewImpl = savedReviewImpl;
+    try {
+      if (!oldReviewSettled) {
+        oldReviewSettled = true;
+        oldReview.resolve('SYNTHETIC_CLEANUP_OLD_ANSWER');
+      }
+    } catch (_) { /* synthetic cleanup */ }
+    try {
+      if (!prepareGateSettled) {
+        prepareGateSettled = true;
+        prepareGate.reject('byok_stale');
+      }
+    } catch (_) { /* synthetic cleanup */ }
+    try {
+      if (oldCancel && oldCancelResolve && !oldCancelSettled) {
+        oldCancelSettled = true;
+        oldCancelResolve(false);
+      }
+    } catch (_) { /* synthetic cleanup */ }
+    await flush(8);
+  }
+}
+
+test('synthetic no earlier prior with old cancel false before prepare STALE keeps current not sent, draft, status change witness and no retry', async () => {
+  await syntheticStalePrepareCase(false, 'before-prepare-reject');
+});
+
+test('synthetic no earlier prior with prepare STALE before old cancel false keeps prior until receipt, then clears, draft and no retry', async () => {
+  await syntheticStalePrepareCase(false, 'after-prepare-reject');
+});
+
+test('synthetic earlier prior with old cancel false before prepare STALE preserves earlier reminder, current not sent, draft and no retry', async () => {
+  await syntheticStalePrepareCase(true, 'before-prepare-reject');
+});
+
+test('synthetic earlier prior with prepare STALE before old cancel false keeps prior before receipt, earlier reminder, draft and no retry', async () => {
+  await syntheticStalePrepareCase(true, 'after-prepare-reject');
+});

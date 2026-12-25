@@ -201,7 +201,7 @@ function assertReminderCopy(catalog, lang) {
 test('dedicated reminder copy is independent and original first-cancel/not-sent copy is unchanged', () => {
   for (const [lang, catalog] of [['en', en], ['zh-CN', zh]]) {
     assertReminderCopy(catalog, lang);
-    assert.equal(catalog['chat.turn_not_sent'].startsWith(lang === 'en' ? 'Not sent.' : '未发送。'), true, `${lang}: explicit not-sent copy unchanged prefix`);
+    assert.equal(catalog['chat.turn_not_sent'].startsWith(lang === 'en' ? 'This attempt was not sent.' : '本次尝试未发送。'), true, `${lang}: explicit not-sent copy unchanged prefix`);
     assert.equal(REMINDER_KEY.startsWith('chat.turn_'), false, 'reminder is an independent key, not a shared turn status');
   }
 });

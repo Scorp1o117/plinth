@@ -639,3 +639,206 @@ test('reconfigured external target invalidates old preview, covers stale check a
     chat.onInput({ target: { id: 'chat-in', value: '' } });
   }
 });
+
+// SYNTHETIC frontend-only extension: pending old cancel, real Chat destroy, same-URL/same-model
+// Settings resave with fresh keyRef, re-entry new draft and independent uncertain warning, then
+// late old cancel false receipt. Fake DOM/bridge only; no real IPC/native/network/credential claim.
+test('pending old cancel false late after same-URL model resave keeps new draft and independent warning isolated', async () => {
+  resetBridge();
+  chat.clearChat();
+  keySeq = 0;
+  checkGate = null;
+  reviewMode = 'cancel';
+  turnVersionSeq = 0;
+  lastTurnVersion = null;
+  turnVersions.length = 0;
+  usedTurnVersions.clear();
+  S.instance = { state: 'stopped' };
+  S.settings = { chat: {} };
+  S.chat = {
+    messages: [
+      { role: 'user', content: 'LOCAL-HISTORY-MARK', done: true },
+      { role: 'assistant', content: 'LOCAL-ANSWER-MARK', done: true },
+    ],
+    busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+  };
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-DRAFT-MARK' } });
+  location.hash = '#/settings';
+
+  const baseUrl = 'https://same-target.invalid/team/v1';
+  const model = 'same-model';
+  const oldDraft = 'OLD-PENDING-DRAFT';
+  const newDraft = 'NEW-SAME-TARGET-DRAFT';
+  const finalDraft = 'NEW-SAME-TARGET-FINAL-DRAFT';
+  const oldAnswer = 'OLD-A-ANSWER-MUST-NOT-SURFACE';
+  const waitFor = async (predicate, label) => {
+    for (let i = 0; i < 2048; i += 1) {
+      if (predicate()) return;
+      await Promise.resolve();
+    }
+    throw new Error('synthetic async condition not reached: ' + label);
+  };
+  const flush = async (n = 64) => { for (let i = 0; i < n; i += 1) await Promise.resolve(); };
+  const deferred2 = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  const oldReview = deferred2();
+  const oldCancel = deferred2();
+  const cancelReached = deferred2();
+  let oldProfile = null;
+  let newProfile = null;
+  let ticketSeq2 = 0;
+
+  bridge.invoke = async (cmd, args) => {
+    const req = args?.req;
+    if (cmd === 'byok_prepare_turn') {
+      calls.push([cmd, sanitized(req)]);
+      assert.deepEqual(Object.keys(req || {}).sort(), ['expectedVersion', 'keyRef', 'text']);
+      assert.equal(typeof req.expectedVersion, 'string');
+      assert.equal(req.expectedVersion, lastTurnVersion);
+      assert.equal(usedTurnVersions.has(req.expectedVersion), false);
+      usedTurnVersions.add(req.expectedVersion);
+      ticketSeq2 += 1;
+      if (ticketSeq2 === 1) {
+        assert.equal(req.keyRef, oldProfile.keyRef);
+        assert.equal(req.text, oldDraft);
+        return 'ticket-A';
+      }
+      if (ticketSeq2 === 2) {
+        assert.equal(req.keyRef, newProfile.keyRef);
+        assert.notEqual(newProfile.keyRef, oldProfile.keyRef);
+        assert.equal(req.text, newDraft);
+        return 'ticket-B';
+      }
+      throw new Error('unexpected extra prepare ' + ticketSeq2);
+    }
+    if (cmd === 'byok_review_turn') {
+      calls.push([cmd, sanitized(req)]);
+      assert.deepEqual(Object.keys(req || {}), ['id']);
+      if (req.id === 'ticket-A') return oldReview.promise;
+      if (req.id === 'ticket-B') throw 'byok_after_handoff';
+      throw new Error('unexpected review ticket ' + req.id);
+    }
+    if (cmd === 'byok_cancel_turn') {
+      calls.push([cmd, sanitized(req)]);
+      assert.deepEqual(req, { id: 'ticket-A' });
+      cancelReached.resolve();
+      return oldCancel.promise;
+    }
+    return originalInvoke(cmd, args);
+  };
+
+  let observedOldCancel = null;
+  let oldCancelResolved = false;
+  try {
+    await saveProfile({ baseUrl, model, key: 'synthetic-same-target-old' });
+    oldProfile = structuredClone(binding.profile);
+    assert.equal(oldProfile.baseUrl, baseUrl);
+    assert.equal(oldProfile.model, model);
+    assert.equal(oldProfile.keyRef, 'ref-1');
+
+    // Real Chat entry, explicit new review, then real page destroy while cancel A is pending.
+    await chat.actions['chat-byok']();
+    assert.ok(previewBox && previewButton);
+    assert.equal(previewBox.value, '');
+    previewBox.value = oldDraft;
+    previewBox.dispatchEvent(new Event('input'));
+    previewButton.click();
+    await waitFor(() => chatView.innerHTML.includes(I.t('chat.turn_wait')) &&
+      calls.some(([cmd, req]) => cmd === 'byok_review_turn' && req?.id === 'ticket-A'), 'old A review pending');
+    assert.equal(previewBox.value, oldDraft);
+    chat.destroy();
+    await cancelReached.promise;
+    assert.equal(calls.at(-1)[0], 'byok_cancel_turn');
+    assert.deepEqual(calls.at(-1)[1], { id: 'ticket-A' });
+    assert.equal(previewBox, null);
+    assert.equal(oldCancelResolved, false);
+
+    // Settings resave of the exact same URL/model while Chat is destroyed creates a fresh keyRef.
+    await saveProfile({ baseUrl, model, key: 'synthetic-same-target-new' });
+    newProfile = structuredClone(binding.profile);
+    assert.equal(newProfile.baseUrl, oldProfile.baseUrl);
+    assert.equal(newProfile.model, oldProfile.model);
+    assert.equal(newProfile.keyRef, 'ref-2');
+    assert.notEqual(newProfile.keyRef, oldProfile.keyRef);
+    assert.equal(oldCancelResolved, false);
+
+    // Re-enter Chat on new keyRef: no old draft or old warning may return.
+    const beforeReturn = calls.length;
+    await chat.actions['chat-byok']();
+    assert.deepEqual(calls.slice(beforeReturn).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.ok(previewBox && previewButton);
+    assert.equal(previewBox.value, '');
+    assert.equal(chatView.innerHTML.includes(oldDraft), false);
+    for (const key of ['chat.turn_stopped', 'chat.turn_discarded', 'chat.byok_prior_uncertain', 'chat.byok_cancelled_after_uncertain']) {
+      assert.equal(chatView.innerHTML.includes(I.t(key)), false, 'old warning absent before new action: ' + key);
+    }
+
+    // Explicit operation establishes new draft and an independent uncertain warning.
+    previewBox.value = newDraft;
+    previewBox.dispatchEvent(new Event('input'));
+    const beforeNewReview = calls.length;
+    previewButton.click();
+    await waitFor(() => chatView.innerHTML.includes(I.t('chat.turn_discarded')), 'new independent warning');
+    assert.deepEqual(calls.slice(beforeNewReview).map(([cmd]) => cmd), ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn']);
+    assert.deepEqual(turnVersions, ['opaque-version-1', 'opaque-version-2']);
+    assert.deepEqual(calls.slice(beforeNewReview)[1][1], {
+      keyRef: newProfile.keyRef, text: newDraft, expectedVersion: 'opaque-version-2',
+    });
+    assert.deepEqual(calls.slice(beforeNewReview)[2][1], { id: 'ticket-B' });
+    assert.equal(previewBox.value, newDraft);
+    assert.equal(chatView.innerHTML.includes(I.t('chat.turn_discarded')), true);
+    assert.equal(chatView.innerHTML.includes(I.t('chat.turn_stopped')), false);
+    assert.equal(chatView.innerHTML.includes(I.t('chat.byok_prior_uncertain')), false);
+
+    // New draft edit survives; late old A cancel false cannot overwrite draft, clear new warning or add calls.
+    previewBox.value = finalDraft;
+    previewBox.dispatchEvent(new Event('input'));
+    const currentBox = document.querySelector('#byok-text');
+    assert.ok(currentBox);
+    assert.equal(currentBox.value, finalDraft);
+    const htmlBeforeOldFalse = chatView.innerHTML;
+    const callsBeforeOldFalse = calls.length;
+    observedOldCancel = oldCancel.promise.then(() => 'resolve', () => 'reject');
+    oldCancelResolved = true;
+    oldCancel.resolve(false);
+    assert.equal(await observedOldCancel, 'resolve');
+    await flush(64);
+    assert.equal(calls.length, callsBeforeOldFalse, 'old false receipt triggers no extra calls');
+    assert.equal(document.querySelector('#byok-text'), currentBox, 'old false receipt does not replace draft box');
+    assert.equal(currentBox.value, finalDraft, 'old false receipt cannot overwrite new draft');
+    assert.equal(chatView.innerHTML, htmlBeforeOldFalse, 'old false receipt leaves new warning DOM unchanged');
+    assert.equal(chatView.innerHTML.includes(I.t('chat.turn_discarded')), true, 'independent new warning remains');
+    for (const key of ['chat.turn_stopped', 'chat.byok_prior_uncertain', 'chat.byok_cancelled_after_uncertain', 'chat.turn_cancelled']) {
+      assert.equal(chatView.innerHTML.includes(I.t(key)), false, 'old false receipt adds no old state: ' + key);
+    }
+    assert.equal(chatView.innerHTML.includes(oldDraft), false);
+
+    // Late old review answer also cannot surface or alter the new state.
+    oldReview.resolve(oldAnswer);
+    await oldReview.promise;
+    await flush(64);
+    assert.equal(calls.length, callsBeforeOldFalse, 'late old review triggers no extra calls');
+    assert.equal(document.querySelector('#byok-text'), currentBox);
+    assert.equal(currentBox.value, finalDraft);
+    assert.equal(chatView.innerHTML, htmlBeforeOldFalse);
+    assert.equal(chatView.innerHTML.includes(oldAnswer), false);
+    assert.equal(chatView.innerHTML.includes(I.t('chat.turn_discarded')), true);
+    assert.equal(chat.draftText(), 'LOCAL-DRAFT-MARK');
+    assert.deepEqual(S.chat.messages.map((m) => m.content), ['LOCAL-HISTORY-MARK', 'LOCAL-ANSWER-MARK']);
+    assert.equal(commandNames().includes('chat_send'), false);
+    assert.equal(commandNames().includes('settings_set'), false);
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2);
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_review_turn').length, 2);
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1);
+  } finally {
+    if (!oldCancelResolved) oldCancel.resolve(false);
+    oldReview.resolve(oldAnswer);
+    bridge.invoke = originalInvoke;
+  }
+});

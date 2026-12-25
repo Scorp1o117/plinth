@@ -752,3 +752,888 @@ test('old A cancel and review receipts released after B explicit Review starts d
     assert.equal(calls.length, after, 'no automatic retry after B result');
   }
 });
+
+function installPreviewView() {
+  const view = fakeEl();
+  let html = '';
+  let box = null;
+  let button = null;
+  let previewButton = null;
+  let status = null;
+  let statusWrites = 0;
+  Object.defineProperty(view, 'innerHTML', {
+    get: () => html,
+    set: (value) => {
+      html = String(value);
+      box = html.includes('id="byok-text"') ? new EventTarget() : null;
+      if (box) compose.watchInput(box, () => {});
+      if (html.includes('id="byok-review"')) {
+        const self = new EventTarget();
+        self.click = () => self.dispatchEvent(new Event('click'));
+        button = self;
+      } else button = null;
+      if (html.includes('id="byok-round-preview"')) {
+        const self = new EventTarget();
+        self.click = () => self.dispatchEvent(new Event('click'));
+        previewButton = self;
+      } else previewButton = null;
+      const match = html.match(/<p\b[^>]*\bdata-byok-turn-status="turn"[^>]*>([\s\S]*?)<\/p>/);
+      status = null;
+      if (match) {
+        let value = decodeHtml(match[1]);
+        status = {
+          tagName: 'P', id: '',
+          attributes: { role: 'status', 'data-byok-turn-status': 'turn' },
+          get textContent() { return value; },
+          set textContent(next) { statusWrites += 1; value = String(next); },
+          getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null; },
+          setAttribute(k, v) { this.attributes[k] = String(v); },
+        };
+      }
+    },
+  });
+  view.querySelector = (sel) => {
+    if (sel === '[data-byok-turn-status="turn"]' || sel === '[data-byok-turn-status]') return status;
+    if (sel === '#byok-review') return button;
+    if (sel === '#byok-text') return box;
+    if (sel === '#byok-round-preview') return previewButton;
+    return null;
+  };
+  view.contains = (node) => Boolean(node && (node === box || node === button || node === previewButton || node === status));
+  document.querySelector = (sel) => ({
+    '[data-view=chat]': view,
+    '#byok-text': box,
+    '#byok-review': button,
+    '#byok-round-preview': previewButton,
+  })[sel] || null;
+  return {
+    view,
+    get html() { return html; },
+    get box() { return box; },
+    get button() { return button; },
+    get previewButton() { return previewButton; },
+    get status() { return status; },
+    get statusText() { return status?.textContent || ''; },
+    get statusWrites() { return statusWrites; },
+  };
+}
+
+function assertLocalUntouched(context) {
+  assert.equal(chat.draftText(), localDraft, `${context}: local draft untouched`);
+  assert.deepEqual(S.chat.messages,
+    [{ role: 'user', content: 'LOCAL-HISTORY-MUST-STAY-OUTSIDE', done: true }],
+    `${context}: local history untouched`);
+}
+
+async function openPreviewView(lang, nextHandler) {
+  handler = nextHandler;
+  i18n.setLanguage(lang);
+  const active = installPreviewView();
+  await actions['chat-local']();
+  await actions['chat-byok']();
+  await flush();
+  return active;
+}
+
+function delayedOldCancelHandler(state, oldReview, oldCancel, newReview) {
+  return async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') {
+      state.prepares.push(req.text);
+      if (state.tickets) return state.tickets[state.prepares.length - 1];
+      return state.prepares.length === 1 ? 'ticket-A1' : 'ticket-B';
+    }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-A1') return oldReview.promise;
+      if (req.id === 'ticket-B') return newReview.promise;
+      throw new Error('unexpected ticket ' + req.id);
+    }
+    if (cmd === 'byok_cancel_turn') {
+      state.cancels.push(req.id);
+      if (req.id === 'ticket-A1') return oldCancel.promise;
+      return false;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+}
+
+// Synthetic controllable-bridge frontend ordering, not a real-machine reproduction:
+// before the native confirmation modal opens, only the code path allows the new Review
+// to wait on the version read while the old pre-handoff cancel takes effect first; this
+// ordering is not device-verified.
+test('late pre-handoff cancel false during new Review waiting version clears only old prior reminder and preserves wait draft snapshot', async () => {
+  resetFixture();
+  const oldReview = deferred();
+  const oldCancel = deferred();
+  const newReview = deferred();
+  const state = { prepares: [], reviews: [], cancels: [] };
+  handler = delayedOldCancelHandler(state, oldReview, oldCancel, newReview);
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  const versionGate = deferred();
+  let versionReads = 0;
+  bridge.invoke = async (cmd, args) => {
+    if (cmd === 'byok_get_turn_version') {
+      versionReads += 1;
+      if (versionReads === 2) await versionGate.promise;
+    }
+    return originalInvoke(cmd, args);
+  };
+  try {
+    const active = await openPreviewView('en', handler);
+    typeInBox(active, 'A draft');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-A1']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-A1']);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, '');
+    assert.equal(active.statusText.includes(en[warningKey]), true, 'returned empty box starts with conservative warning');
+    typeInBox(active, 'rewritten draft');
+    assert.equal(active.statusText.includes(en[warningKey]), true);
+    typeInBox(active, '');
+    assert.equal(active.box.value, '');
+    assert.equal(active.statusText.includes(en[warningKey]), true, 'warning stays after clearing box');
+    typeInBox(active, 'final rewritten draft');
+    assert.equal(active.statusText.includes(en[warningKey]), true);
+    active.previewButton.click();
+    await flush();
+    assert.equal(active.html.includes('id="byok-round-preview-text"'), true, 'preview present before explicit reconfirm');
+    assert.equal(active.html.includes('final rewritten draft'), true);
+    assert.equal(active.statusText.includes(en[warningKey]), true, 'preview keeps warning');
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'new Review waits for version');
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true, 'prior reminder shown while waiting');
+    assert.deepEqual(state.reviews, ['ticket-A1']);
+    assert.equal(state.prepares.length, 1);
+    const waitingBox = active.box;
+    const waitingStatus = active.status;
+    const writesBeforeOld = active.statusWrites;
+    const callsBeforeOld = calls.length;
+    const oldObserved = oldCancel.promise.then(() => 'resolve', () => 'reject');
+    oldCancel.resolve(false);
+    assert.equal(await oldObserved, 'resolve');
+    await flush();
+    assert.equal(active.status, waitingStatus, 'old false updates the existing status node');
+    assert.ok(active.statusWrites > writesBeforeOld, 'old false callback actually processed');
+    assert.equal(calls.length, callsBeforeOld, 'old false receipt makes no bridge calls');
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'exact old false keeps new wait status');
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false, 'exact old false clears stale prior reminder during wait');
+    assert.equal(active.statusText.includes(en[warningKey]), false);
+    assert.equal(active.statusText.includes(en[cancelledKey]), false);
+    assert.equal(active.box, waitingBox, 'status update does not replace active busy textarea');
+    assert.equal(active.box.value, 'final rewritten draft');
+    assert.equal(active.html.includes('id="byok-round-preview-text"'), true, 'snapshot preview remains in busy page');
+    assert.deepEqual(state.reviews, ['ticket-A1']);
+    assert.equal(state.prepares.length, 1);
+    assert.deepEqual(state.cancels, ['ticket-A1']);
+    versionGate.resolve();
+    await flush();
+    assert.equal(versionReads, 2, 'exactly two version reads after waiting gate');
+    assert.equal(calls.length, callsBeforeOld + 3, 'gated version read plus fresh prepare and review only');
+    assert.deepEqual(state.prepares, ['A draft', 'final rewritten draft']);
+    assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B']);
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false, 'fresh ticket wait has no old prior reminder');
+    assert.equal(active.box.value, 'final rewritten draft');
+    newReview.resolve('NEW REVIEW ANSWER');
+    await flush();
+    assert.equal(active.html.includes('NEW REVIEW ANSWER'), true);
+    assert.equal(active.box.value, '');
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+    const callsBeforeOldReview = calls.length;
+    const oldReviewObserved = oldReview.promise.then(() => 'resolve', () => 'reject');
+    oldReview.resolve('OLD REVIEW ANSWER MUST NOT SURFACE');
+    assert.equal(await oldReviewObserved, 'resolve');
+    await flush();
+    assert.equal(active.html.includes('OLD REVIEW ANSWER MUST NOT SURFACE'), false);
+    assert.equal(calls.length, callsBeforeOldReview, 'old review settlement makes no bridge calls');
+    assert.deepEqual(state.prepares, ['A draft', 'final rewritten draft']);
+    assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B']);
+    assert.deepEqual(state.cancels, ['ticket-A1']);
+    assert.equal(active.box.value, '');
+    assert.equal(noSendOrSettings(), true);
+    const finalCalls = calls.length;
+    await flush(12);
+    assert.equal(calls.length, finalCalls, 'no extra calls after all callbacks settle');
+    assertLocalUntouched('test11');
+  } finally {
+    bridge.invoke = originalInvoke;
+  }
+});
+
+// Synthetic controllable-bridge test, not a real-machine reproduction: only delivery of the
+// old cancel receipt is delayed until after the new ticket is ready. The old pre-handoff
+// cancel must take effect before the new version is read; this does not claim cancellation
+// succeeds after the new ticket. Before the native confirmation modal opens, only the code
+// path allows this ordering; not device-verified.
+test('synthetic controlled ordering: old pre-handoff false delivered after new ticket ready clears only prior reminder', async () => {
+  resetFixture();
+  const oldReview = deferred();
+  const oldCancel = deferred();
+  const newReview = deferred();
+  const state = { prepares: [], reviews: [], cancels: [] };
+  handler = delayedOldCancelHandler(state, oldReview, oldCancel, newReview);
+  const active = await openPreviewView('en', handler);
+  typeInBox(active, 'A draft');
+  active.button.click();
+  await flush();
+  chat.destroy();
+  await flush();
+  assert.deepEqual(state.cancels, ['ticket-A1']);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.statusText.includes(en[warningKey]), true);
+  typeInBox(active, 'synthetic new draft');
+  typeInBox(active, '');
+  typeInBox(active, 'synthetic final draft');
+  active.previewButton.click();
+  await flush();
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.prepares, ['A draft', 'synthetic final draft']);
+  assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B']);
+  assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+  assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true);
+  const pendingBox = active.box;
+  const pendingStatus = active.status;
+  const writesBeforeOld = active.statusWrites;
+  const callsBeforeOld = calls.length;
+  const oldObserved = oldCancel.promise.then(() => 'resolve', () => 'reject');
+  oldCancel.resolve(false);
+  assert.equal(await oldObserved, 'resolve');
+  await flush();
+  assert.equal(active.status, pendingStatus, 'late old false updates existing status node');
+  assert.ok(active.statusWrites > writesBeforeOld, 'late old false callback actually processed');
+  assert.equal(calls.length, callsBeforeOld, 'late old false makes no bridge calls');
+  assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'ticket-ready wait survives late old false');
+  assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false, 'late old false clears stale prior reminder after ticket ready');
+  assert.equal(active.box, pendingBox);
+  assert.equal(active.box.value, 'synthetic final draft');
+  assert.equal(active.html.includes('id="byok-round-preview-text"'), true);
+  assert.deepEqual(state.prepares, ['A draft', 'synthetic final draft']);
+  assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B']);
+  assert.deepEqual(state.cancels, ['ticket-A1']);
+  const callsBeforeOldReview = calls.length;
+  const oldReviewObserved = oldReview.promise.then(() => 'resolve', () => 'reject');
+  oldReview.resolve('OLD SYNTHETIC ANSWER MUST NOT SURFACE');
+  assert.equal(await oldReviewObserved, 'resolve');
+  await flush();
+  assert.equal(active.html.includes('OLD SYNTHETIC ANSWER MUST NOT SURFACE'), false);
+  assert.equal(calls.length, callsBeforeOldReview);
+  newReview.resolve('SYNTHETIC NEW ANSWER');
+  await flush();
+  assert.equal(active.html.includes('SYNTHETIC NEW ANSWER'), true);
+  assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+  assert.equal(noSendOrSettings(), true);
+  const finalCalls = calls.length;
+  await flush(12);
+  assert.equal(calls.length, finalCalls, 'no extra calls after all callbacks settle');
+  assertLocalUntouched('test12');
+});
+
+// Synthetic controllable-bridge frontend ordering, not a real-machine reproduction:
+// before the native confirmation modal opens, only the code path allows the new Review
+// to wait on the version read while the old pre-handoff cancel takes effect first; this
+// ordering is not device-verified.
+test('old cancel false never erases a genuine earlier uncertain reminder on a new same-target Review', async () => {
+  resetFixture();
+  const oldReview = deferred();
+  const oldCancel = deferred();
+  const newReview = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], tickets: ['ticket-0', 'ticket-A1', 'ticket-B'] };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') {
+      state.prepares.push(req.text);
+      return state.tickets[state.prepares.length - 1];
+    }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-0') throw 'byok_after_handoff';
+      if (req.id === 'ticket-A1') return oldReview.promise;
+      if (req.id === 'ticket-B') return newReview.promise;
+      throw new Error('unexpected ticket ' + req.id);
+    }
+    if (cmd === 'byok_cancel_turn') {
+      state.cancels.push(req.id);
+      if (req.id === 'ticket-A1') return oldCancel.promise;
+      return false;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  const versionGate = deferred();
+  let versionReads = 0;
+  bridge.invoke = async (cmd, args) => {
+    if (cmd === 'byok_get_turn_version') {
+      versionReads += 1;
+      if (versionReads === 3) await versionGate.promise;
+    }
+    return originalInvoke(cmd, args);
+  };
+  try {
+    const active = await openPreviewView('en', handler);
+    typeInBox(active, 'earlier uncertain draft');
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_discarded']), true);
+    typeInBox(active, 'retry A draft');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-0', 'ticket-A1']);
+    chat.destroy();
+    await flush();
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.statusText.includes(en[warningKey]), true);
+    typeInBox(active, 'earlier-preserving final draft');
+    active.previewButton.click();
+    await flush();
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true);
+    const pendingBox = active.box;
+    const pendingStatus = active.status;
+    const callsBeforeOld = calls.length;
+    const oldObserved = oldCancel.promise.then(() => 'resolve', () => 'reject');
+    oldCancel.resolve(false);
+    assert.equal(await oldObserved, 'resolve');
+    await flush();
+    assert.equal(active.status, pendingStatus, 'old false keeps existing status node');
+    assert.equal(calls.length, callsBeforeOld, 'old false makes no bridge calls');
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true, 'earlier real uncertainty remains after old attempt cancellation');
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+    assert.equal(active.statusText.includes(en[warningKey]), false);
+    assert.equal(active.box, pendingBox);
+    assert.equal(active.box.value, 'earlier-preserving final draft');
+    const callsBeforeOldReview = calls.length;
+    const oldReviewObserved = oldReview.promise.then(() => 'resolve', () => 'reject');
+    oldReview.resolve('OLD EARLIER REVIEW ANSWER MUST NOT SURFACE');
+    assert.equal(await oldReviewObserved, 'resolve');
+    await flush();
+    assert.equal(active.html.includes('OLD EARLIER REVIEW ANSWER MUST NOT SURFACE'), false);
+    assert.equal(active.box, pendingBox);
+    assert.equal(calls.length, callsBeforeOldReview, 'old review settlement makes no bridge calls');
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true);
+    versionGate.resolve();
+    await flush();
+    assert.equal(versionReads, 3, 'exactly three version reads after waiting gate');
+    assert.equal(calls.length, callsBeforeOld + 3, 'gated version read plus fresh prepare and review only');
+    assert.deepEqual(state.reviews, ['ticket-0', 'ticket-A1', 'ticket-B']);
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true, 'earlier reminder remains while fresh ticket waits');
+    newReview.resolve('EARLIER PRESERVED NEW ANSWER');
+    await flush();
+    assert.equal(active.html.includes('EARLIER PRESERVED NEW ANSWER'), true);
+    assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+    assert.deepEqual(state.prepares, ['earlier uncertain draft', 'retry A draft', 'earlier-preserving final draft']);
+    assert.deepEqual(state.cancels, ['ticket-A1']);
+    assert.equal(noSendOrSettings(), true);
+    const finalCalls = calls.length;
+    await flush(12);
+    assert.equal(calls.length, finalCalls, 'no extra calls after all callbacks settle');
+    assertLocalUntouched('test13');
+  } finally {
+    bridge.invoke = originalInvoke;
+  }
+});
+
+// Synthetic controllable-bridge test, not a real-machine reproduction: only delivery of the
+// old cancel receipt is delayed until after the newer post-ticket failure. The old
+// pre-handoff cancel must take effect before the new version is read; this does not claim
+// cancellation succeeds after the new ticket. Before the native confirmation modal opens,
+// only the code path allows this ordering; not device-verified.
+test('old cancel false arriving after a newer post-ticket failure cannot erase that newer uncertainty', async () => {
+  resetFixture();
+  const oldReview = deferred();
+  const oldCancel = deferred();
+  const newReview = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], tickets: ['ticket-A1', 'ticket-B', 'ticket-C'] };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') {
+      state.prepares.push(req.text);
+      return state.tickets[state.prepares.length - 1];
+    }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-A1') return oldReview.promise;
+      if (req.id === 'ticket-B') throw 'byok_after_handoff';
+      if (req.id === 'ticket-C') return newReview.promise;
+      throw new Error('unexpected ticket ' + req.id);
+    }
+    if (cmd === 'byok_cancel_turn') {
+      state.cancels.push(req.id);
+      if (req.id === 'ticket-A1') return oldCancel.promise;
+      return false;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreviewView('en', handler);
+  typeInBox(active, 'A old draft');
+  active.button.click();
+  await flush();
+  chat.destroy();
+  await flush();
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.statusText.includes(en[warningKey]), true);
+  typeInBox(active, 'newer failure draft');
+  active.previewButton.click();
+  await flush();
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B']);
+  assert.equal(active.statusText.includes(en['chat.turn_discarded']), true, 'newer post-ticket outcome is uncertain');
+  assert.equal(active.box.value, 'newer failure draft');
+  const failureBox = active.box;
+  const failureStatus = active.status;
+  const callsBeforeOld = calls.length;
+  const oldObserved = oldCancel.promise.then(() => 'resolve', () => 'reject');
+  oldCancel.resolve(false);
+  assert.equal(await oldObserved, 'resolve');
+  await flush();
+  assert.equal(active.status, failureStatus, 'late old false keeps existing status node');
+  assert.equal(calls.length, callsBeforeOld, 'late old false makes no bridge calls');
+  assert.equal(active.box, failureBox);
+  assert.equal(active.statusText.includes(en['chat.turn_discarded']), true, 'late old false cannot erase newer uncertainty');
+  assert.equal(active.box.value, 'newer failure draft');
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.prepares, ['A old draft', 'newer failure draft', 'newer failure draft']);
+  assert.deepEqual(state.reviews, ['ticket-A1', 'ticket-B', 'ticket-C']);
+  assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+  assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true, 'newer uncertainty remains prior to next attempt');
+  assert.equal(active.box.value, 'newer failure draft');
+  const callsBeforeOldReview = calls.length;
+  const oldReviewObserved = oldReview.promise.then(() => 'resolve', () => 'reject');
+  oldReview.resolve('OLD A ANSWER MUST NOT SURFACE');
+  assert.equal(await oldReviewObserved, 'resolve');
+  await flush();
+  assert.equal(active.html.includes('OLD A ANSWER MUST NOT SURFACE'), false);
+  assert.equal(active.box.value, 'newer failure draft');
+  assert.equal(calls.length, callsBeforeOldReview, 'old review settlement makes no bridge calls');
+  newReview.resolve('NEWER PRESERVED ANSWER');
+  await flush();
+  assert.equal(active.html.includes('NEWER PRESERVED ANSWER'), true);
+  assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+  assert.deepEqual(state.cancels, ['ticket-A1']);
+  assert.equal(noSendOrSettings(), true);
+  const finalCalls = calls.length;
+  await flush(12);
+  assert.equal(calls.length, finalCalls, 'no extra calls after all callbacks settle');
+  assertLocalUntouched('test14');
+});
+
+// Synthetic controllable-bridge frontend regression, not a real-machine reproduction:
+// two same-target ticket leaves create two independent pending tokens. Receipt order is
+// driven by test deferreds; this is not a claim about native modal or IPC timing.
+test('multiple same-target leaves keep separate tokens and out-of-order receipts clear only their own', async () => {
+  for (const mode of ['oldest-first-both-false', 'latest-first-both-false', 'oldest-false-new-unknown', 'latest-false-old-unknown', 'oldest-unknown-new-false']) {
+    resetFixture();
+    const review1 = deferred();
+    const review2 = deferred();
+    const cancel1 = deferred();
+    const cancel2 = deferred();
+    const state = { prepares: [], reviews: [], cancels: [] };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+      if (cmd === 'byok_prepare_turn') {
+        state.prepares.push(req.text);
+        return state.prepares.length === 1 ? 'ticket-1' : 'ticket-2';
+      }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-1') return review1.promise;
+        if (req.id === 'ticket-2') return review2.promise;
+        throw new Error('unexpected review ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-1') return cancel1.promise;
+        if (req.id === 'ticket-2') return cancel2.promise;
+        throw new Error('unexpected cancel ' + req.id);
+      }
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    typeInBox(active, 'first draft');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-1']);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.statusText.includes(en[warningKey]), true);
+    typeInBox(active, 'second draft');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.prepares, ['first draft', 'second draft']);
+    assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-1', 'ticket-2']);
+    await actions['chat-byok']();
+    await flush();
+    typeInBox(active, 'fresh draft before receipts');
+    assert.equal(active.statusText, en[warningKey], `${mode}: two leaves show current possible-send warning before receipts`);
+    const box = active.box;
+    const statusNode = active.status;
+    const callsBefore = calls.length;
+    if (mode === 'oldest-unknown-new-false') {
+      cancel1.resolve(true);
+      await flush();
+      assert.equal(active.status, statusNode);
+      assert.equal(active.statusText.includes(en[warningKey]), true, `${mode}: non-false older receipt keeps warning`);
+      assert.equal(calls.length, callsBefore);
+      cancel2.resolve(false);
+      await flush();
+      assert.equal(active.status, statusNode);
+      assert.equal(active.statusText.includes(en[cancelledKey]), true, `${mode}: false newer receipt leaves unknown earlier warning`);
+      assert.equal(active.statusText.includes(en[warningKey]), false);
+      assert.equal(calls.length, callsBefore);
+    } else if (mode === 'oldest-first-both-false' || mode === 'oldest-false-new-unknown') {
+      cancel1.resolve(false);
+      await flush();
+      assert.equal(active.status, statusNode);
+      assert.equal(active.statusText.includes(en[warningKey]), true, `${mode}: newer token warning remains`);
+      assert.equal(calls.length, callsBefore);
+      if (mode === 'oldest-first-both-false') {
+        cancel2.resolve(false);
+        await flush();
+        assert.equal(active.status, statusNode);
+        assert.equal(active.statusText.trim(), '', `${mode}: all exact false sources clear warning`);
+        assert.equal(active.statusText.includes(en[warningKey]), false);
+        assert.equal(active.statusText.includes(en[cancelledKey]), false);
+        assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+      } else {
+        cancel2.reject('byok_stale');
+        await flush();
+        assert.equal(active.statusText.includes(en[warningKey]), true, `${mode}: unknown newer receipt preserves warning`);
+        assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+      }
+    } else {
+      cancel2.resolve(false);
+      await flush();
+      assert.equal(active.status, statusNode);
+      assert.equal(active.statusText.includes(en[cancelledKey]), true, `${mode}: latest canceled while earlier remains uncertain`);
+      assert.equal(active.statusText.includes(en[warningKey]), false);
+      assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+      assert.equal(calls.length, callsBefore);
+      if (mode === 'latest-first-both-false') {
+        cancel1.resolve(false);
+        await flush();
+        assert.equal(active.status, statusNode);
+        assert.equal(active.statusText.trim(), '', `${mode}: later exact false clears remaining warning`);
+      } else {
+        cancel1.resolve(true);
+        await flush();
+        assert.equal(active.statusText.includes(en[cancelledKey]), true, `${mode}: unknown earlier receipt keeps conservative warning`);
+        assert.equal(active.statusText.includes(en[warningKey]), false);
+      }
+    }
+    assert.equal(active.box, box);
+    assert.equal(active.box.value, 'fresh draft before receipts');
+    assert.equal(calls.length, callsBefore);
+    const old1Observed = review1.promise.then(() => 'resolve', () => 'reject');
+    const old2Observed = review2.promise.then(() => 'resolve', () => 'reject');
+    review1.resolve('OLD FIRST ANSWER MUST NOT SURFACE');
+    review2.resolve('OLD SECOND ANSWER MUST NOT SURFACE');
+    assert.equal(await old1Observed, 'resolve');
+    assert.equal(await old2Observed, 'resolve');
+    await flush();
+    assert.equal(active.html.includes('OLD FIRST ANSWER MUST NOT SURFACE'), false);
+    assert.equal(active.html.includes('OLD SECOND ANSWER MUST NOT SURFACE'), false);
+    assert.equal(active.box.value, 'fresh draft before receipts');
+    assert.equal(calls.length, callsBefore);
+    assert.deepEqual(state.prepares, ['first draft', 'second draft']);
+    assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+    assert.deepEqual(state.cancels, ['ticket-1', 'ticket-2']);
+    assert.equal(noSendOrSettings(), true);
+    const finalCalls = calls.length;
+    await flush(12);
+    assert.equal(calls.length, finalCalls);
+    assertLocalUntouched('test15');
+  }
+});
+
+// Synthetic controllable-bridge frontend regression, not a real-machine reproduction:
+// the second Review is ticketless while the first destroy token is still unresolved;
+// before the native modal opens only the code path allows this order, not device-verified.
+test('ticketless busy destroy with an existing unresolved token keeps exact prior reminder and clears only on exact false', async () => {
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  let versionReads = 0;
+  let gate = null;
+  bridge.invoke = async (cmd, args) => {
+    if (cmd === 'byok_get_turn_version') {
+      versionReads += 1;
+      if (versionReads === 2 && gate) await gate.promise;
+    }
+    return originalInvoke(cmd, args);
+  };
+  try {
+    for (const outcome of ['false', 'true', 'reject']) {
+      resetFixture();
+      versionReads = 0;
+      gate = deferred();
+      const review = deferred();
+      const cancel = deferred();
+      const state = { prepares: [], reviews: [], cancels: [] };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+        if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return 'ticket-A1'; }
+        if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+        if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      typeInBox(active, 'first ticket draft');
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.reviews, ['ticket-A1']);
+      chat.destroy();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-A1']);
+      await actions['chat-byok']();
+      await flush();
+      assert.equal(active.statusText.includes(en[warningKey]), true);
+      typeInBox(active, 'second ticketless draft');
+      active.button.click();
+      await flush();
+      assert.equal(active.statusText.includes(en['chat.turn_wait']), true, `${outcome}: new Review waits on version read`);
+      assert.equal(active.box.value, 'second ticketless draft');
+      chat.destroy();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-A1'], `${outcome}: ticketless destroy sends no second cancel`);
+      gate.resolve();
+      await flush();
+      await actions['chat-byok']();
+      await flush();
+      assert.equal(active.box.value, '', `${outcome}: in-flight ticketless retry text is not restored`);
+      assert.equal(active.statusText, en['chat.byok_prior_uncertain'], `${outcome}: exact prior reminder before old cancel receipt`);
+      typeInBox(active, 'fresh draft after prior reminder');
+      assert.equal(active.statusText, en['chat.byok_prior_uncertain'], `${outcome}: typing keeps exact prior reminder`);
+      const statusNode = active.status;
+      const writesBefore = active.statusWrites;
+      const callsBefore = calls.length;
+      const observed = cancel.promise.then(() => 'resolve', () => 'reject');
+      if (outcome === 'false') cancel.resolve(false);
+      else if (outcome === 'true') cancel.resolve(true);
+      else cancel.reject('byok_stale');
+      assert.equal(await observed, outcome === 'reject' ? 'reject' : 'resolve');
+      await flush();
+      assert.equal(active.status, statusNode);
+      assert.equal(calls.length, callsBefore, `${outcome}: old cancel receipt makes no bridge calls`);
+      if (outcome === 'false') {
+        assert.ok(active.statusWrites > writesBefore, `${outcome}: visible warning clear writes existing status node`);
+        assert.equal(active.statusText.trim(), '', `${outcome}: exact false clears only unresolved token warning`);
+      } else {
+        assert.equal(active.statusText, en['chat.byok_prior_uncertain'], `${outcome}: unknown outcome preserves prior reminder`);
+      }
+      assert.equal(active.box.value, 'fresh draft after prior reminder');
+      const oldReviewObserved = review.promise.then(() => 'resolve', () => 'reject');
+      review.resolve('OLD TICKETLESS REVIEW ANSWER');
+      assert.equal(await oldReviewObserved, 'resolve');
+      await flush();
+      assert.equal(active.html.includes('OLD TICKETLESS REVIEW ANSWER'), false);
+      assert.equal(active.box.value, 'fresh draft after prior reminder');
+      assert.equal(calls.length, callsBefore);
+      assert.deepEqual(state.prepares, ['first ticket draft']);
+      assert.deepEqual(state.reviews, ['ticket-A1']);
+      assert.deepEqual(state.cancels, ['ticket-A1']);
+      assert.equal(noSendOrSettings(), true);
+      const finalCalls = calls.length;
+      await flush(12);
+      assert.equal(calls.length, finalCalls);
+      assertLocalUntouched('test16/' + outcome);
+    }
+  } finally {
+    bridge.invoke = originalInvoke;
+  }
+});
+
+// Synthetic controllable-bridge frontend regression, not a real-machine reproduction:
+// third-attempt Stop and pre-ticket not-sent are driven by test deferreds/timing; only
+// code paths before the native modal opens allow the ticketless/new-version ordering.
+test('third attempt Stop and pre-ticket not-sent preserve only genuine earlier uncertainty after late second false', async () => {
+  const bridge = window.__TAURI__.core;
+  const originalInvoke = bridge.invoke;
+  let gate = null;
+  let gateVersion = 0;
+  let versionReads = 0;
+  bridge.invoke = async (cmd, args) => {
+    if (cmd === 'byok_get_turn_version') {
+      versionReads += 1;
+      if (gate && versionReads === gateVersion) await gate.promise;
+    }
+    return originalInvoke(cmd, args);
+  };
+  try {
+    for (const earlier of [false, true]) {
+      for (const thirdMode of ['stop', 'not-sent']) {
+        resetFixture();
+        versionReads = 0;
+        gate = thirdMode === 'not-sent' ? deferred() : null;
+        gateVersion = 3;
+        const oldReview = deferred();
+        const thirdReview = deferred();
+        const cancelToken = deferred();
+        const cancelThird = deferred();
+        const state = { prepares: [], reviews: [], cancels: [] };
+        let prepareCount = 0;
+        handler = async (cmd, req) => {
+          if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+          if (cmd === 'byok_prepare_turn') {
+            state.prepares.push(req.text);
+            prepareCount += 1;
+            if (!earlier && prepareCount === 1) throw 'byok_stale';
+            if (earlier && prepareCount === 1) return 'ticket-prior';
+            if (prepareCount === 2) return 'ticket-token';
+            if (thirdMode === 'not-sent') throw 'byok_stale';
+            return 'ticket-third';
+          }
+          if (cmd === 'byok_review_turn') {
+            state.reviews.push(req.id);
+            if (req.id === 'ticket-prior') throw 'byok_after_handoff';
+            if (req.id === 'ticket-token') return oldReview.promise;
+            if (req.id === 'ticket-third') return thirdReview.promise;
+            throw new Error('unexpected review ' + req.id);
+          }
+          if (cmd === 'byok_cancel_turn') {
+            state.cancels.push(req.id);
+            if (req.id === 'ticket-token') return cancelToken.promise;
+            if (req.id === 'ticket-third') return cancelThird.promise;
+            throw new Error('unexpected cancel ' + req.id);
+          }
+          throw new Error('unexpected bridge call ' + cmd);
+        };
+        const active = await openPreviewView('en', handler);
+        if (earlier) {
+          typeInBox(active, 'prior uncertain draft');
+          active.button.click();
+          await flush();
+          assert.deepEqual(state.reviews, ['ticket-prior']);
+          assert.equal(active.statusText.includes(en['chat.turn_discarded']), true);
+        } else {
+          typeInBox(active, 'definite not-sent first draft');
+          active.button.click();
+          await flush();
+          assert.deepEqual(state.reviews, []);
+          assert.equal(active.statusText.includes(en['chat.turn_not_sent']), true);
+          assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false);
+        }
+        typeInBox(active, 'second attempt draft');
+        active.button.click();
+        await flush();
+        assert.equal(state.reviews.at(-1), 'ticket-token');
+        chat.destroy();
+        await flush();
+        assert.deepEqual(state.cancels, ['ticket-token']);
+        await actions['chat-byok']();
+        await flush();
+        assert.equal(active.statusText.includes(en[warningKey]), true);
+        typeInBox(active, 'third attempt draft');
+        active.button.click();
+        await flush();
+        assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+        const pendingBox = active.box;
+        const pendingStatus = active.status;
+        const writesBeforeOld = active.statusWrites;
+        const callsBeforeOld = calls.length;
+        const observedOld = cancelToken.promise.then(() => 'resolve', () => 'reject');
+        cancelToken.resolve(false);
+        assert.equal(await observedOld, 'resolve');
+        await flush();
+        assert.equal(active.status, pendingStatus);
+        if (!earlier) {
+          assert.ok(active.statusWrites > writesBeforeOld, `${earlier}/${thirdMode}: visible prior clear writes existing status node`);
+        }
+        assert.equal(calls.length, callsBeforeOld, `${earlier}/${thirdMode}: old token false makes no bridge calls`);
+        assert.equal(active.box, pendingBox);
+        assert.equal(active.box.value, 'third attempt draft');
+        assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+        if (earlier) {
+          assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true,
+            `${earlier}/${thirdMode}: genuine earlier uncertainty remains`);
+        } else {
+          assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), false,
+            `${earlier}/${thirdMode}: no earlier uncertainty remains`);
+        }
+        if (thirdMode === 'not-sent') {
+          gate.resolve();
+          await flush();
+          assert.equal(versionReads, 3);
+          assert.equal(calls.length, callsBeforeOld + 2, `${earlier}/${thirdMode}: gated version and failed prepare only`);
+          assert.equal(state.prepares.length, 3);
+          assert.equal(active.statusText.includes(en['chat.turn_not_sent']), true);
+          assert.equal(active.statusText.includes(en['chat.turn_cancelled']), false);
+          assert.equal(active.statusText.includes(en[cancelledKey]), false);
+          assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), earlier,
+            `${earlier}/${thirdMode}: prior reminder only with genuine earlier uncertainty`);
+          assert.equal(active.box.value, 'third attempt draft');
+        } else {
+          active.button.click(); // third Stop with ticket
+          await flush();
+          assert.deepEqual(state.cancels, ['ticket-token', 'ticket-third']);
+          assert.equal(active.statusText.includes(en[warningKey]), true, `${earlier}/${thirdMode}: third Stop shows current warning`);
+          const stoppedBox = active.box;
+          const writesBeforeThird = active.statusWrites;
+          const callsBeforeThird = calls.length;
+          const observedThird = cancelThird.promise.then(() => 'resolve', () => 'reject');
+          cancelThird.resolve(false);
+          assert.equal(await observedThird, 'resolve');
+          await flush();
+          assert.equal(active.box, stoppedBox);
+          assert.ok(active.statusWrites > writesBeforeThird, `${earlier}/${thirdMode}: third cancel false processed in place`);
+          assert.equal(calls.length, callsBeforeThird, `${earlier}/${thirdMode}: third cancel receipt makes no bridge calls`);
+          if (earlier) {
+            assert.equal(active.statusText.includes(en[cancelledKey]), true,
+              `${earlier}/${thirdMode}: third pre-handoff false preserves genuine earlier uncertainty`);
+            assert.equal(active.statusText.includes(en['chat.turn_cancelled']), false);
+          } else {
+            assert.equal(active.statusText.includes(en['chat.turn_cancelled']), true,
+              `${earlier}/${thirdMode}: third pre-handoff false is ordinary when no earlier uncertainty`);
+            assert.equal(active.statusText.includes(en[cancelledKey]), false);
+          }
+          assert.equal(active.statusText.includes(en[warningKey]), false);
+          assert.equal(active.box.value, 'third attempt draft');
+          assert.equal(calls.length, callsBeforeOld + 1, `${earlier}/${thirdMode}: only third Stop cancel call added`);
+        }
+        const callsBeforeOldReview = calls.length;
+        const observedOldReview = oldReview.promise.then(() => 'resolve', () => 'reject');
+        oldReview.resolve('OLD REVIEW ANSWER MUST NOT SURFACE');
+        assert.equal(await observedOldReview, 'resolve');
+        await flush();
+        assert.equal(active.html.includes('OLD REVIEW ANSWER MUST NOT SURFACE'), false);
+        assert.equal(active.box.value, 'third attempt draft');
+        assert.equal(calls.length, callsBeforeOldReview, `${earlier}/${thirdMode}: old review settlement makes no bridge calls`);
+        if (earlier) {
+          assert.deepEqual(state.prepares, ['prior uncertain draft', 'second attempt draft', 'third attempt draft']);
+          assert.deepEqual(state.reviews,
+            thirdMode === 'not-sent' ? ['ticket-prior', 'ticket-token'] : ['ticket-prior', 'ticket-token', 'ticket-third']);
+        } else {
+          assert.deepEqual(state.prepares, ['definite not-sent first draft', 'second attempt draft', 'third attempt draft']);
+          assert.deepEqual(state.reviews,
+            thirdMode === 'not-sent' ? ['ticket-token'] : ['ticket-token', 'ticket-third']);
+        }
+        assert.equal(noSendOrSettings(), true);
+        const finalCalls = calls.length;
+        await flush(12);
+        assert.equal(calls.length, finalCalls);
+        assertLocalUntouched('test17/' + earlier + '/' + thirdMode);
+      }
+    }
+  } finally {
+    bridge.invoke = originalInvoke;
+  }
+});

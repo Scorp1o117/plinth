@@ -170,7 +170,7 @@ test('prepare-stage failure is displayed as definitely not sent in both language
       assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_get_turn_version', 'byok_prepare_turn']);
       assert.equal(run.active.html.includes(run.catalogs['chat.turn_not_sent']), true, `${lang}/${raw}: not-sent copy shown`);
       assert.equal(run.active.html.includes(run.catalogs['chat.turn_failed']), false, `${lang}/${raw}: not unknown copy`);
-      assert.match(run.catalogs['chat.turn_not_sent'], lang === 'en' ? /^Not sent\./ : /^未发送。/);
+      assert.match(run.catalogs['chat.turn_not_sent'], lang === 'en' ? /^This attempt was not sent\./ : /^本次尝试未发送。/);
       assert.equal(run.active.box.value, draft);
       assert.equal(chat.draftText(), 'local draft stays');
     }
