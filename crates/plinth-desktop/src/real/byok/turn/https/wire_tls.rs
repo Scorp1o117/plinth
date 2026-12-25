@@ -1679,6 +1679,13 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     const A8_FIXED_DISPLAY: &str = "POST https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n第一轮问题\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n第二轮正文\r\n--- 全文结束 / END ---";
     const A7_FIXED_SHA256: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
     const A8_FIXED_SHA256: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
+    // Prewritten fixed wire vectors for this existing round1 test only; they pin the
+    // reviewed serde_json compact-map serialization configuration for these exact fixed
+    // vectors, not a universal JSON protocol requirement.
+    const PREWRITTEN_ROUND1_POST: &str = r#"{"messages":[{"content":"第一轮问题","role":"user"}],"model":"模型/甲-\"A\"","stream":false}"#;
+    const PREWRITTEN_ROUND2_POST: &str = r#"{"messages":[{"content":"Previous round (selected Q&A)\nUser:\n第一轮问题\nAssistant:\n第一轮回答\r\n第二行\r第三行\n字面\\r不是回车\nCurrent message (round 2):\n第二轮正文","role":"user"}],"model":"模型/甲-\"A\"","stream":false}"#;
+    const PREWRITTEN_ROUND1_POST_SHA256: &str = "fc3151c558ec4dbe7e87e975d0ab8fddfae2e5c8629ff7f8db35661dd8f6b705";
+    const PREWRITTEN_ROUND2_POST_SHA256: &str = "7f7efb647be29a739eea7869f8013c39dadc0f28fd85befdb0ec10012606431e";
     const TRUNCATION_NOTICES: [&str; 4] = [
         "The service marked this reply as truncated, so it may be incomplete. The text shown is exactly what was returned; nothing was continued automatically.",
         "服务已标记此回复被截断，内容可能不完整。以上文本按返回原文显示，未自动续写。",
@@ -1755,6 +1762,12 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     assert_eq!(first_wire_len, 100, "fixed v163 round-1 compact JSON wire length");
     assert!(!expected_first_wire.contains(&b'\r'));
     assert!(!expected_first_wire.contains(&b'\n'));
+    // Unchanged receive_one_request compares actual received raw POST bytes to its
+    // own runtime-reconstructed expected_body and does not expose those bytes. Pinning
+    // this reconstruction to the prewritten fixed vector catches shared serializer,
+    // key-order, or escape drift without changing shared helpers or old assertions.
+    assert_eq!(expected_first_wire.as_slice(), PREWRITTEN_ROUND1_POST.as_bytes(), "prewritten round1 compact JSON wire bytes");
+    assert_eq!(plinth_core::hash::sha256_bytes(&expected_first_wire), PREWRITTEN_ROUND1_POST_SHA256);
 
     let mut current = None;
     let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
@@ -1957,6 +1970,10 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     assert_eq!(second_wire_len, 259, "fixed v163 round-2 compact JSON wire length");
     assert!(!expected_second_wire.contains(&b'\r'));
     assert!(!expected_second_wire.contains(&b'\n'));
+    // Same runtime-reconstruction bridge for round2; actual received raw-byte equality
+    // remains in unchanged receive_one_request.
+    assert_eq!(expected_second_wire.as_slice(), PREWRITTEN_ROUND2_POST.as_bytes(), "prewritten round2 compact JSON wire bytes");
+    assert_eq!(plinth_core::hash::sha256_bytes(&expected_second_wire), PREWRITTEN_ROUND2_POST_SHA256);
     let second_reply_json = serde_json::to_string(&serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": ROUND2_REPLY}}]
     })).unwrap();
