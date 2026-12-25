@@ -10,7 +10,7 @@ import { S, running, applyChat } from '../store.js';
 import { api, byokChanges } from '../api.js';
 import { chatTarget } from './chat-target.mjs';
 import { t, th, ta, lz, raw } from '../i18n.js';
-import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, addToList, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
+import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
 
 import { compact, context, canCompact } from '../chat-context.js';
 import { composing } from '../compose.js';
@@ -275,13 +275,15 @@ function attachmentAreaHtml(c) {
   const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
   return `${list}${reading}${err}`;
 }
-/** Patch only the attachment area/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
+/** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
 function refreshAttachments(c) {
   if (S.chat !== c || !local()) return;
   try {
     if (!el() || el().hidden) return;
     const area = $('#chat-attach-area');
     if (area) area.innerHTML = attachmentAreaHtml(c);
+    const space = $('#chat-space');
+    if (space) space.innerHTML = spaceHtml();
     const locked = attachBlocked(c);
     const send = $('#chat-send');
     if (send && send.dataset?.action === 'chat-send') {
@@ -315,7 +317,7 @@ const modelKey = () => JSON.stringify([S.instance?.alias, S.instance?.file, S.in
 function spaceHtml() {
   const c = S.chat;
   const same = !c.modelKey || c.modelKey === modelKey();
-  const pendingFiles = !!c.attachments?.length;
+  const pendingFiles = !!c.attachments?.length || attachBlocked(c);
   const info = context(same ? c.messages : [], S.instance.ctx, draft);
   const n = v => raw(v ?? '—');
   return `<p class="t-meta">${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</p>
@@ -781,6 +783,7 @@ async function addFiles(files) {
   if (added > 0 || refused !== null) editGeneration(c).attachments += 1;
   if (refused === null && added > 0 && !st.entries.some((e) => e.status === 'failed')) c.attachError = null;
   refreshAttachments(c);
+  $('#chat-in')?.focus();
   pumpAttachQueue(c, st);
 }
 
@@ -814,13 +817,13 @@ document.addEventListener('paste', (e) => {
 export async function summarize() {
   if (!local()) return;
   const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
-  if (c.attachments?.length || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
+  if (c.attachments?.length || attachBlocked(c) || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
   const job = { cancelled: false, receive() {}, cancel() {
     this.cancelled = true;
     if (this.id) api.chatCancel(this.id).catch(() => {});
     this.reject?.(new Error('cancelled'));
   } };
-  const current = () => !c.attachments?.length && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
+  const current = () => !c.attachments?.length && !attachBlocked(c) && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
   const draw = () => { if (S.chat === c && el() && !el().hidden) render(); };
   c.summary = job;
   c.busy = true;

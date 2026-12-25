@@ -62,7 +62,7 @@ function resetDom() {
   for (const key of Object.keys(nodes)) delete nodes[key];
   const make = (key, extra) => { nodes[key] = fakeNode(extra); return nodes[key]; };
   const sendBtn = make('#chat-send', { dataset: { action: 'chat-send' } });
-  const box = make('#chat-in', { id: 'chat-in' });
+  const box = make('#chat-in', { id: 'chat-in', focusCount: 0, focus() { this.focusCount += 1; } });
   const area = make('#chat-attach-area');
   const list = make('#chat-list');
   const space = make('#chat-space');
@@ -158,6 +158,11 @@ function typeDraft(value) {
 
 function entryIds(html) {
   return [...String(html).matchAll(/data-action="chat-attach-entry-remove" data-id="(\d+)"/g)].map((m) => m[1]);
+}
+
+function syncSpaceFromView() {
+  const m = /<div id="chat-space">([\s\S]*?)<\/div>/.exec(String(view.innerHTML));
+  if (m) dom.space.innerHTML = m[1];
 }
 
 test('send is refused while a file is reading; the read finishes into the composer and waits for a manual send', async () => {
@@ -506,4 +511,95 @@ test('the command rejection path restores once and respects edits and an open IM
   assert.equal(chat.draftText(), '', 'open composition is not overwritten');
   assert.equal(dom.box.value, 'ni');
   compose.imeEnd(dom.box);
+});
+
+test('refreshAttachments keeps #chat-space staged line and Compact availability current', async () => {
+  reset();
+  S.chat.messages = [
+    { role: 'user', content: 'first', done: true },
+    { role: 'assistant', content: 'answer one', done: true },
+    { role: 'user', content: 'second', done: true },
+    { role: 'assistant', content: 'answer two', done: true },
+  ];
+  chat.render();
+  syncSpaceFromView();
+  const stagedLine = () => dom.space.innerHTML.includes(i18n.t('chat.compact_files'));
+  const compactDisabled = () => /data-action="chat-compact"[^>]*\bdisabled\b/.test(dom.space.innerHTML);
+  assert.equal(stagedLine(), false, 'no staged line before a file is added');
+  assert.equal(compactDisabled(), false, 'Compact starts enabled');
+
+  const pending = textFile('pending.txt');
+  await attach([pending.file]);
+  assert.equal(stagedLine(), true, 'pending read shows the staged-files line');
+  assert.equal(compactDisabled(), true, 'Compact is disabled while reading');
+
+  // removing the pending entry refreshes space without a full render: Compact is back and the line is gone
+  await actions['chat-attach-entry-remove']({ dataset: { id: entryIds(dom.area.innerHTML)[0] } });
+  assert.equal(stagedLine(), false, 'removed pending entry clears the space line');
+  assert.equal(compactDisabled(), false, 'Compact re-enables after pending removal');
+  pending.resolve('late pending text');
+  await tick();
+
+  // a finished read stages an attachment: space refresh shows the line and keeps Compact disabled
+  const finished = textFile('finished.txt');
+  await attach([finished.file]);
+  finished.resolve('finished text');
+  await tick();
+  assert.equal(stagedLine(), true, 'completed attachment shows the staged-files line');
+  assert.equal(compactDisabled(), true, 'Compact stays disabled while an attachment is staged');
+});
+
+test('compaction does not start while a read is pending and stops when a read starts during it', async () => {
+  reset();
+  const compactable = () => [
+    { role: 'user', content: 'first', done: true },
+    { role: 'assistant', content: 'answer one', done: true },
+    { role: 'user', content: 'second', done: true },
+    { role: 'assistant', content: 'answer two', done: true },
+  ];
+  S.chat.messages = compactable();
+  const pending = textFile('pending.txt');
+  await attach([pending.file]);
+  chatBehavior = () => { throw new Error('summary must not be requested while reading'); };
+  const blocked = chat.summarize();
+  await tick(4);
+  assert.equal(chatRequests().length, 0, 'no summary request while a file is reading');
+  assert.equal(S.chat.busy, false);
+  assert.equal(S.chat.summary ?? null, null);
+  await blocked;
+  await actions['chat-attach-entry-remove']({ dataset: { id: entryIds(dom.area.innerHTML)[0] } });
+  pending.resolve('late pending text');
+  await tick();
+
+  // a read started while compaction waits for its id invalidates current() and drops that compaction
+  reset();
+  S.chat.messages = compactable();
+  let resolveSummaryId;
+  chatBehavior = () => new Promise((r) => { resolveSummaryId = r; });
+  chat.summarize();
+  await tick(2);
+  assert.equal(S.chat.busy, true, 'compaction started with no pending read');
+  const late = textFile('late.txt');
+  await attach([late.file]);
+  resolveSummaryId('summary-id');
+  await tick(6);
+  assert.equal(S.chat.busy, false, 'compaction stopped when a read became pending');
+  assert.equal(S.chat.summary ?? null, null);
+  assert.equal(S.chat.summaryError ?? null, null);
+  assert.equal(S.chat.messages.some((m) => m.role === 'system'), false, 'messages stay unchanged');
+  assert.ok(calls.some(([cmd, req]) => cmd === 'chat_cancel' && req?.id === 'summary-id'), 'summary id was cancelled');
+  await actions['chat-attach-entry-remove']({ dataset: { id: entryIds(dom.area.innerHTML)[0] } });
+  late.resolve('late text');
+  await tick();
+});
+
+test('adding a file focuses the composer once and read completion does not steal focus later', async () => {
+  reset();
+  const before = dom.box.focusCount;
+  const pending = textFile('focus.txt');
+  await attach([pending.file]);
+  assert.equal(dom.box.focusCount, before + 1, 'addFiles focuses #chat-in once');
+  pending.resolve('focus text');
+  await tick();
+  assert.equal(dom.box.focusCount, before + 1, 'read completion does not focus again');
 });
