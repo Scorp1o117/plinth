@@ -28,7 +28,7 @@
 3. On success the dialog closes and shows “Saved”. **Saved only means it is stored on this PC**: it does not test whether the service is reachable, the key is accepted, or the model exists.
 4. In the left navigation open **Chat**, then choose **Preview BYOK target** in the “Local chat” area. This button is disabled while local Chat is busy sending a message, waiting for its reply, or making a summary; wait for that local activity to finish.
 5. If verification succeeds, the page shows the model ID and target address; make sure they match your provider's documentation. If the address uses `http://`, the page still shows the model and target address with an HTTPS-required notice, but no message box or **Review before sending** button; go back to Settings and save an `https://` address.
-6. Under **One message for this service**, write a short test message. **Do not include passwords, keys, or other sensitive content** — this text is sent verbatim to the third-party service. Choose **Review before sending**.
+6. If the external message box already contains an unsent draft you still need to keep, first save a safe copy for yourself somewhere outside the box, then replace it with this test's short message (Plinth does not back up overwritten text for recovery). Under **One message for this service**, write a short test message (replace any existing text in that box; for this test do not use **Preview this summary with BYOK** and, if shown, leave **Include previous round in this preview** unticked — only the current text is sent by default, without a previous round, summary, attachments, or local composer draft). **Do not include passwords, keys, or other sensitive content** — this text is sent verbatim to the third-party service. If your installed version shows **Preview this round**, choose it and check that the preview contains only this short test message; then choose **Review before sending**.
 7. In the Windows dialog that opens, scroll to the end, check the address, model, and text, then choose **发送 / Send** (Send). The attempt succeeded only when the page shows a reply for this turn only together with a normal assistant reply.
 
 ### 3. Common situations while saving a profile
@@ -125,7 +125,7 @@
 3. 保存成功后对话框会关闭并提示“已保存”。**这只表示配置已存到本机**：不会测试服务是否连得上、密钥是否有效或模型是否存在。
 4. 在左侧进入**对话**，在“本地聊天”区域点**预览自带 API 目标**。本地聊天正在发送消息、等待回复或整理摘要时该按钮会禁用，请等这项本地操作结束。
 5. 核对成功后会显示模型 ID 和目标地址，确认与服务商文档一致。如果地址是 `http://`，页面仍会显示模型和目标地址以及需要 HTTPS 的提示，但不会显示输入框和**核对后发送**按钮；请回设置改成 `https://` 再试。
-6. 在**本次发送的完整文本**里写一条简短测试消息，**不要写密码、密钥或其他敏感内容**（这段话会原样发给第三方服务）。点**核对后发送**。
+6. 如果外发输入框里已有仍需保留的未发草稿，请先在输入框之外自行安全保存一份副本，再用本次测试的简短消息替换它（Plinth 不会备份被替换的文字供日后恢复）。在**本次发送的完整文本**里写一条简短测试消息（替换输入框里原有的文字；本次测试不要点“用这份摘要预览自带 API”，如显示复选框也不要勾选“在本次预览中选入上一轮问答”——默认只发当前正文，不会带入上一轮、摘要、附件或本地输入框草稿）。**不要写密码、密钥或其他敏感内容**（这段话会原样发给第三方服务）。如果已安装版本显示**预览本轮内容**，先点它，确认预览里只有这条简短测试消息；再点**核对后发送**。
 7. 在弹出的 Windows 确认框中滚动到全文末尾，核对地址、模型和文字后点**发送 / Send**。页面出现**仅本次的回复**和正常的助手回复，才算这次发送成功。
 
 ### 3. 保存配置时的常见情况

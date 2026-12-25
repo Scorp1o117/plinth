@@ -388,3 +388,254 @@ test('no saved target, a replaced target and a late old check never point the pr
   assert.match(source('js/screens/chat-target.mjs'), /checkByokTarget/);
   assert.doesNotMatch(source('js/screens/byok.js'), /prepareTurn|reviewTurn|chat_send|fetch\(/);
 });
+
+test('reconfigured external target invalidates old preview, covers stale check and stale save, keeps local and same-target drafts, and requires explicit Review to new target', async () => {
+  binding = null;
+  keySeq = 0;
+  checkGate = null;
+  reviewMode = 'answer';
+  turnVersionSeq = 0;
+  lastTurnVersion = null;
+  turnVersions.length = 0;
+  usedTurnVersions.clear();
+  calls.length = 0;
+  notices.length = 0;
+  toasts.length = 0;
+  for (const node of [byokNodes['#byok-base'], byokNodes['#byok-model'], byokNodes['#byok-key']]) node.value = '';
+  byokNodes['#byok-status'].textContent = '';
+  byokNodes['#byok-remove'].hidden = true;
+  byokNodes['#byok-save'].disabled = false;
+  dlg.open = false;
+  dlg.onclose = null;
+  chat.clearChat();
+  S.instance = { state: 'stopped' };
+  S.settings = { chat: {} };
+  S.chat = {
+    messages: [
+      { role: 'user', content: 'LOCAL-HISTORY-MARK', done: true },
+      { role: 'assistant', content: 'LOCAL-ANSWER-MARK', done: true },
+    ],
+    busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
+  };
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-DRAFT-MARK' } });
+
+  const restoreQuery = document.querySelector;
+  const makeControl = (id, tagName) => {
+    const listeners = new Map();
+    return fakeEl({
+      id, tagName: tagName.toUpperCase(), value: '', disabled: false,
+      addEventListener(type, fn) { listeners.set(type, [...(listeners.get(type) || []), fn]); },
+      dispatchEvent(event) { for (const fn of listeners.get(event.type) || []) fn(event); return true; },
+      click() { if (this.disabled) return false; return this.dispatchEvent(new Event('click')); },
+      focus() {},
+    });
+  };
+  let html = '';
+  let box = null;
+  let reviewButton = null;
+  let roundPreviewButton = null;
+  let roundPreviewNode = null;
+  const view = fakeEl({ id: 'reconfig-chat-view' });
+  Object.defineProperty(view, 'innerHTML', {
+    get() { return html; },
+    set(value) {
+      html = String(value);
+      box = html.includes('id="byok-text"') ? makeControl('byok-text', 'textarea') : null;
+      reviewButton = html.includes('id="byok-review"') ? makeControl('byok-review', 'button') : null;
+      roundPreviewButton = html.includes('id="byok-round-preview"') ? makeControl('byok-round-preview', 'button') : null;
+      roundPreviewNode = html.includes('id="byok-round-preview-text"')
+        ? { remove() { html = html.replace(/<pre[^>]*id="byok-round-preview-text"[\s\S]*?<\/pre>/, ''); roundPreviewNode = null; } }
+        : null;
+    },
+  });
+  view.replaceChildren = () => { html = ''; box = null; reviewButton = null; roundPreviewButton = null; roundPreviewNode = null; };
+  view.contains = (node) => node === box || node === reviewButton || node === roundPreviewButton || node === view;
+  document.querySelector = (sel) => {
+    if (sel === '[data-view=chat]') return view;
+    if (sel === '#byok-text') return box;
+    if (sel === '#byok-review') return reviewButton;
+    if (sel === '#byok-round-preview') return roundPreviewButton;
+    if (sel === '#byok-round-preview-text') return roundPreviewNode;
+    if (sel === '#byok-round-guidance' || sel === '#byok-use-previous') return null;
+    return restoreQuery(sel);
+  };
+  const typeBox = (value) => {
+    assert.ok(box, 'BYOK textarea should be rendered');
+    box.value = value;
+    box.dispatchEvent(new Event('input'));
+  };
+  const previewText = () => {
+    const m = html.match(/<pre[^>]*id="byok-round-preview-text"[^>]*>([\s\S]*?)<\/pre>/);
+    return m ? m[1] : null;
+  };
+  const flush = async (n = 6) => { for (let i = 0; i < n; i++) await new Promise((resolve) => setImmediate(resolve)); };
+  const callNames = () => calls.map(([cmd]) => cmd);
+  const sends = () => callNames().filter((cmd) => ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
+  const assertNoAutoSend = (label) => {
+    assert.deepEqual(sends(), [], `${label}: no version/prepare/review/cancel/chat_send before explicit Review`);
+    assert.equal(chat.draftText(), 'LOCAL-DRAFT-MARK', `${label}: local Chat draft preserved`);
+    assert.deepEqual(S.chat.messages.map((m) => m.content), ['LOCAL-HISTORY-MARK', 'LOCAL-ANSWER-MARK'], `${label}: local history untouched`);
+  };
+  try {
+    const savedToastCount = () => notices.filter((message) => message === I.t('common.saved')).length;
+    // Offline save of profile A through the real setup dialog: no prepare/review/send.
+    const savedToastsBeforeA = savedToastCount();
+    await saveProfile({ baseUrl: 'https://old.invalid/v1', model: 'Old-Model', key: 'synthetic-reconfig-key-old' });
+    assert.equal(savedToastCount(), savedToastsBeforeA + 1, 'save A adds exactly one success toast');
+    assert.deepEqual(callNames(), ['byok_get', 'byok_save']);
+    assert.equal(calls.some(([cmd]) => cmd.startsWith('chat_')), false);
+    assert.deepEqual(sends(), []);
+    const oldProfile = structuredClone(binding.profile);
+    assert.deepEqual(oldProfile, { baseUrl: 'https://old.invalid/v1', model: 'Old-Model', keyRef: 'ref-1' });
+    assert.equal(JSON.stringify([notices, byokNodes, dlg.dataset, calls]).includes('synthetic-reconfig-key-old'), false);
+
+    // Select profile A in Chat: offline check only, verified preview and explicit old round preview.
+    calls.length = 0;
+    await chat.actions['chat-byok']();
+    await flush();
+    assert.deepEqual(callNames(), ['byok_get', 'byok_check_target']);
+    assert.ok(html.includes('Old-Model') && html.includes('https://old.invalid/v1/chat/completions'));
+    assert.ok(html.includes(I.t('chat.target_verified')));
+    assert.ok(box && reviewButton && roundPreviewButton);
+    assert.equal(box.value, '');
+    assertNoAutoSend('enter old target A');
+    typeBox('OLD-A-EXTERNAL-DRAFT');
+    roundPreviewButton.click();
+    assert.ok(html.includes('id="byok-round-preview-text"'));
+    assert.ok(previewText().includes('OLD-A-EXTERNAL-DRAFT'));
+    assert.deepEqual(callNames(), ['byok_get', 'byok_check_target'], 'typing and round preview create no calls');
+    assertNoAutoSend('old target A preview');
+
+    // External store rotates A; manual Check again throws byok_stale for the old reference.
+    binding.profile = { baseUrl: 'https://rotated.invalid/v1', model: 'Rotated-Model', keyRef: 'ref-rotated-before-open' };
+    const beforeStaleCheck = calls.length;
+    await chat.actions['chat-byok']();
+    await flush();
+    assert.deepEqual(calls.slice(beforeStaleCheck).map(([cmd]) => cmd), ['byok_check_target']);
+    assert.deepEqual(calls[beforeStaleCheck][1], { keyRef: oldProfile.keyRef });
+    assert.ok(html.includes(I.t('chat.target_failed')));
+    assert.equal(html.includes('Old-Model') || html.includes('https://old.invalid/v1') || html.includes('OLD-A-EXTERNAL-DRAFT'), false);
+    assert.equal(html.includes('id="byok-round-preview-text"'), false, 'old round preview invalidated');
+    assert.equal(html.includes('id="byok-text"'), false);
+    assert.equal(box, null);
+    assert.equal(roundPreviewButton, null);
+    assert.equal(roundPreviewNode, null);
+    assertNoAutoSend('stale old-target check');
+
+    // Leave Chat for configuration: old external draft must not survive; local draft stays.
+    chat.destroy();
+    assert.equal(chat.draftText(), 'LOCAL-DRAFT-MARK');
+    assert.equal(html.includes('OLD-A-EXTERNAL-DRAFT'), false);
+
+    // Reopen setup: fresh read shows rotated profile; concurrent change makes save fail byok_stale.
+    const beforeOpen = calls.length;
+    await byok['byok-open']();
+    await flush();
+    assert.equal(dlg.open, true);
+    assert.deepEqual(calls.slice(beforeOpen).map(([cmd]) => cmd), ['byok_get']);
+    assert.equal(byokNodes['#byok-base'].value, 'https://rotated.invalid/v1');
+    assert.equal(byokNodes['#byok-model'].value, 'Rotated-Model');
+    assert.equal(byokNodes['#byok-key'].value, '');
+    byokNodes['#byok-base'].value = 'https://new.invalid/v1';
+    byokNodes['#byok-model'].value = 'New-Model';
+    byokNodes['#byok-key'].value = 'synthetic-reconfig-key-new';
+    binding.profile = { baseUrl: 'https://concurrent.invalid/v1', model: 'Concurrent-Model', keyRef: 'ref-concurrent-before-save' };
+    const beforeStaleSave = calls.length;
+    const savedToastsBeforeStaleSave = savedToastCount();
+    await byok['byok-save']();
+    assert.deepEqual(calls.slice(beforeStaleSave).map(([cmd]) => cmd), ['byok_save']);
+    assert.equal(dlg.open, true, 'stale save keeps dialog open for explicit close/reopen recovery');
+    assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.stale'));
+    assert.equal(byokNodes['#byok-save'].disabled, true);
+    assert.equal(byokNodes['#byok-key'].value, '');
+    assert.equal(byokNodes['#byok-base'].value, '');
+    assert.equal(byokNodes['#byok-model'].value, '');
+    assert.equal(binding.profile.keyRef, 'ref-concurrent-before-save', 'stale save did not change stored profile');
+    assert.equal(savedToastCount(), savedToastsBeforeStaleSave, 'stale save adds no success toast');
+    assert.equal(JSON.stringify([notices, byokNodes, dlg.dataset, calls]).includes('synthetic-reconfig-key-new'), false);
+    assertNoAutoSend('stale save');
+
+    // Close/reopen reads latest profile, then updated profile B saves offline with no send.
+    dlg.open = false;
+    dlg.onclose?.();
+    const beforeFinalOpen = calls.length;
+    await byok['byok-open']();
+    await flush();
+    assert.deepEqual(calls.slice(beforeFinalOpen).map(([cmd]) => cmd), ['byok_get']);
+    assert.equal(byokNodes['#byok-base'].value, 'https://concurrent.invalid/v1');
+    assert.equal(byokNodes['#byok-model'].value, 'Concurrent-Model');
+    byokNodes['#byok-base'].value = 'https://new.invalid/v1';
+    byokNodes['#byok-model'].value = 'New-Model';
+    byokNodes['#byok-key'].value = 'synthetic-reconfig-key-new';
+    const beforeFinalSave = calls.length;
+    const savedToastsBeforeFinalSave = savedToastCount();
+    await byok['byok-save']();
+    assert.deepEqual(calls.slice(beforeFinalSave).map(([cmd]) => cmd), ['byok_save']);
+    assert.equal(dlg.open, false);
+    assert.deepEqual(binding.profile, { baseUrl: 'https://new.invalid/v1', model: 'New-Model', keyRef: 'ref-2' });
+    assert.equal(savedToastCount(), savedToastsBeforeFinalSave + 1, 'save B adds exactly one success toast');
+    assert.equal(JSON.stringify([notices, byokNodes, dlg.dataset, calls]).includes('synthetic-reconfig-key-new'), false);
+    assertNoAutoSend('offline save updated profile B');
+
+    // Manual Check again selects B only; old A/rotated/concurrent preview and old draft do not leak.
+    const beforeB = calls.length;
+    await chat.actions['chat-byok']();
+    await flush();
+    assert.deepEqual(calls.slice(beforeB).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.ok(html.includes('New-Model') && html.includes('https://new.invalid/v1/chat/completions'));
+    assert.ok(html.includes(I.t('chat.target_verified')));
+    assert.equal(html.includes('Old-Model') || html.includes('Rotated-Model') || html.includes('Concurrent-Model'), false);
+    assert.equal(html.includes('https://old.invalid') || html.includes('https://rotated.invalid') || html.includes('https://concurrent.invalid'), false);
+    assert.equal(html.includes('OLD-A-EXTERNAL-DRAFT'), false);
+    assert.equal(html.includes('id="byok-round-preview-text"'), false);
+    assert.ok(box && reviewButton && roundPreviewButton);
+    assert.equal(box.value, '', 'new target B starts with empty external draft');
+    assertNoAutoSend('manual recheck on new target B');
+
+    // B's own unsent draft survives same-target navigation; old preview is not auto-restored.
+    typeBox('B-UNSENT-DRAFT');
+    roundPreviewButton.click();
+    assert.ok(previewText().includes('B-UNSENT-DRAFT'));
+    assert.deepEqual(callNames().slice(beforeB), ['byok_get', 'byok_check_target'], 'typing and explicit preview on B make no send calls');
+    chat.destroy();
+    const beforeBReturn = calls.length;
+    await chat.actions['chat-byok']();
+    await flush();
+    assert.deepEqual(calls.slice(beforeBReturn).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.ok(html.includes('New-Model'));
+    assert.ok(box && box.value === 'B-UNSENT-DRAFT', 'same verified target B restores its own unsent draft only');
+    assert.equal(html.includes('id="byok-round-preview-text"'), false, 'return retires old preview; fresh explicit preview needed');
+    assert.equal(html.includes('OLD-A-EXTERNAL-DRAFT'), false);
+    assertNoAutoSend('same-target B return');
+
+    // Fresh explicit preview and one explicit Review to B: single version/prepare/review, no local send or history leak.
+    roundPreviewButton.click();
+    assert.ok(previewText().includes('B-UNSENT-DRAFT'));
+    const beforeReview = calls.length;
+    reviewButton.click();
+    await flush();
+    assert.deepEqual(calls.slice(beforeReview).map(([cmd]) => cmd), [
+      'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
+    ]);
+    assert.deepEqual(calls[beforeReview + 1][1], {
+      keyRef: 'ref-2', text: 'B-UNSENT-DRAFT', expectedVersion: 'opaque-version-1',
+    });
+    assert.equal(calls.slice(beforeReview).filter(([cmd]) => cmd === 'byok_get_turn_version').length, 1);
+    assert.equal(calls.slice(beforeReview).filter(([cmd]) => cmd === 'byok_prepare_turn').length, 1);
+    assert.equal(calls.slice(beforeReview).filter(([cmd]) => cmd === 'byok_review_turn').length, 1);
+    assert.equal(callNames().includes('chat_send'), false);
+    assert.ok(html.includes('pong from synthetic reply'));
+    assert.equal(html.includes('OLD-A-EXTERNAL-DRAFT'), false);
+    assert.equal(html.includes('LOCAL-HISTORY-MARK'), false);
+    assert.equal(JSON.stringify(calls).includes('LOCAL-HISTORY-MARK'), false);
+    assert.equal(JSON.stringify(calls).includes('LOCAL-DRAFT-MARK'), false);
+    assert.equal(JSON.stringify(calls).includes('OLD-A-EXTERNAL-DRAFT'), false);
+    assert.equal(chat.draftText(), 'LOCAL-DRAFT-MARK');
+    assert.deepEqual(S.chat.messages.map((m) => m.content), ['LOCAL-HISTORY-MARK', 'LOCAL-ANSWER-MARK']);
+  } finally {
+    chat.destroy();
+    chat.actions['chat-local']();
+    document.querySelector = restoreQuery;
+    chat.onInput({ target: { id: 'chat-in', value: '' } });
+  }
+});
