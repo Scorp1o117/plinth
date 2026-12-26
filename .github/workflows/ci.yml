@@ -214,6 +214,7 @@ jobs:
               'timing_target_change_after_first_poll_keeps_old_confirmed_bytes',
               'cfg_draft_expected_version_camel_case_reaches_guarded_prepare',
               'cfg_explicit_root_hostturns_round2_edit_reconfirm_and_cancel_zero_post',
+              'late_handed_finish_preserves_new_confirmation_or_completed_decline',
             ].map(name => 'real::byok::turn::tests::' + name))
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],

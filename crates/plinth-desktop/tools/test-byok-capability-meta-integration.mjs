@@ -195,6 +195,7 @@ const miniDocument = {
 const calls = [];
 const prepared = [];
 let reviewQueue = [];
+const cancelQueue = [];
 let ticketSeq = 0;
 let versionSeq = 0;
 let lastVersion = null;
@@ -228,12 +229,13 @@ const bridge = {
         return id;
       }
       case 'byok_review_turn_meta': {
-        const item = reviewQueue.shift();
+        const next = reviewQueue.shift();
+        const item = typeof next === 'function' ? await next() : next;
         if (item && typeof item === 'object' && item.__throw) throw item.__throw;
         return item === undefined ? undefined : JSON.parse(JSON.stringify(item));
       }
       case 'byok_cancel_turn':
-        return true;
+        return cancelQueue.length ? cancelQueue.shift()() : true;
       case 'settings_get':
         return {};
       default:
@@ -846,3 +848,91 @@ Round 3 cancel draft`;
   await settle();
   assert.equal(calls.length, finalStable, 'no duplicate call after explicit resend completes');
 });
+
+for (const finishedA of [false, true]) {
+  test(`same-page B cancellation before late A meta delivery (A finished before Stop: ${finishedA})`, async (t) => {
+    await api.probeReviewCapabilities();
+    chat.clearChat();
+    await settle();
+    i18n.setCatalogs({ 'zh-CN': zh, en });
+    i18n.setLanguage('en');
+    prepared.length = ticketSeq = versionSeq = 0;
+    lastVersion = null;
+    usedVersions.clear();
+    reviewQueue = [];
+    t.after(() => { reviewQueue = []; cancelQueue.length = 0; });
+    await chat.actions['chat-byok']();
+    await settle();
+    calls.length = 0;
+
+    // Defer IPC delivery, not the user's Stop or the next explicit Review.
+    let releaseA;
+    reviewQueue.push(() => new Promise((resolve) => { releaseA = resolve; }));
+    cancelQueue.push(() => {
+      if (finishedA) throw 'byok_stale';
+      return true;
+    });
+    typeDraft('first A');
+    click('#byok-review');
+    await settle();
+    assert.equal(typeof releaseA, 'function');
+    assert.equal(query('#byok-text').readOnly, true);
+    click('#byok-review');
+    await settle();
+    assert.ok(statusTexts.includes(en['chat.turn_stopped']));
+    assert.ok(!query('#byok-text').readOnly);
+    typeDraft('edited B');
+    await settle();
+    assert.equal(calls.length, 4, 'editing alone must not send');
+
+    // A has already vacated the slot before B reads its version.
+    let releaseB;
+    reviewQueue.push(() => new Promise((resolve) => { releaseB = resolve; }));
+    click('#byok-review');
+    await settle();
+    assert.equal(typeof releaseB, 'function');
+    assert.equal(query('#byok-text').readOnly, true);
+    if (finishedA) {
+      // Page Stop wins before HostTurns::take(B). The queued review is stale.
+      cancelQueue.push(() => false);
+      click('#byok-review');
+      await settle();
+      releaseB({ __throw: 'byok_stale' });
+    } else {
+      // Native decline consumes B without a cancel command.
+      releaseB({ __throw: 'byok_cancelled' });
+    }
+    await settle();
+
+    const attempt = (n, text) => [
+      { cmd: 'byok_get_turn_version', req: null },
+      { cmd: 'byok_prepare_turn', req: { keyRef: profile.keyRef, text, expectedVersion: 'opaque-version-' + n } },
+      { cmd: 'byok_review_turn_meta', req: { id: 'sim-ticket-' + n } },
+    ];
+    const expected = [
+      ...attempt(1, 'first A'),
+      { cmd: 'byok_cancel_turn', req: { id: 'sim-ticket-1' } },
+      ...attempt(2, 'edited B'),
+    ];
+    if (finishedA) expected.push({ cmd: 'byok_cancel_turn', req: { id: 'sim-ticket-2' } });
+    const box = query('#byok-text');
+    const checkCancelled = () => {
+      assert.deepEqual(calls, expected);
+      assert.equal(query('#byok-text'), box);
+      assert.ok(!box.readOnly);
+      assert.equal(box.value, 'edited B');
+      assert.ok(statusTexts.includes(en['chat.byok_cancelled_after_uncertain']));
+      assert.equal(query('#byok-use-previous'), null);
+      assert.ok(!root.innerHTML.includes('LATE A'));
+    };
+    checkCancelled();
+    releaseA(finishedA ? { answer: 'LATE A' } : { __throw: 'byok_after_handoff' });
+    await settle();
+    checkCancelled();
+    click('#byok-round-preview');
+    await settle();
+    assert.equal(visiblePreviewText(), 'edited B');
+    assert.equal(query('#byok-use-previous'), null, 'no hidden completed round on redraw');
+    assert.deepEqual(calls, expected, 'no automatic retry, legacy review or local send');
+  });
+}
