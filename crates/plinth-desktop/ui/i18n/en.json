@@ -238,6 +238,7 @@
   "chat.round_previous_available": "A previous completed round is available. Select it explicitly to include it in this preview.",
   "chat.round_include_previous": "Include previous round in this preview",
   "chat.round_preview": "Preview this round",
+  "chat.round_cr_display_hint": "The page preview may show CRLF and a lone CR with the same line breaks as LF; the original text is preserved. Check the escaped carriage return in the Windows dialog.",
   "chat.target_return": "Return to local chat",
   "chat.target_retry": "Check again",
   "chat.intro": "Each reply shows its own timing and token counts when available.",

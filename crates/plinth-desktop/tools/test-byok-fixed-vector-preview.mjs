@@ -241,6 +241,11 @@ Object.defineProperty(root, 'innerHTML', {
       const noteClose = htmlSource.indexOf('</p>', noteStart);
       if (noteClose >= 0) note.textContent = decodeEntities(htmlSource.slice(noteStart, noteClose));
     }
+    const crHintMatch = /<p\b[^>]*\bid=["']byok-round-cr-hint["'][^>]*>([\s\S]*?)<\/p>/i.exec(htmlSource);
+    if (crHintMatch) {
+      const hint = makeEl('p', 'byok-round-cr-hint', crHintMatch[0]);
+      hint.textContent = decodeEntities(crHintMatch[1]);
+    }
     const preMatch = /<pre\b[^>]*\bid=["']byok-round-preview-text["'][^>]*>([\s\S]*?)<\/pre>/i.exec(htmlSource);
     if (preMatch) {
       lastRawPreviewHtml = preMatch[0];
@@ -444,6 +449,11 @@ test('fixed 163-byte selected-round preview and prepare bytes differ from simula
   assert.equal(pre.textContent.includes(CR), false, 'simulated HTML visible preview contains no CR');
   assert.equal(lastRawPreviewHtml.includes(CRLF), true);
   assert.equal(lastRawPreviewHtml.split(CRLF).join('').includes(CR), true);
+  const enCrHint = query('#byok-round-cr-hint');
+  assert.ok(enCrHint, 'actual-CR preview shows the CR/CRLF display hint');
+  assert.equal(enCrHint.textContent, en['chat.round_cr_display_hint'], 'English CR hint uses the bilingual catalog text');
+  assert.equal(pre.textContent.includes(en['chat.round_cr_display_hint']), false, 'CR hint stays outside the preview body');
+  assert.equal(lastRawPreviewInner.includes(en['chat.round_cr_display_hint']), false, 'CR hint never enters the raw preview body');
   assert.equal(lastRawPreviewHtml.includes('id="byok-round-truncated"'), false);
   assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
   assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
@@ -543,4 +553,100 @@ test('fixed 163-byte selected-round preview and prepare bytes differ from simula
   assert.equal(sha256(tamperedParsedText) === SHA.A4, false, 'independent fixed A4 digest rejects actual HTML content deviation');
   assert.equal(independentA4Oracle(tamperedParsedText), false);
   assert.equal(independentA4Oracle(A3), false, 'raw unnormalized A3 with CR is not accepted as simulated DOM A4');
+});
+
+test('CR display hint is shown only for a valid preview containing actual CR and clears when invalidated in both languages', async () => {
+  const LF_ONLY_ANSWER = 'LF-only answer' + LF + 'second line';
+  const LITERAL_R_ANSWER = 'Literal backslash r: ' + BACKSLASH + 'r is not CR';
+  const CR_ANSWER = 'CR answer' + CRLF + 'second' + CR + 'third';
+  const DRAFT = 'hint draft';
+  for (const lang of ['en', 'zh-CN']) {
+    const catalog = lang === 'en' ? en : zh;
+    chat.clearChat();
+    i18n.setCatalogs({ 'zh-CN': zh, en });
+    i18n.setLanguage(lang);
+    calls.length = 0;
+    prepared.length = 0;
+    reviewQueue = [];
+    ticketSeq = 0;
+    versionSeq = 0;
+    lastVersion = null;
+    usedVersions.clear();
+    chat.onInput({ target: { id: 'chat-in', value: 'LOCAL_DRAFT' } });
+    await api.probeReviewCapabilities();
+    calls.length = 0;
+    prepared.length = 0;
+    reviewQueue = [];
+    ticketSeq = 0;
+    versionSeq = 0;
+    lastVersion = null;
+    usedVersions.clear();
+    await chat.actions['chat-byok']();
+    await settle();
+
+    // Round 1 answer with LF only: the selected preview must show no CR hint.
+    reviewQueue.push({ answer: LF_ONLY_ANSWER });
+    typeDraft('round 1 question');
+    clickReview();
+    await settle();
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: LF-only completed answer leaves no hint`);
+    typeDraft(DRAFT);
+    togglePrevious(true);
+    const lfPreview = query('#byok-round-preview-text');
+    assert.ok(lfPreview, `${lang}: LF-only previous preview renders`);
+    assert.equal(lfPreview.textContent.includes(CR), false, `${lang}: LF-only preview has no CR`);
+    assert.equal(lfPreview.textContent.includes(LF_ONLY_ANSWER), true, `${lang}: LF-only preview keeps previous answer`);
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: LF-only valid preview shows no CR hint`);
+
+    // Round 2 answer with literal backslash + r (not an actual CR): still no hint.
+    reviewQueue.push({ answer: LITERAL_R_ANSWER });
+    clickReview();
+    await settle();
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: literal backslash-r completion leaves no hint`);
+    typeDraft(DRAFT);
+    togglePrevious(true);
+    const literalPreview = query('#byok-round-preview-text');
+    assert.ok(literalPreview, `${lang}: literal backslash-r previous preview renders`);
+    assert.equal(literalPreview.textContent.includes(LITERAL_R_ANSWER), true, `${lang}: literal backslash-r preserved in preview`);
+    assert.equal(literalPreview.textContent.includes(BACKSLASH + 'r'), true, `${lang}: literal backslash-r remains literal text`);
+    assert.equal(literalPreview.textContent.includes(CR), false, `${lang}: literal backslash-r is not CR`);
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: literal backslash-r preview shows no CR hint`);
+
+    // Round 3 answer with actual CRLF and lone CR: the valid preview shows the hint outside the body.
+    reviewQueue.push({ answer: CR_ANSWER });
+    clickReview();
+    await settle();
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: completed CR round leaves no stale hint before next preview`);
+    typeDraft(DRAFT);
+    togglePrevious(true);
+    const crPreview = query('#byok-round-preview-text');
+    const crHint = query('#byok-round-cr-hint');
+    assert.ok(crPreview, `${lang}: CR previous preview renders`);
+    assert.ok(crHint, `${lang}: actual-CR valid preview shows the hint`);
+    assert.equal(crHint.textContent, catalog['chat.round_cr_display_hint'], `${lang}: CR hint is localized`);
+    assert.equal(crPreview.textContent.includes(catalog['chat.round_cr_display_hint']), false, `${lang}: hint stays outside preview body`);
+    assert.equal(lastRawPreviewInner.includes(catalog['chat.round_cr_display_hint']), false, `${lang}: hint never enters raw preview body`);
+    assert.equal(lastRawPreviewInner.includes(CR), true, `${lang}: raw preview body still carries the actual CR`);
+    assert.equal(crPreview.textContent.includes(CR), false, `${lang}: parsed preview text is LF normalized`);
+
+    // Editing commits a draft change and removes both the old preview and its hint.
+    typeDraft('edited after CR preview');
+    assert.equal(query('#byok-round-preview-text'), null, `${lang}: edit removes old preview`);
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: edit invalidation removes old CR hint`);
+
+    // Explicit fresh preview with the still-selected CR historical answer restores both.
+    const previewButton = query('#byok-round-preview');
+    assert.ok(previewButton && !previewButton.disabled, `${lang}: explicit preview is available after edit`);
+    assert.equal(previewButton.click(), true, `${lang}: explicit preview clicks`);
+    const refreshedPreview = query('#byok-round-preview-text');
+    const refreshedHint = query('#byok-round-cr-hint');
+    assert.ok(refreshedPreview, `${lang}: fresh preview renders`);
+    assert.ok(refreshedHint, `${lang}: fresh CR preview restores hint`);
+    assert.equal(refreshedHint.textContent, catalog['chat.round_cr_display_hint'], `${lang}: refreshed hint localized`);
+
+    // Unticking previous round invalidates the preview and must not leave the hint behind.
+    togglePrevious(false);
+    assert.equal(query('#byok-round-preview-text'), null, `${lang}: unticking removes preview`);
+    assert.equal(query('#byok-round-cr-hint'), null, `${lang}: unticking removes CR hint`);
+  }
 });

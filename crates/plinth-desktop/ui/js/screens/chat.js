@@ -364,6 +364,12 @@ function roundPreviewHtml(text) {
   const leadingLf = text.startsWith('\n') || text.startsWith('\r') ? '\n' : '';
   return `<pre class="round-preview" id="byok-round-preview-text" role="region" tabindex="0" aria-label="${esc(t('chat.turn_text'))}">${leadingLf}${esc(text)}</pre>`;
 }
+
+function removeRoundPreview() {
+  $('#byok-round-preview-text')?.remove();
+  $('#byok-round-cr-hint')?.remove();
+}
+
 function explainRounds() {
   const rounds = byokRounds.state;
   const previous = rounds.previousRound;
@@ -371,10 +377,14 @@ function explainRounds() {
   const previousTruncated = rounds.includePrevious && previous && previous.truncated === true
     ? `<p class="t-meta" role="status" id="byok-round-truncated">${esc(t('chat.round_truncated'))}</p>`
     : '';
+  const crHint = current && current.text.includes('\r')
+    ? `<p class="t-meta" id="byok-round-cr-hint" role="note">${esc(t('chat.round_cr_display_hint'))}</p>`
+    : '';
   return `<p class="t-meta">${esc(t('chat.round_default_no_history'))}</p>
     ${previous ? `<p class="t-meta">${esc(t('chat.round_previous_available'))}</p>` : ''}
     ${previousTruncated}
     <p class="t-meta" id="byok-round-guidance" role="status"></p>
+    ${crHint}
     ${current ? roundPreviewHtml(current.text) : ''}`;
 }
 // Unsent text from an idle verified preview, parked only across a Chat panel navigation
@@ -645,7 +655,7 @@ async function reviewTurn() {
     if (byokRounds.state.includePrevious) {
       // Keep the current input, hints and risk/status warnings in place; clear only a
       // stale preview node and point to the existing explicit-preview action.
-      $('#byok-round-preview-text')?.remove();
+      removeRoundPreview();
       const guidance = $('#byok-round-guidance');
       if (guidance) guidance.textContent = t('chat.round_preview');
       return;
@@ -838,7 +848,7 @@ function renderPreview() {
         const had = !!byokRounds.state.preview;
         const changed = byokRounds.editDraft(external.text);
         // Only a committed text change invalidates the shown preview; keep focus/caret in the box.
-        if (had && changed) $('#byok-round-preview-text')?.remove();
+        if (had && changed) removeRoundPreview();
         // Keep the current explicit-preview button's real disabled state in sync without replacing nodes.
         const previewButton = $('#byok-round-preview');
         if (previewButton) previewButton.disabled = external.busy || !byokRounds.state.canPreview;
@@ -864,7 +874,7 @@ function renderPreview() {
           const changed = usePrevious.checked && previous
             ? byokRounds.setIncludePrevious(true, previous.id)
             : byokRounds.setIncludePrevious(false);
-          if (changed) $('#byok-round-preview-text')?.remove();
+          if (changed) removeRoundPreview();
           const guidance = $('#byok-round-guidance');
           if (guidance) guidance.textContent = '';
           return;
