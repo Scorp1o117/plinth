@@ -874,7 +874,10 @@ function renderPreview() {
           const changed = usePrevious.checked && previous
             ? byokRounds.setIncludePrevious(true, previous.id)
             : byokRounds.setIncludePrevious(false);
-          if (changed) removeRoundPreview();
+          if (changed) {
+            removeRoundPreview();
+            if (!byokRounds.state.includePrevious) $('#byok-round-truncated')?.remove();
+          }
           const guidance = $('#byok-round-guidance');
           if (guidance) guidance.textContent = '';
           return;
