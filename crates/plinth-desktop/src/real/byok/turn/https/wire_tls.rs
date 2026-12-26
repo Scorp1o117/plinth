@@ -1,7 +1,7 @@
 //! Opt in only in a network-isolated sandbox. PLINTH_BYOK_TEST_TLS_DIR must
 //! contain disposable ca.pem, leaf.pem and leaf.key for IP SAN 127.0.0.1.
 use super::super::super::{gate::Gate, remove, save, Draft, KeyRef, Save, STALE};
-use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, CANCELLED};
+use super::super::{presenter, Bridge, HostTurns, Live, Main, Session, TurnReply, FinishReason, CANCELLED};
 use plinth_runtime::secrets::MemorySecrets;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::io::{ErrorKind, Read, Write};
@@ -268,7 +268,7 @@ fn confirmed_document_reaches_private_tls_once() {
         let id = bridge.stage(draft, ticket.into()).unwrap();
         bridge.take(&id).unwrap()
     };
-    let cancelled = take("cancel").dispatch(client.clone(), |doc| {
+    let cancelled = take("cancel").dispatch_reply(client.clone(), |doc| {
         assert!(doc.units == expected);
         assert!(!bridge.cancel("cancel").unwrap());
         Some(expected.clone())
@@ -279,17 +279,17 @@ fn confirmed_document_reaches_private_tls_once() {
     let turn = take("once");
     std::thread::scope(|scope| {
         let server = scope.spawn(|| receive_one(&listener, Arc::new(cfg), &text));
-        let reply = turn.dispatch(client.clone(), |doc| {
+        let reply = turn.dispatch_reply(client.clone(), |doc| {
             assert!(doc.units == expected);
             assert!(bridge.take("once").is_err());
             Some(expected.clone())
         });
         server.join().unwrap();
-        assert_eq!(reply, Ok("received".into()));
+        assert_eq!(reply, Ok(TurnReply { answer: "received".into(), finish_reason: None }));
     });
     assert!(bridge.take("once").is_err());
     no_connections(&listener);
-    let revoked = take("revoke").dispatch(client, |doc| {
+    let revoked = take("revoke").dispatch_reply(client, |doc| {
         assert!(doc.units == expected);
         session
             .locked(|v| {
@@ -1346,8 +1346,45 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     const ROUND2_CURRENT: &str = "第二轮正文";
     const ROUND1_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
     const ROUND2_REPLY: &str = "第二轮最终回答";
+    const A2_FIXED_SHA256: &str = "74f06d63f64a93ae99359344cb313750feb609457e201ecb30f606c09f379ade";
+    const A3_FIXED_SHA256: &str = "2de672ca4aca1766704d0577df79a8cf4a8a4d9d618864ff2fefb9fa6ee1c8cf";
+    const A5_FIXED_SHA256: &str = "e256b609252bc86662ca7bcc9a4144318a226e5d4eccfef9045b30373180f7e5";
+    const FIXED_DISPLAY_ENDPOINT: &str = "https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions";
+    const A7_FIXED_DISPLAY: &str = "POST https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n第一轮问题\r\n--- 全文结束 / END ---";
+    const A8_FIXED_DISPLAY: &str = "POST https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n第一轮问题\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n第二轮正文\r\n--- 全文结束 / END ---";
+    const A7_FIXED_SHA256: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
+    const A8_FIXED_SHA256: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
+    const TRUNCATION_NOTICES: [&str; 4] = [
+        "The service marked this reply as truncated, so it may be incomplete. The text shown is exactly what was returned; nothing was continued automatically.",
+        "服务已标记此回复被截断，内容可能不完整。以上文本按返回原文显示，未自动续写。",
+        "The previous reply included in this preview was marked as truncated and may be incomplete. Nothing was continued automatically.",
+        "本次预览选入的上一轮回复已被标记为截断，内容可能不完整；未自动续写。",
+    ];
     assert!(ROUND1_REPLY.contains("\r"));
     assert!(ROUND1_REPLY.contains("\n"));
+    // Fixed v163 expectations for the two-round sample; the request wire is still
+    // read and decoded by the existing real loopback TLS helper below.
+    assert_eq!(ROUND1_TEXT.as_bytes().len(), 15);
+    assert_eq!(plinth_core::hash::sha256_bytes(ROUND1_TEXT.as_bytes()), A5_FIXED_SHA256);
+    assert_eq!(ROUND1_REPLY.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(ROUND1_REPLY.as_bytes()), A2_FIXED_SHA256);
+    fn utf16le_stats(units: &[u16]) -> (usize, usize, String) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (units.len(), bytes.len(), plinth_core::hash::sha256_bytes(&bytes))
+    }
+    let fixed_first_units: Vec<u16> = A7_FIXED_DISPLAY.encode_utf16().collect();
+    let fixed_second_units: Vec<u16> = A8_FIXED_DISPLAY.encode_utf16().collect();
+    let fixed_first_stats = utf16le_stats(&fixed_first_units);
+    let fixed_second_stats = utf16le_stats(&fixed_second_units);
+    assert_eq!(fixed_first_stats.0, 139);
+    assert_eq!(fixed_first_stats.1, 278);
+    assert_eq!(fixed_first_stats.2, A7_FIXED_SHA256);
+    assert_eq!(fixed_second_stats.0, 254);
+    assert_eq!(fixed_second_stats.1, 508);
+    assert_eq!(fixed_second_stats.2, A8_FIXED_SHA256);
 
     let (ca, cfg) = super::models::tickets::wire_tls::identity();
     let cfg = Arc::new(cfg);
@@ -1368,12 +1405,21 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     };
     let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
 
-    let expected_first_display = format!(
-        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n{ROUND1_TEXT}\r\n--- 全文结束 / END ---"
-    );
-    let expected_second_display = format!(
-        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\nPrevious round (selected Q&A)\r\nUser:\r\n{ROUND1_TEXT}\r\nAssistant:\r\n第一轮回答\\r\r\n第二行\\r第三行\r\n字面\\\\r不是回车\r\nCurrent message (round 2):\r\n{ROUND2_CURRENT}\r\n--- 全文结束 / END ---"
-    );
+    assert_eq!(addr.ip().to_string(), "127.0.0.1");
+    assert_ne!(addr.port(), 0);
+    let expected_for_bound_port = |fixed: &str, port: u16| -> String {
+        let fixed_line = format!("POST {}\r\n", FIXED_DISPLAY_ENDPOINT);
+        assert!(fixed.starts_with(&fixed_line));
+        assert_eq!(fixed.matches(&fixed_line).count(), 1);
+        assert_eq!(fixed.matches(":9443").count(), 1);
+        let bound_line = format!("POST https://127.0.0.1:{port}/team/%E7%94%B2/v1/chat/completions\r\n");
+        let derived = fixed.replacen(&fixed_line, &bound_line, 1);
+        assert!(derived.starts_with(&bound_line));
+        assert_eq!(&derived[bound_line.len()..], &fixed[fixed_line.len()..]);
+        derived
+    };
+    let expected_first_display = expected_for_bound_port(A7_FIXED_DISPLAY, addr.port());
+    let expected_second_display = expected_for_bound_port(A8_FIXED_DISPLAY, addr.port());
     let expected_first_units: Arc<Vec<u16>> = Arc::new(expected_first_display.encode_utf16().collect());
     let expected_second_units: Arc<Vec<u16>> = Arc::new(expected_second_display.encode_utf16().collect());
     let expected_first_wire = serde_json::to_vec(&serde_json::json!({
@@ -1381,6 +1427,9 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "messages": [{"role": "user", "content": ROUND1_TEXT}]
     })).unwrap();
     let first_wire_len = expected_first_wire.len();
+    assert_eq!(first_wire_len, 100, "fixed v163 round-1 compact JSON wire length");
+    assert!(!expected_first_wire.contains(&b'\r'));
+    assert!(!expected_first_wire.contains(&b'\n'));
 
     let mut current = None;
     let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
@@ -1419,7 +1468,7 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "round-1".into(),
     ).unwrap();
     let first_reply_json = serde_json::to_string(&serde_json::json!({
-        "choices": [{"message": {"role": "assistant", "content": ROUND1_REPLY}}]
+        "choices": [{"message": {"role": "assistant", "content": ROUND1_REPLY}, "finish_reason": "length"}]
     })).unwrap();
     super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
     let counts = Arc::new(Counts::default());
@@ -1440,14 +1489,21 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
             );
             assert_eq!(size, first_wire_len);
         });
-        let reply = host.review(&owner, "round-1");
+        let reply = host.review_reply(&owner, "round-1");
         server.join().unwrap();
         reply
     });
+    assert_eq!(
+        first_result.as_ref().map(|reply| reply.finish_reason),
+        Ok(Some(FinishReason::Length))
+    );
+    let first_result = first_result.map(|reply| reply.answer);
     assert_eq!(first_result, Ok(ROUND1_REPLY.into()));
     let round1_reply = first_result.unwrap();
     assert_eq!(round1_reply, ROUND1_REPLY);
     assert_eq!(round1_reply.as_bytes(), ROUND1_REPLY.as_bytes());
+    assert_eq!(round1_reply.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(round1_reply.as_bytes()), A2_FIXED_SHA256);
     assert_eq!(presented.load(Ordering::SeqCst), 1);
     assert_eq!(confirmations.lock().unwrap().clone(), vec![expected_first_display.clone()]);
     assert_eq!(counts.connections.load(Ordering::SeqCst), 1);
@@ -1464,6 +1520,17 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         "Previous round (selected Q&A)\nUser:\n{ROUND1_TEXT}\nAssistant:\n{ROUND1_REPLY}\nCurrent message (round 2):\n{ROUND2_CURRENT}"
     );
     assert_eq!(round2_text.as_bytes(), expected_round2_text.as_bytes());
+    assert_eq!(expected_round2_text.as_bytes().len(), 163, "fixed v163 round-2 selected text length");
+    assert_eq!(plinth_core::hash::sha256_bytes(expected_round2_text.as_bytes()), A3_FIXED_SHA256);
+    assert_eq!(expected_round2_text.as_bytes().iter().filter(|&&b| b == b'\r').count(), 2);
+    assert_eq!(expected_round2_text.as_bytes().iter().filter(|&&b| b == b'\n').count(), 8);
+    assert_eq!(round2_text.as_bytes().len(), 163);
+    assert_eq!(plinth_core::hash::sha256_bytes(round2_text.as_bytes()), A3_FIXED_SHA256);
+    for notice in TRUNCATION_NOTICES {
+        assert!(!round1_reply.contains(notice), "truncation notice must stay out of the parsed answer");
+        assert!(!round2_text.contains(notice), "truncation notice must stay out of the next request");
+        assert!(!expected_round2_text.contains(notice));
+    }
 
     // Round 2 confirmation cancelled before handoff. Start a bounded observer on the SAME
     // loopback listener before invoking review; keep it active through the cancel call and
@@ -1556,9 +1623,12 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     no_connections(&listener);
     let expected_second_wire = serde_json::to_vec(&serde_json::json!({
         "model": MODEL, "stream": false,
-        "messages": [{"role": "user", "content": round2_text}]
+        "messages": [{"role": "user", "content": expected_round2_text.as_str()}]
     })).unwrap();
     let second_wire_len = expected_second_wire.len();
+    assert_eq!(second_wire_len, 259, "fixed v163 round-2 compact JSON wire length");
+    assert!(!expected_second_wire.contains(&b'\r'));
+    assert!(!expected_second_wire.contains(&b'\n'));
     let second_reply_json = serde_json::to_string(&serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": ROUND2_REPLY}}]
     })).unwrap();
@@ -1567,7 +1637,7 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
     let second_result = std::thread::scope(|scope| {
         let server_cfg = cfg.clone();
         let server_listener = &listener;
-        let original = round2_text.clone();
+        let original = expected_round2_text.clone();
         let reply_json = second_reply_json.clone();
         let server_counts = counts.clone();
         let server = scope.spawn(move || {
@@ -1584,6 +1654,73 @@ fn round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_t
         let reply = host.review(&owner, "round-2-reprepared");
         server.join().unwrap();
         reply
+    });
+    // Post-resend late-connection observation. The expected fresh-ticket request has already
+    // been read and answered, and its server thread has joined, before this observer starts
+    // on the SAME listener. The observer cannot take the expected request. It continuously
+    // accepts nonblocking while the bounded settle window runs, drains queued connections
+    // before returning, and reports any accept error or deadline as failure, never zero.
+    // counts.connections is accepted loopback connections only; counts.posts is verified
+    // complete POST requests only; neither is a connect/dial-attempt count.
+    std::thread::scope(|scope| {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let observer_counts = counts.clone();
+        let observer_listener = &listener;
+        let observer = scope.spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let _ = ready_tx.send(());
+            let result = loop {
+                let stopping = stop_rx.try_recv().is_ok();
+                let mut unexpected = false;
+                let mut accept_error = None;
+                let mut deadline_exceeded = false;
+                loop {
+                    if Instant::now() >= deadline {
+                        deadline_exceeded = true;
+                        break;
+                    }
+                    match observer_listener.accept() {
+                        Ok((_tcp, _peer)) => {
+                            observer_counts.connections.fetch_add(1, Ordering::SeqCst);
+                            unexpected = true;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            accept_error = Some(format!("post-resend observation accept failed: {:?}", e.kind()));
+                            break;
+                        }
+                    }
+                }
+                if let Some(error) = accept_error {
+                    break Err(error);
+                }
+                if unexpected {
+                    break Err("unexpected loopback connection after fresh-ticket resend".to_string());
+                }
+                if deadline_exceeded {
+                    break Err("post-resend observation deadline exceeded".to_string());
+                }
+                if stopping {
+                    break Ok(());
+                }
+                std::thread::yield_now();
+            };
+            let _ = done_tx.send(result);
+        });
+        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "same-listener post-resend observer must be ready before settle");
+        // Bounded settle window after the fresh-ticket resend returned; the sleep is only the
+        // observation window, not the zero-connection evidence.
+        std::thread::sleep(Duration::from_millis(150));
+        let stop_sent = stop_tx.send(()).is_ok();
+        let observed = done_rx.recv_timeout(Duration::from_secs(2));
+        let joined = observer.join();
+        assert!(joined.is_ok(), "post-resend observer thread must not panic");
+        assert!(stop_sent, "post-resend observer must still be active when explicit stop is sent after settle");
+        let observed = observed.expect("post-resend observer must acknowledge explicit stop within its bounded window");
+        assert_eq!(observed, Ok(()), "fresh-ticket resend must not open a late loopback connection during settle");
     });
     assert_eq!(second_result, Ok(ROUND2_REPLY.into()));
     assert_eq!(presented.load(Ordering::SeqCst), 3);

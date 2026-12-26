@@ -280,6 +280,8 @@ pub fn run() {
             cmds::byok_check_target,
             cmds::byok_prepare_turn,
             cmds::byok_review_turn,
+            cmds::byok_review_turn_meta,
+            cmds::byok_review_capabilities,
             cmds::byok_cancel_turn,
             cmds::byok_save,
             cmds::byok_delete,

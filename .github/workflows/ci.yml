@@ -203,6 +203,9 @@ jobs:
               'completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works',
               'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
               'round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket',
+              'fixed_vector_memory_confirmation_and_request_wire_match',
+              'cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter',
+              'cfg_test_command_envelope_adapter_prepare_cancel_and_stale',
             ].map(name => 'real::byok::turn::tests::' + name))
           const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
             '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],

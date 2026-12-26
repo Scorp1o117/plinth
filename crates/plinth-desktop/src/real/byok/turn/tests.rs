@@ -98,6 +98,10 @@ fn answer(content: &str) -> String {
     json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string()
 }
 
+fn answer_with_finish(content: &str, finish_reason: Value) -> String {
+    json!({"choices":[{"finish_reason":finish_reason,"message":{"role":"assistant","content":content}}]}).to_string()
+}
+
 #[test]
 fn one_confirmed_post_no_redirect_retry_or_secret_echo() {
     fixture(|s, target, server| {
@@ -793,6 +797,7 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
     // A successful review clears the matching slot in finish; cancelling the
     // completed ticket must report stale rather than handed-off/not-sent.
     let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "completed", never), Err(STALE));
     assert_eq!(host.cancel(&owner, "completed"), Err(STALE));
     assert_eq!(*session.generation.borrow(), generation);
 
@@ -802,6 +807,22 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
         host.review_with(&owner, "next", |_, _, _| Ok(|| Ok((200, answer("next-ok").into_bytes())))),
         Ok("next-ok".into())
     );
+
+    // Blank or whitespace-only 200 JSON with finish_reason length is rejected
+    // by the production response parser after handoff; HostTurns::finish must
+    // expose the exact post-handoff uncertain code, not byok_request_failed.
+    for (ticket, raw) in [
+        ("blank-length", answer_with_finish("", json!("length"))),
+        ("whitespace-length", answer_with_finish(" \t\r\n", json!("length"))),
+    ] {
+        host.stage(&owner, turn_draft(&profile), ticket.into()).unwrap();
+        let result = host.review_with(&owner, ticket, move |_, _, _| {
+            Ok(move || Ok((200, raw.into_bytes())))
+        });
+        assert_eq!(result, Err("byok_after_handoff"));
+        assert_eq!(host.review_with(&owner, ticket, never), Err(STALE));
+        assert_eq!(host.cancel(&owner, ticket), Err(STALE));
+    }
 }
 
 #[test]
@@ -1914,6 +1935,150 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     assert_eq!(kept, KEPT);
     assert_eq!(kept.as_bytes(), KEPT.as_bytes());
 
+    // finish_reason is retained internally only for exact "length"; missing, null,
+    // non-string and unknown values remain compatible without altering the answer.
+    const LENGTH_TEXT: &str = "  partial\r\n尾随😼  ";
+    let length_json = answer_with_finish(LENGTH_TEXT, json!("length"));
+    let turn = session.prepare(&target, "Length probe".into()).unwrap();
+    let reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, length_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(reply.answer, LENGTH_TEXT);
+    assert_eq!(reply.answer.as_bytes(), LENGTH_TEXT.as_bytes());
+    assert_eq!(reply.finish_reason, Some(FinishReason::Length));
+    let wire = reply.wire();
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        json!({"answer": LENGTH_TEXT, "finishReason": "length"})
+    );
+    assert_eq!(
+        serde_json::to_string(&wire).unwrap(),
+        r#"{"answer":"  partial\r\n尾随😼  ","finishReason":"length"}"#
+    );
+
+    for (content, raw) in [
+        ("missing finish", answer("missing finish")),
+        ("null finish", answer_with_finish("null finish", Value::Null)),
+        ("stop finish", answer_with_finish("stop finish", json!("stop"))),
+        ("unknown finish", answer_with_finish("unknown finish", json!("content_filter"))),
+        ("number finish", answer_with_finish("number finish", json!(7))),
+    ] {
+        let turn = session.prepare(&target, "Compatible finish probe".into()).unwrap();
+        let reply = turn
+            .send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            )
+            .unwrap();
+        assert_eq!(reply.answer, content);
+        assert_eq!(reply.answer.as_bytes(), content.as_bytes());
+        assert_eq!(reply.finish_reason, None);
+        let wire = reply.wire();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            json!({"answer": content})
+        );
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            format!(r#"{{"answer":"{content}"}}"#)
+        );
+    }
+
+    for raw in [
+        answer_with_finish("", json!("length")),
+        answer_with_finish(" \t\r\n", json!("length")),
+        answer_with_finish(KEY, json!("length")),
+    ] {
+        let turn = session.prepare(&target, "Error priority probe".into()).unwrap();
+        assert_eq!(
+            turn.send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            ),
+            Err(FAILED)
+        );
+    }
+
+    // Exact wire JSON for ordinary mixed line endings/Unicode, plus confirmation
+    // cancellation/expiry remaining ahead of any parsed reply metadata.
+    let mixed_json = answer_with_finish(RETURNED_REPLY, json!("stop"));
+    let turn = session.prepare(&target, "Mixed wire probe".into()).unwrap();
+    let mixed_reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, mixed_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(mixed_reply.answer, RETURNED_REPLY);
+    assert_eq!(mixed_reply.answer.as_bytes(), RETURNED_REPLY.as_bytes());
+    assert_eq!(mixed_reply.finish_reason, None);
+    let mixed_wire = mixed_reply.wire();
+    assert_eq!(
+        serde_json::to_value(&mixed_wire).unwrap(),
+        json!({"answer": RETURNED_REPLY})
+    );
+    assert_eq!(
+        serde_json::to_string(&mixed_wire).unwrap(),
+        r#"{"answer":"第一行\r\n第二行\r第三行\n字面\\r不是回车"}"#
+    );
+
+    let cancelled = session.prepare(&target, "Confirmation cancel probe".into()).unwrap();
+    assert_eq!(
+        cancelled.send_verified_reply(|_| None, never),
+        Err(CANCELLED)
+    );
+    let mut expired = session.prepare(&target, "Confirmation expiry probe".into()).unwrap();
+    expired.expires = Instant::now();
+    assert_eq!(
+        expired.send_verified_reply(|_| panic!("expired"), never),
+        Err(STALE)
+    );
+
+    // Fixed capability JSON and the exact production build/registration relation.
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(true)).unwrap(),
+        r#"{"reviewTurnMeta":true}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(false)).unwrap(),
+        r#"{"reviewTurnMeta":false}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::byok_review_capabilities()).unwrap(),
+        r#"{"reviewTurnMeta":false}"#,
+        "unit-test builds must report the unavailable branch"
+    );
+    const CMDS_SRC: &str = include_str!("../../cmds.rs");
+    const MOD_SRC: &str = include_str!("../../mod.rs");
+    const DEMO_LIB: &str = include_str!("../../../lib.rs");
+    // Windows checkouts may convert source files to CRLF; normalize included text
+    // so these source assertions match identically on LF and CRLF checkouts.
+    let cmds_src = CMDS_SRC.replace("\r\n", "\n");
+    let mod_src = MOD_SRC.replace("\r\n", "\n");
+    let demo_lib = DEMO_LIB.replace("\r\n", "\n");
+    assert!(cmds_src.contains("review_capabilities(cfg!(all(windows, not(test))))"));
+    let meta_src = cmds_src
+        .split_once("pub async fn byok_review_turn_meta(")
+        .and_then(|(_, rest)| rest.split_once("#[tauri::command]\npub fn byok_review_capabilities()"))
+        .map(|(meta, _)| meta)
+        .expect("meta command source");
+    assert!(meta_src.contains("#[cfg(all(windows, not(test)))]"));
+    assert!(meta_src.contains("#[cfg(any(not(windows), test))]"));
+    assert!(meta_src.contains("instance.review_reply(&req.id)"));
+    assert!(meta_src.contains("Err(\"byok_unavailable\".into())"));
+    let handler = mod_src
+        .split_once("tauri::generate_handler![")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .map(|(list, _)| list)
+        .expect("real desktop invoke_handler list");
+    assert!(handler.contains("cmds::byok_review_capabilities,"));
+    assert!(handler.contains("cmds::byok_review_turn_meta,"));
+    assert!(!demo_lib.contains("byok_review_capabilities"));
+    assert!(!demo_lib.contains("byok_review_turn_meta"));
+
     // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
     let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
     let returned = first_turn
@@ -2321,4 +2486,201 @@ fn round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_canc
     assert_eq!(host.cancel(&owner, "round-2-reprepared"), Err(STALE));
     assert_eq!(posts.load(Ordering::SeqCst), 2);
     assert_eq!(waits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn fixed_vector_memory_confirmation_and_request_wire_match() {
+    // In-memory production serialization + confirmation document check only.
+    // DOM textContent normalization (CRLF/CR -> LF) is a WebView expectation and
+    // is intentionally not mixed into these Rust UTF-16/UTF-8 assertions.
+    const FIXED_MODEL: &str = r#"模型/甲-"A""#;
+    const FIXED_KEY: &str = "synthetic-byok-loopback-only";
+    const FIXED_ENDPOINT: &str = "https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions";
+    const A1_DRAFT: &str = "第一轮问题";
+    const A2_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
+    const A3_ROUND2_RAW: &str = "Previous round (selected Q&A)\nUser:\n第一轮问题\nAssistant:\n第一轮回答\r\n第二行\r第三行\n字面\\r不是回车\nCurrent message (round 2):\n第二轮正文";
+    const R2_REPLY: &str = "第二轮最终回答";
+    const A2_HASH: &str = "74f06d63f64a93ae99359344cb313750feb609457e201ecb30f606c09f379ade";
+    const A3_HASH: &str = "2de672ca4aca1766704d0577df79a8cf4a8a4d9d618864ff2fefb9fa6ee1c8cf";
+    const A5_HASH: &str = "e256b609252bc86662ca7bcc9a4144318a226e5d4eccfef9045b30373180f7e5";
+    const A7_HASH: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
+    const A8_HASH: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
+
+    fn utf16le_stats(units: &[u16]) -> (usize, usize, String) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (units.len(), bytes.len(), plinth_core::hash::sha256_bytes(&bytes))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/fixed-vector-memory-575").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://127.0.0.1:9443/team/甲/v1/".into(),
+        model: FIXED_MODEL.into(),
+        api_key: FIXED_KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Session { gate, store, generation: watch::channel(0).0 };
+    assert_eq!(A2_REPLY.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(A2_REPLY.as_bytes()), A2_HASH);
+    assert_eq!(A3_ROUND2_RAW.as_bytes().len(), 163);
+    assert_eq!(plinth_core::hash::sha256_bytes(A3_ROUND2_RAW.as_bytes()), A3_HASH);
+
+    let first_reply_json = answer_with_finish(A2_REPLY, json!("length"));
+    let first_turn = session.prepare(&profile, A1_DRAFT.into()).unwrap();
+    let first_result = first_turn
+        .send_verified_reply(
+            |doc| {
+                let (units, bytes, sha) = utf16le_stats(&doc.units);
+                assert_eq!((units, bytes, sha.as_str()), (139usize, 278usize, A7_HASH));
+                Some(doc.units.clone())
+            },
+            move |endpoint, key, body| {
+                assert_eq!(endpoint, FIXED_ENDPOINT);
+                assert_eq!(key, FIXED_KEY);
+                assert_eq!(body.len(), 100);
+                assert!(!body.contains(&b'\r'));
+                assert!(!body.contains(&b'\n'));
+                let value: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+                assert_eq!(value["stream"].as_bool(), Some(false));
+                assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+                let decoded = value["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(decoded, A1_DRAFT);
+                assert_eq!(decoded.as_bytes().len(), 15);
+                assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A5_HASH);
+                Ok(move || Ok((200, first_reply_json.into_bytes())))
+            },
+        )
+        .unwrap();
+    assert_eq!(first_result.answer, A2_REPLY);
+    assert_eq!(first_result.answer.as_bytes(), A2_REPLY.as_bytes());
+    assert_eq!(plinth_core::hash::sha256_bytes(first_result.answer.as_bytes()), A2_HASH);
+    assert_eq!(first_result.finish_reason, Some(FinishReason::Length));
+
+    let second_reply_json = answer(R2_REPLY);
+    let second_turn = session.prepare(&profile, A3_ROUND2_RAW.into()).unwrap();
+    let second_result = second_turn
+        .send_verified_reply(
+            |doc| {
+                let (units, bytes, sha) = utf16le_stats(&doc.units);
+                assert_eq!((units, bytes, sha.as_str()), (254usize, 508usize, A8_HASH));
+                Some(doc.units.clone())
+            },
+            move |endpoint, key, body| {
+                assert_eq!(endpoint, FIXED_ENDPOINT);
+                assert_eq!(key, FIXED_KEY);
+                assert_eq!(body.len(), 259);
+                assert!(!body.contains(&b'\r'));
+                assert!(!body.contains(&b'\n'));
+                let value: Value = serde_json::from_slice(body).unwrap();
+                assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+                assert_eq!(value["stream"].as_bool(), Some(false));
+                assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+                let decoded = value["messages"][0]["content"].as_str().unwrap();
+                assert_eq!(decoded.as_bytes(), A3_ROUND2_RAW.as_bytes());
+                assert_eq!(decoded.as_bytes().len(), 163);
+                assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A3_HASH);
+                Ok(move || Ok((200, second_reply_json.into_bytes())))
+            },
+        )
+        .unwrap();
+    assert_eq!(second_result.answer, R2_REPLY);
+    assert_eq!(second_result.finish_reason, None);
+}
+
+#[test]
+fn cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter() {
+    // Test-only host path: reuse the existing MemorySecrets/Gate lifecycle fixture
+    // and fake presenter. No real credential store, environment, socket/TLS, native
+    // dialog window, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("prepare/cancel must not invoke the native presenter or send");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let draft = super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() };
+    let generation = *session.generation.borrow();
+    let id = instance.prepare(draft).unwrap();
+    assert_eq!(id.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(instance.cancel(&id), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(instance.cancel(&id), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    let generation_before_ab = *session.generation.borrow();
+    let ticket_a = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }).unwrap();
+    assert_eq!(ticket_a.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 1);
+    let ticket_b = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }).unwrap();
+    assert_eq!(ticket_b.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_a), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_b), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
+    assert_eq!(instance.cancel(&ticket_b), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
+}
+
+use super::host::TurnInstance;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestCommandArgs<T> {
+    req: T,
+}
+
+fn test_command_prepare<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Draft> =
+        serde_json::from_str(envelope).expect("frontend prepare envelope must deserialize via existing Draft type");
+    instance.prepare(args.req).map(|id| serde_json::to_value(id).unwrap()).map_err(String::from)
+}
+
+fn test_command_cancel<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Ticket> =
+        serde_json::from_str(envelope).expect("frontend cancel envelope must deserialize via existing Ticket type");
+    instance.cancel(&args.req.id).map(|handed| serde_json::to_value(handed).unwrap()).map_err(String::from)
+}
+
+#[test]
+fn cfg_test_command_envelope_adapter_prepare_cancel_and_stale() {
+    // Test-only command boundary adapter over the same synthetic TurnInstance.
+    // It reuses the existing Draft/Ticket serde request types and the existing
+    // String/bool command response values; no real credential store, environment,
+    // native window, presenter, network, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("command envelope adapter must not invoke native presenter or review");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let generation = *session.generation.borrow();
+    let prepare_payload = serde_json::to_string(&json!({
+        "req": {"keyRef": profile.key_ref, "text": TEXT}
+    })).unwrap();
+    let prepared = test_command_prepare(&instance, &prepare_payload).unwrap();
+    let ticket = prepared.as_str().expect("prepare must resolve to the serialized ticket string").to_owned();
+    assert_eq!(ticket.len(), 43);
+    assert_eq!(prepared, json!(ticket.as_str()));
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    let cancel_payload = serde_json::to_string(&json!({"req": {"id": ticket}})).unwrap();
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Ok(json!(false)));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Err(STALE.to_string()));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
 }

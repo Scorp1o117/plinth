@@ -1141,6 +1141,32 @@ pub async fn byok_review_turn(handle: AppHandle, req: super::byok::Ticket) -> R<
 }
 
 #[tauri::command]
+pub async fn byok_review_turn_meta(handle: AppHandle, req: super::byok::Ticket) -> R<Value> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let instance = current_turn_host(&handle)?;
+        let reply = tokio::task::spawn_blocking(move || instance.review_reply(&req.id))
+            .await.map_err(|_| "byok_request_failed".to_string())?
+            .map_err(String::from)?;
+        return serde_json::to_value(reply.wire()).map_err(|_| "byok_request_failed".to_string());
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = (handle, req);
+        Err("byok_unavailable".into())
+    }
+}
+
+#[tauri::command]
+pub fn byok_review_capabilities() -> Value {
+    review_capabilities(cfg!(all(windows, not(test))))
+}
+
+fn review_capabilities(meta_available: bool) -> Value {
+    json!({ "reviewTurnMeta": meta_available })
+}
+
+#[tauri::command]
 pub async fn byok_get() -> R<Option<super::byok::Profile>> {
     super::byok::current().map_err(String::from)
 }
@@ -1619,8 +1645,12 @@ pub fn about_info(handle: AppHandle) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn review_capabilities_for_test(meta_available: bool) -> Value {
+        review_capabilities(meta_available)
+    }
 
     #[test]
     fn start_build_field_parses_explicit_ninfer_build_and_preserves_default() {
@@ -1693,6 +1723,24 @@ mod tests {
         let req = normal_start_req(&repo, &file, "llama_cpp", &id);
         let matched = normal_start_adopt_match(&root, &req, false).await.expect("llama.cpp adoption still works as today");
         assert_eq!(matched.alias, "saved-llama");
+    }
+
+    #[test]
+    fn byok_review_capabilities_serializes_exact_platform_flag() {
+        assert_eq!(review_capabilities(true), json!({ "reviewTurnMeta": true }));
+        assert_eq!(review_capabilities(false), json!({ "reviewTurnMeta": false }));
+        assert_eq!(
+            serde_json::to_string(&review_capabilities(true)).unwrap(),
+            r#"{"reviewTurnMeta":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&review_capabilities(false)).unwrap(),
+            r#"{"reviewTurnMeta":false}"#
+        );
+        assert_eq!(
+            byok_review_capabilities(),
+            review_capabilities(cfg!(all(windows, not(test))))
+        );
     }
 
     #[test]
