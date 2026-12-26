@@ -3901,6 +3901,7 @@ fn cfg_explicit_root_quiet_window(
     use std::time::{Duration, Instant};
     const WINDOW: Duration = Duration::from_millis(150);
     let observer_listener = listener.try_clone().map_err(|_| "quiet-window listener clone failed")?;
+    observer_listener.set_nonblocking(true).map_err(|_| "quiet-window observer nonblocking setup failed")?;
     let observed = connections.clone();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
     let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
@@ -3945,13 +3946,19 @@ fn cfg_explicit_root_quiet_window(
     action();
     std::thread::sleep(WINDOW);
     let stop_sent = stop_tx.send(()).is_ok();
-    let observed_result = done_rx
-        .recv_timeout(Duration::from_secs(2))
-        .map_err(|_| "quiet-window observer did not acknowledge stop")?;
-    if !stop_sent {
-        return Err("quiet-window observer stopped before explicit stop");
+    let completion = done_rx.recv_timeout(Duration::from_secs(2));
+    match completion {
+        Ok(Err(observer_error)) => Err(observer_error),
+        Ok(Ok(())) if stop_sent => Ok(()),
+        Ok(Ok(())) => Err("quiet-window observer stopped before explicit stop"),
+        Err(mpsc::RecvTimeoutError::Timeout) if stop_sent => {
+            Err("quiet-window observer did not acknowledge stop")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) if stop_sent => {
+            Err("quiet-window observer completion channel closed")
+        }
+        Err(_) => Err("quiet-window observer stopped before explicit stop"),
     }
-    observed_result
 }
 
 #[cfg(windows)]
