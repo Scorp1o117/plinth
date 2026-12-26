@@ -126,6 +126,31 @@ impl Turn<'_> {
 }
 
 #[cfg(test)]
+impl Turn<'_> {
+    // Test-only explicit-root client. This root belongs only to this client call;
+    // the production root store and NEXT_TURN_CA are not read.
+    pub(super) fn send_https_reply_with_root(
+        self,
+        confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>,
+        root_der: &[u8],
+    ) -> Result<super::TurnReply> {
+        let root = reqwest::Certificate::from_der(root_der).map_err(|_| FAILED)?;
+        let client = plinth_runtime::local_peer::client_builder()
+            .https_only(true)
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .tls_certs_only([root])
+            .build()
+            .map_err(|_| FAILED)?;
+        self.dispatch_reply(client, confirm)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -3321,3 +3321,305 @@ fn cfg_draft_expected_version_camel_case_reaches_guarded_prepare() {
         "expected_version": next_version
     })).is_err());
 }
+
+
+#[cfg(windows)]
+fn cfg_explicit_root_identity() -> (Vec<u8>, rustls::ServerConfig) {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    fn sequence(bytes: &[u8]) -> Vec<u8> {
+        let n = u8::try_from(bytes.len()).unwrap();
+        let mut out = vec![0x30];
+        if n >= 128 {
+            out.push(0x81);
+        }
+        out.push(n);
+        out.extend_from_slice(bytes);
+        out
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap().clone();
+    let mut pkcs8 = vec![0x30, 46, 2, 1, 0, 0x30, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+    let start = pkcs8.len();
+    pkcs8.resize(start + 32, 0);
+    provider.secure_random.fill(&mut pkcs8[start..]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(pkcs8);
+    let signing = rustls::crypto::ring::sign::any_eddsa_type(&key).unwrap();
+    let algorithm = b"\x30\x05\x06\x03\x2b\x65\x70";
+    let name = b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01T";
+    let validity = b"\x30\x20\x17\x0d200101000000Z\x18\x0f21000101000000Z";
+    let mut body = vec![0xa0, 3, 2, 1, 2, 2, 1, 1];
+    body.extend(algorithm);
+    body.extend(name);
+    body.extend(validity);
+    body.extend(name);
+    body.extend_from_slice(signing.public_key().unwrap().as_ref());
+    body.extend([
+        0xa3, 19, 0x30, 17, 0x30, 15, 6, 3, 85, 29, 17, 4, 8, 0x30, 6, 0x87, 4, 127, 0, 0, 1,
+    ]);
+    let mut signed = sequence(&body);
+    let sig = signing
+        .choose_scheme(&[rustls::SignatureScheme::ED25519])
+        .unwrap()
+        .sign(&signed)
+        .unwrap();
+    assert_eq!(sig.len(), 64);
+    signed.extend(algorithm);
+    signed.extend([3, 65, 0]);
+    signed.extend(sig);
+    let der = sequence(&signed);
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(der.clone())], key.into())
+        .unwrap();
+    (der, cfg)
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_reply(text: &str) -> String {
+    serde_json::to_string(&json!({
+        "choices": [{"message": {"role": "assistant", "content": text}}]
+    }))
+    .unwrap()
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_receive(
+    listener: std::net::TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    expected_text: String,
+    reply: String,
+    connections: Arc<AtomicUsize>,
+    posts: Arc<AtomicUsize>,
+) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (socket, peer) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("expected one loopback connection: {:?}", e.kind()),
+        }
+    };
+    assert!(peer.ip().is_loopback());
+    connections.fetch_add(1, Ordering::SeqCst);
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(
+        rustls::ServerConnection::new(cfg).unwrap(),
+        socket,
+    );
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 16384);
+        let mut byte = [0];
+        tls.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let mut lines = std::str::from_utf8(&head).unwrap().lines();
+    assert!(lines.next() == Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1"));
+    let fields: Vec<_> = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once(':').unwrap())
+        .collect();
+    let header = |name: &str| {
+        let mut matches = fields.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let value = matches.next().unwrap().1.trim();
+        assert!(matches.next().is_none());
+        value
+    };
+    let authority = listener.local_addr().unwrap().to_string();
+    assert_eq!(header("host"), authority);
+    let auth = format!("Bearer {KEY}");
+    assert_eq!(header("authorization"), auth);
+    assert_eq!(header("content-type"), "application/json");
+    assert!(!fields
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")));
+    let size = header("content-length").parse::<usize>().unwrap();
+    assert!(size > 0 && size <= 4096);
+    let mut bytes = vec![0; size];
+    tls.read_exact(&mut bytes).unwrap();
+    posts.fetch_add(1, Ordering::SeqCst);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let expected_body = serde_json::to_vec(&json!({
+        "model": "Model-A",
+        "stream": false,
+        "messages": [{"role": "user", "content": expected_text}]
+    }))
+    .unwrap();
+    assert_eq!(bytes, expected_body, "actual TLS received request bytes must equal confirmed text");
+    assert_eq!(value["messages"][0]["content"].as_str().unwrap().as_bytes(), expected_text.as_bytes());
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    );
+    tls.write_all(response.as_bytes()).unwrap();
+    tls.flush().unwrap();
+    assert!(match tls.read(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn cfg_explicit_root_hostturns_round2_edit_reconfirm_and_cancel_zero_post() {
+    use std::sync::atomic::AtomicBool;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root_der, server_cfg) = cfg_explicit_root_identity();
+    let server_cfg = Arc::new(server_cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/cfg-explicit-root").unwrap();
+    let store = MemorySecrets::default();
+    let save_req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate
+        .run(|| save(&store, save_req, "a".repeat(43)))
+        .unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    let approve = Arc::new(AtomicBool::new(true));
+    let presented = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let a = approve.clone();
+    let p = presented.clone();
+    let s = seen.clone();
+    let host = TurnHost::new_with(move |owner: usize, units: &[u16], live: Live| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(owner, 42);
+        assert!(live());
+        s.lock().unwrap().push(String::from_utf16(units).unwrap());
+        if a.load(Ordering::SeqCst) {
+            Some(units.to_vec())
+        } else {
+            None
+        }
+    });
+    let instance = Arc::new(
+        host.attach("main", "main", 42, || session.clone())
+            .unwrap(),
+    );
+    let connections = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let draft = |text: &str| {
+        let version = instance.turn_version().unwrap();
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: text.into(),
+            expected_version: Some(version),
+        }
+    };
+
+    // Round 1: real confirmation document -> same Turn request -> actual loopback TLS bytes.
+    let text1 = "第一轮问题";
+    let ticket1 = instance.prepare_versioned(draft(text1)).unwrap();
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = text1.to_string();
+        let reply = cfg_explicit_root_reply("round1-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket1, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "round1-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+
+    // Round 2 cancellation: presenter rejects before any POST/connection.
+    let text2 = "第二轮正文";
+    approve.store(false, Ordering::SeqCst);
+    let ticket2 = instance.prepare_versioned(draft(text2)).unwrap();
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let cancelled = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket2, &root))
+        .join()
+        .unwrap();
+    assert_eq!(cancelled, Err(CANCELLED));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+
+    // Fresh round-2 ticket sends once, exact bytes.
+    approve.store(true, Ordering::SeqCst);
+    let ticket2b = instance.prepare_versioned(draft(text2)).unwrap();
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = text2.to_string();
+        let reply = cfg_explicit_root_reply("round2-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket2b, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "round2-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+
+    // Edit invalidation: old prepared ticket becomes STALE, fresh ticket sends only edited text.
+    let old_text = "改稿前";
+    let new_text = "改稿后";
+    let old_ticket = instance.prepare_versioned(draft(old_text)).unwrap();
+    let new_ticket = instance.prepare_versioned(draft(new_text)).unwrap();
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let stale = std::thread::spawn(move || review_inst.review_reply_with_root(&old_ticket, &root))
+        .join()
+        .unwrap();
+    assert_eq!(stale, Err(STALE));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = new_text.to_string();
+        let reply = cfg_explicit_root_reply("edit-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&new_ticket, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "edit-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (3, 3));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(presented.load(Ordering::SeqCst), 4);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[0].contains(text1));
+    assert!(seen[1].contains(text2));
+    assert!(seen[2].contains(text2));
+    assert!(seen[3].contains(new_text));
+    assert!(!seen.iter().any(|text| text.contains(old_text)));
+}

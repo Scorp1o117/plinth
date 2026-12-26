@@ -72,6 +72,11 @@ where
         self.turns.review_reply(&self.main.owner, id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn review_reply_with_root(&self, id: &str, root_der: &[u8]) -> Result<super::TurnReply> {
+        self.turns.review_reply_with_root(&self.main.owner, id, root_der)
+    }
+
     pub(crate) fn cancel(&self, id: &str) -> Result<bool> {
         self.turns.cancel(&self.main.owner, id)
     }
