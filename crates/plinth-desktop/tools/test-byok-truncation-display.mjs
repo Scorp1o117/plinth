@@ -248,6 +248,7 @@ globalThis.requestAnimationFrame = () => 0;
 const chat = await import(chatUrl);
 const i18n = await import(i18nUrl);
 const api = await import(apiUrl);
+const compose = await import(new URL('../ui/js/compose.js', import.meta.url).href);
 
 function query(selector) { return miniDocument.querySelector(selector); }
 async function settle(n = 32) { for (let i = 0; i < n; i++) await Promise.resolve(); }
@@ -657,4 +658,44 @@ test('same-target recheck clears current note selection and preview but keeps tr
   } finally {
     Object.assign(profile, originalProfile);
   }
+});
+
+
+test('truncated previous hint clears on IME checkbox uncheck while normal selected body edit keeps it', async () => {
+  await reset();
+  reviewQueue.push({ answer: 'NORMAL EDIT PARTIAL', finishReason: 'length' });
+  typeDraft('N edit R1 draft');
+  click('#byok-review');
+  await settle();
+  typeDraft('N edit R2 draft');
+  togglePrevious(true);
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.ok(query('#byok-round-preview-text'));
+  typeDraft('N edit R2 edited');
+  assert.equal(query('#byok-round-preview-text'), null, 'body edit removes preview');
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated'], 'normal selected body edit keeps round truncation hint');
+  assert.equal(query('#byok-use-previous').checked, true);
+
+  await setupSelectedTruncatedTargetA();
+  assert.equal(noteText('byok-round-truncated'), en['chat.round_truncated']);
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated']);
+  const box = query('#byok-text');
+  const cb = query('#byok-use-previous');
+  const callsBefore = calls.length;
+  compose.imeStart(box);
+  assert.equal(compose.composing(null, box), true, 'composition state is open');
+  cb.checked = false;
+  cb.dispatchEvent(makeEvent('change', { target: cb }));
+  assert.equal(query('#byok-round-preview-text'), null, 'uncheck while composing removes old preview');
+  assert.equal(noteText('byok-round-truncated'), null, 'uncheck while composing must clear old round truncation hint');
+  assert.equal(noteText('byok-turn-truncated'), en['chat.turn_truncated'], 'unrelated current truncation note stays');
+  compose.imeEnd(box);
+  box.dispatchEvent(makeEvent('compositionend', { target: box }));
+  assert.equal(box.value, 'A R2 draft');
+  assert.equal(cb.checked, false);
+  assert.equal(query('#byok-round-preview-text'), null);
+  assert.equal(noteText('byok-round-truncated'), null, 'unchanged composition end leaves no stale round truncation hint');
+  assert.equal(calls.length, callsBefore, 'composition checkbox update makes no bridge call');
+  await settle();
+  assert.equal(calls.length, callsBefore, 'composition end makes no automatic bridge call');
 });
