@@ -62,7 +62,9 @@ let chatBehavior = null; // (messages) => id | throws; set per test
 globalThis.window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
-      calls.push([cmd, args?.req]);
+      // P2: record a synchronous deep copy at the bridge entry, so a later in-place mutation of a page
+      // object can never rewrite what the bridge actually received.
+      calls.push([cmd, args?.req === undefined ? undefined : JSON.parse(JSON.stringify(args.req))]);
       if (cmd === 'chat_send') return chatBehavior(args.req.messages);
       if (cmd === 'chat_cancel') return undefined;
       if (cmd === 'settings_get') return {};
@@ -2330,5 +2332,804 @@ test('cancelling a summary before chat_send returns its id preserves the edited 
     chatBehavior = null;
     clearChat();
     chat.destroy();
+  }
+});
+
+// --- Synthetic refused-send recovery regression (independent append-only net increment) ---
+const planR34Settle = () => new Promise(resolve => setImmediate(resolve));
+
+async function planR34WaitFor(check, label, maxTurns = 120) {
+  for (let i = 0; i < maxTurns; i++) {
+    if (check()) return;
+    await planR34Settle();
+  }
+  assert.fail(`bounded wait timed out: ${label}`);
+}
+
+let planR34FreshChatCache = null;
+async function planR34FreshChat() {
+  if (!planR34FreshChatCache) {
+    const url = pathToFileURL(path.join(dir, 'screens/chat.js')).href + `?plan-r34-recovery=${Date.now()}`;
+    planR34FreshChatCache = await import(url);
+  }
+  return planR34FreshChatCache;
+}
+
+function planR34DecodeHtml(value) {
+  return String(value || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+
+function planR34ParseInputNode(html) {
+  const found = String(html || '').match(/<textarea\b[^>]*\bid=["']chat-in["'][^>]*>([\s\S]*?)<\/textarea>/i);
+  return {
+    id: 'chat-in', value: planR34DecodeHtml(found ? found[1] : ''),
+    focusCalls: 0, blurCalls: 0,
+    focus() { this.focusCalls += 1; },
+    blur() { this.blurCalls += 1; },
+  };
+}
+
+function planR34View() {
+  const originalQuery = document.querySelector;
+  const originalQueryAll = document.querySelectorAll;
+  let viewHtml = '';
+  let writes = 0;
+  let currentInput = planR34ParseInputNode('');
+  const list = {
+    id: 'chat-list', scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    querySelectorAll: () => [], lastElementChild: null,
+  };
+  const send = {
+    id: 'chat-send', dataset: { action: 'chat-send' }, disabled: false, attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+  };
+  const suggestions = [0, 1, 2].map(() => ({ dataset: { action: 'chat-suggest' }, disabled: false }));
+  const area = { id: 'chat-attach-area', innerHTML: '' };
+  const space = {
+    id: 'chat-space', innerHTML: '',
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const card = { classList: { add() {}, remove() {} }, querySelector: () => null };
+  const view = {
+    hidden: false, dataset: {}, children: [], offsetWidth: 0,
+    classList: { add() {}, remove() {}, contains: () => false },
+    style: { setProperty() {} },
+    append() {}, remove() {},
+    animate: () => ({ finished: Promise.resolve() }),
+    addEventListener() {},
+    setAttribute() {}, getAttribute: () => null,
+    contains: () => true, closest: () => null,
+  };
+  Object.defineProperty(view, 'innerHTML', {
+    configurable: true,
+    get() { return viewHtml; },
+    set(value) {
+      writes += 1;
+      viewHtml = String(value);
+      currentInput = planR34ParseInputNode(viewHtml);
+    },
+  });
+  const lookup = sel => sel === '[data-view=chat]' ? view
+    : sel === '#chat-in' ? currentInput
+    : sel === '#chat-list' ? list
+    : sel === '#chat-send' ? send
+    : sel === '#chat-attach-area' ? area
+    : sel === '#chat-space' ? space
+    : sel === '.chat-card' ? card
+    : null;
+  view.querySelector = sel => sel === '#chat-in' ? currentInput
+    : sel === '#chat-list' ? list
+    : sel === '#chat-send' ? send
+    : sel === '#chat-attach-area' ? area
+    : sel === '#chat-space' ? space
+    : sel === '.chat-card' ? card
+    : null;
+  view.querySelectorAll = sel => sel === '[data-action="chat-suggest"]' ? suggestions : [];
+  document.querySelector = lookup;
+  document.querySelectorAll = sel => sel === '[data-action="chat-suggest"]' ? suggestions : [];
+  return {
+    view, list, send, suggestions, area, space, card,
+    get input() { return currentInput; },
+    writes: () => writes,
+    restore() {
+      document.querySelector = originalQuery;
+      document.querySelectorAll = originalQueryAll;
+    },
+  };
+}
+
+function planR34SendCount() {
+  return calls.filter(([name]) => name === 'chat_send').length;
+}
+
+function planR34CancelCount() {
+  return calls.filter(([name]) => name === 'chat_cancel').length;
+}
+
+function planR34Refusal() {
+  return {
+    code: 'chat_vision_required',
+    params: {},
+    next: [{ key: 'act.retry', action: 'retry' }],
+  };
+}
+
+function planR34RefusalJson() {
+  return JSON.stringify(planR34Refusal());
+}
+
+function planR34RefusalEvent(id) {
+  return { id, delta: '', done: true, error: planR34Refusal() };
+}
+
+function planR34GenericFailureEvent(id) {
+  return {
+    id, delta: '', done: true,
+    error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] },
+  };
+}
+
+function planR34ReadyText(name, text) {
+  return {
+    name,
+    type: 'text/plain',
+    size: text.length,
+    lastModified: 1,
+    slice() {
+      return { text() { return Promise.resolve(text); } };
+    },
+  };
+}
+
+async function planR34Setup() {
+  const fresh = await planR34FreshChat();
+  const ui = planR34View();
+  chatBehavior = null;
+  S.instance = {
+    state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096,
+  };
+  S.chat = {
+    messages: [], busy: false, id: null, stats: null, early: [], attachments: [],
+    caps: null, attachError: null, error: null,
+  };
+  fresh.clearChat();
+  calls.length = 0;
+  fresh.actions['chat-local']();
+  calls.length = 0;
+  return { fresh, ui };
+}
+
+function planR34Type(fresh, ui, value, extra = {}) {
+  ui.input.value = value;
+  const event = { target: { id: 'chat-in', value } };
+  if (extra.inputType) event.inputType = extra.inputType;
+  fresh.onInput(event);
+  assert.equal(fresh.draftText(), value, 'synthetic input event updates the draft');
+}
+
+async function planR34Cleanup(fresh, ui, state, originalError) {
+  try { if (state?.rejectChat) state.rejectChat(planR34RefusalJson()); } catch {}
+  if (state?.pending) {
+    for (let i = 0; i < 40 && !state.settled; i++) await planR34Settle();
+  }
+  try {
+    const liveId = S.chat?.id;
+    if (liveId) emit({ id: liveId, delta: '', done: true });
+  } catch {}
+  try { chatBehavior = null; } catch {}
+  try { fresh.clearChat(); } catch {}
+  for (let i = 0; i < 4; i++) await planR34Settle();
+  try { ui.restore(); } catch {}
+  if (state?.pending && !state.settled && originalError === null) {
+    throw new Error('bounded wait timed out: refused-send recovery cleanup');
+  }
+}
+
+async function planR34RunCommandCase(options) {
+  const { fresh, ui } = await planR34Setup();
+  const originalText = options.originalText || 'R34-COMMAND-ORIGINAL-MARKER';
+  const state = { settled: false, pending: null, rejectChat: null };
+  let originalError = null;
+  try {
+    if (options.beforeSend) await options.beforeSend(fresh, ui);
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => new Promise((_, reject) => { state.rejectChat = reject; });
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && typeof state.rejectChat === 'function' && fresh.draftText() === '' && ui.input.value === '',
+      'ordinary send cleared the composer before command refusal',
+    );
+    if (options.whilePending) await options.whilePending(fresh, ui, state);
+    state.rejectChat(planR34RefusalJson());
+    await state.pending;
+    for (let i = 0; i < 6; i++) await planR34Settle();
+    await options.expect(fresh, ui, originalText);
+    assert.equal(planR34SendCount(), options.expectedSends ?? 1, 'rejected send sends exactly once');
+    assert.equal(planR34CancelCount(), 0, 'command refusal does not cancel a request');
+    await planR34Settle();
+    assert.equal(planR34SendCount(), options.expectedSends ?? 1, 'recovery does not send again');
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+}
+
+async function planR34RunLateEventCase(options) {
+  const { fresh, ui } = await planR34Setup();
+  const originalText = options.originalText || 'R34-EVENT-ORIGINAL-MARKER';
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    if (options.beforeSend) await options.beforeSend(fresh, ui);
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => 'r34-event-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-event-1' && fresh.draftText() === '' && ui.input.value === '',
+      'ordinary send cleared the composer before event refusal',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    if (options.afterSendBeforeEvent) await options.afterSendBeforeEvent(fresh, ui, state);
+    emit(planR34RefusalEvent('r34-event-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    await options.expect(fresh, ui, originalText);
+    assert.equal(planR34SendCount(), 1, 'event refusal has one original send only');
+    assert.equal(planR34CancelCount(), 0, 'refused event refusal does not cancel');
+    await planR34Settle();
+    assert.equal(planR34SendCount(), 1, 'event refusal recovery does not send again');
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+}
+
+async function planR34AddCompleteAttachment(fresh, name, text) {
+  fresh.onChange({ target: { id: 'chat-file', files: [planR34ReadyText(name, text)], value: '' } });
+  await planR34WaitFor(() => S.chat.attachments.length === 1, 'synthetic attachment read completes');
+  return S.chat.attachments.slice();
+}
+
+function planR34SameValue(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function planR34AttachmentSnapshot(list) {
+  return (list || []).map(a => ({
+    kind: a?.kind, name: a?.name, size: a?.size, mime: a?.mime, text: a?.text, url: a?.url,
+  }));
+}
+
+function planR34BodySnapshot() {
+  return S.chat.messages.map(m => ({ role: m.role, content: m.content }));
+}
+
+function planR34MessageAttachmentsSnapshot() {
+  return S.chat.messages.map(m => planR34AttachmentSnapshot(m.attachments));
+}
+
+// P2: independent synthetic expectations, fixed before any page operation and never derived from the
+// live page objects (a same-source object could itself be mutated in place).
+const PLAN_R34_HISTORICAL_BODY = 'R34-HISTORICAL-ORIGINAL-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH_TEXT = 'R34-HISTORICAL-ATTACHMENT-MARKER';
+const PLAN_R34_CURRENT_ATTACH_TEXT = 'R34-CURRENT-ATTACHMENT-MARKER';
+const PLAN_R34_EXAMPLE_BODY = 'R34-EXAMPLE-TEXT-MARKER';
+const PLAN_R34_EXAMPLE_ATTACH_TEXT = 'R34-EXAMPLE-ATTACHMENT-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH = {
+  kind: 'text', name: 'r34-historical-attachment.txt', size: PLAN_R34_HISTORICAL_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_HISTORICAL_ATTACH_TEXT,
+};
+const PLAN_R34_CURRENT_ATTACH = {
+  kind: 'text', name: 'r34-current-attachment.txt', size: PLAN_R34_CURRENT_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_CURRENT_ATTACH_TEXT,
+};
+const PLAN_R34_EXAMPLE_ATTACH = {
+  kind: 'text', name: 'r34-example-attachment.txt', size: PLAN_R34_EXAMPLE_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_EXAMPLE_ATTACH_TEXT,
+};
+
+// Independent expected bridge copies: exact message count, order, role, body, attachment count and all fields.
+const R34T_RETRY_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_HISTORICAL_BODY, attachments: [PLAN_R34_HISTORICAL_ATTACH],
+}];
+const R34T_EXAMPLE_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_EXAMPLE_BODY, attachments: [PLAN_R34_EXAMPLE_ATTACH],
+}];
+
+function planR34CanonicalValue(value) {
+  if (Array.isArray(value)) return value.map(planR34CanonicalValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = planR34CanonicalValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function planR34WireMessagesExact(actual, expected) {
+  return JSON.stringify(planR34CanonicalValue(actual)) === JSON.stringify(planR34CanonicalValue(expected));
+}
+
+function planR34CleanupStateOk(fresh) {
+  return planR34SameValue(fresh.draftText(), '') &&
+    S.chat.messages.length === 0 &&
+    (S.chat.attachments || []).length === 0 &&
+    fresh.refusalRecoveryChat() === null;
+}
+
+async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
+  const { fresh, ui } = await planR34Setup();
+  let state = null;
+  let originalError = null;
+  try {
+    const historicalAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-historical-attachment.txt', 'R34-HISTORICAL-ATTACHMENT-MARKER',
+    );
+    assert.equal(historicalAttachments.length, 1);
+    planR34Type(fresh, ui, 'R34-HISTORICAL-ORIGINAL-MARKER');
+    chatBehavior = () => 'r34-historical-failed-1';
+    const initial = fresh.actions['chat-send'](ui.send);
+    state = { settled: false, pending: initial };
+    initial.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-historical-failed-1',
+      'historical failed turn accepted with id',
+    );
+    await initial;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34GenericFailureEvent('r34-historical-failed-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(S.chat.busy, false, 'historical turn is failed and idle');
+    assert.equal(S.chat.error?.code, 'chat_gateway_down');
+    assert.equal(S.chat.messages.at(-1).failed, true);
+    assert.equal(S.chat.messages.at(-2).refused === true, false, 'historical turn remains retryable');
+    assert.equal(planR34SendCount(), 1);
+
+    if (currentText === '') {
+      planR34Type(fresh, ui, 'R34-CURRENT-EDIT-BEFORE-CLEAR');
+      planR34Type(fresh, ui, '', { inputType: 'deleteContentBackward' });
+    } else {
+      planR34Type(fresh, ui, currentText);
+    }
+    let savedAttachments = [];
+    if (hasAttachment) savedAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-current-attachment.txt', 'R34-CURRENT-ATTACHMENT-MARKER',
+    );
+    const draftBeforeRetry = fresh.draftText();
+    const visibleBeforeRetry = ui.input.value;
+    const bodyBeforeRetry = planR34BodySnapshot();
+    const messageAttachmentsBeforeRetry = planR34MessageAttachmentsSnapshot();
+    const stagedBeforeRetry = planR34AttachmentSnapshot(S.chat.attachments);
+    assert.ok(planR34SameValue(draftBeforeRetry, currentText), 'historical retry: draft before retry');
+    assert.ok(planR34SameValue(visibleBeforeRetry, currentText), 'historical retry: visible input before retry');
+    assert.ok(planR34SameValue(stagedBeforeRetry, [PLAN_R34_CURRENT_ATTACH]), 'R34-TGT-RETRY-STAGED-BEFORE');
+    assert.ok(planR34SameValue(bodyBeforeRetry, [
+      { role: 'user', content: PLAN_R34_HISTORICAL_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-RETRY-BODY-BEFORE');
+    assert.ok(planR34SameValue(messageAttachmentsBeforeRetry, [
+      [PLAN_R34_HISTORICAL_ATTACH],
+      [],
+    ]), 'R34-TGT-RETRY-MSGATT-BEFORE');
+    if (currentText === '') {
+      assert.ok(planR34SameValue(draftBeforeRetry, '') && planR34SameValue(visibleBeforeRetry, ''),
+        `${mode}: explicit clear leaves empty draft before retry`);
+    }
+
+    if (mode === 'command') {
+      let rejectRetry = null;
+      chatBehavior = () => new Promise((_, reject) => { rejectRetry = reject; });
+      const retryPending = fresh.actions['chat-retry']();
+      state = { settled: false, pending: retryPending, rejectChat: null };
+      retryPending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 2 && typeof rejectRetry === 'function',
+        'historical retry command reached the bridge',
+      );
+      state.rejectChat = rejectRetry;
+      rejectRetry(planR34RefusalJson());
+      await retryPending;
+    } else {
+      chatBehavior = () => 'r34-historical-retry-1';
+      const retryPending = fresh.actions['chat-retry']();
+      state = { settled: false, pending: retryPending };
+      retryPending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 2 && S.chat.id === 'r34-historical-retry-1',
+        'historical retry accepted with id',
+      );
+      await retryPending;
+      for (let i = 0; i < 4; i++) await planR34Settle();
+      emit(planR34RefusalEvent('r34-historical-retry-1'));
+      fresh.update('chat');
+    }
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.ok(planR34SameValue(fresh.draftText(), draftBeforeRetry), 'R34-TGT-RETRY-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, visibleBeforeRetry), 'R34-TGT-RETRY-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), stagedBeforeRetry), 'R34-TGT-RETRY-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), bodyBeforeRetry), 'R34-TGT-RETRY-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), messageAttachmentsBeforeRetry), 'R34-TGT-RETRY-MSGATT-AFTER');
+    // P2: the retry refusal must actually mark the retried user turn as refused (a missing mark must fail here).
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-RETRY-REFUSED-MARK');
+    // P2: each bridge copy must match the independent expected request exactly: count, order, role, body,
+    // attachment count and all fields; no smuggled current draft or current attachment can pass.
+    const retrySends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(retrySends.length, 2, 'R34-TGT-RETRY-WIRE-COUNT');
+    assert.ok(retrySends.length === 2 &&
+      planR34WireMessagesExact(retrySends[0].messages, R34T_RETRY_WIRE_MESSAGES) &&
+      planR34WireMessagesExact(retrySends[1].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-EXACT');
+    assert.equal(S.chat.busy, false, `${mode}: retry refusal releases busy`);
+    assert.equal(planR34SendCount(), 2, `${mode}: one historical send plus one retry only`);
+    assert.equal(planR34CancelCount(), 0, `${mode}: refusal retry does not cancel`);
+    await planR34Settle();
+    assert.equal(planR34SendCount(), 2, `${mode}: retry refusal triggers no automatic resend`);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'historical retry: shared cleanup clears draft, messages, attachments and recovery');
+    }
+  }
+}
+
+async function planR34RunExampleCase(mode) {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null, rejectChat: null };
+  let originalError = null;
+  let beforeRefusal = null;
+  try {
+    assert.equal(typeof fresh.refusalRecoveryChat, 'function', 'main #658 exports refusalRecoveryChat');
+    planR34Type(fresh, ui, 'R34-CURRENT-DRAFT-MARKER');
+    const exampleAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-example-attachment.txt', 'R34-EXAMPLE-ATTACHMENT-MARKER',
+    );
+    assert.equal(exampleAttachments.length, 1);
+    if (mode === 'command') {
+      chatBehavior = () => new Promise((_, reject) => { state.rejectChat = reject; });
+      const pending = fresh.actions['chat-suggest']({ dataset: { text: 'R34-EXAMPLE-TEXT-MARKER' } });
+      state.pending = pending;
+      pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 1 && typeof state.rejectChat === 'function',
+        'example shortcut command reached the bridge',
+      );
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
+      assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'shortcut must not clear current draft');
+      assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
+      state.rejectChat(planR34RefusalJson());
+      await pending;
+    } else {
+      chatBehavior = () => 'r34-example-event-1';
+      const pending = fresh.actions['chat-suggest']({ dataset: { text: 'R34-EXAMPLE-TEXT-MARKER' } });
+      state.pending = pending;
+      pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 1 && S.chat.id === 'r34-example-event-1',
+        'example shortcut accepted with id',
+      );
+      await pending;
+      for (let i = 0; i < 4; i++) await planR34Settle();
+      assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
+      emit(planR34RefusalEvent('r34-example-event-1'));
+      fresh.update('chat');
+    }
+    assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-DRAFT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.visible, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-INPUT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.staged, []), 'R34-TGT-EXAMPLE-STAGED-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.body, [
+      { role: 'user', content: PLAN_R34_EXAMPLE_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-EXAMPLE-BODY-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.messageAttachments, [
+      [PLAN_R34_EXAMPLE_ATTACH],
+      [],
+    ]), 'R34-TGT-EXAMPLE-MSGATT-BEFORE');
+    const exampleSends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(exampleSends.length, 1, 'R34-TGT-EXAMPLE-WIRE-COUNT');
+    assert.ok(exampleSends.length === 1 &&
+      planR34WireMessagesExact(exampleSends[0].messages, R34T_EXAMPLE_WIRE_MESSAGES), 'R34-TGT-EXAMPLE-WIRE-EXACT');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.ok(planR34SameValue(fresh.draftText(), beforeRefusal.draft), 'R34-TGT-EXAMPLE-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, beforeRefusal.visible), 'R34-TGT-EXAMPLE-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), beforeRefusal.staged), 'R34-TGT-EXAMPLE-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), beforeRefusal.body), 'R34-TGT-EXAMPLE-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), beforeRefusal.messageAttachments), 'R34-TGT-EXAMPLE-MSGATT-AFTER');
+    assert.equal((S.chat.attachments || []).length, 0);
+    assert.equal(S.chat.busy, false);
+    assert.equal(S.chat.error?.code, 'chat_vision_required');
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-EXAMPLE-REFUSED-MARK');
+    assert.equal(fresh.refusalRecoveryChat(), null);
+    assert.equal(planR34SendCount(), 1, `${mode}: example shortcut sends once`);
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'example refusal: shared cleanup clears draft, messages, attachments and recovery');
+    }
+  }
+}
+
+test('planR34: ordinary command refusal restores an unchanged draft once and never sends again', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-COMMAND-ORIGINAL-MARKER',
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'unchanged draft restored after command refusal');
+      assert.equal(ui.input.value, originalText, 'visible input restored after command refusal');
+      assert.deepEqual(S.chat.attachments, [], 'no attachments are restored');
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: ordinary event refusal restores an unchanged draft once and never sends again', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-ORIGINAL-MARKER',
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'unchanged draft restored after event refusal');
+      assert.equal(ui.input.value, originalText, 'visible input restored after event refusal');
+      assert.deepEqual(S.chat.attachments, [], 'no attachments are restored');
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: ordinary command refusal with a staged attachment restores only the unchanged draft', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-STAGED-DRAFT-MARKER',
+    beforeSend: async (fresh) => {
+      await planR34AddCompleteAttachment(fresh, 'r34-staged-orig.txt', 'R34-STAGED-ATTACH-MARKER');
+      assert.equal(S.chat.attachments.length, 1);
+    },
+    whilePending: async () => {
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'send cleared staged attachments');
+    },
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'draft restored when only send itself cleared attachments');
+      assert.equal(ui.input.value, originalText);
+      assert.deepEqual(S.chat.attachments, [], 'staged attachments stay sent and are not put back');
+      assert.equal(JSON.stringify(S.chat.messages).includes('R34-STAGED-ATTACH-MARKER'), true);
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: new edit after clear is kept on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-BEFORE-EDIT-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-NEW-EDIT-MARKER');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), 'R34-NEW-EDIT-MARKER', 'new edit must not be replaced by original');
+      assert.equal(ui.input.value, 'R34-NEW-EDIT-MARKER');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+    },
+  });
+});
+
+test('planR34: active clear after a new edit stays empty on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ACTIVE-CLEAR-ORIGINAL-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-TEMP-EDIT-MARKER');
+      planR34Type(fresh, ui, '', { inputType: 'deleteContentBackward' });
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'active clear must remain empty, not restore original');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+    },
+  });
+});
+
+test('planR34: undo back to empty after a new edit stays empty on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-UNDO-EMPTY-ORIGINAL-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-TEMP-UNDO-MARKER');
+      planR34Type(fresh, ui, '', { inputType: 'historyUndo' });
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'undo to empty must remain empty, not restore original');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+    },
+  });
+});
+
+test('planR34: an attachment added after clear keeps its current state on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ATTACH-ADD-ORIGINAL-MARKER',
+    whilePending: async (fresh) => {
+      const added = await planR34AddCompleteAttachment(fresh, 'r34-added.txt', 'R34-ADDED-MARKER');
+      assert.equal(added.length, 1);
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'attachment change must prevent draft restoration');
+      assert.equal(ui.input.value, '');
+      assert.equal(S.chat.attachments.length, 1, 'current attachment stays in the composer');
+      assert.equal(S.chat.attachments[0].name, 'r34-added.txt');
+    },
+  });
+});
+
+test('planR34: attachment add then remove back to the emptied set still prevents ordinary command restore', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ATTACH-ROUNDTRIP-ORIGINAL-MARKER',
+    whilePending: async (fresh) => {
+      const added = await planR34AddCompleteAttachment(fresh, 'r34-roundtrip.txt', 'R34-ROUNDTRIP-MARKER');
+      assert.equal(added.length, 1);
+      fresh.actions['chat-unattach']({ dataset: { i: '0' } });
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'attachment removed back to empty');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'add/remove round trip must still block restoration');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, [], 'final attachment state stays unchanged at empty');
+    },
+  });
+});
+
+test('planR34: event refusal after a new edit keeps the new edit and never sends again', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-BEFORE-EDIT-MARKER',
+    afterSendBeforeEvent: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-EVENT-NEW-EDIT-MARKER');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), 'R34-EVENT-NEW-EDIT-MARKER');
+      assert.equal(ui.input.value, 'R34-EVENT-NEW-EDIT-MARKER');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+    },
+  });
+});
+
+test('planR34: event refusal after attachment add and remove keeps the current empty composer', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-ATTACH-ORIGINAL-MARKER',
+    afterSendBeforeEvent: async (fresh) => {
+      await planR34AddCompleteAttachment(fresh, 'r34-event-roundtrip.txt', 'R34-EVENT-ROUNDTRIP-MARKER');
+      fresh.actions['chat-unattach']({ dataset: { i: '0' } });
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'event-path attachment removed back to empty');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'event refusal must not restore after attachment changes');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.busy, false);
+    },
+  });
+});
+
+test('planR34: historical retry command refusal leaves the current draft and attachments untouched and sends no extra', async () => {
+  await planR34RunHistoricalRetry('command', 'R34-CURRENT-DRAFT-MARKER', true);
+});
+
+test('planR34: historical retry event refusal leaves an empty current draft and current attachments untouched', async () => {
+  await planR34RunHistoricalRetry('event', '', true);
+});
+
+test('planR34: a repeated refusal event cannot overwrite a later edit or trigger another send', async () => {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    planR34Type(fresh, ui, 'R34-DUPLICATE-ORIGINAL-MARKER');
+    chatBehavior = () => 'r34-duplicate-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-duplicate-1',
+      'duplicate-event send accepted with id',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34RefusalEvent('r34-duplicate-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), 'R34-DUPLICATE-ORIGINAL-MARKER');
+    assert.equal(ui.input.value, 'R34-DUPLICATE-ORIGINAL-MARKER');
+    planR34Type(fresh, ui, 'R34-LATER-EDIT-MARKER');
+    emit(planR34RefusalEvent('r34-duplicate-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), 'R34-LATER-EDIT-MARKER', 'repeated refusal event must not overwrite later edit');
+    assert.equal(ui.input.value, 'R34-LATER-EDIT-MARKER');
+    assert.deepEqual(S.chat.attachments, []);
+    assert.equal(planR34SendCount(), 1, 'repeated refusal event triggers no extra send');
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+});
+
+test('planR34: example shortcut command and event refusals never overwrite the current draft', async () => {
+  await planR34RunExampleCase('command');
+  await planR34RunExampleCase('event');
+});
+
+test('planR34: repeated refusal event restores once and cannot refill after the restored draft is cleared', async () => {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    assert.equal(typeof fresh.refusalRecoveryChat, 'function', 'main #658 exports refusalRecoveryChat');
+    const originalText = 'R34-RESTORE-ONCE-ORIGINAL-MARKER';
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => 'r34-restore-once-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-restore-once-1',
+      'restore-once send accepted with id',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34RefusalEvent('r34-restore-once-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), originalText, 'first refusal event restores the unchanged original draft once');
+    assert.equal(ui.input.value, originalText);
+    assert.equal(fresh.refusalRecoveryChat(), null, 'one-shot recovery record is consumed by the first refusal');
+    planR34Type(fresh, ui, '');
+    assert.equal(fresh.draftText(), '', 'user clears the restored draft');
+    emit(planR34RefusalEvent('r34-restore-once-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), '', 'repeated refusal event must not restore a second time');
+    assert.equal(ui.input.value, '');
+    assert.equal(fresh.refusalRecoveryChat(), null);
+    assert.equal(S.chat.messages.at(-1).failed, true);
+    assert.equal(S.chat.error?.code, 'chat_vision_required');
+    assert.equal(planR34SendCount(), 1, 'repeated refusal event triggers no extra send');
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
   }
 });
