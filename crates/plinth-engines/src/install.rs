@@ -1979,6 +1979,94 @@ mod tests {
         }
     }
 
+    /// A deterministic gate for the final-move cancellation tests, with no timed fixture sleeps.
+    ///
+    /// The fixture opens a real file handle before the final move. Once the finish/body step arms this
+    /// sink, poll 6 is the first poll inside the retry pause after the first move attempt failed (two
+    /// checks after the body, the replace entry, the first attempt, and the after-failure check). The
+    /// `before_cancel` action runs there, then the fixture thread records the cancellation instant,
+    /// sets the flag and drops the handle before acknowledging. The sink waits for that acknowledgement
+    /// and returns false, so the production pause still runs its normal bounded wait before the next
+    /// poll observes cancellation. `last_poll_at` is diagnostic only (the last cancellation poll the
+    /// sink saw, not a call return); each test separately captures the actual install/build call return
+    /// time immediately after the call returns and checks that set-to-call-return latency.
+    #[cfg(windows)]
+    struct WaitCancelSink {
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        armed: std::sync::atomic::AtomicBool,
+        polls: std::sync::atomic::AtomicUsize,
+        triggered: std::sync::atomic::AtomicBool,
+        trigger: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        cancel_ack: std::sync::Mutex<Option<std::sync::mpsc::Receiver<std::time::Instant>>>,
+        set_at: std::sync::Mutex<Option<std::time::Instant>>,
+        last_poll_at: std::sync::Mutex<Option<std::time::Instant>>,
+        before_cancel: Box<dyn Fn() + Send + Sync>,
+    }
+
+    #[cfg(windows)]
+    impl WaitCancelSink {
+        fn new(before_cancel: impl Fn() + Send + Sync + 'static) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<std::time::Instant>,
+        ) {
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+            let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    armed: std::sync::atomic::AtomicBool::new(false),
+                    polls: std::sync::atomic::AtomicUsize::new(0),
+                    triggered: std::sync::atomic::AtomicBool::new(false),
+                    trigger: std::sync::Mutex::new(Some(trigger_tx)),
+                    cancel_ack: std::sync::Mutex::new(Some(cancel_rx)),
+                    set_at: std::sync::Mutex::new(None),
+                    last_poll_at: std::sync::Mutex::new(None),
+                    before_cancel: Box::new(before_cancel),
+                },
+                trigger_rx,
+                cancel_tx,
+            )
+        }
+
+        fn arm(&self) {
+            use std::sync::atomic::Ordering;
+            self.polls.store(0, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn set_at(&self) -> std::time::Instant {
+            self.set_at.lock().unwrap().expect("cancellation instant was recorded")
+        }
+
+        fn last_poll_at(&self) -> std::time::Instant {
+            self.last_poll_at.lock().unwrap().expect("cancellation poll was observed")
+        }
+    }
+
+    #[cfg(windows)]
+    impl Progress for WaitCancelSink {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            if !self.armed.load(Ordering::SeqCst) {
+                return self.cancel.load(Ordering::SeqCst);
+            }
+            if self.cancel.load(Ordering::SeqCst) {
+                *self.last_poll_at.lock().unwrap() = Some(std::time::Instant::now());
+                return true;
+            }
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if poll == 6 && !self.triggered.swap(true, Ordering::SeqCst) {
+                (self.before_cancel)();
+                self.trigger.lock().unwrap().as_ref().expect("cancel trigger").send(()).unwrap();
+                let set_at = self.cancel_ack.lock().unwrap().as_ref().expect("cancel acknowledgement").recv().unwrap();
+                *self.set_at.lock().unwrap() = Some(set_at);
+            }
+            false
+        }
+    }
+
     /// Simulates a cancel request that is already true as soon as the final folder has appeared: a move that
     /// succeeded must still be reported as success, never converted to a cancellation afterwards.
     struct AfterMoveSink(PathBuf);
@@ -2285,8 +2373,7 @@ mod tests {
     #[test]
     fn a_cancel_during_the_final_move_wait_stops_without_publishing_and_keeps_the_archive() {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let zip = a_poly_engine_zip();
@@ -2294,35 +2381,44 @@ mod tests {
         let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
         std::fs::create_dir_all(staging.parent().unwrap()).unwrap();
         std::fs::write(staging.parent().unwrap().join("sibling.txt"), b"keep").unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let sink = CancelSink(cancel.clone());
-        let cancel_thread = cancel.clone();
-        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (sink, trigger_rx, cancel_tx) = WaitCancelSink::new(|| {});
+        let cancel_thread = sink.cancel.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let held = held_rx.recv().unwrap();
+            trigger_rx.recv().unwrap();
+            let set_at = std::time::Instant::now();
+            cancel_thread.store(true, Ordering::SeqCst);
+            drop(held);
+            cancel_tx.send(set_at).unwrap();
+        });
         let t0 = std::time::Instant::now();
         let res = install_poly_engine_with_sink(&lib, &zip, &sink, |staging_now| {
             let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging_now.join("held.bin")).unwrap();
-            let cancel_thread = cancel_thread.clone();
-            let holder = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                cancel_thread.store(true, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                drop(held);
-            });
-            handle_tx.send(holder).unwrap();
+            held_tx.send(held).unwrap();
+            sink.arm();
             Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
         });
+        let call_returned_at = std::time::Instant::now();
         let elapsed = t0.elapsed();
-        let holder = handle_rx.recv().unwrap();
         match &res {
             Err(Error::Cancelled) => {}
             other => panic!("expected cancellation during the final move wait, got {other:?}"),
         }
-        assert!(elapsed < std::time::Duration::from_millis(450), "cancellation did not stop the retry wait promptly: {elapsed:?}");
+        let set_at = sink.set_at();
+        let poll_latency = sink.last_poll_at().duration_since(set_at);
+        let return_latency = call_returned_at.duration_since(set_at);
+        assert!(
+            return_latency < std::time::Duration::from_millis(450),
+            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_millis(450), "cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        eprintln!("cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after cancellation");
         assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept for a retry after cancellation");
         assert_eq!(std::fs::read(staging.parent().unwrap().join("sibling.txt")).unwrap(), b"keep", "cleanup touched something outside our staging");
         holder.join().unwrap();
-        // The best-effort cleanup could not remove a folder still held open; the next attempt cleans it and finishes.
+        assert!(!staging.exists(), "the cancelled staging is cleaned after the handle is released");
         assert!(!dest.exists());
         let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
         assert_eq!(done.root, dest);
@@ -2361,41 +2457,52 @@ mod tests {
     #[test]
     fn a_cancel_during_the_retry_wait_keeps_a_competing_target_that_appeared() {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let zip = a_poly_engine_zip();
         let dest = poly_dest(&lib);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let sink = CancelSink(cancel.clone());
-        let cancel_thread = cancel.clone();
         let target = dest.clone();
-        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let (sink, trigger_rx, cancel_tx) = WaitCancelSink::new(move || {
+            std::fs::create_dir_all(&target).unwrap();
+            std::fs::write(target.join("concurrent.txt"), b"keep").unwrap();
+        });
+        let cancel_thread = sink.cancel.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let held = held_rx.recv().unwrap();
+            trigger_rx.recv().unwrap();
+            let set_at = std::time::Instant::now();
+            cancel_thread.store(true, Ordering::SeqCst);
+            drop(held);
+            cancel_tx.send(set_at).unwrap();
+        });
+        let t0 = std::time::Instant::now();
         let res = install_poly_engine_with_sink(&lib, &zip, &sink, |staging_now| {
             let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging_now.join("held.bin")).unwrap();
-            let target = target.clone();
-            let cancel_thread = cancel_thread.clone();
-            let holder = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                std::fs::create_dir_all(&target).unwrap();
-                std::fs::write(target.join("concurrent.txt"), b"keep").unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(40));
-                cancel_thread.store(true, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                drop(held);
-            });
-            handle_tx.send(holder).unwrap();
+            held_tx.send(held).unwrap();
+            sink.arm();
             Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
         });
+        let call_returned_at = std::time::Instant::now();
+        let elapsed = t0.elapsed();
         match &res {
             Err(Error::Cancelled) => {}
             other => panic!("expected cancellation, got {other:?}"),
         }
-        handle_rx.recv().unwrap().join().unwrap();
+        let set_at = sink.set_at();
+        let poll_latency = sink.last_poll_at().duration_since(set_at);
+        let return_latency = call_returned_at.duration_since(set_at);
+        assert!(
+            return_latency < std::time::Duration::from_millis(450),
+            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+        );
+        eprintln!("competing-target cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
+        holder.join().unwrap();
         assert_eq!(std::fs::read(dest.join("concurrent.txt")).unwrap(), b"keep", "the competing target was replaced or removed");
         assert!(!dest.join("strata-poly.exe").exists(), "the cancelled staging was published");
         assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept after cancellation");
+        assert!(!lib.engines_dir(EngineId::Polystrata).join(".installing").exists(), "the cancelled staging is cleaned after the handle is released");
     }
 
     #[test]
@@ -2415,43 +2522,52 @@ mod tests {
     #[test]
     fn a_component_cancel_during_the_final_move_wait_stops_without_publishing() {
         use std::os::windows::fs::OpenOptionsExt;
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let sink = CancelSink(cancel.clone());
+        let (sink, trigger_rx, cancel_tx) = WaitCancelSink::new(|| {});
         let dl = FakeArchive(Vec::new());
         let ctx = Ctx { lib: &lib, dl: &dl, sink: &sink, budget: None, mirrors: EngineMirrors::none() };
         let dest = component_dir(&lib, Component::PolyCuda);
         let partial = PathBuf::from(format!("{}.partial", dest.display()));
-        let cancel_thread = cancel.clone();
-        let (handle_tx, handle_rx) = std::sync::mpsc::channel();
+        let cancel_thread = sink.cancel.clone();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let held = held_rx.recv().unwrap();
+            trigger_rx.recv().unwrap();
+            let set_at = std::time::Instant::now();
+            cancel_thread.store(true, Ordering::SeqCst);
+            drop(held);
+            cancel_tx.send(set_at).unwrap();
+        });
         let t0 = std::time::Instant::now();
         let res = build_component(&ctx, Component::PolyCuda, &|partial| {
             let held = partial.join("held.bin");
             std::fs::write(&held, b"held").unwrap();
             let f = std::fs::OpenOptions::new().read(true).share_mode(7).open(&held).unwrap();
-            let cancel_thread = cancel_thread.clone();
-            let holder = std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                cancel_thread.store(true, Ordering::SeqCst);
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                drop(f);
-            });
-            handle_tx.send(holder).unwrap();
+            held_tx.send(f).unwrap();
+            sink.arm();
             Ok(())
         });
+        let call_returned_at = std::time::Instant::now();
         let elapsed = t0.elapsed();
-        let holder = handle_rx.recv().unwrap();
         match &res {
             Err(Error::Cancelled) => {}
             other => panic!("expected Cancelled, got {other:?}"),
         }
-        assert!(elapsed < std::time::Duration::from_millis(450), "component cancellation did not stop promptly: {elapsed:?}");
+        let set_at = sink.set_at();
+        let poll_latency = sink.last_poll_at().duration_since(set_at);
+        let return_latency = call_returned_at.duration_since(set_at);
+        assert!(
+            return_latency < std::time::Duration::from_millis(450),
+            "component cancellation did not return from the call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+        );
+        assert!(elapsed < std::time::Duration::from_millis(450), "component cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        eprintln!("component cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after component cancellation");
         holder.join().unwrap();
-        cancel.store(false, Ordering::SeqCst);
+        assert!(!partial.exists(), "the cancelled partial is cleaned after the handle is released");
+        sink.cancel.store(false, Ordering::SeqCst);
         let dir = build_component(&ctx, Component::PolyCuda, &|_| Ok(())).unwrap();
         assert_eq!(dir, dest);
         assert!(dest.join(RECEIPT).is_file() && !partial.exists());
