@@ -52,31 +52,43 @@ export function render(release, bytes, out, signature, keys) {
   assert.match(tag, /^v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/);
   const version = tag.slice(1);
   const publicKey = verifyManifest(bytes, signature, keys, version);
-  const base = 'https://github.com/Scorp1o117/plinth/releases/download/' + tag + '/';
+  const legacyBase = 'https://github.com/Scorp1o117/plinth/releases/download/' + tag + '/';
+  const currentBase = 'https://github.com/sc117-labs/plinth/releases/download/' + tag + '/';
+  const bases = [legacyBase, currentBase];
+  let base;
   function asset(name) {
     const found = assets.filter(a => a.name === name);
     assert.equal(found.length, 1, 'Missing or duplicate ' + name);
     const [a] = found;
     assert.equal(a.state, 'uploaded');
-    assert.equal(a.browser_download_url, base + name);
+    const assetBase = bases.find(candidate => a.browser_download_url === candidate + name);
+    assert(assetBase, 'Unexpected release asset URL ' + name);
+    assert(base === undefined || base === assetBase, 'Mixed release asset repositories');
+    base = assetBase;
     assert(Number.isSafeInteger(a.size) && a.size > 0);
     assert.match(a.digest, /^sha256:[a-f0-9]{64}$/);
-    return { url: base + name, size: a.size, sha256: a.digest.slice(7) };
+    return { url: assetBase + name, size: a.size, sha256: a.digest.slice(7) };
+  }
+  function verifyManifestAsset(entry, name) {
+    assert(bases.some(candidate => entry.url === candidate + name), 'Unexpected manifest asset URL ' + name);
   }
   assert.equal(asset('latest.json').sha256, createHash('sha256').update(bytes).digest('hex'));
   assert.equal(asset('latest.json.minisig').sha256, createHash('sha256').update(signature).digest('hex'));
   const manifest = JSON.parse(bytes);
   assert.equal(manifest.version, version);
-  const windows = asset('Plinth_' + version + '_x64-setup.exe');
+  const windowsName = 'Plinth_' + version + '_x64-setup.exe';
+  const windows = asset(windowsName);
   const win = manifest.platforms['windows-x86_64'];
-  assert.equal(win.url, windows.url);
+  verifyManifestAsset(win, windowsName);
   assert(win.signature.trim());
   asset('Plinth_' + version + '_x64-setup.exe.sig');
   const packages = { windows };
   for (const [key, ext] of [['deb', 'deb'], ['appimage', 'AppImage']]) {
-    const file = asset('Plinth_' + version + '_amd64.' + ext);
+    const name = 'Plinth_' + version + '_amd64.' + ext;
+    const file = asset(name);
     const entry = manifest.platforms['linux-x86_64'][key];
-    for (const field of ['url', 'size', 'sha256']) assert.equal(entry[field], file[field]);
+    verifyManifestAsset(entry, name);
+    for (const field of ['size', 'sha256']) assert.equal(entry[field], file[field]);
     packages[key] = file;
   }
   const mb = file => (file.size / 1e6).toFixed(1) + ' MB';
@@ -90,7 +102,7 @@ export function render(release, bytes, out, signature, keys) {
     const text = source.replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => {
       assert(Object.hasOwn(values, key), 'Unknown release field ' + key);
       return values[key];
-    });
+    }).replaceAll(legacyBase, base);
     for (const pkg of Object.values(packages)) assert(text.includes(pkg.url));
     assert(text.includes(values.SHORT_SHA256));
     writeFileSync(join(out, file), text);
