@@ -168,7 +168,7 @@ fn a_launch_preview_decides_without_the_builds_device_probe() {
     let prepared = adapter.prepared_readonly(&plan).unwrap_or_else(|e| panic!("the files are there: {e}"));
     let preset = adapter.presets().into_iter().next().unwrap();
     // a PC with one NVIDIA card: a real start would list the build's devices, a preview does not
-    let gpu = plinth_engines::GpuFacts { name: "NVIDIA GeForce RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(15_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+    let gpu = plinth_engines::GpuFacts { name: "NVIDIA GeForce RTX 5070 Ti".into(), vendor: plinth_engines::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: Some(15_000), compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
     let hw = plinth_engines::HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: Some(16 << 30) };
     let preview = adapter.launch_spec_preview(&prepared, &preset, &hw);
     assert!(!marker.is_file(), "the launch preview ran the build: {}", std::fs::read_to_string(&marker).unwrap_or_default());

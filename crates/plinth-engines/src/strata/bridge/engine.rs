@@ -160,6 +160,7 @@ pub(super) fn template(
         executable: spec.command,
         args: spec.args,
         env: spec.env,
+        env_clear: spec.env_clear,
         cwd: spec.cwd,
         endpoint: spec.endpoint,
         files: spec.files,

@@ -4342,6 +4342,7 @@ mod tests {
                 command: self.exe.clone(),
                 args: vec!["--port".into(), prepared.port.to_string(), "--alias".into(), self.alias.clone(), "--chat-text".into(), format!("answer from {}", self.alias)],
                 env: Default::default(),
+                env_clear: false,
                 cwd: self.lib.root().to_path_buf(),
                 endpoint: Endpoint { port: prepared.port, health_path: "/health".into(), alias: self.alias.clone() },
                 files: vec![],

@@ -702,7 +702,7 @@ async fn the_fit_route_reads_the_persons_extra_arguments_like_the_start() {
 /// Two NVIDIA cards on the PC, both reporting their free memory.
 fn two_gpu_pc() -> HardwareFacts {
     use plinth_engines::{GpuFacts, GpuVendor};
-    let card = |name: &str, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16384, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+    let card = |name: &str, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16384, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
     HardwareFacts { gpus: vec![card("Test GPU", 12000), card("Other GPU", 10000)], ..roomy_pc() }
 }
 
@@ -1353,6 +1353,7 @@ fn gpu_pc(free_mib: Option<u64>) -> HardwareFacts {
             vram_free_mib: free_mib,
             compute_capability: Some((8, 9)),
             driver_version: None,
+            uuid: None,
         }],
         ..roomy_pc()
     }
@@ -1445,7 +1446,7 @@ async fn auto_load_keeps_the_requested_device_even_when_the_estimate_prefers_cpu
     allow(&c, &r.base, ALPHA).await;
     let url = format!("{}/v1/chat/completions", r.base);
     // A tiny card without a reading is a warning. The original request still reaches the adapter.
-    let tiny = HardwareFacts { gpus: vec![GpuFacts { name: "Test GPU".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 1, vram_free_mib: None, compute_capability: None, driver_version: None }], ..roomy_pc() };
+    let tiny = HardwareFacts { gpus: vec![GpuFacts { name: "Test GPU".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 1, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }], ..roomy_pc() };
     r.m.set_hardware_override(Some(tiny));
     let (s, v) = post(&c, url.clone(), &chat("alpha")).await;
     assert_eq!(s, 200, "{v}");

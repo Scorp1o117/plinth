@@ -20,6 +20,7 @@ const ENGINE_SUMMARY = {
   engine_note_strata: 'studio.engine_summary_strata',
   engine_note_polystrata: 'studio.engine_summary_polystrata',
   engine_note_basalt: 'studio.engine_summary_basalt',
+  engine_note_kvmem: 'studio.engine_summary_kvmem',
 };
 function engineSummary(e) {
   const key = ENGINE_SUMMARY[e?.note?.code];
@@ -74,7 +75,7 @@ function engineRows() {
     // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
     // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
     const o = (c?.engine_order || []).find((x) => x.engine === id);
-    const compatible = !c || c.engines.includes(id);
+    const compatible = !c || c.engines.includes(id) || (id === 'kvmem' && /\.gguf$/i.test(cur?.file || ''));
     // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
     const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('engines.unverified')) : !compatible ? t('engines.not_for_this_model') : '';
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
@@ -83,7 +84,7 @@ function engineRows() {
     const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
-    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer';
+    const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer' && id !== 'kvmem';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',

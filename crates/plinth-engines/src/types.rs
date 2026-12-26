@@ -18,10 +18,14 @@ pub enum EngineId {
     Strata,
     Polystrata,
     Basalt,
+    /// KVMem's own Windows package distribution (kvmem/kvmem v0.20.poly2, a separate build of
+    /// PolyStrata v0.2.20-poly.13). Kept apart from ordinary PolyStrata's builds, active pointer,
+    /// run folders, caches and update slots.
+    Kvmem,
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 5] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt];
+    pub const ALL: [EngineId; 6] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Kvmem];
 
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
@@ -38,6 +42,7 @@ impl EngineId {
             EngineId::Strata => "strata",
             EngineId::Polystrata => "polystrata",
             EngineId::Basalt => "basalt",
+            EngineId::Kvmem => "kvmem",
         }
     }
 
@@ -48,6 +53,7 @@ impl EngineId {
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
+            EngineId::Kvmem => "KVMem",
         }
     }
 }
@@ -67,7 +73,8 @@ impl FromStr for EngineId {
             "strata" => Ok(EngineId::Strata),
             "polystrata" => Ok(EngineId::Polystrata),
             "basalt" => Ok(EngineId::Basalt),
-            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata or basalt")),
+            "kvmem" | "kvmem_polystrata" => Ok(EngineId::Kvmem),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata, basalt or kvmem")),
         }
     }
 }
@@ -690,10 +697,18 @@ impl CacheType {
         }
     }
 
-    /// The engine's own word for this precision: PolyStrata has its own spelling, every other engine takes
-    /// [`Self::strata_word`].
+    /// The engine's own word for this precision: PolyStrata has its own spelling, KVMem's
+    /// wrapper takes `f16`/`q8_0`, and every other engine takes [`Self::strata_word`].
     pub fn engine_word(self, engine: EngineId) -> &'static str {
-        if engine == EngineId::Polystrata { self.poly_word() } else { self.strata_word() }
+        match engine {
+            EngineId::Polystrata => self.poly_word(),
+            EngineId::Kvmem => match self {
+                CacheType::F16 => "f16",
+                CacheType::Q8_0 => "q8_0",
+                other => other.as_str(),
+            },
+            _ => self.strata_word(),
+        }
     }
 
     /// Whether this engine has this format at all. `nvfp4` is PolyStrata's: its engine decides for itself whether the model and
@@ -1344,6 +1359,9 @@ impl Tuning {
             (EngineId::Strata, true) => &["cache_type", "vram_reserve_mib", "devices"],
             (EngineId::Strata, false) => &["cache_type", "vram_reserve_mib", "ram_keep_gib", "pool_workers", "prefill", "conversation_cache_mib", "devices", "mmap_experts", "vision_gpu", "vision_max_tokens"],
             (EngineId::Polystrata, _) => &["cache_type", "threads", "vram_reserve_mib", "conversation_cache_mib", "drafting", "devices"],
+            // KVMem's reviewed launcher takes its own KV token pair, cache precision, prefill,
+            // VRAM reserve and one-card selection. Nothing else is silently invented as a flag.
+            (EngineId::Kvmem, _) => &["cache_type", "vram_reserve_mib", "prefill", "devices"],
             // Basalt's generated config has a `kv` key of its own, so the precision is a choice there too (issue #279);
             // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch. The request-slot
             // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
@@ -1650,6 +1668,10 @@ pub struct LaunchSpec {
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// When true the child starts with an empty environment and receives only `env` (plus OS
+    /// essentials every caller must put there explicitly). Existing engines leave this false.
+    #[serde(default)]
+    pub env_clear: bool,
     pub cwd: PathBuf,
     pub endpoint: Endpoint,
     /// Small files the engine needs next to its command line (for example the JSON run config of
@@ -1696,6 +1718,7 @@ impl LaunchSpec {
             command: PathBuf::from(sub(&self.command.to_string_lossy())),
             args: self.args.iter().map(|a| sub(a)).collect(),
             env: self.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+            env_clear: self.env_clear,
             cwd: PathBuf::from(sub(&self.cwd.to_string_lossy())),
             endpoint: self.endpoint.clone(),
             // Inside a .json file a path needs its backslashes doubled.
@@ -1724,8 +1747,13 @@ impl LaunchSpec {
         s
     }
 
-    /// A `.bat` that reproduces the launch.
+    /// A `.bat` that reproduces the launch, or a non-executable notice when the launch requires a cleared
+    /// environment: a batch file's `set` commands cannot remove inherited variables (for example `PYTHONPATH`,
+    /// `PYTHONHOME` or `CUDA_VISIBLE_DEVICES`), so no runnable reproduction is exported for those specs.
     pub fn to_bat(&self) -> String {
+        if self.env_clear {
+            return non_executable_batch_note(self.engine.label(), self.endpoint.port);
+        }
         let mut out = String::from("@echo off\r\n");
         out.push_str(&format!("rem Plinth launch: {} on port {}\r\n", self.engine.label(), self.endpoint.port));
         out.push_str(&format!("cd /d {}\r\n", quote_cmd(&self.cwd.to_string_lossy())));
@@ -1736,6 +1764,17 @@ impl LaunchSpec {
         out.push_str("\r\n");
         out
     }
+}
+
+/// The only batch content written for a launch that requires a cleared environment. It contains remarks only, so
+/// running it cannot start an engine with inherited variables; Plinth's managed start still performs the real
+/// cleared-environment launch.
+pub(crate) fn non_executable_batch_note(engine: &str, port: u16) -> String {
+    format!(
+        "rem Plinth launch: {engine} on port {port}\r\n\
+         rem This start clears inherited environment variables; this .bat cannot reproduce that isolation.\r\n\
+         rem This batch is intentionally non-executable and launches no engine; use Plinth's managed start instead.\r\n"
+    )
 }
 
 /// Quotes one argument for `cmd.exe` / the MSVC argv parser. Plain words pass through unchanged.
@@ -1947,6 +1986,18 @@ pub mod extra_args {
         "--model", "--pack", "--native", "--native-dense-gguf", "--ple-gguf", "--expert-profile", "--device", "--gpu", "--vision",
     ];
     const POLYSTRATA_OWNED: &[&str] = &["--model", "--device", "--gpu"];
+    /// KVMem starts through its own wrapper. Host-owned addresses, paths, identity and memory
+    /// settings cannot be overridden through extra arguments; inference arguments still go to
+    /// the worker after the wrapper's `--` separator.
+    const KVMEM_OWNED: &[&str] = &[
+        "--model", "--source", "--worker", "--tokenizer", "--backend", "--gpu", "--log", "--model-alias",
+        "--host", "--port", "--context", "--budget", "--reserve", "--kvmem-block-tokens", "--host-mib",
+        "--disk-path", "--disk-mib", "--prefill", "--kv-type", "--draft-method", "--mtp-drafts",
+        "--retained-sessions", "--history-reuse", "--no-history-reuse", "--concurrency", "--device",
+        "--offline", "--vram-reserve-mib", "--vision-worker", "--mmproj", "--kv", "--kvmem", "--max-context",
+        "--prompt-batch", "--window", "--lookup", "--draft-model", "--dmtp", "--dflash2", "--basinkv",
+        "--kv-resident", "--mcp-config",
+    ];
     /// NInfer's network, identity, Web UI, CORS and request-log paths belong to the launcher. Inference and memory
     /// settings stay overridable, because NInfer accepts the last value on its command line.
     const NINFER_OWNED: &[&str] = &[
@@ -1990,6 +2041,7 @@ pub mod extra_args {
             EngineId::Strata => STRATA_OWNED,
             EngineId::Polystrata => POLYSTRATA_OWNED,
             EngineId::Basalt => &[],
+            EngineId::Kvmem => KVMEM_OWNED,
         }
     }
 
@@ -2232,6 +2284,7 @@ mod tests {
             command: PathBuf::from(r"D:\lib\llama-server.exe"),
             args: vec!["-m".into(), r"D:\my models\a.gguf".into()],
             env: [("FOO".to_string(), "50%".to_string())].into(),
+            env_clear: false,
             cwd: PathBuf::from(r"D:\lib"),
             endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "a".into() },
             files: vec![],
@@ -2240,6 +2293,45 @@ mod tests {
         assert!(bat.contains("cd /d D:\\lib\r\n"));
         assert!(bat.contains("set \"FOO=50%%\""));
         assert!(bat.contains(r#"D:\lib\llama-server.exe -m "D:\my models\a.gguf""#));
+    }
+
+    #[test]
+    fn env_clear_is_opt_in_by_default_and_resolves_with_the_spec() {
+        let spec = LaunchSpec {
+            engine: EngineId::Kvmem,
+            command: PathBuf::from(r"D:\lib\python.exe"),
+            args: vec!["--log".into(), format!("{RUN_DIR}\\native.log")],
+            env: [
+                ("LOCALAPPDATA".to_string(), RUN_DIR.to_string()),
+                ("PATH".to_string(), r"C:\Windows\System32".to_string()),
+            ]
+            .into(),
+            env_clear: true,
+            cwd: PathBuf::from(RUN_DIR),
+            endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "a".into() },
+            files: vec![],
+        };
+        let resolved = spec.resolve(Path::new(r"D:\lib\runs\r1"));
+        assert!(resolved.env_clear);
+        assert_eq!(resolved.cwd, PathBuf::from(r"D:\lib\runs\r1"));
+        assert!(resolved.args[1].contains(r"D:\lib\runs\r1"));
+        let bat = resolved.to_bat();
+        assert!(bat.contains("clears inherited environment variables"), "{bat}");
+        assert!(bat.contains("non-executable"), "{bat}");
+        assert!(bat.contains("managed start"), "{bat}");
+        assert!(
+            bat.lines().all(|line| line.starts_with("rem ")),
+            "an env_clear batch must only be remarks, not runnable commands: {bat}"
+        );
+        assert!(!bat.contains("python.exe"), "{bat}");
+        assert!(!bat.contains("LOCALAPPDATA"), "{bat}");
+        assert!(!bat.contains("cd /d"), "{bat}");
+        let old: LaunchSpec = serde_json::from_value(serde_json::json!({
+            "engine": "llama_cpp", "command": "x", "args": [], "env": {}, "cwd": "c",
+            "endpoint": { "port": 1, "health_path": "/health", "alias": "a" }, "files": []
+        }))
+        .unwrap();
+        assert!(!old.env_clear, "old specs keep inheriting the environment as they always did");
     }
 
     #[test]

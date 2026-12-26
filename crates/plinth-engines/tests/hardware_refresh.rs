@@ -29,6 +29,7 @@ fn gpu(name: &str, free: u64, total: u64) -> GpuFacts {
         vram_free_mib: Some(free),
         compute_capability: Some((8, 9)),
         driver_version: Some("621.40".into()),
+        uuid: None,
     }
 }
 

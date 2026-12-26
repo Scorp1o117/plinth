@@ -232,6 +232,7 @@ impl EngineKey {
             "strata" => Some(EngineId::Strata),
             "polystrata" => Some(EngineId::Polystrata),
             "basalt" => Some(EngineId::Basalt),
+            "kvmem" => Some(EngineId::Kvmem),
             _ => None,
         }
     }
@@ -1045,6 +1046,10 @@ pub struct LaunchSpec {
     /// `HIP_VISIBLE_DEVICES`, ...) goes here, for this one child. Nothing may change Plinth's own
     /// environment.
     pub env: BTreeMap<String, String>,
+    /// When true the child starts with an empty environment and receives only `env`. Existing
+    /// engines leave this false; KVMem uses it to keep parent proxies, tokens and shared state out.
+    #[serde(default)]
+    pub env_clear: bool,
     pub cwd: PathBuf,
     /// `port` is the caller's port; `health_path` the manifest's readiness path; `alias` the name
     /// clients use in the `model` field.
@@ -1670,6 +1675,7 @@ mod tests {
             executable: exe.clone(),
             args: vec!["--port".into(), "12345".into()],
             env: BTreeMap::new(),
+            env_clear: false,
             cwd: build_dir.clone(),
             endpoint: Endpoint {
                 port: 12345,

@@ -308,6 +308,7 @@ impl Fixture {
                 vram_free_mib: Some(15_000),
                 compute_capability: Some((12, 0)),
                 driver_version: Some("580.0".into()),
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: Some(16 << 30),

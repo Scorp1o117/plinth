@@ -55,6 +55,7 @@ pub mod host;
 pub mod hwclass;
 pub mod inputs;
 pub mod job;
+pub mod kvmem;
 pub mod kvsupport;
 pub mod launchfile;
 pub mod library;

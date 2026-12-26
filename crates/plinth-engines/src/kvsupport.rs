@@ -154,6 +154,7 @@ pub fn default_word(engine: EngineId) -> Option<&'static str> {
         EngineId::Ninfer => None,
         EngineId::Strata => Some(crate::control::default_kv(engine)),
         EngineId::Polystrata | EngineId::Basalt => Some("fp16"),
+        EngineId::Kvmem => Some("f16"),
     }
 }
 
@@ -170,6 +171,7 @@ pub fn options(engine: EngineId, _facts: &Facts) -> Vec<&'static str> {
         EngineId::Basalt => vec!["nvfp4"],
         // NInfer's KV format is chosen by the adapter (`--kv-dtype k8v4` in the built-in presets).
         EngineId::Ninfer => Vec::new(),
+        EngineId::Kvmem => vec!["f16", "q8_0"],
     }
 }
 
@@ -182,7 +184,7 @@ pub fn decide(engine: EngineId, requested: Option<CacheType>, facts: &Facts) -> 
     match engine {
         // llama.cpp takes the precision as its own `--cache-type-k/v`; its adapter reads the request itself.
         EngineId::LlamaCpp => Decision { word: None, applied: Some(requested), notes: Vec::new() },
-        EngineId::Strata | EngineId::Polystrata => {
+        EngineId::Strata | EngineId::Polystrata | EngineId::Kvmem => {
             // the request's word in the engine's own spelling: Strata's `int8` for `q8_0`, PolyStrata's own `q8_0`
             Decision { word: Some(requested.engine_word(engine)), applied: Some(requested), notes: Vec::new() }
         }

@@ -357,6 +357,7 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
         ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
         EngineId::Ninfer => return Err(Error::Unsupported("NInfer is not downloaded by Plinth; import your existing ninfer-serve folder in place.".into())),
+        EngineId::Kvmem => return Err(Error::Unsupported("KVMem v0.20.poly2 is not downloaded by Plinth; import an unpacked kvmem/kvmem Windows x64 package in place.".into())),
     };
     let extra = match engine {
         EngineId::Strata => packages(assets::strata_packages_for(HostPlatform::host())),
@@ -403,6 +404,7 @@ fn package_gate(engine: EngineId) -> Option<crate::qwen4::Gate> {
         EngineId::Basalt => Some(crate::basalt::GATE),
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
+        EngineId::Kvmem => None,
     }
 }
 
@@ -440,6 +442,7 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
             || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
         EngineId::Basalt => package_backend(engine, hw) == Some(backend),
         EngineId::Ninfer => backend == Backend::Cuda13,
+        EngineId::Kvmem => backend.gpu_vendor().is_some_and(|v| hw.gpus.iter().any(|g| g.vendor == v)),
     }
 }
 
@@ -1577,7 +1580,7 @@ mod tests {
         assert_eq!(s.download_bytes(), 63_651_130 + 6_610 + assets::STRATA_ENGINE_CUDA13.size);
         // the plan for a card asks only about that card's package
         let rdna3 = HardwareFacts {
-            gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![crate::GpuFacts { name: "AMD Radeon RX 7900 XTX".into(), vendor: crate::GpuVendor::Amd, vram_total_mib: 24_576, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,
         };
@@ -1609,7 +1612,7 @@ mod tests {
     #[test]
     fn an_existing_build_is_usable_even_when_the_catalog_would_not_install_it() {
         let blackwell = HardwareFacts {
-            gpus: vec![crate::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) }],
+            gpus: vec![crate::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::GpuVendor::Nvidia, vram_total_mib: 16_303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,
         };

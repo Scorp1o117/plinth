@@ -105,7 +105,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("context", "number", "basics", "params.context", "params.context_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         with_options(
             spec("engine", "enum", "basics", "params.engine", "params.engine_why", "none", json!("llama_cpp"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
-            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt"],
+            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt", "kvmem"],
         ),
         with_options(
             spec("preset", "enum", "basics", "params.preset", "params.preset_why", "none", json!("balanced"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
@@ -115,10 +115,10 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         // ---- memory: what the launch keeps where ----
         spec("gpu_layers", "number", "memory", "params.gpu_layers", "params.gpu_layers_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         spec("n_cpu_moe", "number", "memory", "params.cpu_moe", "params.cpu_moe_why", "layers", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
-        spec("tuning.vram_reserve_mib", "number", "memory", "params.vram_reserve", "params.vram_reserve_why", "MiB", json!(null), true, &["strata", "polystrata", "llama_cpp"], &["gguf", "strata"], true),
+        spec("tuning.vram_reserve_mib", "number", "memory", "params.vram_reserve", "params.vram_reserve_why", "MiB", json!(null), true, &["strata", "polystrata", "llama_cpp", "kvmem"], &["gguf", "strata"], true),
         spec("tuning.ram_keep_gib", "number", "memory", "params.ram_keep", "params.ram_keep_why", "GiB", json!(null), true, &["strata"], strata_formats, true),
         // ---- speed: makes a launch faster or smaller, never changes what it produces ----
-        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt"], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
+        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt", "kvmem"], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
         // An explicit, on-demand YaRN extension (issue #279). llama.cpp is the one engine whose flags Plinth has read;
         // the others are not offered here and a saved value for them is a plan warning, never a silent second scaling.
         spec("tuning.yarn_target", "number", "speed", "params.yarn_target", "params.yarn_target_why", "tokens", json!(null), true, &["llama_cpp"], &["gguf"], true),
@@ -140,7 +140,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.vision_gpu", "bool", "advanced", "params.vision_device", "params.vision_device_why", "none", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.vision_max_tokens", "number", "advanced", "params.vision_tokens", "params.vision_tokens_why", "tokens", json!(null), true, &["strata"], &["gguf"], false),
         spec("tuning.pool_workers", "number", "advanced", "params.pool_workers", "params.pool_workers_why", "workers", json!(null), true, &["strata"], strata_formats, false),
-        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata", "ninfer"], &["gguf", "strata", "ninfer"], false),
+        spec("tuning.prefill", "number", "advanced", "params.prefill", "params.prefill_why", "tokens", json!(null), true, &["strata", "ninfer", "kvmem"], &["gguf", "strata", "ninfer"], false),
         with_options(spec("extra_args", "raw", "advanced", "params.extra_args", "params.extra_args_why", "none", json!([]), true, &all, &["gguf", "strata", "basalt", "ninfer"], false), &[]),
         // A review-only switch: embeddings are a launch mode, but the editor leaves it to the prepare flow.
         with_options(spec("embedding", "bool", "advanced", "params.embedding", "params.embedding_why", "none", json!(false), true, llama, &["gguf", "strata", "basalt"], false), &[]),
@@ -325,7 +325,7 @@ fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
             EngineId::Strata => p.formats.contains(&(if strata_native { "strata" } else { "gguf" })),
             EngineId::Basalt => p.formats.contains(&"basalt"),
             // `.gguf` is what llama.cpp and PolyStrata launch
-            EngineId::LlamaCpp | EngineId::Polystrata => p.formats.contains(&"gguf"),
+            EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Kvmem => p.formats.contains(&"gguf"),
             // NInfer launches native `.ninfer` packs; its catalog and presets live below.
             EngineId::Ninfer => p.formats.contains(&"ninfer"),
         };

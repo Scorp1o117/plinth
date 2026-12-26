@@ -342,6 +342,8 @@ fn reads(engine: EngineId, shape: &ModelShape) -> bool {
         EngineId::Strata => !shape.ninfer_pack && (shape.native_pack || !shape.basalt_pack),
         // PolyStrata reads GGUF files; it has no pack route in Plinth.
         EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
+        // KVMem reads plain GGUF files; it is opt-in (no recommendation seat) so it never changes the default order.
+        EngineId::Kvmem => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
         // Basalt reads its own `.basalt` pack, and converts any GGUF it is given once.
         EngineId::Basalt => !shape.ninfer_pack && (shape.basalt_pack || !shape.native_pack),
         // NInfer reads only its own `.ninfer` artifact.
@@ -366,6 +368,7 @@ mod tests {
                 vram_free_mib: Some(14_155),
                 compute_capability: Some((12, 0)),
                 driver_version: Some("621.47".into()),
+                uuid: None,
             }],
             ram_total_bytes: 33_929_129_984,
             ram_free_bytes: Some(14_275_444_736),
@@ -374,7 +377,7 @@ mod tests {
 
     fn nv(name: &str, cc: Option<(u32, u32)>) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: cc, driver_version: Some("621.47".into()) }],
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: 24_563, vram_free_mib: None, compute_capability: cc, driver_version: Some("621.47".into()), uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,
         }
@@ -382,7 +385,7 @@ mod tests {
 
     fn amd(name: &str) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: 16_384, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,
         }
@@ -390,7 +393,7 @@ mod tests {
 
     fn intel(name: &str) -> HardwareFacts {
         HardwareFacts {
-            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None }],
+            gpus: vec![GpuFacts { name: name.into(), vendor: GpuVendor::Intel, vram_total_mib: 12_288, vram_free_mib: None, compute_capability: None, driver_version: None, uuid: None }],
             ram_total_bytes: 64 << 30,
             ram_free_bytes: None,
         }

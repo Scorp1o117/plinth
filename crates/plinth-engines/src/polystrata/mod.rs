@@ -1142,13 +1142,13 @@ mod tests {
 
     fn poly_amd_pc() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Amd, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("RX 7900 XT", 20480, 19000, (11, 0)), card("RX 9070", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) }
     }
 
     fn poly_pc() -> HardwareFacts {
         use crate::hardware::{GpuFacts, GpuVendor};
-        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64, cc| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some(cc), driver_version: None, uuid: None };
         HardwareFacts { gpus: vec![card("RTX 4060", 8192, 7000, (8, 9)), card("RTX 5080", 16303, 15000, (12, 0))], ram_total_bytes: 64 << 30, ram_free_bytes: Some(48 << 30) }
     }
 
@@ -1188,7 +1188,7 @@ mod tests {
         assert_eq!(launch.args, explicit.args, "{launch:?}");
         assert_eq!(launch.env, explicit.env, "{launch:?}");
         // a strict subset of three cards: the engine is bound to the chosen pair, and the third card is not in the set
-        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None };
+        let card = |name: &str, mib: u64, free: u64| GpuFacts { name: name.into(), vendor: GpuVendor::Nvidia, vram_total_mib: mib, vram_free_mib: Some(free), compute_capability: Some((8, 9)), driver_version: None, uuid: None };
         let three = HardwareFacts {
             gpus: vec![card("card A", 8192, 7000), card("card B", 12288, 11000), card("card C", 16303, 15000)],
             ram_total_bytes: 64 << 30,
@@ -1516,7 +1516,7 @@ mod tests {
         assert!(s.warnings[0].contains("Only verified with Qwen4-35B-A3B") && s.warnings[0].contains("gemma4"), "{:?}", s.warnings);
         assert!(a.probe_support(&HardwareFacts::default()).reasons[0].contains("only been verified with one model"));
         // with a card that passes the gate, the same model is offered (level is not Unsupported)
-        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()) };
+        let gpu = crate::hardware::GpuFacts { name: "RTX 5070 Ti".into(), vendor: crate::hardware::GpuVendor::Nvidia, vram_total_mib: 16303, vram_free_mib: None, compute_capability: Some((12, 0)), driver_version: Some("621.40".into()), uuid: None };
         let hw = HardwareFacts { gpus: vec![gpu], ram_total_bytes: 32 << 30, ram_free_bytes: None };
         let s = a.probe_model(&m, &hw);
         assert_ne!(s.level, SupportLevel::Unsupported, "{:?}", s.reasons);

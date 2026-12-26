@@ -560,7 +560,7 @@ impl Updater {
     /// problem is written into the entry. NInfer is used in place and is not part of the update list.
     pub fn check_all(&self, force: bool) -> Vec<EngineUpdateInfo> {
         if force { self.clear_check_cache(); }
-        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer).map(|e| self.check_one(*e, force)).collect()
+        EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer && **e != EngineId::Kvmem).map(|e| self.check_one(*e, force)).collect()
     }
 
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
@@ -578,6 +578,8 @@ impl Updater {
     fn blank(&self, engine: EngineId) -> EngineUpdateInfo {
         let (support, note) = if engine == EngineId::Ninfer {
             (UpdateSupport::ManualImportOnly, Some("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into()))
+        } else if engine == EngineId::Kvmem {
+            (UpdateSupport::ManualImportOnly, Some("KVMem v0.20.poly2 is an independent kvmem/kvmem distribution imported in place from your unpacked package and is not downloaded or updated by Plinth.".into()))
         } else {
             (UpdateSupport::Automatic, None::<String>)
         };
@@ -949,6 +951,7 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
         },
         EngineId::LlamaCpp => false,
         EngineId::Ninfer => false,
+        EngineId::Kvmem => false,
     }
 }
 

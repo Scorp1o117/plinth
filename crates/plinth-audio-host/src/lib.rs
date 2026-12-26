@@ -232,6 +232,7 @@ impl Engine for AudioEngine {
             executable: prepared.build.executable.clone(),
             args,
             env: BTreeMap::new(),
+            env_clear: false,
             cwd: prepared.build.build_dir.clone(),
             endpoint: plinth_engines::types::Endpoint {
                 port,

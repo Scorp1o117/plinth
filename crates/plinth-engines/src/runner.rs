@@ -1600,6 +1600,9 @@ impl InstanceRunner {
         }
         let mut cmd = Command::new(&resolved.executable);
         plinth_runtime::dialogs::no_system_error_dialogs();
+        if resolved.env_clear {
+            cmd.env_clear();
+        }
         cmd.args(&resolved.args)
             .envs(&resolved.env)
             .current_dir(&resolved.cwd)
@@ -1983,6 +1986,9 @@ impl RunnerHandle {
         // relaunch future (on Windows the command builder is not `Send`).
         let mut child = {
             let mut cmd = Command::new(&resolved.executable);
+            if resolved.env_clear {
+                cmd.env_clear();
+            }
             cmd.args(&resolved.args)
                 .envs(&resolved.env)
                 .current_dir(&resolved.cwd)
@@ -2221,6 +2227,7 @@ fn resolve_spec(spec: &ContractLaunchSpec, run_dir: &Path) -> ContractLaunchSpec
         executable: PathBuf::from(sub(&spec.executable.to_string_lossy())),
         args: spec.args.iter().map(|a| sub(a)).collect(),
         env: spec.env.iter().map(|(k, v)| (k.clone(), sub(v))).collect(),
+        env_clear: spec.env_clear,
         cwd: PathBuf::from(sub(&spec.cwd.to_string_lossy())),
         endpoint: spec.endpoint.clone(),
         files: spec
@@ -2238,8 +2245,13 @@ fn resolve_spec(spec: &ContractLaunchSpec, run_dir: &Path) -> ContractLaunchSpec
     }
 }
 
-/// The `.bat` reproduction of a contract launch (the supervisor writes one per run today).
+/// The `.bat` reproduction of a contract launch (the supervisor writes one per run today). A launch that
+/// requires a cleared environment gets the same non-executable notice as [`LaunchSpec::to_bat`]; its managed
+/// start still clears the child's environment itself.
 fn to_bat(spec: &ContractLaunchSpec) -> String {
+    if spec.env_clear {
+        return crate::types::non_executable_batch_note(&spec.engine_id.to_string(), spec.endpoint.port);
+    }
     let mut out = String::from("@echo off\r\n");
     out.push_str(&format!(
         "rem Plinth launch: {} on port {}\r\n",
@@ -3068,6 +3080,7 @@ mod tests {
             executable: dir.path().join("engine"),
             args: vec![],
             env: Default::default(),
+            env_clear: false,
             cwd: dir.path().to_path_buf(),
             endpoint: crate::types::Endpoint {
                 port: 1,
@@ -3083,6 +3096,38 @@ mod tests {
         assert!(matches!(err, RunnerFailure::BadFileName { .. }));
         assert!(!dir.path().join("run.json").exists());
         assert!(!dir.path().join("run.json:evil").exists());
+    }
+
+    #[test]
+    fn env_clear_contract_batch_is_a_notice_while_non_cleared_batch_and_clear_flag_stay() {
+        let spec = ContractLaunchSpec {
+            engine_id: crate::contract::EngineKey::new("kvmem").unwrap(),
+            executable: PathBuf::from(r"D:\pkg\runtime\python.exe"),
+            args: vec!["tools/polystrata/server.py".into()],
+            env: [("LOCALAPPDATA".to_string(), "{run_dir}".to_string())].into(),
+            env_clear: true,
+            cwd: PathBuf::from("{run_dir}"),
+            endpoint: crate::types::Endpoint {
+                port: 1234,
+                health_path: "/health".into(),
+                alias: "m".into(),
+            },
+            files: vec![],
+        };
+        let resolved = resolve_spec(&spec, Path::new(r"D:\lib\runs\r1"));
+        assert!(resolved.env_clear, "the managed contract launch keeps the clear-environment flag");
+        let disabled = to_bat(&resolved);
+        assert!(disabled.contains("clears inherited environment variables"), "{disabled}");
+        assert!(disabled.contains("non-executable"), "{disabled}");
+        assert!(disabled.lines().all(|line| line.starts_with("rem ")), "{disabled}");
+        assert!(!disabled.contains("python.exe"), "{disabled}");
+        assert!(!disabled.contains("LOCALAPPDATA"), "{disabled}");
+        let mut plain = resolved.clone();
+        plain.env_clear = false;
+        let runnable = to_bat(&plain);
+        assert!(runnable.contains("@echo off"), "{runnable}");
+        assert!(runnable.contains(r"D:\pkg\runtime\python.exe"), "{runnable}");
+        assert!(runnable.contains("set \"LOCALAPPDATA="), "{runnable}");
     }
 
     #[test]

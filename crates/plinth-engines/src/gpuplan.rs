@@ -454,7 +454,7 @@ mod tests {
     use crate::hardware::GpuFacts;
 
     fn card(name: &str, vendor: GpuVendor, mib: u64, free: Option<u64>, cc: Option<(u32, u32)>) -> GpuFacts {
-        GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: free, compute_capability: cc, driver_version: None }
+        GpuFacts { name: name.into(), vendor, vram_total_mib: mib, vram_free_mib: free, compute_capability: cc, driver_version: None, uuid: None }
     }
 
     fn two() -> HardwareFacts {

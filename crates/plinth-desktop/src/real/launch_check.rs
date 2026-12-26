@@ -147,6 +147,7 @@ mod tests {
             driver_version: None,
             vram_total_mib: 1,
             vram_free_mib: Some(0),
+            uuid: None,
         });
         specialist(&adapter, &hw).unwrap();
         hw.gpus[0].compute_capability = Some((8, 9));

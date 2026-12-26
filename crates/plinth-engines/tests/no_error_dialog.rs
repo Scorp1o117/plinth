@@ -93,6 +93,7 @@ fn a_file_that_is_not_a_program_fails_the_start_instead_of_waiting_for_a_click()
         command: bad,
         args: vec![],
         env: Default::default(),
+        env_clear: false,
         cwd: t.path().to_path_buf(),
         endpoint: Endpoint { port: 1, health_path: "/health".into(), alias: "m".into() },
         files: vec![],

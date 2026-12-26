@@ -340,6 +340,7 @@ mod tests {
                 vram_free_mib: None,
                 compute_capability: cc,
                 driver_version: drv.map(String::from),
+                uuid: None,
             }],
             ram_total_bytes: 32 << 30,
             ram_free_bytes: None,

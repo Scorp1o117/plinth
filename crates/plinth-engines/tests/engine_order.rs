@@ -31,6 +31,7 @@ fn choices(hw: &HardwareFacts, model: &ModelFiles) -> Vec<EngineChoice> {
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
             EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
+            EngineId::Kvmem => None,
         }
     };
     recommend::engine_order_with(hw, model, &of)
@@ -42,7 +43,7 @@ fn order(hw: &HardwareFacts, model: &ModelFiles) -> Vec<&'static str> {
 }
 
 fn gpu(name: &str, vendor: GpuVendor, vram_mib: u64, cc: Option<(u32, u32)>) -> GpuFacts {
-    GpuFacts { name: name.into(), vendor, vram_total_mib: vram_mib, vram_free_mib: Some(vram_mib / 2), compute_capability: cc, driver_version: Some("621.47".into()) }
+    GpuFacts { name: name.into(), vendor, vram_total_mib: vram_mib, vram_free_mib: Some(vram_mib / 2), compute_capability: cc, driver_version: Some("621.47".into()), uuid: None }
 }
 
 fn facts(g: GpuFacts) -> HardwareFacts {
@@ -215,6 +216,7 @@ fn warnings_stay_and_refusals_leave() {
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
             EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
+            EngineId::Kvmem => None,
         }
     };
     let order = recommend::engine_order_with(&hw, &m, &of);

@@ -516,6 +516,7 @@ impl Engine for LlamaCppEngine {
             executable: spec.command,
             args: spec.args,
             env: spec.env,
+            env_clear: spec.env_clear,
             cwd: spec.cwd,
             endpoint: spec.endpoint,
             files: spec.files,
@@ -754,6 +755,7 @@ mod tests {
             vram_free_mib: Some(15_037),
             compute_capability: Some((12, 0)),
             driver_version: Some("621.40".into()),
+            uuid: None,
         };
         let hw = HardwareFacts { gpus: vec![card(), card()], ram_total_bytes: 32 << 30, ram_free_bytes: Some(20 << 30) };
         Fixture { _dir: dir, engine, prepared, preset, hw }

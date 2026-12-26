@@ -83,7 +83,7 @@ const catalogOf = (engine) => ({
     spec('context', 'basics', 'params.context', 'params.context_why', { kind: 'number' }),
     spec('tuning.cache_type', 'speed', 'params.cache_type', 'params.cache_type_why', {
       kind: 'enum',
-      options: engine === 'basalt' ? ['nvfp4'] : engine === 'polystrata' ? ['f16', 'q8_0', 'q4_0', 'nvfp4'] : ['f16', 'q8_0', 'q4_0'],
+      options: engine === 'basalt' ? ['nvfp4'] : engine === 'polystrata' ? ['f16', 'q8_0', 'q4_0', 'nvfp4'] : engine === 'kvmem' ? ['f16', 'q8_0'] : ['f16', 'q8_0', 'q4_0'],
       notes: engine === 'basalt' ? [NOTE('params.kv_note.basalt_control'), NOTE('params.kv_note.requested_not_reported')] : [],
     }),
   ],
@@ -162,7 +162,7 @@ async function open({ engine = 'basalt', presets = {}, library = [], file = FILE
   S.settings = settings;
   S.instance = { state: 'stopped' };
   S.hw = { gpus: [] };
-  S.cards = new Map([[repo, CARD]]);
+  S.cards = new Map([[repo, engine === 'basalt' ? CARD : { ...CARD, engines: [engine] }]]);
   hub.H.meta.clear(); hub.H.models.clear(); hub.H.ready = false; hub.H.loading = false; hub.H.error = null;
   const screen = await freshTuning();
   await screen.render();
@@ -334,4 +334,14 @@ test('the other routes are untouched', async () => {
   assert.equal(params.currentId(), `${REPO}/${REV}/${FILE}`);
   const r = routes.parse('#/prepare/config');
   assert.equal(r.view === 'prepare' && r.tab === 'config' && S.current?.file && !params.currentId() ? 'tuning' : r.panel, 'params');
+});
+
+
+test('the KVMem tuning preview is a labeled, non-copyable template', async () => {
+  const tuning = await open({ engine: 'kvmem' });
+  const preview = tuning.argv();
+  assert.match(preview, /<cuda\|hip>/, `the preview has unresolved placeholders: ${preview}`);
+  has(EN['params.kvmem_command_template'], 'the template warning is drawn');
+  lacks('data-action="tune-copy"', 'no copy button is drawn for the KVMem template');
+  await tuning.actions['tune-copy'](btn());
 });

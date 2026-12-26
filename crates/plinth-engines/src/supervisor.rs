@@ -305,6 +305,9 @@ impl Supervisor {
             // An engine command that is not a program (a wrong interpreter path in the build) must fail the start, never wait on
             // a Windows message box: the box blocks `CreateProcessW` and, behind std's start lock, every other program start.
             plinth_runtime::dialogs::no_system_error_dialogs();
+            if spec.env_clear {
+                cmd.env_clear();
+            }
             cmd.args(&spec.args)
                 .envs(&spec.env)
                 .current_dir(&spec.cwd)
@@ -913,6 +916,7 @@ mod tests {
             command: PathBuf::from("python.exe"),
             args: vec!["--config".into(), format!("{RUN_DIR}/run.json")],
             env: Default::default(),
+            env_clear: false,
             cwd: PathBuf::from(RUN_DIR),
             endpoint: Endpoint { port: 1, health_path: "/health".into(), alias: "a".into() },
             files: vec![SpecFile { name: "run.json".into(), contents: format!("{{\"log\":\"{RUN_DIR}/x.log\"}}") }],
@@ -927,6 +931,37 @@ mod tests {
         let mut bad = resolved.clone();
         bad.files[0].name = "..\\evil.json".into();
         assert!(write_run_files(d.path(), &bad).is_err());
+    }
+
+    #[test]
+    fn env_clear_run_files_keep_the_managed_spec_and_write_only_a_disabled_batch_notice() {
+        use crate::types::{Endpoint, RUN_DIR};
+        let d = tempfile::tempdir().unwrap();
+        let spec = LaunchSpec {
+            engine: EngineId::Kvmem,
+            command: PathBuf::from(r"D:\pkg\runtime\python.exe"),
+            args: vec!["tools/polystrata/server.py".into(), "--port".into(), "1234".into()],
+            env: [("LOCALAPPDATA".to_string(), RUN_DIR.to_string())].into(),
+            env_clear: true,
+            cwd: PathBuf::from(RUN_DIR),
+            endpoint: Endpoint { port: 1234, health_path: "/health".into(), alias: "kv".into() },
+            files: vec![],
+        };
+        let resolved = spec.resolve(d.path());
+        write_run_files(d.path(), &resolved).unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(d.path().join("launch.json")).unwrap()).unwrap();
+        assert_eq!(recorded["env_clear"], serde_json::json!(true));
+        assert_eq!(recorded["endpoint"]["port"], serde_json::json!(1234));
+        assert_eq!(recorded["env"]["LOCALAPPDATA"], serde_json::json!(d.path().to_string_lossy()));
+        let bat = std::fs::read_to_string(d.path().join("launch.bat")).unwrap();
+        assert!(bat.contains("clears inherited environment variables"), "{bat}");
+        assert!(bat.contains("non-executable"), "{bat}");
+        assert!(bat.contains("managed start"), "{bat}");
+        assert!(bat.lines().all(|line| line.starts_with("rem ")), "only remarks may be in the disabled batch: {bat}");
+        assert!(!bat.contains("python.exe"), "{bat}");
+        assert!(!bat.contains("LOCALAPPDATA"), "{bat}");
+        assert!(!bat.contains("--port"), "{bat}");
     }
 
     #[test]

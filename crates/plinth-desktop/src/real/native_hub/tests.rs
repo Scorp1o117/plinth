@@ -235,8 +235,8 @@ async fn strata_candidate_validates_companions_before_path_hints() {
 fn device() -> HardwareFacts {
     HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: None, gpus: vec![GpuFacts {
         name: "RTX 5070 Ti fixture".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 16 * 1024, vram_free_mib: None,
-        compute_capability: Some((12, 0)), driver_version: Some("621.47".into()),
-    }] }
+        compute_capability: Some((12, 0)), driver_version: Some("621.47".into()), uuid: None,
+    }]}
 }
 
 async fn server() -> String {
