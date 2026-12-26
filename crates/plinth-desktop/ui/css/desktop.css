@@ -146,6 +146,9 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .msg.user { justify-self: end; background: var(--color-action); color: var(--color-on-action); }
 .msg .who { font: var(--type-meta); opacity: var(--motion-hover-opacity); }
 .msg p { white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Full round preview: keep LF/Unicode text intact while wrapping long lines and bounding
+   height so a long preview cannot widen the card or push its actions off the layout. */
+.round-preview { white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; max-width: 100%; max-height: 18em; overflow: auto; }
 .caret { display: inline-block; width: var(--space-8); height: var(--space-14); vertical-align: text-bottom; background: currentColor; border-radius: var(--radius-tile); animation: breathe var(--motion-pulse) var(--motion-ease-standard) infinite alternate; }
 .composer { display: flex; gap: var(--space-8); align-items: flex-end; }
 .composer textarea { flex: 1; min-height: var(--layout-control-h); padding: var(--space-10) var(--space-16); resize: none; }
@@ -819,6 +822,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .support-head .t-meta { max-width: 80ch; }
 .help-layout, .feedback-layout { grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr); align-items: start; }
 .help-tour { grid-column: 1 / -1; }
+.help-byok { grid-column: 1 / -1; }
 .help-tour .grow { flex: 1 1 260px; }
 .help-tour .guide-topics { margin-top: 0; }
 @media (max-width: 900px) {

@@ -38,6 +38,29 @@ export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload))
 // Even a failed readback can follow a successful mutation. Invalidate previews
 // before the operation and invalidate any selection started while it was pending.
 export const byokChanges = new EventTarget();
+/** Select exactly one review command from an explicit capability input.
+ * Formal host capability discovery is still pending; absent/false keeps the legacy path. */
+export function reviewCommandFor(capability) {
+  return capability && capability.reviewTurnMeta === true
+    ? 'byok_review_turn_meta'
+    : 'byok_review_turn';
+}
+// One startup probe; before it resolves, or on old hosts/errors, stay on legacy path.
+let reviewCapability = { reviewTurnMeta: false };
+let reviewCapabilityProbe = null;
+export function probeReviewCapabilities() {
+  if (!reviewCapabilityProbe) {
+    reviewCapabilityProbe = (async () => {
+      try {
+        const value = await call('byok_review_capabilities');
+        reviewCapability = { reviewTurnMeta: value?.reviewTurnMeta === true };
+      } catch {
+        reviewCapability = { reviewTurnMeta: false };
+      }
+    })();
+  }
+  return reviewCapabilityProbe;
+}
 async function mutateByok(cmd, req) {
   byokChanges.dispatchEvent(new Event('change'));
   try { return await call(cmd, req); }
@@ -111,8 +134,18 @@ export const api = {
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
+  // NEEDS_BACKEND_ALIGNMENT (evidence candidate only): byok_get_turn_version
+  // returns the instance-bound slot version directly as an opaque non-empty
+  // string. No request fields are sent; the UI never parses/displays the value.
+  byokTurnVersion: () => call('byok_get_turn_version'),
   prepareTurn: (keyRef, text) => call('byok_prepare_turn', { keyRef, text }),
-  reviewTurn: (id) => call('byok_review_turn', { id }),
+  // Conditional explicit-Review prepare: expectedVersion is the opaque string
+  // read above and is checked inside the host turn-state lock before ticket/HTTPS.
+  // It stays out of the provider HTTPS request envelope and never falls back to
+  // the legacy unguarded prepareTurn.
+  prepareTurnConditional: (keyRef, text, expectedVersion) =>
+    call('byok_prepare_turn', { keyRef, text, expectedVersion }),
+  reviewTurn: (id, capability) => call(reviewCommandFor(capability === undefined ? reviewCapability : capability), { id }),
   cancelTurn: (id) => call('byok_cancel_turn', { id }),
   checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
   saveByok: (req) => mutateByok('byok_save', req),

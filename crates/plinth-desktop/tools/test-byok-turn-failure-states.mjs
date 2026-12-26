@@ -48,6 +48,7 @@ globalThis.window.__TAURI__ = {
     invoke: async (cmd, args) => {
       const req = args?.req;
       calls.push([cmd, req === undefined ? undefined : structuredClone(req)]);
+      if (cmd === 'byok_get_turn_version') assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
       return handler(cmd, req);
     },
   },
@@ -122,9 +123,24 @@ async function runTurn({ lang, prepare, review }) {
   chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
   i18n.setLanguage(lang);
   const active = installView();
+  let versionSeq = 0;
+  let lastVersion = null;
+  const usedVersions = new Set();
   handler = async (cmd, req) => {
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return prepare(req);
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, undefined, 'version read carries no request fields');
+      versionSeq += 1;
+      lastVersion = `opaque-version-${versionSeq}`;
+      return lastVersion;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request carries exact keyRef, text, expectedVersion fields');
+      assert.equal(req.expectedVersion, lastVersion, 'prepare must use the immediately preceding per-transaction version');
+      assert.equal(usedVersions.has(req.expectedVersion), false, 'opaque version is single-use per transaction');
+      usedVersions.add(req.expectedVersion);
+      return prepare(req);
+    }
     if (cmd === 'byok_review_turn') return review(req);
     if (cmd === 'byok_cancel_turn') return false;
     throw new Error(`unexpected bridge call ${cmd}`);
@@ -151,10 +167,10 @@ test('prepare-stage failure is displayed as definitely not sent in both language
         prepare: () => { throw raw; },
         review: () => { throw new Error('review must not run after prepare failure'); },
       });
-      assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_prepare_turn']);
+      assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_get_turn_version', 'byok_prepare_turn']);
       assert.equal(run.active.html.includes(run.catalogs['chat.turn_not_sent']), true, `${lang}/${raw}: not-sent copy shown`);
       assert.equal(run.active.html.includes(run.catalogs['chat.turn_failed']), false, `${lang}/${raw}: not unknown copy`);
-      assert.match(run.catalogs['chat.turn_not_sent'], lang === 'en' ? /^Not sent\./ : /^未发送。/);
+      assert.match(run.catalogs['chat.turn_not_sent'], lang === 'en' ? /^This attempt was not sent\./ : /^本次尝试未发送。/);
       assert.equal(run.active.box.value, draft);
       assert.equal(chat.draftText(), 'local draft stays');
     }
@@ -176,7 +192,8 @@ test('pre-confirmation rejection keeps the original dedicated prompts and sends 
         review: () => { throw raw; },
       });
       assert.deepEqual(run.attempt, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-dedicated' }],
       ], `${lang}/${raw}: one explicit attempt`);
       assert.equal(run.active.html.includes(run.catalogs[key]), true, `${lang}/${raw}: original dedicated prompt kept`);
@@ -197,7 +214,8 @@ test('unknown post-prepare failure is shown as uncertain rather than not sent, p
         review: () => { throw raw; },
       });
       assert.deepEqual(run.attempt, [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-unknown' }],
       ], `${lang}/${raw}: one explicit attempt`);
       const expected = run.catalogs['chat.turn_failed'];
@@ -218,19 +236,20 @@ test('unknown post-prepare failure is shown as uncertain rather than not sent, p
 
 test('dedicated prepare-stage errors keep their original prompts ahead of not-sent', async () => {
   for (const lang of ['en', 'zh-CN']) {
-    for (const [raw, key] of [
-      ['byok_caller_unverified', 'chat.turn_unverified'],
-      ['byok_stale', 'chat.turn_stale'],
+    for (const [raw, key, forbiddenKeys] of [
+      ['byok_caller_unverified', 'chat.turn_unverified', ['chat.turn_not_sent', 'chat.turn_failed']],
+      ['byok_stale', 'chat.turn_not_sent', ['chat.turn_failed', 'chat.turn_stale']],
     ]) {
       const run = await runTurn({
         lang,
         prepare: () => { throw raw; },
         review: () => { throw new Error('review must not run after prepare failure'); },
       });
-      assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_prepare_turn']);
-      assert.equal(run.active.html.includes(run.catalogs[key]), true, `${lang}/${raw}: dedicated prompt kept`);
-      assert.equal(run.active.html.includes(run.catalogs['chat.turn_not_sent']), false, `${lang}/${raw}: not not-sent prompt`);
-      assert.equal(run.active.html.includes(run.catalogs['chat.turn_failed']), false, `${lang}/${raw}: not generic prompt`);
+      assert.deepEqual(run.attempt.map(([cmd]) => cmd), ['byok_get_turn_version', 'byok_prepare_turn']);
+      assert.equal(run.active.html.includes(run.catalogs[key]), true, `${lang}/${raw}: expected prepare-stage status shown`);
+      for (const forbiddenKey of forbiddenKeys) {
+        assert.equal(run.active.html.includes(run.catalogs[forbiddenKey]), false, `${lang}/${raw}: must not show ${forbiddenKey}`);
+      }
       assert.equal(run.active.box.value, draft);
       assert.equal(chat.draftText(), 'local draft stays');
     }
@@ -257,9 +276,24 @@ test('cancellation after a ticket keeps its dedicated status when a late review 
       const active = installView();
       let rejectReview;
       let cancelCalled = null;
+      let versionSeq = 0;
+      let lastVersion = null;
+      const usedVersions = new Set();
       handler = async (cmd, req) => {
         if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-        if (cmd === 'byok_prepare_turn') return 'ticket-cancel-late';
+        if (cmd === 'byok_get_turn_version') {
+          assert.equal(req, undefined, 'version read carries no request fields');
+          versionSeq += 1;
+          lastVersion = `opaque-version-${versionSeq}`;
+          return lastVersion;
+        }
+        if (cmd === 'byok_prepare_turn') {
+          assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request carries exact keyRef, text, expectedVersion fields');
+          assert.equal(req.expectedVersion, lastVersion, 'prepare must use the immediately preceding per-transaction version');
+          assert.equal(usedVersions.has(req.expectedVersion), false, 'opaque version is single-use per transaction');
+          usedVersions.add(req.expectedVersion);
+          return 'ticket-cancel-late';
+        }
         if (cmd === 'byok_review_turn') return new Promise((_, reject) => { rejectReview = reject; });
         if (cmd === 'byok_cancel_turn') { cancelCalled = req.id; return cancelResult; }
         throw new Error(`unexpected bridge call ${cmd}`);
@@ -272,7 +306,8 @@ test('cancellation after a ticket keeps its dedicated status when a late review 
       active.button.click();
       await flush();
       assert.deepEqual(calls.slice(before), [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-cancel-late' }],
       ], `${lang}/${cancelResult}: one explicit attempt`);
       active.button.click();

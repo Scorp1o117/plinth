@@ -69,18 +69,22 @@ async fn receive(mut response: Response, expected: &Url) -> Result<(u16, Vec<u8>
 
 impl Turn<'_> {
     pub(super) fn send_https(self, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
-        let client = builder().build().map_err(|_| FAILED)?;
-        self.dispatch(client, confirm)
+        self.send_https_reply(confirm).map(|reply| reply.answer)
     }
 
-    fn dispatch(self, client: Client, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<String> {
+    pub(super) fn send_https_reply(self, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<super::TurnReply> {
+        let client = builder().build().map_err(|_| FAILED)?;
+        self.dispatch_reply(client, confirm)
+    }
+
+    fn dispatch_reply(self, client: Client, confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>) -> Result<super::TurnReply> {
         let expected = destination(&self.endpoint)?;
         let mut cancelled = self.session.generation.subscribe();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| FAILED)?;
-        self.send_verified(confirm, move |endpoint, key, body| {
+        self.send_verified_reply(confirm, move |endpoint, key, body| {
             if endpoint != expected.as_str() {
                 return Err(FAILED);
             }
@@ -118,6 +122,31 @@ impl Turn<'_> {
                 result
             })
         })
+    }
+}
+
+#[cfg(test)]
+impl Turn<'_> {
+    // Test-only explicit-root client. This root belongs only to this client call;
+    // the production root store and NEXT_TURN_CA are not read.
+    pub(super) fn send_https_reply_with_root(
+        self,
+        confirm: impl FnOnce(&super::confirmation::Document) -> Option<Vec<u16>>,
+        root_der: &[u8],
+    ) -> Result<super::TurnReply> {
+        let root = reqwest::Certificate::from_der(root_der).map_err(|_| FAILED)?;
+        let client = plinth_runtime::local_peer::client_builder()
+            .https_only(true)
+            .http1_only()
+            .pool_max_idle_per_host(0)
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(60))
+            .tls_certs_only([root])
+            .build()
+            .map_err(|_| FAILED)?;
+        self.dispatch_reply(client, confirm)
     }
 }
 

@@ -98,6 +98,10 @@ fn answer(content: &str) -> String {
     json!({"choices":[{"message":{"role":"assistant","content":content}}]}).to_string()
 }
 
+fn answer_with_finish(content: &str, finish_reason: Value) -> String {
+    json!({"choices":[{"finish_reason":finish_reason,"message":{"role":"assistant","content":content}}]}).to_string()
+}
+
 #[test]
 fn one_confirmed_post_no_redirect_retry_or_secret_echo() {
     fixture(|s, target, server| {
@@ -330,7 +334,7 @@ fn desktop_ticket_binds_one_native_question_and_reports_handoff() {
     assert!(serde_json::from_value::<Ticket>(json!({"id":"x", "confirmed":true})).is_err());
     fixture(|session, target, _| {
         let bridge = Bridge { session, slot: Mutex::default() };
-        let draft = |key_ref: String| Draft { key_ref, text: TEXT.into() };
+        let draft = |key_ref: String| Draft { key_ref, text: TEXT.into(), expected_version: None };
         assert_eq!(bridge.stage(draft(target.key_ref.clone()), "http".into()), Err(FAILED));
         let req = Save {
             base_url: "https://example.invalid/team/v1".into(),
@@ -380,6 +384,7 @@ fn clipped_prompt_must_not_authorize_hidden_tail() {
             let id = bridge.stage(Draft {
                 key_ref: profile.key_ref.clone(),
                 text: text.clone(),
+                expected_version: None,
             }, id.into()).unwrap();
             let turn = bridge.take(&id).unwrap();
             assert!(bridge.take(&id).is_err());
@@ -490,6 +495,7 @@ fn confirmed_snapshot_matches_the_only_wire_message() {
             let draft = Draft {
                 key_ref: profile.key_ref.clone(),
                 text: content.into(),
+                expected_version: None,
             };
             let id = bridge.stage(draft, ticket.into()).unwrap();
             bridge.take(&id).unwrap()
@@ -599,12 +605,44 @@ fn lifecycle_session() -> (tempfile::TempDir, Arc<Session>, Profile) {
 }
 
 fn turn_draft(profile: &Profile) -> super::super::Draft {
-    super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into() }
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into(), expected_version: None }
 }
 
 fn approve_units(_: usize, doc: &[u16], live: Live) -> Option<Vec<u16>> {
     assert!(live());
     Some(doc.to_vec())
+}
+
+fn review_guarded_with_reply<P, Wait>(
+    host: &HostTurns<P>,
+    caller: &Window,
+    id: &str,
+    post_once: impl FnOnce(&str, &str, &[u8]) -> Result<Wait>,
+) -> Result<TurnReply>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+    Wait: FnOnce() -> Result<(u16, Vec<u8>)>,
+{
+    let (pending, handed) = host.take(caller, id)?;
+    let live_owner = host.main.owner.clone();
+    let deadline = pending.expires;
+    let generation = pending.generation;
+    let live = host.main.session.generation.subscribe();
+    let hwnd = caller.hwnd.get();
+    let alive: Live = Arc::new(move || {
+        !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation
+    });
+    let turn = Turn {
+        session: host.main.session.as_ref(),
+        generation,
+        expires: deadline,
+        target: pending.target,
+        endpoint: pending.endpoint,
+        text: pending.text,
+        handed: handed.clone(),
+    };
+    let result = turn.send_verified_reply(|doc| (host.present)(hwnd, &doc.units, alive), post_once);
+    host.finish(id, handed, result)
 }
 
 fn approve_listing(_: usize, doc: &[u16], live: &dyn Fn() -> bool) -> Option<Vec<u16>> {
@@ -793,6 +831,7 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
     // A successful review clears the matching slot in finish; cancelling the
     // completed ticket must report stale rather than handed-off/not-sent.
     let generation = *session.generation.borrow();
+    assert_eq!(host.review_with(&owner, "completed", never), Err(STALE));
     assert_eq!(host.cancel(&owner, "completed"), Err(STALE));
     assert_eq!(*session.generation.borrow(), generation);
 
@@ -802,6 +841,22 @@ fn completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works(
         host.review_with(&owner, "next", |_, _, _| Ok(|| Ok((200, answer("next-ok").into_bytes())))),
         Ok("next-ok".into())
     );
+
+    // Blank or whitespace-only 200 JSON with finish_reason length is rejected
+    // by the production response parser after handoff; HostTurns::finish must
+    // expose the exact post-handoff uncertain code, not byok_request_failed.
+    for (ticket, raw) in [
+        ("blank-length", answer_with_finish("", json!("length"))),
+        ("whitespace-length", answer_with_finish(" \t\r\n", json!("length"))),
+    ] {
+        host.stage(&owner, turn_draft(&profile), ticket.into()).unwrap();
+        let result = host.review_with(&owner, ticket, move |_, _, _| {
+            Ok(move || Ok((200, raw.into_bytes())))
+        });
+        assert_eq!(result, Err("byok_after_handoff"));
+        assert_eq!(host.review_with(&owner, ticket, never), Err(STALE));
+        assert_eq!(host.cancel(&owner, ticket), Err(STALE));
+    }
 }
 
 #[test]
@@ -861,7 +916,7 @@ const HISTORY: &str = "HISTORY-MUST-NOT-APPEAR";
 const DRAFT: &str = "UNSENT-DRAFT-MUST-NOT-APPEAR";
 
 fn summary_draft(profile: &Profile, text: &str) -> super::super::Draft {
-    super::super::Draft { key_ref: profile.key_ref.clone(), text: text.into() }
+    super::super::Draft { key_ref: profile.key_ref.clone(), text: text.into(), expected_version: None }
 }
 
 #[test]
@@ -1442,7 +1497,7 @@ fn assert_rejected_replacement_text_revokes_old_confirmation(text: String) {
         entered.wait();
         let live = live_slot.lock().unwrap().clone().expect("old confirmation did not expose live");
         assert!(live());
-        let rejected = host.stage(&owner, super::super::Draft { key_ref: profile.key_ref.clone(), text }, "rejected".into());
+        let rejected = host.stage(&owner, super::super::Draft { key_ref: profile.key_ref.clone(), text, expected_version: None }, "rejected".into());
         let live_after = live();
         let generation_after = *session.generation.borrow();
         let old_unaddressable = host.cancel(&owner, "old").is_err();
@@ -1477,8 +1532,8 @@ fn assert_unauthorized_stage_does_not_change_existing_turn() {
     let forged = Window::main("main", 42).unwrap();
     assert!(!main.owner.same(&forged));
     assert_eq!(host.stage(&forged, turn_draft(&profile), "forged".into()), Err(STALE));
-    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: "nul\0text".into() }, "forged-nul".into()), Err(STALE));
-    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: format!("known {KEY}") }, "forged-secret".into()), Err(STALE));
+    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: "nul\0text".into(), expected_version: None }, "forged-nul".into()), Err(STALE));
+    assert_eq!(host.stage(&forged, super::super::Draft { key_ref: profile.key_ref.clone(), text: format!("known {KEY}"), expected_version: None }, "forged-secret".into()), Err(STALE));
     assert_eq!(host.close(&forged), Err(STALE));
     assert_eq!(host.cancel(&forged, "kept"), Err(STALE));
     assert_eq!(host.review_with(&forged, "kept", never), Err(STALE));
@@ -1914,6 +1969,150 @@ fn response_parser_and_next_round_confirmation_preserve_mixed_line_endings() {
     assert_eq!(kept, KEPT);
     assert_eq!(kept.as_bytes(), KEPT.as_bytes());
 
+    // finish_reason is retained internally only for exact "length"; missing, null,
+    // non-string and unknown values remain compatible without altering the answer.
+    const LENGTH_TEXT: &str = "  partial\r\n尾随😼  ";
+    let length_json = answer_with_finish(LENGTH_TEXT, json!("length"));
+    let turn = session.prepare(&target, "Length probe".into()).unwrap();
+    let reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, length_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(reply.answer, LENGTH_TEXT);
+    assert_eq!(reply.answer.as_bytes(), LENGTH_TEXT.as_bytes());
+    assert_eq!(reply.finish_reason, Some(FinishReason::Length));
+    let wire = reply.wire();
+    assert_eq!(
+        serde_json::to_value(&wire).unwrap(),
+        json!({"answer": LENGTH_TEXT, "finishReason": "length"})
+    );
+    assert_eq!(
+        serde_json::to_string(&wire).unwrap(),
+        r#"{"answer":"  partial\r\n尾随😼  ","finishReason":"length"}"#
+    );
+
+    for (content, raw) in [
+        ("missing finish", answer("missing finish")),
+        ("null finish", answer_with_finish("null finish", Value::Null)),
+        ("stop finish", answer_with_finish("stop finish", json!("stop"))),
+        ("unknown finish", answer_with_finish("unknown finish", json!("content_filter"))),
+        ("number finish", answer_with_finish("number finish", json!(7))),
+    ] {
+        let turn = session.prepare(&target, "Compatible finish probe".into()).unwrap();
+        let reply = turn
+            .send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            )
+            .unwrap();
+        assert_eq!(reply.answer, content);
+        assert_eq!(reply.answer.as_bytes(), content.as_bytes());
+        assert_eq!(reply.finish_reason, None);
+        let wire = reply.wire();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            json!({"answer": content})
+        );
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            format!(r#"{{"answer":"{content}"}}"#)
+        );
+    }
+
+    for raw in [
+        answer_with_finish("", json!("length")),
+        answer_with_finish(" \t\r\n", json!("length")),
+        answer_with_finish(KEY, json!("length")),
+    ] {
+        let turn = session.prepare(&target, "Error priority probe".into()).unwrap();
+        assert_eq!(
+            turn.send_verified_reply(
+                |doc| Some(doc.units.clone()),
+                |_, _, _| Ok(|| Ok((200, raw.into_bytes()))),
+            ),
+            Err(FAILED)
+        );
+    }
+
+    // Exact wire JSON for ordinary mixed line endings/Unicode, plus confirmation
+    // cancellation/expiry remaining ahead of any parsed reply metadata.
+    let mixed_json = answer_with_finish(RETURNED_REPLY, json!("stop"));
+    let turn = session.prepare(&target, "Mixed wire probe".into()).unwrap();
+    let mixed_reply = turn
+        .send_verified_reply(
+            |doc| Some(doc.units.clone()),
+            |_, _, _| Ok(|| Ok((200, mixed_json.into_bytes()))),
+        )
+        .unwrap();
+    assert_eq!(mixed_reply.answer, RETURNED_REPLY);
+    assert_eq!(mixed_reply.answer.as_bytes(), RETURNED_REPLY.as_bytes());
+    assert_eq!(mixed_reply.finish_reason, None);
+    let mixed_wire = mixed_reply.wire();
+    assert_eq!(
+        serde_json::to_value(&mixed_wire).unwrap(),
+        json!({"answer": RETURNED_REPLY})
+    );
+    assert_eq!(
+        serde_json::to_string(&mixed_wire).unwrap(),
+        r#"{"answer":"第一行\r\n第二行\r第三行\n字面\\r不是回车"}"#
+    );
+
+    let cancelled = session.prepare(&target, "Confirmation cancel probe".into()).unwrap();
+    assert_eq!(
+        cancelled.send_verified_reply(|_| None, never),
+        Err(CANCELLED)
+    );
+    let mut expired = session.prepare(&target, "Confirmation expiry probe".into()).unwrap();
+    expired.expires = Instant::now();
+    assert_eq!(
+        expired.send_verified_reply(|_| panic!("expired"), never),
+        Err(STALE)
+    );
+
+    // Fixed capability JSON and the exact production build/registration relation.
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(true)).unwrap(),
+        r#"{"reviewTurnMeta":true}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::tests::review_capabilities_for_test(false)).unwrap(),
+        r#"{"reviewTurnMeta":false}"#
+    );
+    assert_eq!(
+        serde_json::to_string(&crate::real::cmds::byok_review_capabilities()).unwrap(),
+        r#"{"reviewTurnMeta":false}"#,
+        "unit-test builds must report the unavailable branch"
+    );
+    const CMDS_SRC: &str = include_str!("../../cmds.rs");
+    const MOD_SRC: &str = include_str!("../../mod.rs");
+    const DEMO_LIB: &str = include_str!("../../../lib.rs");
+    // Windows checkouts may convert source files to CRLF; normalize included text
+    // so these source assertions match identically on LF and CRLF checkouts.
+    let cmds_src = CMDS_SRC.replace("\r\n", "\n");
+    let mod_src = MOD_SRC.replace("\r\n", "\n");
+    let demo_lib = DEMO_LIB.replace("\r\n", "\n");
+    assert!(cmds_src.contains("review_capabilities(cfg!(all(windows, not(test))))"));
+    let meta_src = cmds_src
+        .split_once("pub async fn byok_review_turn_meta(")
+        .and_then(|(_, rest)| rest.split_once("#[tauri::command]\npub fn byok_review_capabilities()"))
+        .map(|(meta, _)| meta)
+        .expect("meta command source");
+    assert!(meta_src.contains("#[cfg(all(windows, not(test)))]"));
+    assert!(meta_src.contains("#[cfg(any(not(windows), test))]"));
+    assert!(meta_src.contains("instance.review_reply(&req.id)"));
+    assert!(meta_src.contains("Err(\"byok_unavailable\".into())"));
+    let handler = mod_src
+        .split_once("tauri::generate_handler![")
+        .and_then(|(_, rest)| rest.split_once("])"))
+        .map(|(list, _)| list)
+        .expect("real desktop invoke_handler list");
+    assert!(handler.contains("cmds::byok_review_capabilities,"));
+    assert!(handler.contains("cmds::byok_review_turn_meta,"));
+    assert!(!demo_lib.contains("byok_review_capabilities"));
+    assert!(!demo_lib.contains("byok_review_turn_meta"));
+
     // Real response parser in send_verified consumes the JSON bytes through serde_json::from_slice.
     let first_turn = session.prepare(&target, "Initial question".into()).unwrap();
     let returned = first_turn
@@ -2321,4 +2520,1660 @@ fn round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_canc
     assert_eq!(host.cancel(&owner, "round-2-reprepared"), Err(STALE));
     assert_eq!(posts.load(Ordering::SeqCst), 2);
     assert_eq!(waits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn fixed_vector_memory_confirmation_and_request_wire_match() {
+    // In-memory production serialization + confirmation document check only.
+    // DOM textContent normalization (CRLF/CR -> LF) is a WebView expectation and
+    // is intentionally not mixed into these Rust UTF-16/UTF-8 assertions.
+    const FIXED_MODEL: &str = r#"模型/甲-"A""#;
+    const FIXED_KEY: &str = "synthetic-byok-loopback-only";
+    const FIXED_ENDPOINT: &str = "https://127.0.0.1:9443/team/%E7%94%B2/v1/chat/completions";
+    const A1_DRAFT: &str = "第一轮问题";
+    const A2_REPLY: &str = "第一轮回答\r\n第二行\r第三行\n字面\\r不是回车";
+    const A3_ROUND2_RAW: &str = "Previous round (selected Q&A)\nUser:\n第一轮问题\nAssistant:\n第一轮回答\r\n第二行\r第三行\n字面\\r不是回车\nCurrent message (round 2):\n第二轮正文";
+    const R2_REPLY: &str = "第二轮最终回答";
+    const A2_HASH: &str = "74f06d63f64a93ae99359344cb313750feb609457e201ecb30f606c09f379ade";
+    const A3_HASH: &str = "2de672ca4aca1766704d0577df79a8cf4a8a4d9d618864ff2fefb9fa6ee1c8cf";
+    const A5_HASH: &str = "e256b609252bc86662ca7bcc9a4144318a226e5d4eccfef9045b30373180f7e5";
+    const A7_HASH: &str = "81a35e83fa961fb0210d834093ed604bf704a8cab8322a08eb86586a7fef6a67";
+    const A8_HASH: &str = "c58f405af9b9d34f7a0987d45d4bd70f34d6de845925f96afa0ed23c3e084dc3";
+
+    fn utf16le_stats(units: &[u16]) -> (usize, usize, String) {
+        let mut bytes = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        (units.len(), bytes.len(), plinth_core::hash::sha256_bytes(&bytes))
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/fixed-vector-memory-575").unwrap();
+    let store = MemorySecrets::default();
+    let req = Save {
+        base_url: "https://127.0.0.1:9443/team/甲/v1/".into(),
+        model: FIXED_MODEL.into(),
+        api_key: FIXED_KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, req, "a".repeat(43))).unwrap();
+    let session = Arc::new(Session { gate, store, generation: watch::channel(0).0 });
+    assert_eq!(A2_REPLY.as_bytes().len(), 57);
+    assert_eq!(plinth_core::hash::sha256_bytes(A2_REPLY.as_bytes()), A2_HASH);
+    assert_eq!(A3_ROUND2_RAW.as_bytes().len(), 163);
+    assert_eq!(plinth_core::hash::sha256_bytes(A3_ROUND2_RAW.as_bytes()), A3_HASH);
+
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let phase_seen = Arc::new(AtomicUsize::new(0));
+    let host = HostTurns::new(main.clone(), {
+        let phase_seen = phase_seen.clone();
+        move |owner: usize, units: &[u16], live: Live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            let (actual_units, bytes, sha) = utf16le_stats(units);
+            let phase = phase_seen.fetch_add(1, Ordering::SeqCst);
+            if phase == 0 {
+                assert_eq!((actual_units, bytes, sha.as_str()), (139usize, 278usize, A7_HASH));
+            } else if phase == 1 {
+                assert_eq!((actual_units, bytes, sha.as_str()), (254usize, 508usize, A8_HASH));
+            } else {
+                panic!("unexpected extra confirmation");
+            }
+            Some(units.to_vec())
+        }
+    });
+
+    let first_reply_json = answer_with_finish(A2_REPLY, json!("length"));
+    let first_version = host.slot_version(&owner).unwrap();
+    host.stage_expected(
+        &owner,
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: A1_DRAFT.into(),
+            expected_version: Some(first_version),
+        },
+        "fixed-memory-1".into(),
+    ).unwrap();
+    let first_result = review_guarded_with_reply(&host, &owner, "fixed-memory-1", move |endpoint, key, body| {
+        assert_eq!(endpoint, FIXED_ENDPOINT);
+        assert_eq!(key, FIXED_KEY);
+        assert_eq!(body.len(), 100);
+        assert!(!body.contains(&b'\r'));
+        assert!(!body.contains(&b'\n'));
+        let value: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+        assert_eq!(value["stream"].as_bool(), Some(false));
+        assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+        let decoded = value["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(decoded, A1_DRAFT);
+        assert_eq!(decoded.as_bytes().len(), 15);
+        assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A5_HASH);
+        Ok(move || Ok((200, first_reply_json.into_bytes())))
+    }).unwrap();
+    assert_eq!(first_result.answer, A2_REPLY);
+    assert_eq!(first_result.answer.as_bytes(), A2_REPLY.as_bytes());
+    assert_eq!(plinth_core::hash::sha256_bytes(first_result.answer.as_bytes()), A2_HASH);
+    assert_eq!(first_result.finish_reason, Some(FinishReason::Length));
+
+    let second_reply_json = answer(R2_REPLY);
+    let second_version = host.slot_version(&owner).unwrap();
+    host.stage_expected(
+        &owner,
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: A3_ROUND2_RAW.into(),
+            expected_version: Some(second_version),
+        },
+        "fixed-memory-2".into(),
+    ).unwrap();
+    let second_result = review_guarded_with_reply(&host, &owner, "fixed-memory-2", move |endpoint, key, body| {
+        assert_eq!(endpoint, FIXED_ENDPOINT);
+        assert_eq!(key, FIXED_KEY);
+        assert_eq!(body.len(), 259);
+        assert!(!body.contains(&b'\r'));
+        assert!(!body.contains(&b'\n'));
+        let value: Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(value["model"].as_str(), Some(FIXED_MODEL));
+        assert_eq!(value["stream"].as_bool(), Some(false));
+        assert_eq!(value["messages"][0]["role"].as_str(), Some("user"));
+        let decoded = value["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(decoded.as_bytes(), A3_ROUND2_RAW.as_bytes());
+        assert_eq!(decoded.as_bytes().len(), 163);
+        assert_eq!(plinth_core::hash::sha256_bytes(decoded.as_bytes()), A3_HASH);
+        Ok(move || Ok((200, second_reply_json.into_bytes())))
+    }).unwrap();
+    assert_eq!(second_result.answer, R2_REPLY);
+    assert_eq!(second_result.finish_reason, None);
+}
+
+#[test]
+fn cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter() {
+    // Test-only host path: reuse the existing MemorySecrets/Gate lifecycle fixture
+    // and fake presenter. No real credential store, environment, socket/TLS, native
+    // dialog window, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("prepare/cancel must not invoke the native presenter or send");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let draft = super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into(), expected_version: None };
+    let generation = *session.generation.borrow();
+    let id = instance.prepare(draft).unwrap();
+    assert_eq!(id.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    assert_eq!(instance.cancel(&id), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(instance.cancel(&id), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    let generation_before_ab = *session.generation.borrow();
+    let ticket_a = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into(), expected_version: None }).unwrap();
+    assert_eq!(ticket_a.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 1);
+    let ticket_b = instance.prepare(super::super::Draft { key_ref: profile.key_ref.clone(), text: TEXT.into(), expected_version: None }).unwrap();
+    assert_eq!(ticket_b.len(), 43);
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_a), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 2);
+    assert_eq!(instance.cancel(&ticket_b), Ok(false));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
+    assert_eq!(instance.cancel(&ticket_b), Err(STALE));
+    assert_eq!(*session.generation.borrow(), generation_before_ab + 3);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
+}
+
+use super::host::TurnInstance;
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestCommandArgs<T> {
+    req: T,
+}
+
+fn test_command_prepare<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Draft> =
+        serde_json::from_str(envelope).expect("frontend prepare envelope must deserialize via existing Draft type");
+    instance.prepare(args.req).map(|id| serde_json::to_value(id).unwrap()).map_err(String::from)
+}
+
+fn test_command_cancel<P>(instance: &TurnInstance<P>, envelope: &str) -> std::result::Result<Value, String>
+where
+    P: Fn(usize, &[u16], Live) -> Option<Vec<u16>> + Send + Sync,
+{
+    let args: TestCommandArgs<super::super::Ticket> =
+        serde_json::from_str(envelope).expect("frontend cancel envelope must deserialize via existing Ticket type");
+    instance.cancel(&args.req.id).map(|handed| serde_json::to_value(handed).unwrap()).map_err(String::from)
+}
+
+#[test]
+fn cfg_test_command_envelope_adapter_prepare_cancel_and_stale() {
+    // Test-only command boundary adapter over the same synthetic TurnInstance.
+    // It reuses the existing Draft/Ticket serde request types and the existing
+    // String/bool command response values; no real credential store, environment,
+    // native window, presenter, network, review, or send path is entered.
+    fn must_not_present(_: usize, _: &[u16], _: Live) -> Option<Vec<u16>> {
+        panic!("command envelope adapter must not invoke native presenter or review");
+    }
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(must_not_present);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let generation = *session.generation.borrow();
+    let prepare_payload = serde_json::to_string(&json!({
+        "req": {"keyRef": profile.key_ref, "text": TEXT}
+    })).unwrap();
+    let prepared = test_command_prepare(&instance, &prepare_payload).unwrap();
+    let ticket = prepared.as_str().expect("prepare must resolve to the serialized ticket string").to_owned();
+    assert_eq!(ticket.len(), 43);
+    assert_eq!(prepared, json!(ticket.as_str()));
+    assert_eq!(*session.generation.borrow(), generation + 1);
+    let cancel_payload = serde_json::to_string(&json!({"req": {"id": ticket}})).unwrap();
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Ok(json!(false)));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert_eq!(test_command_cancel(&instance, &cancel_payload), Err(STALE.to_string()));
+    assert_eq!(*session.generation.borrow(), generation + 2);
+    assert!(host.current().is_some());
+    assert!(!instance.owner().destroyed());
+}
+
+fn versioned_draft(profile: &Profile, token: Option<&str>) -> super::super::Draft {
+    super::super::Draft {
+        key_ref: profile.key_ref.clone(),
+        text: TEXT.into(),
+        expected_version: token.map(str::to_owned),
+    }
+}
+
+#[test]
+fn slot_version_conflict_once_has_zero_acceptance_generation_review_and_send() {
+    // Stage labels for the old-version write conflict:
+    // 1 attempt: the single stage_expected with expectedVersion=v0 below returns Err(STALE).
+    // 0 accepted: Err(STALE) plus unchanged version/slot; no Ok result is observed.
+    // existing ticket not cleared: slot id/pending/handed snapshot equals pre-conflict.
+    // generation unchanged: session generation watch before == after.
+    // 0 review: presenter sentinel count stays 0; no review/review_with call is made here.
+    // 0 send: stage_expected has no transport branch and this conflict block passes no
+    // post closure; no network/TLS is entered. A real transport counter is outside this
+    // state-layer unit boundary (recorded in REPORT.txt).
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let presented = Arc::new(AtomicUsize::new(0));
+    let host = HostTurns::new(main.clone(), {
+        let presented = presented.clone();
+        move |owner: usize, doc: &[u16], live: Live| {
+            presented.fetch_add(1, Ordering::SeqCst);
+            approve_units(owner, doc, live)
+        }
+    });
+    let owner = main.owner.clone();
+    let v0 = host.slot_version(&owner).unwrap();
+    assert!(!v0.is_empty(), "version read directly returns opaque non-empty string");
+    assert_eq!(v0, host.slot_version(&owner).unwrap());
+    let gen_before_any = *session.generation.borrow();
+    // Old caller missing expectedVersion (None), empty or malformed field must be
+    // rejected before any state change; no compatibility fallback to legacy stage.
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, None), "missing".into()), Err(STALE));
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some("")), "empty".into()), Err(STALE));
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some("not-a-version")), "malformed".into()), Err(STALE));
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some("sv1-0000000000000000-0000000000000000")), "zero-instance".into()), Err(STALE));
+    assert_eq!(presented.load(Ordering::SeqCst), 0);
+    assert_eq!(*session.generation.borrow(), gen_before_any);
+    assert_eq!(host.slot_version(&owner), Ok(v0.clone()));
+    assert!(host.state.lock().unwrap().slot.is_none());
+    assert_eq!(host.state.lock().unwrap().slot_version, 0);
+
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "A".into()), Ok("A".into()));
+    let v1 = host.slot_version(&owner).unwrap();
+    assert!(!v1.is_empty());
+    assert_ne!(v1, v0);
+    let gen_after_a = *session.generation.borrow();
+    assert_eq!(gen_after_a, 1);
+    let slot_before_conflict = {
+        let state = host.state.lock().unwrap();
+        let slot = state.slot.as_ref().unwrap();
+        (state.slot_version, slot.id.clone(), slot.pending.is_some(), slot.handed.load(Ordering::Acquire))
+    };
+    assert_eq!(slot_before_conflict, (1, "A".into(), true, false));
+
+    // Both observed version v0. First writer A wins by stage_expected success (sequence 1).
+    // Stale B then arrives once with old expected version v0 and is the conflict proof.
+    let conflict = host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "B-conflict".into());
+    assert_eq!(conflict, Err(STALE));
+    assert_eq!(presented.load(Ordering::SeqCst), 0, "conflict invokes zero review/presenter");
+    assert_eq!(*session.generation.borrow(), gen_after_a, "conflict leaves generation unchanged");
+    let slot_after_conflict = {
+        let state = host.state.lock().unwrap();
+        let slot = state.slot.as_ref().unwrap();
+        (state.slot_version, slot.id.clone(), slot.pending.is_some(), slot.handed.load(Ordering::Acquire))
+    };
+    assert_eq!(slot_after_conflict, slot_before_conflict, "conflict neither accepts nor clears A");
+    assert_eq!(host.slot_version(&owner), Ok(v1.clone()), "conflict leaves version unchanged");
+
+    // No automatic retry or rollback: B must explicitly re-fetch and submit a new guarded attempt.
+    let observed_after_conflict = host.slot_version(&owner).unwrap();
+    assert_eq!(observed_after_conflict, v1);
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(observed_after_conflict.as_str())), "B".into()), Ok("B".into()));
+    let v2 = host.slot_version(&owner).unwrap();
+    assert!(!v2.is_empty());
+    assert_ne!(v2, v1);
+    assert_ne!(v2, v0);
+    let gen_after_b = *session.generation.borrow();
+    assert_eq!(gen_after_b, gen_after_a + 1);
+    let slot_b = {
+        let state = host.state.lock().unwrap();
+        let slot = state.slot.as_ref().unwrap();
+        (state.slot_version, slot.id.clone(), slot.pending.is_some(), slot.handed.load(Ordering::Acquire))
+    };
+    assert_eq!(slot_b, (2, "B".into(), true, false));
+
+    // Old A late request (old version v0) and a repeated old version both fail without touching B.
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "A-late".into()), Err(STALE));
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "A-late-repeat".into()), Err(STALE));
+    assert_eq!(presented.load(Ordering::SeqCst), 0);
+    assert_eq!(*session.generation.borrow(), gen_after_b);
+    let slot_after_late = {
+        let state = host.state.lock().unwrap();
+        let slot = state.slot.as_ref().unwrap();
+        (state.slot_version, slot.id.clone(), slot.pending.is_some(), slot.handed.load(Ordering::Acquire))
+    };
+    assert_eq!(slot_after_late, slot_b);
+    assert_eq!(host.slot_version(&owner), Ok(v2));
+}
+
+#[test]
+fn slot_version_transitions_failure_config_take_finish_cancel_expire_close_destroy_overflow() {
+    // Prepare failure (INVALID) consumes matched version and invalidates/clears exactly once.
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+    let v0 = host.slot_version(&owner).unwrap();
+    assert!(!v0.is_empty());
+    let gen_before_bad = *session.generation.borrow();
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "bad".into()), Ok("bad".into()));
+    let staged_bad = host.slot_version(&owner).unwrap();
+    assert_eq!(host.state.lock().unwrap().slot_version, 1);
+    assert_eq!(*session.generation.borrow(), gen_before_bad + 1);
+    assert!(host.state.lock().unwrap().slot.is_some());
+    // Now stage another with expectedVersion matching v1 but invalid NUL text: INVALID consumes seq2 and clears old slot.
+    let gen_before_invalid = *session.generation.borrow();
+    let bad_req = super::super::Draft { key_ref: profile.key_ref.clone(), text: "bad\0".into(), expected_version: Some(staged_bad.clone()) };
+    assert_eq!(host.stage_expected(&owner, bad_req, "bad-nul".into()), Err(INVALID));
+    let v1 = host.slot_version(&owner).unwrap();
+    assert_ne!(v1, staged_bad);
+    assert_eq!(host.state.lock().unwrap().slot_version, 2);
+    assert_eq!(*session.generation.borrow(), gen_before_invalid + 1);
+    assert!(host.state.lock().unwrap().slot.is_none());
+    assert_eq!(host.stage_expected(&owner, versioned_draft(&profile, Some(v0.as_str())), "bad-old".into()), Err(STALE));
+    assert_eq!(host.slot_version(&owner), Ok(v1.clone()));
+    assert_eq!(*session.generation.borrow(), gen_before_invalid + 1);
+
+    // Config invalidation (saved profile removed) after slot success consumes version and clears old slot.
+    let (_cfg_dir, cfg_session, cfg_profile) = lifecycle_session();
+    let cfg_main = Main::attach(&mut None, "main", "main", 42, || cfg_session.clone()).unwrap();
+    let cfg_host = HostTurns::new(cfg_main.clone(), approve_units);
+    let cfg_owner = cfg_main.owner.clone();
+    let cfg_v0 = cfg_host.slot_version(&cfg_owner).unwrap();
+    cfg_host.stage_expected(&cfg_owner, versioned_draft(&cfg_profile, Some(cfg_v0.as_str())), "cfg".into()).unwrap();
+    let cfg_v1 = cfg_host.slot_version(&cfg_owner).unwrap();
+    assert_ne!(cfg_v1, cfg_v0);
+    assert_eq!(cfg_host.state.lock().unwrap().slot_version, 1);
+    cfg_session.locked(|store| remove(store, KeyRef { key_ref: cfg_profile.key_ref.clone() })).unwrap();
+    let cfg_gen = *cfg_session.generation.borrow();
+    assert_eq!(cfg_host.stage_expected(&cfg_owner, versioned_draft(&cfg_profile, Some(cfg_v1.as_str())), "cfg-next".into()), Err(STALE));
+    let cfg_v2 = cfg_host.slot_version(&cfg_owner).unwrap();
+    assert_ne!(cfg_v2, cfg_v1);
+    assert_eq!(cfg_host.state.lock().unwrap().slot_version, 2);
+    assert_eq!(*cfg_session.generation.borrow(), cfg_gen + 1);
+    assert!(cfg_host.state.lock().unwrap().slot.is_none());
+    let cfg_gen_now = *cfg_session.generation.borrow();
+    assert_eq!(cfg_host.stage_expected(&cfg_owner, versioned_draft(&cfg_profile, Some(cfg_v1.as_str())), "cfg-old".into()), Err(STALE));
+    assert_eq!(cfg_host.slot_version(&cfg_owner), Ok(cfg_v2.clone()));
+    assert_eq!(*cfg_session.generation.borrow(), cfg_gen_now);
+
+    // Take/review, finish/completion, cancel, expiry, close transitions.
+    let (_life_dir, life_session, life_profile) = lifecycle_session();
+    let life_main = Main::attach(&mut None, "main", "main", 42, || life_session.clone()).unwrap();
+    let life_host = HostTurns::new(life_main.clone(), approve_units);
+    let life_owner = life_main.owner.clone();
+    let life_v0 = life_host.slot_version(&life_owner).unwrap();
+    life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v0.as_str())), "T".into()).unwrap();
+    let life_v1 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v1, life_v0);
+    assert_eq!(life_host.state.lock().unwrap().slot_version, 1);
+    let gen_after_stage = *life_session.generation.borrow();
+    assert_eq!(gen_after_stage, 1);
+    let mut take_observation = None;
+    let result = life_host.review_with(&life_owner, "T", |_, _, _| {
+        let token = life_host.slot_version(&life_owner).unwrap();
+        let sequence = life_host.state.lock().unwrap().slot_version;
+        take_observation = Some((token, sequence));
+        Ok(|| Ok((200, answer("taken-ok").into_bytes())))
+    });
+    assert_eq!(result, Ok("taken-ok".into()));
+    let (take_token, take_sequence) = take_observation.unwrap();
+    assert!(!take_token.is_empty());
+    assert_eq!(take_sequence, 2, "take/handoff entry bumps version");
+    assert_ne!(take_token, life_v1, "take/handoff entry bumps version token");
+    let life_v3 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v3, take_token);
+    assert_ne!(life_v3, life_v1, "finish/completion bumps version and clears slot");
+    assert_eq!(life_host.state.lock().unwrap().slot_version, 3);
+    assert_eq!(*life_session.generation.borrow(), gen_after_stage);
+    assert!(life_host.state.lock().unwrap().slot.is_none());
+
+    life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v3.as_str())), "C".into()).unwrap();
+    let life_v4 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v4, life_v3);
+    assert_eq!(life_host.cancel(&life_owner, "C"), Ok(false));
+    let life_v5 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v5, life_v4);
+    assert_eq!(life_host.state.lock().unwrap().slot_version, 5);
+    let gen_after_cancel = *life_session.generation.borrow();
+    assert!(life_host.state.lock().unwrap().slot.is_none());
+    assert_eq!(life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v4.as_str())), "C-old".into()), Err(STALE));
+    assert_eq!(life_host.slot_version(&life_owner), Ok(life_v5.clone()));
+    assert_eq!(*life_session.generation.borrow(), gen_after_cancel);
+
+    life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v5.as_str())), "E".into()).unwrap();
+    let life_v6 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v6, life_v5);
+    {
+        let mut state = life_host.state.lock().unwrap();
+        let pending = state.slot.as_mut().unwrap().pending.as_mut().unwrap();
+        pending.expires = Instant::now();
+    }
+    life_host.expire("E").unwrap();
+    let life_v7 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v7, life_v6);
+    assert_eq!(life_host.state.lock().unwrap().slot_version, 7);
+    assert!(life_host.state.lock().unwrap().slot.is_none());
+    assert_eq!(life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v6.as_str())), "E-old".into()), Err(STALE));
+    assert_eq!(life_host.slot_version(&life_owner), Ok(life_v7.clone()));
+
+    life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v7.as_str())), "Close".into()).unwrap();
+    let life_v8 = life_host.slot_version(&life_owner).unwrap();
+    assert_ne!(life_v8, life_v7);
+    life_host.close(&life_owner).unwrap();
+    {
+        let state = life_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, 9);
+        assert!(state.closed);
+        assert!(state.slot.is_none());
+    }
+    assert_eq!(life_host.slot_version(&life_owner), Err(STALE));
+    let life_gen_closed = *life_session.generation.borrow();
+    assert_eq!(life_host.stage_expected(&life_owner, versioned_draft(&life_profile, Some(life_v8.as_str())), "Close-old".into()), Err(STALE));
+    assert_eq!(*life_session.generation.borrow(), life_gen_closed);
+    assert_eq!(life_host.state.lock().unwrap().slot_version, 9);
+
+    // Destroy and rebuild: old instance token (even matching sequence 0) is rejected by fresh host.
+    let (_destroy_dir, destroy_session, destroy_profile) = lifecycle_session();
+    let destroy_main = Main::attach(&mut None, "main", "main", 42, || destroy_session.clone()).unwrap();
+    let destroy_host = HostTurns::new(destroy_main.clone(), approve_units);
+    let destroy_owner = destroy_main.owner.clone();
+    let destroy_v0 = destroy_host.slot_version(&destroy_owner).unwrap();
+    assert!(!destroy_v0.is_empty());
+    destroy_host.stage_expected(&destroy_owner, versioned_draft(&destroy_profile, Some(destroy_v0.as_str())), "D".into()).unwrap();
+    let destroy_v1 = destroy_host.slot_version(&destroy_owner).unwrap();
+    assert_ne!(destroy_v1, destroy_v0);
+    let destroy_gen = *destroy_session.generation.borrow();
+    destroy_host.destroy();
+    assert!(destroy_main.owner.destroyed());
+    assert_eq!(*destroy_session.generation.borrow(), destroy_gen + 1);
+    {
+        let state = destroy_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, 2);
+        assert!(state.closed);
+        assert!(state.slot.is_none());
+    }
+    assert_eq!(destroy_host.stage_expected(&destroy_owner, versioned_draft(&destroy_profile, Some(destroy_v1.as_str())), "D-old".into()), Err(STALE));
+    assert_eq!(destroy_host.slot_version(&destroy_owner), Err(STALE));
+
+    let (_fresh_dir, fresh_session, fresh_profile) = lifecycle_session();
+    let fresh_main = Main::attach(&mut None, "main", "main", 42, || fresh_session.clone()).unwrap();
+    let fresh_host = HostTurns::new(fresh_main.clone(), approve_units);
+    let fresh_gen_before = *fresh_session.generation.borrow();
+    let fresh_v0 = fresh_host.slot_version(&fresh_main.owner).unwrap();
+    assert!(!fresh_v0.is_empty());
+    assert_ne!(fresh_v0, destroy_v0, "rebuilt host must not reuse instance version token");
+    // Old instance token with same sequence 0 cannot write to fresh host.
+    assert_eq!(fresh_host.stage_expected(&fresh_main.owner, versioned_draft(&fresh_profile, Some(destroy_v0.as_str())), "old-instance".into()), Err(STALE));
+    assert_eq!(fresh_host.slot_version(&fresh_main.owner), Ok(fresh_v0.clone()));
+    assert_eq!(*fresh_session.generation.borrow(), fresh_gen_before);
+    assert_eq!(fresh_host.stage_expected(&fresh_main.owner, versioned_draft(&fresh_profile, Some(fresh_v0.as_str())), "N".into()).unwrap(), "N");
+    let fresh_v1 = fresh_host.slot_version(&fresh_main.owner).unwrap();
+    assert_ne!(fresh_v1, fresh_v0);
+    assert_eq!(fresh_host.state.lock().unwrap().slot_version, 1);
+
+    // Stage at MAX fails STORE before mutation; cleanup transitions at MAX still clear/close without wrap.
+    {
+        let mut state = fresh_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, 1);
+        state.slot_version = u64::MAX;
+    }
+    let max_token = encode_version(fresh_host.instance, u64::MAX);
+    let fresh_gen = *fresh_session.generation.borrow();
+    assert_eq!(fresh_host.stage_expected(&fresh_main.owner, versioned_draft(&fresh_profile, Some(max_token.as_str())), "Overflow".into()), Err(STORE));
+    assert_eq!(fresh_host.slot_version(&fresh_main.owner), Ok(max_token.clone()));
+    assert_eq!(*fresh_session.generation.borrow(), fresh_gen);
+    {
+        let state = fresh_host.state.lock().unwrap();
+        let slot = state.slot.as_ref().unwrap();
+        assert_eq!(slot.id, "N");
+        assert!(slot.pending.is_some());
+    }
+    assert_eq!(fresh_host.cancel(&fresh_main.owner, "N"), Ok(false));
+    assert_eq!(*fresh_session.generation.borrow(), fresh_gen + 1);
+    {
+        let state = fresh_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, u64::MAX);
+        assert!(state.slot.is_none());
+    }
+    // No resurrection at MAX: next stage STORE unchanged; old cancel STALE; close clears/closes at MAX.
+    assert_eq!(fresh_host.stage_expected(&fresh_main.owner, versioned_draft(&fresh_profile, Some(max_token.as_str())), "Overflow-again".into()), Err(STORE));
+    assert_eq!(fresh_host.cancel(&fresh_main.owner, "N"), Err(STALE));
+    fresh_host.close(&fresh_main.owner).unwrap();
+    {
+        let state = fresh_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, u64::MAX);
+        assert!(state.closed);
+        assert!(state.slot.is_none());
+    }
+
+    // Finish at MAX: take and finish must still clear the slot; no residual un-cleanable ticket.
+    let (_fin_dir, fin_session, fin_profile) = lifecycle_session();
+    let fin_main = Main::attach(&mut None, "main", "main", 42, || fin_session.clone()).unwrap();
+    let fin_host = HostTurns::new(fin_main.clone(), approve_units);
+    let fin_owner = fin_main.owner.clone();
+    let fin_v0 = fin_host.slot_version(&fin_owner).unwrap();
+    fin_host.stage_expected(&fin_owner, versioned_draft(&fin_profile, Some(fin_v0.as_str())), "FMAX".into()).unwrap();
+    {
+        let mut state = fin_host.state.lock().unwrap();
+        state.slot_version = u64::MAX;
+    }
+    let fin_max = encode_version(fin_host.instance, u64::MAX);
+    let mut take_at_max = None;
+    let fin_result = fin_host.review_with(&fin_owner, "FMAX", |_, _, _| {
+        take_at_max = Some(fin_host.slot_version(&fin_owner).unwrap());
+        Ok(|| Ok((200, answer("fin-max-ok").into_bytes())))
+    });
+    assert_eq!(fin_result, Ok("fin-max-ok".into()));
+    assert_eq!(take_at_max.unwrap(), fin_max);
+    assert_eq!(fin_host.slot_version(&fin_owner), Ok(fin_max));
+    {
+        let state = fin_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, u64::MAX);
+        assert!(state.slot.is_none());
+    }
+    assert_eq!(fin_host.cancel(&fin_owner, "FMAX"), Err(STALE));
+    fin_host.close(&fin_owner).unwrap();
+    assert!(fin_host.state.lock().unwrap().closed);
+
+    // Expire at MAX still clears a matching expired slot without wrap.
+    let (_exp_dir, exp_session, exp_profile) = lifecycle_session();
+    let exp_main = Main::attach(&mut None, "main", "main", 42, || exp_session.clone()).unwrap();
+    let exp_host = HostTurns::new(exp_main.clone(), approve_units);
+    let exp_owner = exp_main.owner.clone();
+    let exp_v0 = exp_host.slot_version(&exp_owner).unwrap();
+    exp_host.stage_expected(&exp_owner, versioned_draft(&exp_profile, Some(exp_v0.as_str())), "EMAX".into()).unwrap();
+    {
+        let mut state = exp_host.state.lock().unwrap();
+        state.slot_version = u64::MAX;
+        let pending = state.slot.as_mut().unwrap().pending.as_mut().unwrap();
+        pending.expires = Instant::now();
+    }
+    exp_host.expire("EMAX").unwrap();
+    {
+        let state = exp_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, u64::MAX);
+        assert!(state.slot.is_none());
+    }
+    assert_eq!(exp_host.cancel(&exp_owner, "EMAX"), Err(STALE));
+
+    // Destroy at MAX remains terminal closed, clears slot, never wraps to 0.
+    let (_dmax_dir, dmax_session, dmax_profile) = lifecycle_session();
+    let dmax_main = Main::attach(&mut None, "main", "main", 42, || dmax_session.clone()).unwrap();
+    let dmax_host = HostTurns::new(dmax_main.clone(), approve_units);
+    let dmax_owner = dmax_main.owner.clone();
+    let dmax_v0 = dmax_host.slot_version(&dmax_owner).unwrap();
+    dmax_host.stage_expected(&dmax_owner, versioned_draft(&dmax_profile, Some(dmax_v0.as_str())), "DMAX".into()).unwrap();
+    {
+        let mut state = dmax_host.state.lock().unwrap();
+        state.slot_version = u64::MAX;
+    }
+    dmax_host.destroy();
+    assert!(dmax_main.owner.destroyed());
+    {
+        let state = dmax_host.state.lock().unwrap();
+        assert_eq!(state.slot_version, u64::MAX);
+        assert!(state.closed);
+        assert!(state.slot.is_none());
+    }
+    assert_eq!(dmax_host.stage_expected(&dmax_owner, versioned_draft(&dmax_profile, Some(encode_version(dmax_host.instance, u64::MAX).as_str())), "DMAX-again".into()), Err(STALE));
+}
+
+#[test]
+fn timing_cancel_during_confirmation_completes_before_post_once_without_send() {
+    // Deterministic bounded interleaving for d5961b43 cancel-first: presenter
+    // signals entered then waits on a bounded release channel; main thread cancels
+    // before release. Late approval must be rejected before post_once; no POST.
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let live_slot: Arc<Mutex<Option<Live>>> = Arc::new(Mutex::new(None));
+    let live_slot_presenter = live_slot.clone();
+    let release_rx = Mutex::new(release_rx);
+    let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], live: Live| {
+        *live_slot_presenter.lock().unwrap() = Some(live);
+        let _ = entered_tx.send(());
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
+        Some(doc.to_vec())
+    }));
+    host.stage(&owner, turn_draft(&profile), "cancel-first".into()).unwrap();
+    let generation = *session.generation.borrow();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_review = posted.clone();
+    let host_review = host.clone();
+    let owner_review = owner.clone();
+    std::thread::scope(|scope| {
+        let review = scope.spawn(move || {
+            host_review.review_with(&owner_review, "cancel-first", move |_, _, _| {
+                let posted = posted_review;
+                Ok(move || {
+                    posted.fetch_add(1, Ordering::SeqCst);
+                    Ok((200, answer("must-not-send").into_bytes()))
+                })
+            })
+        });
+        if entered_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = release_tx.send(());
+            let _ = review.join();
+            panic!("presenter did not enter the bounded confirmation window");
+        }
+        let live = live_slot.lock().unwrap().clone().expect("presenter did not expose live");
+        let live_initial = live();
+        let cancel_result = host.cancel(&owner, "cancel-first");
+        let live_after_cancel = live();
+        let generation_after_cancel = *session.generation.borrow();
+        let _ = release_tx.send(());
+        let review_result = review.join().expect("review thread did not exit after release");
+        assert!(live_initial);
+        assert_eq!(cancel_result, Ok(false), "cancel completes before any handoff");
+        assert!(!live_after_cancel, "cancel invalidates the confirmation live predicate");
+        assert_eq!(generation_after_cancel, generation + 1);
+        assert_eq!(review_result, Err(CANCELLED), "late presenter approval is rejected before post_once");
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "cancel-first must not enter post_once/post closure");
+        assert_eq!(host.cancel(&owner, "cancel-first"), Err(STALE));
+    });
+}
+
+#[test]
+fn timing_target_change_during_confirmation_fails_before_post_once() {
+    // Deterministic bounded interleaving for d5961b43 target change before checked.
+    // Presenter is blocked on a bounded release channel; successful saved-profile
+    // replacement happens before release; late approval must fail STALE with no POST.
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let host = Arc::new(HostTurns::new(main.clone(), move |_: usize, doc: &[u16], _live: Live| {
+        let _ = entered_tx.send(());
+        release_rx.lock().unwrap().recv_timeout(Duration::from_secs(2)).expect("bounded confirmation release timed out");
+        Some(doc.to_vec())
+    }));
+    host.stage(&owner, turn_draft(&profile), "target-confirm".into()).unwrap();
+    let posted = Arc::new(AtomicUsize::new(0));
+    let posted_review = posted.clone();
+    let host_review = host.clone();
+    let owner_review = owner.clone();
+    std::thread::scope(|scope| {
+        let review = scope.spawn(move || {
+            host_review.review_with(&owner_review, "target-confirm", move |_, _, _| {
+                let posted = posted_review;
+                Ok(move || {
+                    posted.fetch_add(1, Ordering::SeqCst);
+                    Ok((200, answer("must-not-send").into_bytes()))
+                })
+            })
+        });
+        if entered_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+            let _ = release_tx.send(());
+            let _ = review.join();
+            panic!("presenter did not enter the bounded confirmation window");
+        }
+        let replacement = Save {
+            base_url: "https://synthetic.invalid/v2".into(),
+            model: "Model-B".into(),
+            api_key: "synthetic-target-replacement".into(),
+            previous_ref: Some(profile.key_ref.clone()),
+        };
+        let replacement_result = session.locked(|store| save(store, replacement, "c".repeat(43)));
+        let generation = *session.generation.borrow();
+        let _ = release_tx.send(());
+        let review_result = review.join().expect("review thread did not exit after release");
+        assert!(replacement_result.is_ok(), "profile replacement itself saves");
+        assert_eq!(review_result, Err(STALE), "changed target fails configuration recheck before post");
+        assert_eq!(posted.load(Ordering::SeqCst), 0, "target change must not enter post closure under old or new bytes");
+        assert_eq!(*session.generation.borrow(), generation);
+        assert_eq!(host.cancel(&owner, "target-confirm"), Err(STALE));
+    });
+}
+
+#[test]
+fn timing_target_change_after_first_poll_keeps_old_confirmed_bytes() {
+    // Deterministic interleaving for d5961b43 target change after handoff: post_once
+    // first returns Wait (handoff marked), then the saved profile is replaced in the
+    // wait closure. Captured request must stay the old confirmed snapshot and result
+    // is nonwithdrawable byok_after_handoff, never a retargeted send.
+    let (_dir, session, profile) = lifecycle_session();
+    let main = Main::attach(&mut None, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+    host.stage(&owner, turn_draft(&profile), "target-late".into()).unwrap();
+    let captured: Arc<Mutex<Option<(String, String, Vec<u8>)>>> = Arc::new(Mutex::new(None));
+    let captured_post = captured.clone();
+    let session_wait = session.clone();
+    let old_key_ref = profile.key_ref.clone();
+    let result = host.review_with(&owner, "target-late", move |endpoint, key, body| {
+        *captured_post.lock().unwrap() = Some((endpoint.to_owned(), key.to_owned(), body.to_vec()));
+        Ok(move || {
+            let replacement = Save {
+                base_url: "https://synthetic.invalid/v2".into(),
+                model: "Model-B".into(),
+                api_key: "synthetic-target-late".into(),
+                previous_ref: Some(old_key_ref.clone()),
+            };
+            let _ = session_wait.locked(|store| save(store, replacement, "c".repeat(43)))?;
+            Ok((200, answer("late-old-confirmed-answer").into_bytes()))
+        })
+    });
+    assert_eq!(result, Err("byok_after_handoff"));
+    let (endpoint, key, body) = captured.lock().unwrap().take().expect("post_once called once");
+    assert_eq!(endpoint, "https://synthetic.invalid/v1/chat/completions");
+    assert_eq!(key, KEY);
+    let parsed: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        parsed,
+        json!({
+            "model": "Model-A",
+            "stream": false,
+            "messages": [{"role": "user", "content": TEXT}]
+        }),
+        "first-poll request keeps old confirmed model/text and never adopts new profile"
+    );
+    assert_eq!(host.cancel(&owner, "target-late"), Err(STALE));
+}
+
+
+#[test]
+fn cfg_draft_expected_version_camel_case_reaches_guarded_prepare() {
+    // Synthetic Rust test only: real Draft camelCase serde -> TurnInstance::prepare_versioned
+    // -> HostTurns::stage_expected. No Tauri command runtime/IPC/network/native dialog.
+    let (_dir, session, profile) = lifecycle_session();
+    let host = TurnHost::new_with(approve_units);
+    let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+    let version = instance.turn_version().unwrap();
+    assert!(!version.is_empty(), "opaque version is nonempty");
+    let draft: super::super::Draft = serde_json::from_value(json!({
+        "keyRef": profile.key_ref.clone(),
+        "text": TEXT,
+        "expectedVersion": version
+    })).expect("camelCase expectedVersion deserializes into Draft");
+    let ticket = instance.prepare_versioned(draft).unwrap();
+    assert_eq!(ticket.len(), 43);
+    let before_version = instance.turn_version().unwrap();
+    let before_generation = *session.generation.borrow();
+    // Missing expectedVersion deserializes as None and is rejected before state change.
+    let missing: super::super::Draft = serde_json::from_value(json!({
+        "keyRef": profile.key_ref.clone(),
+        "text": TEXT
+    })).expect("missing expectedVersion is accepted by serde as None");
+    assert_eq!(instance.prepare_versioned(missing), Err(STALE));
+    assert_eq!(instance.turn_version(), Ok(before_version.clone()));
+    assert_eq!(*session.generation.borrow(), before_generation);
+    // The existing ticket was not cleared or replaced by the missing-field conflict.
+    assert_eq!(instance.cancel(&ticket), Ok(false));
+    // Invalid opaque string also fails before state change.
+    let next_version = instance.turn_version().unwrap();
+    let bad: super::super::Draft = serde_json::from_value(json!({
+        "keyRef": profile.key_ref.clone(),
+        "text": TEXT,
+        "expectedVersion": "not-a-valid-version"
+    })).expect("invalid string still deserializes for guarded rejection");
+    let generation_before_bad = *session.generation.borrow();
+    assert_eq!(instance.prepare_versioned(bad), Err(STALE));
+    assert_eq!(instance.turn_version(), Ok(next_version.clone()));
+    assert_eq!(*session.generation.borrow(), generation_before_bad);
+    // Wrong snake_case key is not accepted by deny_unknown_fields; camelCase is exact.
+    assert!(serde_json::from_value::<super::super::Draft>(json!({
+        "keyRef": profile.key_ref.clone(),
+        "text": TEXT,
+        "expected_version": next_version
+    })).is_err());
+}
+
+
+#[cfg(windows)]
+fn cfg_explicit_root_identity() -> (Vec<u8>, rustls::ServerConfig) {
+    use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+    fn sequence(bytes: &[u8]) -> Vec<u8> {
+        let n = u8::try_from(bytes.len()).unwrap();
+        let mut out = vec![0x30];
+        if n >= 128 {
+            out.push(0x81);
+        }
+        out.push(n);
+        out.extend_from_slice(bytes);
+        out
+    }
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = rustls::crypto::CryptoProvider::get_default().unwrap().clone();
+    let mut pkcs8 = vec![0x30, 46, 2, 1, 0, 0x30, 5, 6, 3, 43, 101, 112, 4, 34, 4, 32];
+    let start = pkcs8.len();
+    pkcs8.resize(start + 32, 0);
+    provider.secure_random.fill(&mut pkcs8[start..]).unwrap();
+    let key = PrivatePkcs8KeyDer::from(pkcs8);
+    let signing = rustls::crypto::ring::sign::any_eddsa_type(&key).unwrap();
+    let algorithm = b"\x30\x05\x06\x03\x2b\x65\x70";
+    let name = b"\x30\x0c\x31\x0a\x30\x08\x06\x03\x55\x04\x03\x0c\x01T";
+    let validity = b"\x30\x20\x17\x0d200101000000Z\x18\x0f21000101000000Z";
+    let mut body = vec![0xa0, 3, 2, 1, 2, 2, 1, 1];
+    body.extend(algorithm);
+    body.extend(name);
+    body.extend(validity);
+    body.extend(name);
+    body.extend_from_slice(signing.public_key().unwrap().as_ref());
+    body.extend([
+        0xa3, 19, 0x30, 17, 0x30, 15, 6, 3, 85, 29, 17, 4, 8, 0x30, 6, 0x87, 4, 127, 0, 0, 1,
+    ]);
+    let mut signed = sequence(&body);
+    let sig = signing
+        .choose_scheme(&[rustls::SignatureScheme::ED25519])
+        .unwrap()
+        .sign(&signed)
+        .unwrap();
+    assert_eq!(sig.len(), 64);
+    signed.extend(algorithm);
+    signed.extend([3, 65, 0]);
+    signed.extend(sig);
+    let der = sequence(&signed);
+    let cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(der.clone())], key.into())
+        .unwrap();
+    (der, cfg)
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_reply(text: &str) -> String {
+    serde_json::to_string(&json!({
+        "choices": [{"message": {"role": "assistant", "content": text}}]
+    }))
+    .unwrap()
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_receive(
+    listener: std::net::TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    expected_text: String,
+    reply: String,
+    connections: Arc<AtomicUsize>,
+    posts: Arc<AtomicUsize>,
+) {
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (socket, peer) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("expected one loopback connection: {:?}", e.kind()),
+        }
+    };
+    assert!(peer.ip().is_loopback());
+    connections.fetch_add(1, Ordering::SeqCst);
+    socket.set_nonblocking(false).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut tls = rustls::StreamOwned::new(
+        rustls::ServerConnection::new(cfg).unwrap(),
+        socket,
+    );
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        assert!(head.len() < 16384);
+        let mut byte = [0];
+        tls.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let mut lines = std::str::from_utf8(&head).unwrap().lines();
+    assert!(lines.next() == Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1"));
+    let fields: Vec<_> = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once(':').unwrap())
+        .collect();
+    let header = |name: &str| {
+        let mut matches = fields.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let value = matches.next().unwrap().1.trim();
+        assert!(matches.next().is_none());
+        value
+    };
+    let authority = listener.local_addr().unwrap().to_string();
+    assert_eq!(header("host"), authority);
+    let auth = format!("Bearer {KEY}");
+    assert_eq!(header("authorization"), auth);
+    assert_eq!(header("content-type"), "application/json");
+    assert!(!fields
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")));
+    let size = header("content-length").parse::<usize>().unwrap();
+    assert!(size > 0 && size <= 4096);
+    let mut bytes = vec![0; size];
+    tls.read_exact(&mut bytes).unwrap();
+    posts.fetch_add(1, Ordering::SeqCst);
+    let value: Value = serde_json::from_slice(&bytes).unwrap();
+    let expected_body = serde_json::to_vec(&json!({
+        "model": "Model-A",
+        "stream": false,
+        "messages": [{"role": "user", "content": expected_text}]
+    }))
+    .unwrap();
+    assert_eq!(bytes, expected_body, "actual TLS received request bytes must equal confirmed text");
+    assert_eq!(value["messages"][0]["content"].as_str().unwrap().as_bytes(), expected_text.as_bytes());
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    );
+    tls.write_all(response.as_bytes()).unwrap();
+    tls.flush().unwrap();
+    assert!(match tls.read(&mut [0]) {
+        Ok(n) => n == 0,
+        Err(e) => matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset),
+    });
+}
+
+#[cfg(windows)]
+#[test]
+fn cfg_explicit_root_hostturns_round2_edit_reconfirm_and_cancel_zero_post() {
+    use std::sync::atomic::AtomicBool;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root_der, server_cfg) = cfg_explicit_root_identity();
+    let server_cfg = Arc::new(server_cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/cfg-explicit-root").unwrap();
+    let store = MemorySecrets::default();
+    let save_req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate
+        .run(|| save(&store, save_req, "a".repeat(43)))
+        .unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    let approve = Arc::new(AtomicBool::new(true));
+    let presented = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let a = approve.clone();
+    let p = presented.clone();
+    let s = seen.clone();
+    let host = TurnHost::new_with(move |owner: usize, units: &[u16], live: Live| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(owner, 42);
+        assert!(live());
+        s.lock().unwrap().push(String::from_utf16(units).unwrap());
+        if a.load(Ordering::SeqCst) {
+            Some(units.to_vec())
+        } else {
+            None
+        }
+    });
+    let instance = Arc::new(
+        host.attach("main", "main", 42, || session.clone())
+            .unwrap(),
+    );
+    let connections = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let draft = |text: &str| {
+        let version = instance.turn_version().unwrap();
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: text.into(),
+            expected_version: Some(version),
+        }
+    };
+
+    // Round 1: real confirmation document -> same Turn request -> actual loopback TLS bytes.
+    let text1 = "第一轮问题";
+    let ticket1 = instance.prepare_versioned(draft(text1)).unwrap();
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = text1.to_string();
+        let reply = cfg_explicit_root_reply("round1-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket1, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "round1-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+
+    // Round 2 cancellation: presenter rejects before any POST/connection.
+    let text2 = "第二轮正文";
+    approve.store(false, Ordering::SeqCst);
+    let ticket2 = instance.prepare_versioned(draft(text2)).unwrap();
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let cancelled = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket2, &root))
+        .join()
+        .unwrap();
+    assert_eq!(cancelled, Err(CANCELLED));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+
+    // Fresh round-2 ticket sends once, exact bytes.
+    approve.store(true, Ordering::SeqCst);
+    let ticket2b = instance.prepare_versioned(draft(text2)).unwrap();
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = text2.to_string();
+        let reply = cfg_explicit_root_reply("round2-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&ticket2b, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "round2-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+
+    // Edit invalidation: old prepared ticket becomes STALE, fresh ticket sends only edited text.
+    let old_text = "改稿前";
+    let new_text = "改稿后";
+    let old_ticket = instance.prepare_versioned(draft(old_text)).unwrap();
+    let new_ticket = instance.prepare_versioned(draft(new_text)).unwrap();
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let stale = std::thread::spawn(move || review_inst.review_reply_with_root(&old_ticket, &root))
+        .join()
+        .unwrap();
+    assert_eq!(stale, Err(STALE));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    let server = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        let expected = new_text.to_string();
+        let reply = cfg_explicit_root_reply("edit-ok");
+        std::thread::spawn(move || cfg_explicit_root_receive(listener, cfg, expected, reply, c, p))
+    };
+    let review_inst = instance.clone();
+    let root = root_der.clone();
+    let reply = std::thread::spawn(move || review_inst.review_reply_with_root(&new_ticket, &root))
+        .join()
+        .unwrap()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(reply.answer, "edit-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (3, 3));
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(presented.load(Ordering::SeqCst), 4);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 4);
+    assert!(seen[0].contains(text1));
+    assert!(seen[1].contains(text2));
+    assert!(seen[2].contains(text2));
+    assert!(seen[3].contains(new_text));
+    assert!(!seen.iter().any(|text| text.contains(old_text)));
+}
+
+#[test]
+fn late_handed_finish_preserves_new_confirmation_or_completed_decline() {
+    use std::sync::mpsc::channel;
+    const LIMIT: Duration = Duration::from_secs(5);
+    for approve_b in [true, false] {
+        let (_dir, session, profile) = lifecycle_session();
+        let (waiting_tx, waiting_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let (shown_tx, shown_rx) = channel();
+        let (accept_tx, accept_rx) = channel();
+        let accept_rx = Mutex::new(accept_rx);
+        let questions = AtomicUsize::new(0);
+        let posts = Mutex::new(Vec::new());
+        let host = TurnHost::new_with(|_: usize, doc: &[u16], live: Live| {
+            assert!(live());
+            match questions.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(doc.to_vec()),
+                1 if approve_b => {
+                    shown_tx.send(()).unwrap();
+                    accept_rx.lock().unwrap().recv_timeout(LIMIT).unwrap();
+                    assert!(live(), "late A finish must leave B live");
+                    Some(doc.to_vec())
+                }
+                1 => None,
+                _ => panic!("unexpected confirmation"),
+            }
+        });
+        let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+        let prepare = |text: &str| {
+            let version = instance.turn_version().unwrap();
+            let mut draft = versioned_draft(&profile, Some(&version));
+            draft.text = text.to_owned();
+            instance.prepare_versioned(draft).unwrap()
+        };
+        let record = |body: &[u8]| {
+            let wire: Value = serde_json::from_slice(body).unwrap();
+            posts.lock().unwrap().push(wire["messages"].clone());
+        };
+        let a = prepare("first A");
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| instance.review_with(&a, |_, _, body| {
+                record(body);
+                Ok(move || {
+                    // The handoff guard has been released before this wait.
+                    waiting_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(LIMIT).unwrap();
+                    Ok((200, answer("late A").into_bytes()))
+                })
+            }));
+            waiting_rx.recv_timeout(LIMIT).unwrap();
+            assert_eq!(instance.cancel(&a), Ok(true));
+            let b = prepare("edited B");
+            assert_ne!(a, b);
+            let current = &instance;
+            let ticket = b.clone();
+            let new = scope.spawn(move || current.review_with(&ticket, |_, _, body| {
+                record(body);
+                Ok(|| Ok((200, answer("only B").into_bytes())))
+            }));
+            let pending = if approve_b {
+                shown_rx.recv_timeout(LIMIT).unwrap();
+                Some(new)
+            } else {
+                assert_eq!(new.join().unwrap(), Err(CANCELLED));
+                None
+            };
+            assert_eq!(posts.lock().unwrap().len(), 1);
+            let before = instance.turn_version().unwrap();
+            resume_tx.send(()).unwrap();
+            assert_eq!(old.join().unwrap(), Err("byok_after_handoff"));
+            assert_eq!(instance.turn_version().unwrap(), before);
+            if let Some(review) = pending {
+                accept_tx.send(()).unwrap();
+                assert_eq!(review.join().unwrap(), Ok("only B".into()));
+            }
+            for id in [&a, &b] {
+                assert_eq!(instance.review_with(id, never), Err(STALE));
+                assert_eq!(instance.cancel(id), Err(STALE));
+            }
+        });
+        let mut expected = vec![json!([{"role":"user","content":"first A"}])];
+        if approve_b {
+            expected.push(json!([{"role":"user","content":"edited B"}]));
+        }
+        assert_eq!(*posts.lock().unwrap(), expected);
+        assert_eq!(questions.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgExtraRead {
+    Eof,
+    TransportClosed,
+    Timeout,
+    ExtraData,
+    OtherError,
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_transport_closed(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_probe_no_extra(
+    tls: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+    window: std::time::Duration,
+) -> CfgExtraRead {
+    use std::io::{ErrorKind, Read};
+    if tls.sock.set_read_timeout(Some(window)).is_err() {
+        return CfgExtraRead::OtherError;
+    }
+    let mut extra = [0u8; 1];
+    match tls.read(&mut extra) {
+        Ok(0) => CfgExtraRead::Eof,
+        Ok(_) => CfgExtraRead::ExtraData,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            CfgExtraRead::Timeout
+        }
+        Err(e) if cfg_explicit_root_transport_closed(e.kind()) => CfgExtraRead::TransportClosed,
+        Err(_) => CfgExtraRead::OtherError,
+    }
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_receive_checked(
+    listener: std::net::TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    expected_text: String,
+    reply: String,
+    connections: Arc<AtomicUsize>,
+    posts: Arc<AtomicUsize>,
+    request_read: Option<std::sync::mpsc::SyncSender<()>>,
+    release_response: Option<std::sync::mpsc::Receiver<()>>,
+) -> std::result::Result<(), &'static str> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (socket, peer) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err("expected one loopback connection within bound"),
+        }
+    };
+    if !peer.ip().is_loopback() {
+        return Err("accepted peer is not loopback");
+    }
+    connections.fetch_add(1, Ordering::SeqCst);
+    socket.set_nonblocking(false).map_err(|_| "server socket nonblocking reset failed")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| "server read timeout setup failed")?;
+    socket.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_| "server write timeout setup failed")?;
+    let mut tls = rustls::StreamOwned::new(
+        rustls::ServerConnection::new(cfg).map_err(|_| "server TLS config rejected")?,
+        socket,
+    );
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 16384 {
+            return Err("request headers exceed bounded length");
+        }
+        let mut byte = [0];
+        tls.read_exact(&mut byte).map_err(|_| "request header read failed")?;
+        head.push(byte[0]);
+    }
+    let mut lines = std::str::from_utf8(&head)
+        .map_err(|_| "request headers are not UTF-8")?
+        .lines();
+    if lines.next() != Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1") {
+        return Err("unexpected request line");
+    }
+    let fields: Vec<_> = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once(':').ok_or("malformed request header"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let header = |name: &str| {
+        let mut matches = fields.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let value = matches.next().ok_or("missing request header")?.1.trim();
+        if matches.next().is_some() {
+            return Err("duplicate request header");
+        }
+        Ok(value)
+    };
+    let authority = listener.local_addr().map_err(|_| "server local address unavailable")?.to_string();
+    if header("host")? != authority.as_str() {
+        return Err("request Host does not match loopback listener");
+    }
+    let auth = format!("Bearer {KEY}");
+    if header("authorization")? != auth.as_str() {
+        return Err("request Authorization mismatch");
+    }
+    if header("content-type")? != "application/json" {
+        return Err("request Content-Type mismatch");
+    }
+    if fields.iter().any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")) {
+        return Err("unexpected Transfer-Encoding");
+    }
+    let size = header("content-length")?.parse::<usize>().map_err(|_| "invalid Content-Length")?;
+    if size == 0 || size > 4096 {
+        return Err("Content-Length outside bounded body size");
+    }
+    let mut bytes = vec![0; size];
+    tls.read_exact(&mut bytes).map_err(|_| "request body read failed")?;
+    posts.fetch_add(1, Ordering::SeqCst);
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "request body is not JSON")?;
+    let expected_body = serde_json::to_vec(&json!({
+        "model": "Model-A",
+        "stream": false,
+        "messages": [{"role": "user", "content": expected_text}]
+    }))
+    .map_err(|_| "expected request JSON serialization failed")?;
+    if bytes != expected_body {
+        return Err("actual TLS received request bytes do not equal confirmed text JSON");
+    }
+    if value["messages"][0]["content"].as_str() != Some(expected_text.as_str()) {
+        return Err("decoded request content mismatch");
+    }
+    // Probe before response: catches extra application data already buffered
+    // with this request. Timeout means only that none was readable in 30 ms.
+    let before_response = cfg_explicit_root_probe_no_extra(&mut tls, Duration::from_millis(30));
+    if !matches!(before_response, CfgExtraRead::Eof | CfgExtraRead::TransportClosed | CfgExtraRead::Timeout) {
+        return Err("extra application data or unexpected read error at the request boundary");
+    }
+    if let Some(tx) = request_read {
+        tx.send(()).map_err(|_| "request-read observer unavailable")?;
+    }
+    if let Some(rx) = release_response {
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "bounded late-response release timed out")?;
+    }
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    );
+    let write_result = tls.write_all(response.as_bytes());
+    let flush_result = tls.flush();
+    let write_ok = match &write_result {
+        Ok(_) => true,
+        Err(e) => cfg_explicit_root_transport_closed(e.kind()),
+    };
+    let flush_ok = match &flush_result {
+        Ok(_) => true,
+        Err(e) => cfg_explicit_root_transport_closed(e.kind()),
+    };
+    if !write_ok || !flush_ok {
+        return Err("TLS response write or flush failed with an unexpected error");
+    }
+    let after_response = cfg_explicit_root_probe_no_extra(&mut tls, Duration::from_millis(150));
+    match after_response {
+        CfgExtraRead::Eof | CfgExtraRead::TransportClosed | CfgExtraRead::Timeout => Ok(()),
+        CfgExtraRead::ExtraData => Err("extra application data observed after response within bounded window"),
+        CfgExtraRead::OtherError => Err("other TLS read error after response"),
+    }
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_quiet_window(
+    listener: &std::net::TcpListener,
+    connections: &Arc<AtomicUsize>,
+    action: impl FnOnce(),
+) -> std::result::Result<(), &'static str> {
+    use std::io::ErrorKind;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    const WINDOW: Duration = Duration::from_millis(150);
+    let observer_listener = listener.try_clone().map_err(|_| "quiet-window listener clone failed")?;
+    observer_listener.set_nonblocking(true).map_err(|_| "quiet-window observer nonblocking setup failed")?;
+    let observed = connections.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _observer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let _ = ready_tx.send(());
+        let result = loop {
+            match stop_rx.try_recv() {
+                Ok(()) => {
+                    break match observer_listener.accept() {
+                        Ok(_) => {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            Err("unexpected loopback connection during quiet window")
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+                        Err(_) => Err("quiet-window accept failed"),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break Err("quiet-window stop channel closed"),
+            }
+            match observer_listener.accept() {
+                Ok(_) => {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    break Err("unexpected loopback connection during quiet window");
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break Err("quiet-window deadline exceeded before stop");
+                    }
+                    std::thread::yield_now();
+                }
+                Err(_) => break Err("quiet-window accept failed"),
+            }
+        };
+        let _ = done_tx.send(result);
+    });
+    if ready_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        return Err("quiet-window observer not ready");
+    }
+    action();
+    std::thread::sleep(WINDOW);
+    let stop_sent = stop_tx.send(()).is_ok();
+    let completion = done_rx.recv_timeout(Duration::from_secs(2));
+    match completion {
+        Ok(Err(observer_error)) => Err(observer_error),
+        Ok(Ok(())) if stop_sent => Ok(()),
+        Ok(Ok(())) => Err("quiet-window observer stopped before explicit stop"),
+        Err(mpsc::RecvTimeoutError::Timeout) if stop_sent => {
+            Err("quiet-window observer did not acknowledge stop")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) if stop_sent => {
+            Err("quiet-window observer completion channel closed")
+        }
+        Err(_) => Err("quiet-window observer stopped before explicit stop"),
+    }
+}
+
+#[test]
+fn nul_reply_is_rejected_after_handoff_and_later_turns_still_work() {
+    let (_dir, session, profile) = lifecycle_session();
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+
+    host.stage(&owner, turn_draft(&profile), "a-ok".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "a-ok", |_, _, _| Ok(|| Ok((200, answer("A-ok").into_bytes())))),
+        Ok("A-ok".into())
+    );
+
+    host.stage(&owner, turn_draft(&profile), "b-nul".into()).unwrap();
+    let raw = answer_with_finish("B前\u{0}B后", json!("length"));
+    assert!(raw.contains("\\u0000"));
+    assert_eq!(
+        host.review_with(&owner, "b-nul", move |_, _, _| Ok(move || Ok((200, raw.into_bytes())))),
+        Err("byok_after_handoff")
+    );
+    assert_eq!(host.cancel(&owner, "b-nul"), Err(STALE));
+
+    host.stage(&owner, turn_draft(&profile), "c-ok".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "c-ok", |_, _, _| Ok(|| Ok((200, answer("C-ok").into_bytes())))),
+        Ok("C-ok".into())
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires supervised isolated Windows loopback singleton with --include-ignored"]
+fn cfg_explicit_root_post_handoff_cancel_late_same_text_fresh_ticket_and_bounded_quiet() {
+    // Bounds and scope: channel waits are <= 5 s; listener quiet windows are 150 ms
+    // with a 3 s observer deadline and 2 s acknowledgement; TLS socket timeouts are 5 s;
+    // extra-application-data probes are 30 ms before and 150 ms after response. No
+    // blocking join is used on server, review, cancel, or observer threads. A failed
+    // bound leaves detached threads whose socket operations remain time-bounded; the
+    // test itself still needs an external process timeout (for example a 60 s local
+    // wrapper). The CI Windows job timeout-minutes: 40 is job-level only, not per-test.
+    // Assertions cover only: one Content-Length-bounded request per expected connection,
+    // no extra application byte readable during the bounded probes, and no extra
+    // listener accept during the 150 ms quiet windows. EOF/transport-close and timeout
+    // mean no extra data was observed in that window, not absence outside it or at
+    // kernel dial/queue level.
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root_der, server_cfg) = cfg_explicit_root_identity();
+    let server_cfg = Arc::new(server_cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/cfg-explicit-root-post-handoff").unwrap();
+    let store = MemorySecrets::default();
+    let save_req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, save_req, "a".repeat(43))).unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    let presented = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p = presented.clone();
+    let s = seen.clone();
+    let host = TurnHost::new_with(move |owner: usize, units: &[u16], live: Live| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(owner, 42);
+        assert!(live());
+        s.lock().unwrap().push(String::from_utf16(units).unwrap());
+        Some(units.to_vec())
+    });
+    let instance = Arc::new(
+        host.attach("main", "main", 42, || session.clone()).unwrap(),
+    );
+    let connections = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let draft = |text: &str| {
+        let version = instance.turn_version().unwrap();
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: text.into(),
+            expected_version: Some(version),
+        }
+    };
+    let text = "同一请求迟到后新票只发一次";
+    let ticket1 = instance.prepare_versioned(draft(text)).unwrap();
+    let (request_read_tx, request_read_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let (server1_tx, server1_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _server1 = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        std::thread::spawn(move || {
+            let outcome = cfg_explicit_root_receive_checked(
+                listener,
+                cfg,
+                text.to_string(),
+                cfg_explicit_root_reply("late-first-response-must-not-surface"),
+                c,
+                p,
+                Some(request_read_tx),
+                Some(release_rx),
+            );
+            let _ = server1_tx.send(outcome);
+        })
+    };
+    let (review1_tx, review1_rx) = mpsc::channel::<std::result::Result<TurnReply, &'static str>>();
+    let _review1 = {
+        let review_inst = instance.clone();
+        let root = root_der.clone();
+        let ticket = ticket1.clone();
+        std::thread::spawn(move || {
+            let outcome = review_inst.review_reply_with_root(&ticket, &root);
+            let _ = review1_tx.send(outcome);
+        })
+    };
+    request_read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first TLS POST was not received within bound");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+    let cancel_inst = instance.clone();
+    let cancel_ticket = ticket1.clone();
+    let quiet = cfg_explicit_root_quiet_window(&listener, &connections, move || {
+        let (cancel_tx, cancel_rx) = mpsc::channel::<std::result::Result<bool, &'static str>>();
+        let _cancel_worker = std::thread::spawn(move || {
+            let outcome = cancel_inst.cancel(&cancel_ticket);
+            let _ = cancel_tx.send(outcome);
+        });
+        let cancelled = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("post-handoff cancel did not return within bound");
+        assert_eq!(cancelled, Ok(true));
+        release_tx.send(()).expect("first server exited before late response release");
+        let server_outcome = server1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first server did not return within bound");
+        assert_eq!(server_outcome, Ok(()), "first connection must have one complete request boundary and no extra application data in bounded probes");
+        let late = review1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first review did not return within bound");
+        assert_eq!(late, Err("byok_after_handoff"));
+    });
+    assert_eq!(quiet, Ok(()));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(instance.review_reply_with_root(&ticket1, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket1), Err(STALE));
+
+    // Fresh ticket for the same request text: exactly one new exact POST.
+    let ticket2 = instance.prepare_versioned(draft(text)).unwrap();
+    assert_ne!(ticket1, ticket2, "fresh ticket identifier must differ from the cancelled old ticket");
+    let (server2_tx, server2_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _server2 = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        std::thread::spawn(move || {
+            let outcome = cfg_explicit_root_receive_checked(
+                listener,
+                cfg,
+                text.to_string(),
+                cfg_explicit_root_reply("same-text-ok"),
+                c,
+                p,
+                None,
+                None,
+            );
+            let _ = server2_tx.send(outcome);
+        })
+    };
+    let (review2_tx, review2_rx) = mpsc::channel::<std::result::Result<TurnReply, &'static str>>();
+    let _review2 = {
+        let review_inst = instance.clone();
+        let root = root_der.clone();
+        let ticket = ticket2.clone();
+        std::thread::spawn(move || {
+            let outcome = review_inst.review_reply_with_root(&ticket, &root);
+            let _ = review2_tx.send(outcome);
+        })
+    };
+    let reply = review2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second review did not return within bound")
+        .expect("second review failed unexpectedly");
+    let server2_outcome = server2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second server did not return within bound");
+    assert_eq!(server2_outcome, Ok(()), "fresh connection must have one complete request boundary and no extra application data in bounded probes");
+    assert_eq!(reply.answer, "same-text-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    let seen_texts = seen.lock().unwrap().clone();
+    assert_eq!(seen_texts.len(), 2);
+    assert!(seen_texts.iter().all(|value| value.contains(text)));
+    assert_eq!(instance.review_reply_with_root(&ticket1, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket1), Err(STALE));
+
+    // Bounded same-listener observation after the fresh-ticket response: no extra accept/POST.
+    let quiet_after_fresh = cfg_explicit_root_quiet_window(&listener, &connections, || {});
+    assert_eq!(quiet_after_fresh, Ok(()));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(instance.review_reply_with_root(&ticket2, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket2), Err(STALE));
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    assert_ne!(ticket1, ticket2, "old and fresh ticket identifiers remain distinct");
 }

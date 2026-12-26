@@ -833,7 +833,12 @@ const groups = [
     <section class="card" aria-labelledby="h-byok">
       <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
       <p class="t-meta">${t('byok.intro')}</p>
-      <button class="btn btn-outline sm" data-action="byok-open">${t('byok.manage')}</button>
+      <p class="t-meta" id="byok-next-step">${t('byok.next_step')}</p>
+      <div class="chips">
+        <button class="btn btn-outline sm" data-action="byok-open">${t('byok.manage')}</button>
+        <button class="btn btn-ghost sm" data-action="goto" data-to="chat">${ico('chat', true)}${t('byok.open_chat')}</button>
+        <button class="btn btn-ghost sm" data-action="goto" data-to="help">${ico('help', true)}${t('byok.help_steps')}</button>
+      </div>
     </section>` + externalServicesCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],

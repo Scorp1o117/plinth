@@ -14,6 +14,7 @@ import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, ch
 
 import { compact, context, canCompact } from '../chat-context.js';
 import { composing } from '../compose.js';
+import { createByokRoundState } from './byok-rounds.mjs';
 
 const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
@@ -155,6 +156,9 @@ function ensureCaps() {
       if (capsFor !== key) return;
       const changed = S.chat.caps?.model !== c.model || S.chat.caps?.vision !== c.vision;
       S.chat.caps = c;
+      // The BYOK preview has no local-capability render consumer; keep the
+      // validated local caps for returning local, but never redraw BYOK here.
+      if (!local()) return;
       if (changed && el() && !el().hidden) render();
     })
     .catch(() => { if (capsFor === key) S.chat.caps = null; });
@@ -333,22 +337,135 @@ function spaceHtml() {
 
 // External drafts and answers never enter local chat history or settings.
 let external = { text: '' };
+// Future optional host metadata is normalized here. Old hosts returning a
+// plain string stay unmarked; only the exact finishReason value "length"
+// maps to the internal boolean. Old simulated truncated flags are ignored.
+function normalizeReplyResult(result) {
+  if (result && typeof result === 'object' && typeof result.answer === 'string') {
+    return { answer: result.answer, truncated: result.finishReason === 'length' };
+  }
+  return { answer: result, truncated: false };
+}
+// Purely local, in-memory two-round context selection and per-round preview.
+// It holds no ticket, reply, local Chat message list, attachment, or system text.
+const byokRounds = createByokRoundState();
+const byokTargetKey = () => target.state.kind === 'verified'
+  ? JSON.stringify([target.state.keyRef, target.state.baseUrl, target.state.model])
+  : null;
+function syncByokTarget() {
+  // A recheck of the same profile passes through `checking`; keep completed local
+  // rounds until the new target is verified or the check fails, then bind/clear.
+  if (target.state.kind === 'checking') return;
+  byokRounds.setTarget(byokTargetKey());
+}
+function roundPreviewHtml(text) {
+  // HTML ignores one LF immediately after a <pre> start tag. CR, LF, and CRLF
+  // all normalize to that leading LF, so prefix one extra LF for any of them.
+  const leadingLf = text.startsWith('\n') || text.startsWith('\r') ? '\n' : '';
+  return `<pre class="round-preview" id="byok-round-preview-text" role="region" tabindex="0" aria-label="${esc(t('chat.turn_text'))}">${leadingLf}${esc(text)}</pre>`;
+}
+
+function removeRoundPreview() {
+  $('#byok-round-preview-text')?.remove();
+  $('#byok-round-cr-hint')?.remove();
+}
+
+function explainRounds() {
+  const rounds = byokRounds.state;
+  const previous = rounds.previousRound;
+  const current = byokRounds.isCurrentPreview(rounds.preview) ? rounds.preview : null;
+  const previousTruncated = rounds.includePrevious && previous && previous.truncated === true
+    ? `<p class="t-meta" role="status" id="byok-round-truncated">${esc(t('chat.round_truncated'))}</p>`
+    : '';
+  const crHint = current && current.text.includes('\r')
+    ? `<p class="t-meta" id="byok-round-cr-hint" role="note">${esc(t('chat.round_cr_display_hint'))}</p>`
+    : '';
+  return `<p class="t-meta">${esc(t('chat.round_default_no_history'))}</p>
+    ${previous ? `<p class="t-meta">${esc(t('chat.round_previous_available'))}</p>` : ''}
+    ${previousTruncated}
+    <p class="t-meta" id="byok-round-guidance" role="status"></p>
+    ${crHint}
+    ${current ? roundPreviewHtml(current.text) : ''}`;
+}
 // Unsent text from an idle verified preview, parked only across a Chat panel navigation
 // in this window. It holds no ticket or reply and must re-verify the same profile.
 // Text whose outcome may already have left the app (or is unknown) keeps its existing
 // warning instead of returning as an unsent draft. Cancel-before-handoff, stale and
-// unverified results are definitely unsent and return without a possible-delivery warning.
+// unverified results are definitely unsent on their own, but keep the earlier warning
+// when the same draft already had a MAYBE_SENT or prior-uncertain outcome.
 const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
+// Set only when the same external draft previously had a MAYBE_SENT outcome and a new
+// confirmation for it was cancelled before handoff. Kept as a state key (like the
+// caution statuses above) so no wording is guessed from the draft text.
+const CANCELLED_AFTER_UNCERTAIN = 'chat.byok_cancelled_after_uncertain';
+// Earlier possible-sent / duplicate-charge guidance kept beside a later pre-handoff
+// stale/unverified reason without replacing that current reason.
+const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
 let parked = null;
 let parkedEpoch = 0;
+// Content-free identity tag for pending cancel callbacks. Module-level factories receive
+// only empty marker values and return callbacks whose lexical scope has no draft/stopped body.
+const CANCEL_MARK = Symbol('byokCancelMark');
+function attachCancelMark(holder, mark) {
+  Object.defineProperty(holder, CANCEL_MARK, { value: mark, configurable: true, enumerable: false });
+  return mark;
+}
+function reuseCancelMark(holder) {
+  const existing = holder[CANCEL_MARK];
+  return existing !== undefined ? existing : attachCancelMark(holder, {});
+}
+function reuseDraftCancelMark(holder) {
+  const mark = reuseCancelMark(holder);
+  mark.draft = true;
+  return mark;
+}
+function cancelMarkOf(holder) {
+  return holder ? holder[CANCEL_MARK] : undefined;
+}
+function ignoreCancelError() {}
+function cancelStopReceipt(mark) {
+  return (handed) => {
+    if (cancelMarkOf(external) !== mark) return;
+    if (!handed) {
+      external.status = (external.sources && external.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
+      updateTurnStatusOnly();
+    }
+  };
+}
+function cancelDraftReceipt(draftMark) {
+  return (handed) => {
+    let state = null;
+    if (cancelMarkOf(parked) === draftMark) {
+      state = parked;
+    } else if (!parked && cancelMarkOf(external) === draftMark) {
+      state = external;
+    } else {
+      return;
+    }
+    if (!handed) {
+      state.status = state.sources && state.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
+      if (!state.sources && state.tokenWarning) delete state.tokenWarning;
+    } else {
+      state.status = 'chat.turn_stopped';
+    }
+    if (state === external) updateTurnStatusOnly();
+  };
+}
+// Page-local, in-memory only explicit-Review intent counter. Allocated once per
+// valid Review before its first await; never sent to the host, persisted or clocked.
+let reviewSeq = 0;
 // A pending summary-preview choice stays in memory only; it never holds or renders the parked draft text.
 let summaryReplace = null;
 // A summary preview protects the parked draft/status until the same target verifies or the user consumes it.
 let summaryProtected = null;
 let summaryCheck = null;
-function dropParked(redraw = false) {
+function dropParked(redraw = false, keepTransferred = false) {
   parked = null;
   parkedEpoch++;
+  if (!keepTransferred) {
+    if (external.sources) delete external.sources;
+    if (external.tokenWarning) delete external.tokenWarning;
+  }
   summaryProtected = null;
   summaryCheck = null;
   if (summaryReplace) {
@@ -357,88 +474,368 @@ function dropParked(redraw = false) {
   }
 }
 function cautionStatus(status) {
-  return MAYBE_SENT.has(status) ? status : null;
+  return MAYBE_SENT.has(status) || status === CANCELLED_AFTER_UNCERTAIN ? status : null;
+}
+function hasPriorUncertain(state) {
+  return !!state && (((state.sources && state.sources.length) || 0) > 0 || cautionStatus(state.status) !== null);
+}
+function showPriorWarning(state) {
+  return !!state && ((state.sources && state.sources.length) || 0) > 0 &&
+    !MAYBE_SENT.has(state.status) && state.status !== CANCELLED_AFTER_UNCERTAIN;
+}
+function statusIndependent(state) {
+  return !!state && state.tokenWarning !== true && state.status !== CANCELLED_AFTER_UNCERTAIN &&
+    cautionStatus(state.status) !== null;
+}
+function appendHard(sources) {
+  if (sources.length && sources[sources.length - 1].kind === 'hard') return sources;
+  return collapseSources(sources.concat([{ kind: 'hard' }]));
+}
+function stateSources(state) {
+  const out = state && state.sources ? state.sources.slice() : [];
+  if (statusIndependent(state)) return appendHard(out);
+  if (state && state.status === CANCELLED_AFTER_UNCERTAIN && !out.length) return appendHard(out);
+  return out;
+}
+function collapseSources(list) {
+  let lastHard = -1;
+  for (let i = 0; i < list.length; i += 1) if (list[i].kind === 'hard') lastHard = i;
+  return list.filter((source, i) => source.kind !== 'hard' || i === lastHard);
 }
 function sameParked(state, draft) {
   return !!draft && state.kind === 'verified' &&
     state.keyRef === draft.keyRef && state.baseUrl === draft.baseUrl && state.model === draft.model;
 }
 function forgetTurn() {
+  // Any leave/recheck retires the local preview and explicit selection; a later
+  // verified preview must opt in and render a fresh snapshot again.
+  byokRounds.setIncludePrevious(false);
+  byokRounds.invalidatePreview();
   const old = external;
   external = { text: '' };
-  if (old.id) void api.cancelTurn(old.id).catch(() => {});
+  const canceling = old.id ? api.cancelTurn(old.id).catch(() => true) : null;
+  return canceling;
 }
 
 export function destroy() {
   summaryReplace = null;
   summaryCheck = null;
-  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
-  // or unknown outcome also keeps its warning across navigation.
+  let newToken = null;
+  const inheritedDraftMark = cancelMarkOf(external)?.draft === true ? cancelMarkOf(external) : null;
   if (target.state.kind === 'verified') {
-    parked = !external.busy && external.text ? {
-      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-      status: cautionStatus(external.status),
-    } : null;
+    const state = target.state;
+    const busy = external.busy === true;
+    const possibleSent = busy && !!external.id;
+    const sources = external.sources ? external.sources.slice() : [];
+    const priorOnly = busy && !external.id &&
+      (sources.length > 0 || cautionStatus(external.status) !== null || external.tokenWarning === true);
+    const keep = possibleSent || priorOnly ||
+      (!busy && (external.text || cautionStatus(external.status) || sources.length > 0 || external.tokenWarning === true));
+    if (keep) {
+      let parkedSources = sources;
+      if (possibleSent) {
+        newToken = { kind: 'token' };
+        parkedSources = sources.concat([newToken]);
+      }
+      parked = {
+        keyRef: state.keyRef, baseUrl: state.baseUrl, model: state.model,
+        text: possibleSent || priorOnly ? '' : external.text,
+        status: possibleSent ? 'chat.turn_stopped' : priorOnly ? null : cautionStatus(external.status),
+        ...(parkedSources.length ? { sources: parkedSources } : {}),
+        ...((possibleSent || (!priorOnly && external.tokenWarning === true)) ? { tokenWarning: true } : {}),
+      };
+      if (inheritedDraftMark) attachCancelMark(parked, inheritedDraftMark);
+    } else {
+      parked = null;
+    }
     parkedEpoch++;
   }
-  forgetTurn();
+  const canceling = forgetTurn();
+  if (newToken && canceling) {
+    void canceling.then((handed) => {
+      applyCancelReceipt(newToken, handed !== false);
+    }).catch(() => {
+      applyCancelReceipt(newToken, true);
+    });
+  }
   if (!local()) el()?.replaceChildren?.();
   target.local();
 }
 
-async function cancelTurn() {
+function cancelTurn() {
   const old = external;
   if (!old.busy) return;
-  const stopped = external = { text: old.text, status: 'chat.turn_cancelled' };
+  const sources = old.sources ? old.sources.slice() : [];
+  const prior = sources.length > 0;
+  const stopped = external = {
+    text: old.text,
+    status: old.id ? 'chat.turn_stopped' : (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled'),
+    ...(sources.length ? { sources } : {}),
+  };
+  const stopMark = attachCancelMark(stopped, {});
+  // Keep the editable draft and explicit actions available without waiting for
+  // the cancel RPC to settle. A ticket-bearing Stop is conservatively marked as
+  // possibly handed until a background receipt proves pre-handoff cancellation.
+  render();
   if (old.id) {
-    stopped.status = 'chat.turn_stopped';
-    if (!await api.cancelTurn(old.id).catch(() => true)) stopped.status = 'chat.turn_cancelled';
+    void api.cancelTurn(old.id).then(cancelStopReceipt(stopMark)).catch(ignoreCancelError);
   }
-  if (external === stopped) render();
+}
+
+function applySourceRemoval(state, token, unknown, isParked) {
+  const idx = state.sources ? state.sources.indexOf(token) : -1;
+  if (idx < 0) return false;
+  const wasLatest = idx === state.sources.length - 1;
+  if (unknown) {
+    state.sources.splice(idx, 1, { kind: 'hard' });
+    state.sources = collapseSources(state.sources);
+    return true;
+  }
+  state.sources.splice(idx, 1);
+  if (!state.sources.length) delete state.sources;
+  const remaining = state.sources ? state.sources.length : 0;
+  if (state.tokenWarning === true) {
+    if (!remaining) {
+      delete state.tokenWarning;
+      if (isParked && !state.text) return 'clear-parked';
+      state.status = null;
+    } else if (wasLatest) {
+      state.status = CANCELLED_AFTER_UNCERTAIN;
+    } else {
+      state.status = 'chat.turn_stopped';
+    }
+  } else if (state.status === CANCELLED_AFTER_UNCERTAIN && !remaining) {
+    state.status = state.text ? 'chat.turn_cancelled' : null;
+    if (isParked && !state.status && !state.text) return 'clear-parked';
+  }
+  return true;
+}
+
+function applyCancelReceipt(token, unknown) {
+  let externalChanged = false;
+  let parkedChanged = false;
+  if (parked && parked.sources && parked.sources.includes(token)) {
+    const result = applySourceRemoval(parked, token, unknown, true);
+    if (result === 'clear-parked') {
+      parked = null;
+      parkedEpoch++;
+      parkedChanged = true;
+    } else if (result) {
+      parkedChanged = true;
+    }
+  }
+  if (external.sources && external.sources.includes(token)) {
+    const beforeStatus = external.status;
+    const beforePrior = showPriorWarning(external);
+    applySourceRemoval(external, token, unknown, false);
+    externalChanged = beforeStatus !== external.status || beforePrior !== showPriorWarning(external);
+  }
+  if (externalChanged) updateTurnStatusOnly();
+  if (parkedChanged && summaryReplace?.target && local() && el() && !el().hidden) render();
+}
+
+function validTurnVersion(value) {
+  // NEEDS_BACKEND_ALIGNMENT: byok_get_turn_version must return the instance-bound
+  // slot version as an opaque non-empty string. Treat it opaquely: never parse,
+  // compare, display, persist, log or put it in text/messages.
+  return typeof value === 'string' && value.length > 0;
+}
+
+function settleReviewNotSent(draftText, prior, job = null) {
+  // Retire only the exact active pre-prepare job (or an idle current draft when
+  // the interface premise is missing); keep draft and prior possible-send warning,
+  // restore editable controls and never retry/review automatically.
+  if (job !== null && external !== job) return false;
+  if (target.state.kind !== 'verified' || (external.busy === true && job === null)) return false;
+  const sources = stateSources(job || external);
+  external = {
+    text: draftText,
+    busy: false,
+    status: 'chat.turn_not_sent',
+    ...(sources.length ? { sources } : {}),
+  };
+  render();
+  return true;
 }
 
 async function reviewTurn() {
   const profile = target.state;
-  // Keep the selected/edited text, not the DOM textarea value: browsers normalize CR/CRLF
-  // line endings in a textarea for display, which must not silently rewrite an untouched summary.
-  const text = external.text;
-  if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
-  const job = external = { text, busy: true, status: 'chat.turn_wait' };
-  const same = () => job === external && target.state === profile;
+  // Keep the selected/edited draft, not the DOM textarea value: browsers normalize CR/CRLF
+  // line endings in a textarea for display, which must not silently rewrite an untouched draft.
+  const draftText = external.text;
+  if (profile.kind !== 'verified' || external.busy || !draftText?.trim() || !profile.displayUrl.startsWith('https://')) return;
+  syncByokTarget();
+  if (byokRounds.state.draft !== draftText) byokRounds.editDraft(draftText);
+  let snapshot = byokRounds.state.preview;
+  if (!byokRounds.isCurrentPreview(snapshot)) snapshot = null;
+  if (!snapshot) {
+    // Selecting a previous round (or editing its draft/target) needs an explicit fresh
+    // round preview before the host receives the single-send request. The no-history
+    // default keeps the existing one-click review flow.
+    if (byokRounds.state.includePrevious) {
+      // Keep the current input, hints and risk/status warnings in place; clear only a
+      // stale preview node and point to the existing explicit-preview action.
+      removeRoundPreview();
+      const guidance = $('#byok-round-guidance');
+      if (guidance) guidance.textContent = t('chat.round_preview');
+      return;
+    }
+    try { snapshot = byokRounds.previewRound(); } catch { render(); return; }
+  }
+  const text = snapshot.text;
+  const sources = stateSources(external);
+  const prior = hasPriorUncertain(external);
+  // INTERFACE PREMISE (evidence candidate; api.js candidate adds both wrappers,
+  // official host wiring pending):
+  //   api.byokTurnVersion() -> byok_get_turn_version -> instance-bound opaque string
+  //   api.prepareTurnConditional(keyRef, text, expectedVersionString) ->
+  //     byok_prepare_turn with field expectedVersion; ticket id only on version match.
+  // expectedVersion is for host turn-state CAS only and must not enter the HTTPS
+  // provider request envelope, text, messages, UI or logs. Missing wrappers fail closed
+  // here and never fall back to legacy unconditional api.prepareTurn.
+  if (typeof api.byokTurnVersion !== 'function' || typeof api.prepareTurnConditional !== 'function') {
+    settleReviewNotSent(draftText, prior);
+    return;
+  }
+  const job = external = {
+    text: draftText,
+    busy: true,
+    status: 'chat.turn_wait',
+    seq: ++reviewSeq,
+    ...(sources.length ? { sources } : {}),
+  };
+  const same = () => job === external && target.state === profile && byokRounds.isCurrentPreview(snapshot);
   render();
+  // Capture the textarea that is actually active after the busy render replaced
+  // the clicked node; the old pre-render node is detached and can never match.
+  const box = $('#byok-text');
   try {
-    const id = await api.prepareTurn(profile.keyRef, text);
+    const version = await api.byokTurnVersion();
+    if (job !== external || target.state !== profile || !byokRounds.isCurrentPreview(snapshot)) return;
+    // First await complete: recheck the active box/composition/snapshot before any prepare.
+    if (composing(null, box)) {
+      if (!box?.addEventListener) { settleReviewNotSent(draftText, prior, job); return; }
+      const settleAfterComposition = () => {
+        if (!same()) return;
+        settleReviewNotSent(draftText, prior, job);
+      };
+      box.addEventListener('compositionend', settleAfterComposition, { once: true });
+      return;
+    }
+    if (!box || $('#byok-text') !== box || !validTurnVersion(version)) {
+      settleReviewNotSent(draftText, prior, job);
+      return;
+    }
+    // Conditional prepare: expectedVersion is the opaque string read above, bound
+    // to this turn host instance; it stays out of text/HTTPS payloads and UI.
+    const id = await api.prepareTurnConditional(profile.keyRef, text, version);
     if (!same()) {
-      await api.cancelTurn(id);
+      // A late prepare for a retired intent cleans only its own ticket; it never
+      // waits on, cancels, or rewrites any newer intent or target.
+      void api.cancelTurn(id).catch(() => {});
       return;
     }
     job.id = id;
     // Only the host's native question can authorize the immutable snapshot.
-    const answer = await api.reviewTurn(id);
-    if (same()) external = { text: '', answer, status: 'chat.turn_reply' };
+    const reply = normalizeReplyResult(await api.reviewTurn(id));
+    if (!same()) return;
+    byokRounds.completeRound(snapshot, reply.answer, reply.truncated);
+    external = { text: '', answer: reply.answer, status: 'chat.turn_reply', ...(reply.truncated ? { truncated: true } : {}) };
   } catch (e) {
     if (!same()) return;
-    external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
+    const staleBeforeTicket = e?.raw === 'byok_stale' && job.id == null;
+    const remainingSources = job.sources ? job.sources.slice() : [];
+    const stillPrior = remainingSources.length > 0;
+    const status = e?.raw === 'byok_cancelled' ? (stillPrior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled')
       : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
       : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
-      : e?.raw === 'byok_stale' ? 'chat.turn_stale'
-      : job.id == null ? 'chat.turn_not_sent' : 'chat.turn_failed' };
+      : e?.raw === 'byok_stale' ? (staleBeforeTicket ? 'chat.turn_not_sent' : 'chat.turn_stale')
+      : job.id == null ? 'chat.turn_not_sent' : 'chat.turn_failed';
+    // STALE with no ticket is definite not-sent: no confirmation dialog opened and no
+    // POST was handed off. Reuse the existing not-sent copy; do not call every STALE a
+    // version conflict. STALE after a ticket keeps chat.turn_stale; priorPossibleSend
+    // warning remains separate; no automatic retry.
+    external = {
+      text: draftText, status,
+      ...(remainingSources.length ? { sources: remainingSources } : {}),
+    };
   }
   if (target.state === profile) render();
 }
 
+function turnStatusText(state) {
+  return [state.status ? t(state.status) : '', showPriorWarning(state) ? t(PRIOR_UNCERTAIN) : '']
+    .filter(Boolean).join(' ');
+}
+
+function findTurnStatus(root) {
+  if (!root || typeof root.querySelector !== 'function') return null;
+  const marked = root.querySelector('[data-byok-turn-status="turn"]');
+  if (marked) return marked;
+  const review = root.querySelector('#byok-review');
+  const sibling = review?.nextElementSibling;
+  if (sibling && sibling.tagName === 'P' && sibling.id === ''
+    && sibling.getAttribute?.('role') === 'status') {
+    sibling.setAttribute?.('data-byok-turn-status', 'turn');
+    return sibling;
+  }
+  return null;
+}
+
+function updateTurnStatusOnly() {
+  const text = turnStatusText(external);
+  const root = el();
+  if (!root || typeof root.querySelector !== 'function') return false;
+  let status = findTurnStatus(root);
+  if (status) {
+    status.textContent = text;
+    return true;
+  }
+  // Missing status: repair beside the existing review control inside this exact
+  // Chat root only; never query document-global nodes or rebuild active controls.
+  const review = root.querySelector('#byok-review');
+  const parent = review?.parentNode;
+  if (!review || !parent || typeof parent.insertBefore !== 'function') {
+    const active = document.activeElement;
+    if (!(active && el()?.contains?.(active))) render();
+    return false;
+  }
+  status = document.createElement('p');
+  status.setAttribute?.('role', 'status');
+  status.setAttribute?.('data-byok-turn-status', 'turn');
+  status.textContent = text;
+  parent.insertBefore(status, review.nextSibling || null);
+  return true;
+}
+
 function turnHtml(url) {
   if (!url.startsWith('https://')) return `<p>${t('chat.turn_https')}</p>`;
-  const { busy, status, answer } = external;
-  return `<label>${t('chat.turn_text')}
+  const { busy, status, answer, truncated } = external;
+  const prior = showPriorWarning(external);
+  const truncatedNote = truncated === true
+    ? `<p class="t-meta" role="status" id="byok-turn-truncated">${esc(t('chat.turn_truncated'))}</p>`
+    : '';
+  const rounds = byokRounds.state;
+  const previous = rounds.previousRound;
+  const pick = previous
+    ? `<label><input type="checkbox" id="byok-use-previous" ${rounds.includePrevious ? 'checked' : ''} ${busy ? 'disabled' : ''}> ${esc(t('chat.round_include_previous'))}</label>`
+    : '';
+  const preview = `<button type="button" class="btn btn-outline sm" id="byok-round-preview" ${busy || !rounds.canPreview ? 'disabled' : ''}>${t('chat.round_preview')}</button>`;
+  return `<label>${esc(t('chat.turn_text'))}
       <textarea class="input" id="byok-text" rows="6" autocomplete="off" spellcheck="false" ${busy ? 'readonly' : ''}></textarea>
     </label>
+    ${pick}
+    ${preview}
     <button type="button" class="btn btn-primary" id="byok-review">${t(busy ? 'chat.turn_stop' : 'chat.turn_review')}</button>
-    <p role="status">${status ? t(status) : ''}</p>
+    <p role="status" data-byok-turn-status="turn">${[status ? t(status) : '', prior ? t(PRIOR_UNCERTAIN) : ''].filter(Boolean).join(' ')}</p>
+    ${truncatedNote}
     ${answer == null ? '' : `<div class="msg assistant"><p>${esc(answer)}</p></div>`}`;
 }
 
 function renderPreview() {
+  syncByokTarget();
+  const renderTargetKey = byokTargetKey();
+  const renderExternal = external;
   const { kind, displayUrl, model } = target.state;
   const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
     repair: 'chat.target_repair', failed: 'chat.target_failed', unavailable: 'chat.target_failed',
@@ -451,6 +848,7 @@ function renderPreview() {
         ${kind === 'verified' ? `<div class="msg"><p><bdi>${esc(model)}</bdi></p><p dir="ltr">${esc(displayUrl)}/chat/completions</p></div>` : ''}
         <p role="status">${kind === 'verified' && !displayUrl.startsWith('https://') ? '' : t(label)}</p>
         ${kind === 'verified' ? turnHtml(displayUrl) : ''}
+        ${kind === 'verified' ? explainRounds() : ''}
         <div class="chips">
           <button class="btn btn-primary" data-action="chat-local">${t('chat.target_return')}</button>
           ${kind === 'checking' ? '' : `<button class="btn btn-outline" data-action="chat-byok">${t('chat.target_retry')}</button>`}
@@ -459,11 +857,75 @@ function renderPreview() {
     const box = $('#byok-text');
     if (box) {
       box.value = external.text;
-      box.addEventListener('input', () => {
-        if (external.busy) { void cancelTurn(); return; }
+      // Until this exact box, its draft owner and the verified target are all still current,
+      // events from an older redraw must not touch the shared draft or the new preview.
+      const live = () => target.state.kind === 'verified' && byokTargetKey() === renderTargetKey
+        && external === renderExternal && $('#byok-text') === box;
+      const syncDraft = () => {
+        if (!live()) return;
+        if (box.value === external.text) return;
         external.text = box.value;
+        if (cancelMarkOf(external)?.draft === true) delete external[CANCEL_MARK];
+        const had = !!byokRounds.state.preview;
+        const changed = byokRounds.editDraft(external.text);
+        // Only a committed text change invalidates the shown preview; keep focus/caret in the box.
+        if (had && changed) removeRoundPreview();
+        // Keep the current explicit-preview button's real disabled state in sync without replacing nodes.
+        const previewButton = $('#byok-round-preview');
+        if (previewButton) previewButton.disabled = external.busy || !byokRounds.state.canPreview;
+        const guidance = $('#byok-round-guidance');
+        if (guidance) guidance.textContent = '';
+      };
+      box.addEventListener('input', (e) => {
+        if (!live()) return;
+        if (external.busy) { void cancelTurn(); return; }
+        if (composing(e, box)) return;
+        syncDraft();
       });
-      $('#byok-review').addEventListener('click', external.busy ? cancelTurn : reviewTurn);
+      box.addEventListener('compositionend', () => {
+        if (!live()) return;
+        if (external.busy) return;
+        syncDraft();
+      });
+      const usePrevious = $('#byok-use-previous');
+      if (usePrevious) usePrevious.addEventListener('change', () => {
+        if (!live()) return;
+        const previous = byokRounds.state.previousRound;
+        if (composing(null, box)) {
+          const changed = usePrevious.checked && previous
+            ? byokRounds.setIncludePrevious(true, previous.id)
+            : byokRounds.setIncludePrevious(false);
+          if (changed) {
+            removeRoundPreview();
+            if (!byokRounds.state.includePrevious) $('#byok-round-truncated')?.remove();
+          }
+          const guidance = $('#byok-round-guidance');
+          if (guidance) guidance.textContent = '';
+          return;
+        }
+        if (usePrevious.checked && previous) {
+          byokRounds.setIncludePrevious(true, previous.id);
+          try { byokRounds.editDraft(external.text); byokRounds.previewRound(); } catch { /* empty draft */ }
+        } else {
+          byokRounds.setIncludePrevious(false);
+        }
+        renderPreview();
+      });
+      const roundPreview = $('#byok-round-preview');
+      if (roundPreview) roundPreview.addEventListener('click', () => {
+        if (!live() || external.busy || composing(null, box)) return;
+        try {
+          byokRounds.editDraft(external.text);
+          byokRounds.previewRound();
+        } catch { /* empty/invalid draft */ }
+        renderPreview();
+      });
+      $('#byok-review').addEventListener('click', () => {
+        if (!live()) return;
+        if (external.busy) return cancelTurn();
+        if (composing(null, box)) return;
+        return reviewTurn();
+      });
     }
   });
 }
@@ -478,6 +940,8 @@ export function render() {
   const badge = (enabled, pending = false) => `<span class="badge ${enabled ? 'sage' : 'mist'} plain">${pending ? '—' : enabled ? t('chat.available') : t('chat.unsupported')}</span>`;
   const old = $('#chat-list');
   const scroll = old && old.clientHeight && old.scrollHeight - old.scrollTop - old.clientHeight > 36 ? old.scrollTop : null;
+  const summaryResolved = summaryReplaceResolved();
+  const emptyRisk = summaryEmptyRisk();
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
     <div class="page-head">
@@ -495,7 +959,7 @@ export function render() {
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
       <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
-      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
+      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_prompt' : emptyRisk ? 'chat.summary_replace_empty_risk_prompt' : 'chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}${showPriorWarning(parked) ? `<p class="t-meta">${t(PRIOR_UNCERTAIN)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_cancel' : emptyRisk ? 'chat.summary_replace_empty_risk_cancel' : 'chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_confirm' : emptyRisk ? 'chat.summary_replace_empty_risk_confirm' : 'chat.summary_replace_confirm')}</button></div></div></div>` : ''}
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -530,6 +994,8 @@ export function render() {
 }
 
 export function update(what) {
+  const byokBox = $('#byok-text');
+  if (!local() && byokBox && composing(null, byokBox)) return;
   if (!local() && document.activeElement?.id === 'byok-text') return;
   if (!local() || what !== 'chat') return render();
   // streaming: patch the last message and stats, keep the composer and its focus alone
@@ -567,6 +1033,7 @@ export function clearChat() {
   destroy();
   dropParked();
   stopChat();
+  byokRounds.reset();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
   draft = '';
 }
@@ -864,11 +1331,22 @@ export async function summarize() {
   }
 }
 
-function summaryReplaceNeeded(text) {
-  return typeof parked?.text === 'string' && parked.text.length > 0 && parked.text !== text;
+function summaryEmptyRisk() {
+  return typeof parked?.text === 'string' && parked.text === '' &&
+    (hasPriorUncertain(parked) || parked.tokenWarning === true);
 }
 
-async function previewSummary(text) {
+function summaryReplaceResolved() {
+  return !!summaryReplace?.target &&
+    (parked === null || (parked === summaryReplace.riskDraft && !summaryEmptyRisk()));
+}
+
+function summaryReplaceNeeded(text) {
+  return typeof parked?.text === 'string' && parked.text !== text &&
+    (parked.text.length > 0 || hasPriorUncertain(parked) || parked.tokenWarning === true);
+}
+
+async function previewSummary(text, expectedTarget = null) {
   const draft = parked;
   const revision = parkedEpoch;
   if (draft) summaryProtected = draft;
@@ -882,13 +1360,19 @@ async function previewSummary(text) {
   if (summaryCheck === job) summaryCheck = null;
   if (external !== cleared) return;
   if (target.state.kind === 'verified') {
-    if (draft && !sameParked(target.state, draft)) {
+    const targetOwner = expectedTarget || draft;
+    if (targetOwner && !sameParked(target.state, targetOwner)) {
       if (parkedEpoch === revision) dropParked();
       else if (summaryProtected === draft) summaryProtected = null;
     } else {
       external.text = text;
-      if (draft && draft.text === text && draft.status) external.status = draft.status;
-      if (parkedEpoch === revision) dropParked();
+      byokRounds.editDraft(text);
+      if (draft && draft.text === text) {
+        if (draft.status) external.status = draft.status;
+        if (draft.sources) external.sources = draft.sources.slice();
+        if (draft.tokenWarning === true) external.tokenWarning = true;
+      }
+      if (parkedEpoch === revision) dropParked(false, true);
       else if (summaryProtected === draft) summaryProtected = null;
     }
   }
@@ -902,12 +1386,20 @@ export const actions = {
     // A verified recheck or a return from navigation requires the same keyRef, URL and model
     // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
     let draft = null;
-    if (target.state.kind === 'verified' && !external.busy) {
-      draft = external.text ? {
-        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-        status: cautionStatus(external.status),
+    const before = external;
+    if (target.state.kind === 'verified') {
+      const inheritedDraftMark = cancelMarkOf(before)?.draft === true ? cancelMarkOf(before) : null;
+      const beforeRisk = (before.sources && before.sources.length > 0) ||
+        cautionStatus(before.status) !== null || before.tokenWarning === true ||
+        (before.busy && before.id);
+      draft = (before.text || beforeRisk) ? {
+        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
+        status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
+        ...(before.sources && before.sources.length ? { sources: before.sources.slice() } : {}),
+        ...(!before.busy && before.tokenWarning === true ? { tokenWarning: true } : {}),
       } : null;
       parked = draft;
+      if (parked && inheritedDraftMark) attachCancelMark(parked, inheritedDraftMark);
       parkedEpoch++;
     } else if (local() || target.state.kind === 'unavailable' || (parked && summaryProtected === parked)) {
       draft = parked;
@@ -915,8 +1407,14 @@ export const actions = {
       dropParked();
     }
     const revision = parkedEpoch;
-    forgetTurn();
+    const canceling = forgetTurn();
     const cleared = external;
+    if (canceling && draft && before.busy && before.id) {
+      const draftMark = reuseDraftCancelMark(draft);
+      // Update the parked draft only if that exact recheck intent is still current;
+      // never wait for the old cancel receipt before restoring the draft/actions.
+      void canceling.then(cancelDraftReceipt(draftMark)).catch(ignoreCancelError);
+    }
     const pending = target.preview();
     render();
     await pending;
@@ -924,9 +1422,20 @@ export const actions = {
     if (parkedEpoch === revision) {
       if (sameParked(target.state, draft)) {
         external.text = draft.text;
+        byokRounds.editDraft(external.text);
         if (draft.status) external.status = draft.status;
-        dropParked();
+        if (draft.sources && draft.sources.length) external.sources = draft.sources.slice();
+        if (draft.tokenWarning === true) external.tokenWarning = true;
+        attachCancelMark(external, reuseDraftCancelMark(draft));
+        // This branch consumed the parked stash into external; keep those just-transferred
+        // sources/tokenWarning. Default dropParked remains the real clear on leave/switch/config/clear.
+        dropParked(false, true);
       } else if (target.state.kind === 'verified') {
+        // No parked draft survived to this target (including an explicit return to
+        // local chat). Keep byokRounds.draft in step with the visible external draft
+        // so canPreview/preview button cannot stay enabled for an empty textarea,
+        // while the same-target parked-draft branch above still preserves drafts.
+        byokRounds.editDraft(external.text);
         dropParked();
       } else if (target.state.kind !== 'unavailable' && !(draft && summaryProtected === draft)) {
         dropParked();
@@ -940,7 +1449,13 @@ export const actions = {
     const m = S.chat.messages[i];
     if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
     if (summaryReplaceNeeded(m.content)) {
-      summaryReplace = { index: i, content: m.content };
+      const emptyTarget = summaryEmptyRisk()
+        ? { keyRef: parked.keyRef, baseUrl: parked.baseUrl, model: parked.model }
+        : null;
+      summaryReplace = {
+        index: i, content: m.content, target: emptyTarget,
+        riskDraft: emptyTarget ? parked : null,
+      };
       render();
       return;
     }
@@ -959,6 +1474,13 @@ export const actions = {
     if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') { render(); return; }
     const m = S.chat.messages[choice.index];
     if (!m || m.role !== 'system' || m.content !== choice.content) { render(); return; }
+    if (choice.target) {
+      if (parked !== null && parked !== choice.riskDraft) { render(); return; }
+      const resolved = parked === null || !summaryEmptyRisk();
+      if (!summaryReplaceNeeded(m.content) && !resolved) { render(); return; }
+      await previewSummary(m.content, choice.target);
+      return;
+    }
     if (!summaryReplaceNeeded(m.content)) { render(); return; }
     await previewSummary(m.content);
   },

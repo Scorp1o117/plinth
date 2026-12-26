@@ -227,6 +227,10 @@ mod tests;
 pub struct Draft {
     key_ref: String,
     text: String,
+    // Required by the guarded prepare path; absent old calls deserialize as None
+    // and are rejected with byok_stale before any state change (no fallback).
+    #[serde(default)]
+    expected_version: Option<String>,
 }
 
 #[derive(Deserialize)]

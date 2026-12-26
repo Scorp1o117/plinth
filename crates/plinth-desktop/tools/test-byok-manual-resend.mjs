@@ -46,6 +46,7 @@ globalThis.window.__TAURI__ = {
     invoke: async (cmd, args) => {
       const req = args?.req;
       calls.push([cmd, req === undefined ? undefined : structuredClone(req)]);
+      if (cmd === 'byok_get_turn_version') assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
       return handler(cmd, req);
     },
   },
@@ -127,9 +128,22 @@ test('manual resend after an uncertain stop edits, re-previews, confirms with a 
     const prepared = [];
     const reviews = [];
     const cancels = [];
+    let versionSeq = 0;
+    let lastVersion = null;
+    const usedVersions = new Set();
     handler = async (cmd, req) => {
       if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+      if (cmd === 'byok_get_turn_version') {
+        assert.equal(req, undefined, 'version read carries no request fields');
+        versionSeq += 1;
+        lastVersion = `opaque-version-${versionSeq}`;
+        return lastVersion;
+      }
       if (cmd === 'byok_prepare_turn') {
+        assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request carries exact keyRef, text, expectedVersion fields');
+        assert.equal(req.expectedVersion, lastVersion, 'prepare must use the immediately preceding per-transaction version');
+        assert.equal(usedVersions.has(req.expectedVersion), false, 'opaque version is single-use per transaction');
+        usedVersions.add(req.expectedVersion);
         prepared.push(req);
         return prepared.length === 1 ? 'ticket-old' : 'ticket-new';
       }
@@ -151,7 +165,7 @@ test('manual resend after an uncertain stop edits, re-previews, confirms with a 
       active.box.dispatchEvent(new Event('input'));
       active.button.click();
       await flush();
-      assert.deepEqual(prepared, [{ keyRef: profile.keyRef, text: originalText }]);
+      assert.deepEqual(prepared, [{ keyRef: profile.keyRef, text: originalText, expectedVersion: 'opaque-version-1' }]);
       assert.deepEqual(reviews, ['ticket-old']);
       assert.deepEqual(cancels, []);
       assert.equal(active.html.includes(en['chat.turn_wait']), true);
@@ -184,14 +198,15 @@ test('manual resend after an uncertain stop edits, re-previews, confirms with a 
       active.button.click();
       await flush();
       assert.deepEqual(prepared, [
-        { keyRef: profile.keyRef, text: originalText },
-        { keyRef: profile.keyRef, text: editedText },
+        { keyRef: profile.keyRef, text: originalText, expectedVersion: 'opaque-version-1' },
+        { keyRef: profile.keyRef, text: editedText, expectedVersion: 'opaque-version-2' },
       ]);
       assert.deepEqual(reviews, ['ticket-old', 'ticket-new']);
       assert.notEqual(reviews[1], reviews[0], 'old ticket is never reused');
       assert.deepEqual(cancels, ['ticket-old']);
       assert.deepEqual(calls.slice(beforeNewTurn), [
-        ['byok_prepare_turn', { keyRef: profile.keyRef, text: editedText }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: profile.keyRef, text: editedText, expectedVersion: 'opaque-version-2' }],
         ['byok_review_turn', { id: 'ticket-new' }],
       ]);
 
@@ -211,8 +226,8 @@ test('manual resend after an uncertain stop edits, re-previews, confirms with a 
       assert.equal(active.html.includes('OLD-LATE-REPLY'), false);
       assert.equal(active.box.value, '');
       assert.deepEqual(prepared, [
-        { keyRef: profile.keyRef, text: originalText },
-        { keyRef: profile.keyRef, text: editedText },
+        { keyRef: profile.keyRef, text: originalText, expectedVersion: 'opaque-version-1' },
+        { keyRef: profile.keyRef, text: editedText, expectedVersion: 'opaque-version-2' },
       ]);
       assert.deepEqual(reviews, ['ticket-old', 'ticket-new']);
       assert.deepEqual(cancels, ['ticket-old']);

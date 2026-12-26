@@ -175,12 +175,15 @@ jobs:
               'real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_summary_reaches_private_tls_body_once',
               'real::byok::turn::https::wire_tls::controlled_tls_failures_count_connections_posts_and_never_retry',
+              'real::byok::turn::https::wire_tls::confirmed_post_307_reports_fixed_failure_once_without_follow_or_body_replay',
+              'real::byok::turn::https::wire_tls::three_confirmed_rounds_fixed_vector_use_actual_reqwest_loopback_once_per_post',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reuses_ticket',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_post',
               'real::byok::turn::https::wire_tls::selected_previous_round_fixed_vector_display_and_single_json_post_body_match',
               'real::byok::turn::https::wire_tls::round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_ticket_exact_bytes',
+              'real::byok::turn::https::wire_tls::post_handoff_cancel_delayed_first_response_then_explicit_reconfirm_sends_only_new_post',
               'real::byok::turn::confirmation::tests::prewritten_previous_qa_confirmation_matches_utf16_units',
               'real::byok::turn::confirmation::tests::prewritten_cleared_selection_confirmation_matches_utf16_units',
               'real::byok::turn::confirmation::tests::prewritten_cancel_old_confirmation_matches_utf16_units',
@@ -203,15 +206,176 @@ jobs:
               'completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works',
               'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
               'round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket',
+              'fixed_vector_memory_confirmation_and_request_wire_match',
+              'cfg_test_host_prepare_and_cancel_without_real_store_network_or_presenter',
+              'cfg_test_command_envelope_adapter_prepare_cancel_and_stale',
+              'slot_version_conflict_once_has_zero_acceptance_generation_review_and_send',
+              'slot_version_transitions_failure_config_take_finish_cancel_expire_close_destroy_overflow',
+              'timing_cancel_during_confirmation_completes_before_post_once_without_send',
+              'timing_target_change_during_confirmation_fails_before_post_once',
+              'timing_target_change_after_first_poll_keeps_old_confirmed_bytes',
+              'cfg_draft_expected_version_camel_case_reaches_guarded_prepare',
+              'cfg_explicit_root_hostturns_round2_edit_reconfirm_and_cancel_zero_post',
+              'late_handed_finish_preserves_new_confirmation_or_completed_decline',
+              'nul_reply_is_rejected_after_handoff_and_later_turns_still_work',
             ].map(name => 'real::byok::turn::tests::' + name))
-          const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-          console.log(output)
-          const lines = new Set(output.split(/\r?\n/))
-          for (const name of tests) {
-            if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          const isolated = 'real::byok::turn::tests::cfg_explicit_root_post_handoff_cancel_late_same_text_fresh_ticket_and_bounded_quiet'
+          const flags = ['--exact', '--format', 'pretty', '--color', 'never']
+          const { spawn } = require('node:child_process')
+          const { performance } = require('node:perf_hooks')
+          const fs = require('node:fs')
+          const path = require('node:path')
+          const cwd = path.resolve('crates/plinth-desktop')
+          const pkg = 'plinth-desktop'
+          const lib = 'plinth_desktop_lib'
+          const canonical = p => fs.realpathSync.native(p).toLowerCase()
+          const sameSet = (a, b) => Array.isArray(a) && a.length === b.length &&
+            new Set(a).size === b.length && b.every(x => a.includes(x))
+          function stop(code) {
+            // A failed kill or an inherited pipe must never keep this step waiting.
+            try { fs.writeSync(2, 'BYOK_' + code + '\n') } finally { process.exit(1) }
           }
+          function cargo(args) {
+            return execFileSync('cargo', args, {
+              encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 32 * 1024 * 1024
+            })
+          }
+          function verify(lines, names) {
+            const rows = lines.map(s => s.trim()).filter(Boolean)
+            if (rows.length !== names.length + 2 || rows[0] !== 'running ' + names.length +
+                (names.length === 1 ? ' test' : ' tests')) stop('RUN_COUNT')
+            if (!sameSet(rows.slice(1, -1), names.map(n => 'test ' + n + ' ... ok')))
+              stop('EXACT_PASS')
+            const footer = /^test result: ok\. (\d+) passed; 0 failed; 0 ignored; 0 measured; (0|[1-9]\d*) filtered out; finished in \d+(?:\.\d+)?s$/.exec(rows.at(-1))
+            if (!footer || footer[1] !== String(names.length) || !Number.isSafeInteger(Number(footer[2]) + names.length))
+              stop('FOOTER')
+            return Number(footer[2])
+          }
+          function sharedHarness() {
+            if (tests.length !== 62 || new Set(tests).size !== 62 || tests.includes(isolated))
+              stop('SELECTION')
+            // Metadata does not compile. Bind the package ID and library shape to this checkout.
+            const meta = JSON.parse(cargo(['metadata', '--format-version=1', '--no-deps', '--locked', '--offline']))
+            const packages = meta.packages.filter(p => p.name === pkg && meta.workspace_members.includes(p.id))
+            if (packages.length !== 1 || canonical(packages[0].manifest_path) !== canonical(path.join(cwd, 'Cargo.toml')))
+              stop('PACKAGE')
+            const owner = packages[0]
+            const targets = owner.targets.filter(t => t.name === lib && t.test === true)
+            const kinds = ['staticlib', 'cdylib', 'rlib']
+            if (targets.length !== 1 || !sameSet(targets[0].kind, kinds) ||
+                !sameSet(targets[0].crate_types, kinds) ||
+                canonical(targets[0].src_path) !== canonical(path.join(cwd, 'src/lib.rs')))
+              stop('LIB_TARGET')
+
+            // One Cargo test invocation builds and runs the shared 62 exact tests, and identifies the harness.
+            const lines = cargo(['test', '--locked', '--offline', '-p', pkg, '--lib',
+              '--message-format=json', '--', ...flags, ...tests]).split(/\r?\n/)
+            const records = []
+            for (const [index, line] of lines.entries()) {
+              if (line.trimStart().startsWith('{')) records.push({ index, data: JSON.parse(line) })
+            }
+            const builds = records.filter(r => r.data.reason === 'build-finished')
+            if (builds.length !== 1 || builds[0].data.success !== true) stop('BUILD_RECORD')
+            const end = builds[0].index
+            const artifacts = records.filter(r => r.data.reason === 'compiler-artifact' &&
+              r.data.profile?.test === true && r.data.executable != null)
+            if (artifacts.length !== 1 || artifacts[0].index >= end) stop('ARTIFACT_COUNT')
+            const a = artifacts[0].data
+            if (a.package_id !== owner.id || canonical(a.manifest_path) !== canonical(owner.manifest_path) ||
+                a.target.name !== lib || a.target.test !== true || !sameSet(a.target.kind, kinds) ||
+                !sameSet(a.target.crate_types, kinds) || canonical(a.target.src_path) !== canonical(targets[0].src_path))
+              stop('ARTIFACT_OWNER')
+            if (!path.isAbsolute(a.executable) || !fs.statSync(a.executable).isFile()) stop('EXECUTABLE')
+            const binary = fs.realpathSync.native(a.executable)
+            const relative = path.relative(canonical(meta.target_directory), binary.toLowerCase())
+            if (path.isAbsolute(relative) || relative.split(path.sep).includes('..') ||
+                !/^plinth_desktop_lib-[a-f0-9]+\.exe$/i.test(path.basename(binary)) ||
+                !a.filenames.some(f => canonical(f) === binary.toLowerCase())) stop('ARTIFACT_PATH')
+            const filtered = verify(lines.slice(end + 1), tests)
+            console.log('BYOK shared exact passes: 62')
+            // Same libtest universe: going from 62 selected to one filters out 61 more.
+            return { binary, expectedFiltered: filtered + tests.length - 1 }
+          }
+
+          function runIsolated({ binary, expectedFiltered }) {
+            // The 40-minute job bound covers the whole job. This direct child gets 60s,
+            // then at most 5s for exit acknowledgement and stdio closure.
+            const deadline = performance.now() + 60000
+            let child
+            try {
+              child = spawn(binary, [...flags, '--include-ignored', isolated], {
+                cwd, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore']
+              })
+            } catch { stop('SPAWN_THROW') }
+            let failure = null
+            let exited = false
+            let closed = false
+            let ended = false
+            let exitCode, exitSignal, closeCode, closeSignal
+            let reapTimer, reapDeadline
+            let output = ''
+            const timer = setTimeout(() => fail('TIMEOUT'), Math.max(1, Math.ceil(deadline - performance.now())))
+            function boundCleanup() {
+              if (reapTimer !== undefined) return
+              reapDeadline = Math.min(performance.now(), deadline) + 5000
+              reapTimer = setTimeout(unconfirmed, Math.max(1, Math.ceil(reapDeadline - performance.now())))
+            }
+            function unconfirmed() {
+              if (!exited) stop((failure || 'CHILD') + '_EXIT_UNCONFIRMED')
+              stop((failure || 'CHILD') + '_CLEANUP_DEADLINE')
+            }
+            function fail(reason) {
+              if (failure) return
+              failure = reason
+              boundCleanup()
+              if (!exited && child.pid) {
+                try {
+                  if (!child.kill('SIGKILL')) failure = reason + '_KILL_REJECTED'
+                } catch { failure = reason + '_KILL_ERROR' }
+              }
+            }
+            function settle() {
+              if (!exited || !closed) return
+              if (performance.now() >= reapDeadline) unconfirmed()
+              clearTimeout(timer)
+              clearTimeout(reapTimer)
+              if (failure) stop(failure + '_EXIT_CONFIRMED')
+              if (!ended || exitCode !== 0 || closeCode !== 0 || exitSignal !== null || closeSignal !== null)
+                stop('CHILD_RESULT')
+              if (verify(output.split(/\r?\n/), [isolated]) !== expectedFiltered) stop('FILTERED_COUNT')
+              console.log('test ' + isolated + ' ... ok')
+            }
+            child.on('error', () => {
+              if (!child.pid) stop('SPAWN_ERROR')
+              fail('CHILD_ERROR')
+            })
+            child.once('exit', (code, signal) => {
+              exited = true
+              exitCode = code
+              exitSignal = signal
+              if (performance.now() >= deadline) fail('TIMEOUT')
+              clearTimeout(timer)
+              boundCleanup()
+              settle()
+            })
+            child.once('close', (code, signal) => {
+              closed = true
+              closeCode = code
+              closeSignal = signal
+              if (!exited) fail('CLOSE_WITHOUT_EXIT')
+              settle()
+            })
+            if (!child.stdout) return fail('NO_STDOUT')
+            child.stdout.on('error', () => fail('STDOUT_ERROR'))
+            child.stdout.once('end', () => { ended = true })
+            child.stdout.setEncoding('utf8')
+            child.stdout.on('data', chunk => {
+              if (failure) return
+              if (output.length + chunk.length > 65536) return fail('OUTPUT_LIMIT')
+              output += chunk
+            })
+          }
+          try { runIsolated(sharedHarness()) } catch { stop('HARNESS_SETUP') }
 
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without

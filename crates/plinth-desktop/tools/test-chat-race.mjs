@@ -62,7 +62,9 @@ let chatBehavior = null; // (messages) => id | throws; set per test
 globalThis.window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
-      calls.push([cmd, args?.req]);
+      // P2: record a synchronous deep copy at the bridge entry, so a later in-place mutation of a page
+      // object can never rewrite what the bridge actually received.
+      calls.push([cmd, args?.req === undefined ? undefined : JSON.parse(JSON.stringify(args.req))]);
       if (cmd === 'chat_send') return chatBehavior(args.req.messages);
       if (cmd === 'chat_cancel') return undefined;
       if (cmd === 'settings_get') return {};
@@ -96,6 +98,31 @@ function reset() {
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [] };
   S.instance = { state: 'running' };
   calls.length = 0;
+  opaqueVersionSeq = 0;
+  lastOpaqueVersion = null;
+  usedOpaqueVersions.clear();
+}
+let opaqueVersionSeq = 0;
+let lastOpaqueVersion = null;
+const usedOpaqueVersions = new Set();
+function nextOpaqueVersion(args) {
+  assert.deepEqual(args, {}, 'byok_get_turn_version must carry no request fields');
+  opaqueVersionSeq += 1;
+  lastOpaqueVersion = `opaque-version-${opaqueVersionSeq}`;
+  return lastOpaqueVersion;
+}
+function checkConditionalPrepare(args) {
+  const req = args?.req;
+  assert.deepEqual(Object.keys(req || {}).sort(), ['expectedVersion', 'keyRef', 'text'],
+    'conditional prepare request has exact keyRef/text/expectedVersion fields');
+  assert.equal(typeof req.expectedVersion, 'string');
+  assert.equal(req.expectedVersion, lastOpaqueVersion, 'prepare must use the immediately preceding per-transaction version');
+  assert.equal(usedOpaqueVersions.has(req.expectedVersion), false, 'each transaction uses an independent single-use version');
+  usedOpaqueVersions.add(req.expectedVersion);
+  return req;
+}
+function checkReviewEnvelope(args) {
+  assert.deepEqual(Object.keys(args?.req || {}), ['id'], 'review request remains exactly ticket id');
 }
 
 test('an early terminal error released busy and is not lost when it beats the id', async () => {
@@ -530,8 +557,9 @@ test('navigation keeps an unsent BYOK draft only for the same profile in this wi
     seen.push([cmd, args.req]);
     if (cmd === 'byok_get') return saved;
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return handed;
     throw new Error('unexpected bridge call');
   };
@@ -679,8 +707,9 @@ function byokTurnFixture() {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get') return saved();
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return cancel();
     throw new Error(`unexpected bridge call ${cmd}`);
   };
@@ -850,6 +879,7 @@ test('BYOK possibly-sent text keeps its warning across navigation and is never a
     assert.equal(f.html.includes('late edit answer'), false);
   } finally {
     chat.destroy();
+    chat.clearChat();
     f.restore();
   }
 });
@@ -1241,8 +1271,9 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     seen.push([cmd, args.req]);
     if (cmd === 'byok_get') return profile;
     if (cmd === 'byok_check_target') return check();
-    if (cmd === 'byok_prepare_turn') return prepare();
-    if (cmd === 'byok_review_turn') return review();
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return prepare(); }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return review(); }
     if (cmd === 'byok_cancel_turn') return handed;
     throw new Error('unexpected bridge call');
   };
@@ -1264,12 +1295,14 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     prepare = () => new Promise(resolve => { release = resolve; });
     type('cancel first');
     button.click();
+    await settle();
     box.dispatchEvent(new Event('input'));
     release('edited');
     await settle();
     assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'edited' }]);
     type('cancel first');
     button.click();
+    await settle();
     button.click();
     release('old');
     await settle();
@@ -1281,8 +1314,10 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     type(text);
     button.click();
     await settle();
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: 'ref', text }], ['byok_review_turn', { id: 'ticket' }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: 'ref', text, expectedVersion: 'opaque-version-3' }],
+      ['byok_review_turn', { id: 'ticket' }],
     ]);
     assert.match(html, /&lt;reply&gt;/);
     assert.equal(box.value, '');
@@ -1317,7 +1352,7 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     release('retired answer');
     await settle();
     assert.doesNotMatch(html, /retired answer/);
-    assert.equal(box.value, '');
+    assert.equal(box.value, 'in progress');
 
     const rechecks = seen.length;
     for (const change of [{ keyRef: 'rotated' }, { model: 'other' }, { baseUrl: 'https://other.invalid' }]) {
@@ -1382,11 +1417,14 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
     if (cmd === 'byok_prepare_turn') {
+      checkConditionalPrepare(args);
       if (failAt === 'prepare') throw 'byok_caller_unverified';
       return 'ticket-unverified';
     }
     if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
       if (failAt === 'review') throw 'byok_caller_unverified';
       return 'unreviewed-reply';
     }
@@ -1414,6 +1452,7 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
         failAt = stage;
         type(draft);
         const before = seen.length;
+        const versionNumber = opaqueVersionSeq + 1;
         button.click();
         await settle();
         await settle();
@@ -1423,7 +1462,12 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
         assert.equal(html.includes((lang === 'en' ? en : zh)['chat.turn_failed']), false, `${lang}/${stage}: must not use the generic failure text`);
         assert.equal(box.value, draft, `${lang}/${stage}: BYOK draft must remain`);
         assert.equal(chat.draftText(), localDraft, `${lang}/${stage}: local draft must remain`);
-        assert.deepEqual(seen.slice(before)[0], ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft }]);
+        const expectedSlice = [
+          ['byok_get_turn_version', undefined],
+          ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft, expectedVersion: `opaque-version-${versionNumber}` }],
+          ...(stage === 'review' ? [['byok_review_turn', { id: 'ticket-unverified' }]] : []),
+        ];
+        assert.deepEqual(seen.slice(before), expectedSlice);
         assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
         assert.equal(seen.some(([cmd]) => cmd === 'byok_cancel_turn'), false);
         if (stage === 'prepare') assert.equal(seen.slice(before).some(([cmd]) => cmd === 'byok_review_turn'), false);
@@ -1461,8 +1505,10 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
   document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
   window.__TAURI__.core.invoke = async (cmd, args) => {
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') { prepareSeq++; seen.push([cmd, args?.req]); return `ticket-${prepareSeq}`; }
+    if (cmd === 'byok_get_turn_version') { seen.push([cmd, args?.req]); return nextOpaqueVersion(args); }
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); prepareSeq++; seen.push([cmd, args?.req]); return `ticket-${prepareSeq}`; }
     if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
       reviewSeq++; seen.push([cmd, args?.req]);
       // The host maps an unavailable or timed-out send after native confirmation to byok_after_handoff.
       if (reviewSeq === 1) throw 'byok_after_handoff';
@@ -1481,6 +1527,7 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
   try {
     for (const lang of ['en', 'zh-CN']) {
       prepareSeq = 0; reviewSeq = 0;
+      opaqueVersionSeq = 0; lastOpaqueVersion = null; usedOpaqueVersions.clear();
       chat.destroy();
       i18n.setLanguage(lang);
       S.chat = {
@@ -1501,7 +1548,8 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       button.click();
       await settle(); await settle();
       assert.deepEqual(seen, [
-        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: draft }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: draft, expectedVersion: 'opaque-version-1' }],
         ['byok_review_turn', { id: 'ticket-1' }],
       ], `${lang}: one confirmed attempt only`);
       assert.equal(html.includes(warning), true, `${lang}: uncertain-outcome warning shown`);
@@ -1510,7 +1558,7 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       assert.equal(box.value, draft, `${lang}: draft remains`);
       assert.doesNotMatch(html, /id="byok-text"[^>]*readonly/, `${lang}: failed textarea is editable`);
       assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched`);
-      assert.equal(seen.length, 2, `${lang}: neither automatic resend nor automatic retry`);
+      assert.equal(seen.length, 3, `${lang}: neither automatic resend nor automatic retry`);
       assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
       const edited = draft + ' edited after failure';
       type(edited);
@@ -1520,11 +1568,15 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       await settle(); await settle();
       const retry = seen.slice(beforeRetry);
       assert.deepEqual(retry, [
-        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: edited }],
+        ['byok_get_turn_version', undefined],
+        ['byok_prepare_turn', { keyRef: 'ref-post-confirm', text: edited, expectedVersion: 'opaque-version-2' }],
         ['byok_review_turn', { id: 'ticket-2' }],
       ], `${lang}: retry needs an explicit click and a fresh confirmation ticket`);
-      assert.notEqual(retry[1][1].id, 'ticket-1');
-      assert.equal(html.includes(catalog['chat.turn_cancelled']), true, `${lang}: cancelling the fresh confirmation sends nothing`);
+      const retryReviews = retry.filter(([cmd]) => cmd === 'byok_review_turn');
+      assert.equal(retryReviews.length, 1);
+      assert.notEqual(retryReviews[0][1].id, 'ticket-1');
+      assert.equal(html.includes(catalog['chat.byok_cancelled_after_uncertain']), true, `${lang}: cancelling the fresh confirmation sends nothing this attempt; scoped reminder shown`);
+      assert.equal(html.includes(catalog['chat.turn_cancelled']), false, `${lang}: ordinary first-cancel copy must not claim nothing was sent`);
       assert.equal(html.includes(catalog['chat.turn_reply']), false);
       assert.equal(box.value, edited, `${lang}: edited draft survives cancelled retry confirmation`);
       assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, `${lang}: exactly two explicit review requests`);
@@ -1559,8 +1611,9 @@ test('summary BYOK preview carries only the chosen editable summary and never se
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary';
-    if (cmd === 'byok_review_turn') return 'summary reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-summary'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'summary reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1598,8 +1651,9 @@ test('summary BYOK preview carries only the chosen editable summary and never se
     button.click();
     await settle();
     await settle();
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: 'ref-summary', text: summary + ' edited' }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: 'ref-summary', text: summary + ' edited', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-summary' }],
     ]);
     assert.match(html, /summary reply/);
@@ -1635,8 +1689,12 @@ test('summary BYOK preview cancels on return and ignores a late reply', async ()
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-cancel';
-    if (cmd === 'byok_review_turn') return new Promise(resolve => { releaseReview = resolve; });
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-cancel'; }
+    if (cmd === 'byok_review_turn') {
+      checkReviewEnvelope(args);
+      return new Promise(resolve => { releaseReview = resolve; });
+    }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1704,8 +1762,9 @@ test('a selected local summary keeps CR/LF bytes through the editable BYOK previ
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary-bytes';
-    if (cmd === 'byok_review_turn') return 'summary-bytes reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-summary-bytes'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'summary-bytes reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -1730,8 +1789,9 @@ test('a selected local summary keeps CR/LF bytes through the editable BYOK previ
     assert.equal(prepare[1].keyRef, profile.keyRef);
     assert.equal(prepare[1].text, summary, 'untouched local summary must reach confirmation byte-for-byte');
     assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(summary, 'utf8')), true);
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary, expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-summary-bytes' }],
     ]);
     assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
@@ -1849,8 +1909,9 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SUMMARY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
     assert.equal(reviews, 1);
@@ -1870,7 +1931,8 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     await f.settle();
     await f.settle();
     assert.deepEqual(f.seen.slice(beforeFresh), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  EDITED-SUMMARY  ' }],
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  EDITED-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2);
@@ -1915,8 +1977,9 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: oldProfile.keyRef, text: '  OLD-TARGET-ONLY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: oldProfile.keyRef, text: '  OLD-TARGET-ONLY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
 
@@ -1941,8 +2004,9 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: newProfile.keyRef, text: '  OLD-TARGET-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: newProfile.keyRef, text: '  OLD-TARGET-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     releaseOldReview('OLD-TARGET-LATE-REPLY');
@@ -1991,8 +2055,9 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SESSION-ONLY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  OLD-SESSION-ONLY  ', expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-1' }],
     ]);
 
@@ -2016,8 +2081,9 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     f.button.click();
     await f.settle();
     await f.settle();
-    assert.deepEqual(f.seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  NEW-SESSION-SUMMARY  ' }],
+    assert.deepEqual(f.seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: f.profile.keyRef, text: '  NEW-SESSION-SUMMARY  ', expectedVersion: 'opaque-version-2' }],
       ['byok_review_turn', { id: 'ticket-2' }],
     ]);
     releaseOldReview('OLD-SESSION-LATE-REPLY');
@@ -2068,8 +2134,9 @@ test('actively edited summary reaches confirmation as the visible textarea text 
   window.__TAURI__.core.invoke = async (cmd, args) => {
     seen.push([cmd, args?.req]);
     if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-edit-bytes';
-    if (cmd === 'byok_review_turn') return 'edit-bytes reply';
+    if (cmd === 'byok_get_turn_version') return nextOpaqueVersion(args);
+    if (cmd === 'byok_prepare_turn') { checkConditionalPrepare(args); return 'ticket-edit-bytes'; }
+    if (cmd === 'byok_review_turn') { checkReviewEnvelope(args); return 'edit-bytes reply'; }
     if (cmd === 'byok_cancel_turn') return false;
     return invoke(cmd, args);
   };
@@ -2110,8 +2177,9 @@ test('actively edited summary reaches confirmation as the visible textarea text 
     assert.equal(prepare[1].text.includes('\u00e4'), false);
     assert.equal(prepare[1].text.includes('𠮷'), true, 'non-BMP CJK preserved');
     assert.equal(prepare[1].text.includes('😼'), true, 'non-BMP emoji preserved');
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited }],
+    assert.deepEqual(seen.slice(-3), [
+      ['byok_get_turn_version', undefined],
+      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited, expectedVersion: 'opaque-version-1' }],
       ['byok_review_turn', { id: 'ticket-edit-bytes' }],
     ]);
     assert.match(html, /edit-bytes reply/);
@@ -2265,4 +2333,1030 @@ test('cancelling a summary before chat_send returns its id preserves the edited 
     clearChat();
     chat.destroy();
   }
+});
+
+// --- Synthetic refused-send recovery regression (independent append-only net increment) ---
+const planR34Settle = () => new Promise(resolve => setImmediate(resolve));
+
+async function planR34WaitFor(check, label, maxTurns = 120) {
+  for (let i = 0; i < maxTurns; i++) {
+    if (check()) return;
+    await planR34Settle();
+  }
+  assert.fail(`bounded wait timed out: ${label}`);
+}
+
+let planR34FreshChatCache = null;
+async function planR34FreshChat() {
+  if (!planR34FreshChatCache) {
+    const url = pathToFileURL(path.join(dir, 'screens/chat.js')).href + `?plan-r34-recovery=${Date.now()}`;
+    planR34FreshChatCache = await import(url);
+  }
+  return planR34FreshChatCache;
+}
+
+function planR34DecodeHtml(value) {
+  return String(value || '')
+    .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+
+function planR34ParseInputNode(html) {
+  const found = String(html || '').match(/<textarea\b[^>]*\bid=["']chat-in["'][^>]*>([\s\S]*?)<\/textarea>/i);
+  return {
+    id: 'chat-in', value: planR34DecodeHtml(found ? found[1] : ''),
+    focusCalls: 0, blurCalls: 0,
+    focus() { this.focusCalls += 1; },
+    blur() { this.blurCalls += 1; },
+  };
+}
+
+function planR34View() {
+  const originalQuery = document.querySelector;
+  const originalQueryAll = document.querySelectorAll;
+  let viewHtml = '';
+  let writes = 0;
+  let currentInput = planR34ParseInputNode('');
+  const list = {
+    id: 'chat-list', scrollTop: 0, scrollHeight: 0, clientHeight: 0,
+    querySelectorAll: () => [], lastElementChild: null,
+  };
+  const send = {
+    id: 'chat-send', dataset: { action: 'chat-send' }, disabled: false, attrs: {},
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    removeAttribute(k) { delete this.attrs[k]; },
+  };
+  const suggestions = [0, 1, 2].map(() => ({ dataset: { action: 'chat-suggest' }, disabled: false }));
+  const area = { id: 'chat-attach-area', innerHTML: '' };
+  const space = {
+    id: 'chat-space', innerHTML: '',
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const card = { classList: { add() {}, remove() {} }, querySelector: () => null };
+  const view = {
+    hidden: false, dataset: {}, children: [], offsetWidth: 0,
+    classList: { add() {}, remove() {}, contains: () => false },
+    style: { setProperty() {} },
+    append() {}, remove() {},
+    animate: () => ({ finished: Promise.resolve() }),
+    addEventListener() {},
+    setAttribute() {}, getAttribute: () => null,
+    contains: () => true, closest: () => null,
+  };
+  Object.defineProperty(view, 'innerHTML', {
+    configurable: true,
+    get() { return viewHtml; },
+    set(value) {
+      writes += 1;
+      viewHtml = String(value);
+      currentInput = planR34ParseInputNode(viewHtml);
+    },
+  });
+  const lookup = sel => sel === '[data-view=chat]' ? view
+    : sel === '#chat-in' ? currentInput
+    : sel === '#chat-list' ? list
+    : sel === '#chat-send' ? send
+    : sel === '#chat-attach-area' ? area
+    : sel === '#chat-space' ? space
+    : sel === '.chat-card' ? card
+    : null;
+  view.querySelector = sel => sel === '#chat-in' ? currentInput
+    : sel === '#chat-list' ? list
+    : sel === '#chat-send' ? send
+    : sel === '#chat-attach-area' ? area
+    : sel === '#chat-space' ? space
+    : sel === '.chat-card' ? card
+    : null;
+  view.querySelectorAll = sel => sel === '[data-action="chat-suggest"]' ? suggestions : [];
+  document.querySelector = lookup;
+  document.querySelectorAll = sel => sel === '[data-action="chat-suggest"]' ? suggestions : [];
+  return {
+    view, list, send, suggestions, area, space, card,
+    get input() { return currentInput; },
+    writes: () => writes,
+    restore() {
+      document.querySelector = originalQuery;
+      document.querySelectorAll = originalQueryAll;
+    },
+  };
+}
+
+function planR34SendCount() {
+  return calls.filter(([name]) => name === 'chat_send').length;
+}
+
+function planR34CancelCount() {
+  return calls.filter(([name]) => name === 'chat_cancel').length;
+}
+
+function planR34Refusal() {
+  return {
+    code: 'chat_vision_required',
+    params: {},
+    next: [{ key: 'act.retry', action: 'retry' }],
+  };
+}
+
+function planR34RefusalJson() {
+  return JSON.stringify(planR34Refusal());
+}
+
+function planR34RefusalEvent(id) {
+  return { id, delta: '', done: true, error: planR34Refusal() };
+}
+
+function planR34GenericFailureEvent(id) {
+  return {
+    id, delta: '', done: true,
+    error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] },
+  };
+}
+
+function planR34ReadyText(name, text) {
+  return {
+    name,
+    type: 'text/plain',
+    size: text.length,
+    lastModified: 1,
+    slice() {
+      return { text() { return Promise.resolve(text); } };
+    },
+  };
+}
+
+async function planR34Setup() {
+  const fresh = await planR34FreshChat();
+  const ui = planR34View();
+  chatBehavior = null;
+  S.instance = {
+    state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096,
+  };
+  S.chat = {
+    messages: [], busy: false, id: null, stats: null, early: [], attachments: [],
+    caps: null, attachError: null, error: null,
+  };
+  fresh.clearChat();
+  calls.length = 0;
+  fresh.actions['chat-local']();
+  calls.length = 0;
+  return { fresh, ui };
+}
+
+function planR34Type(fresh, ui, value, extra = {}) {
+  ui.input.value = value;
+  const event = { target: { id: 'chat-in', value } };
+  if (extra.inputType) event.inputType = extra.inputType;
+  fresh.onInput(event);
+  assert.equal(fresh.draftText(), value, 'synthetic input event updates the draft');
+}
+
+async function planR34Cleanup(fresh, ui, state, originalError) {
+  try { if (state?.rejectChat) state.rejectChat(planR34RefusalJson()); } catch {}
+  if (state?.pending) {
+    for (let i = 0; i < 40 && !state.settled; i++) await planR34Settle();
+  }
+  try {
+    const liveId = S.chat?.id;
+    if (liveId) emit({ id: liveId, delta: '', done: true });
+  } catch {}
+  try { chatBehavior = null; } catch {}
+  try { fresh.clearChat(); } catch {}
+  for (let i = 0; i < 4; i++) await planR34Settle();
+  try { ui.restore(); } catch {}
+  if (state?.pending && !state.settled && originalError === null) {
+    throw new Error('bounded wait timed out: refused-send recovery cleanup');
+  }
+}
+
+async function planR34RunCommandCase(options) {
+  const { fresh, ui } = await planR34Setup();
+  const originalText = options.originalText || 'R34-COMMAND-ORIGINAL-MARKER';
+  const state = { settled: false, pending: null, rejectChat: null };
+  let originalError = null;
+  try {
+    if (options.beforeSend) await options.beforeSend(fresh, ui);
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => new Promise((_, reject) => { state.rejectChat = reject; });
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && typeof state.rejectChat === 'function' && fresh.draftText() === '' && ui.input.value === '',
+      'ordinary send cleared the composer before command refusal',
+    );
+    if (options.whilePending) await options.whilePending(fresh, ui, state);
+    state.rejectChat(planR34RefusalJson());
+    await state.pending;
+    for (let i = 0; i < 6; i++) await planR34Settle();
+    await options.expect(fresh, ui, originalText);
+    assert.equal(planR34SendCount(), options.expectedSends ?? 1, 'rejected send sends exactly once');
+    assert.equal(planR34CancelCount(), 0, 'command refusal does not cancel a request');
+    await planR34Settle();
+    assert.equal(planR34SendCount(), options.expectedSends ?? 1, 'recovery does not send again');
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+}
+
+async function planR34RunLateEventCase(options) {
+  const { fresh, ui } = await planR34Setup();
+  const originalText = options.originalText || 'R34-EVENT-ORIGINAL-MARKER';
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    if (options.beforeSend) await options.beforeSend(fresh, ui);
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => 'r34-event-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-event-1' && fresh.draftText() === '' && ui.input.value === '',
+      'ordinary send cleared the composer before event refusal',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    if (options.afterSendBeforeEvent) await options.afterSendBeforeEvent(fresh, ui, state);
+    emit(planR34RefusalEvent('r34-event-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    await options.expect(fresh, ui, originalText);
+    assert.equal(planR34SendCount(), 1, 'event refusal has one original send only');
+    assert.equal(planR34CancelCount(), 0, 'refused event refusal does not cancel');
+    await planR34Settle();
+    assert.equal(planR34SendCount(), 1, 'event refusal recovery does not send again');
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+}
+
+async function planR34AddCompleteAttachment(fresh, name, text) {
+  fresh.onChange({ target: { id: 'chat-file', files: [planR34ReadyText(name, text)], value: '' } });
+  await planR34WaitFor(() => S.chat.attachments.length === 1, 'synthetic attachment read completes');
+  return S.chat.attachments.slice();
+}
+
+function planR34SameValue(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function planR34AttachmentSnapshot(list) {
+  return (list || []).map(a => ({
+    kind: a?.kind, name: a?.name, size: a?.size, mime: a?.mime, text: a?.text, url: a?.url,
+  }));
+}
+
+function planR34BodySnapshot() {
+  return S.chat.messages.map(m => ({ role: m.role, content: m.content }));
+}
+
+function planR34MessageAttachmentsSnapshot() {
+  return S.chat.messages.map(m => planR34AttachmentSnapshot(m.attachments));
+}
+
+// P2: independent synthetic expectations, fixed before any page operation and never derived from the
+// live page objects (a same-source object could itself be mutated in place).
+const PLAN_R34_HISTORICAL_BODY = 'R34-HISTORICAL-ORIGINAL-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH_TEXT = 'R34-HISTORICAL-ATTACHMENT-MARKER';
+const PLAN_R34_CURRENT_ATTACH_TEXT = 'R34-CURRENT-ATTACHMENT-MARKER';
+const PLAN_R34_EXAMPLE_BODY = 'R34-EXAMPLE-TEXT-MARKER';
+const PLAN_R34_EXAMPLE_ATTACH_TEXT = 'R34-EXAMPLE-ATTACHMENT-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH = {
+  kind: 'text', name: 'r34-historical-attachment.txt', size: PLAN_R34_HISTORICAL_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_HISTORICAL_ATTACH_TEXT,
+};
+const PLAN_R34_CURRENT_ATTACH = {
+  kind: 'text', name: 'r34-current-attachment.txt', size: PLAN_R34_CURRENT_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_CURRENT_ATTACH_TEXT,
+};
+const PLAN_R34_EXAMPLE_ATTACH = {
+  kind: 'text', name: 'r34-example-attachment.txt', size: PLAN_R34_EXAMPLE_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_EXAMPLE_ATTACH_TEXT,
+};
+
+// Independent expected bridge copies: exact message count, order, role, body, attachment count and all fields.
+const R34T_RETRY_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_HISTORICAL_BODY, attachments: [PLAN_R34_HISTORICAL_ATTACH],
+}];
+const R34T_EXAMPLE_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_EXAMPLE_BODY, attachments: [PLAN_R34_EXAMPLE_ATTACH],
+}];
+
+function planR34CanonicalValue(value) {
+  if (Array.isArray(value)) return value.map(planR34CanonicalValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = planR34CanonicalValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function planR34WireMessagesExact(actual, expected) {
+  return JSON.stringify(planR34CanonicalValue(actual)) === JSON.stringify(planR34CanonicalValue(expected));
+}
+
+function planR34CleanupStateOk(fresh) {
+  return planR34SameValue(fresh.draftText(), '') &&
+    S.chat.messages.length === 0 &&
+    (S.chat.attachments || []).length === 0 &&
+    fresh.refusalRecoveryChat() === null;
+}
+
+async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
+  const { fresh, ui } = await planR34Setup();
+  let state = null;
+  let originalError = null;
+  try {
+    const historicalAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-historical-attachment.txt', 'R34-HISTORICAL-ATTACHMENT-MARKER',
+    );
+    assert.equal(historicalAttachments.length, 1);
+    planR34Type(fresh, ui, 'R34-HISTORICAL-ORIGINAL-MARKER');
+    chatBehavior = () => 'r34-historical-failed-1';
+    const initial = fresh.actions['chat-send'](ui.send);
+    state = { settled: false, pending: initial };
+    initial.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-historical-failed-1',
+      'historical failed turn accepted with id',
+    );
+    await initial;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34GenericFailureEvent('r34-historical-failed-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(S.chat.busy, false, 'historical turn is failed and idle');
+    assert.equal(S.chat.error?.code, 'chat_gateway_down');
+    assert.equal(S.chat.messages.at(-1).failed, true);
+    assert.equal(S.chat.messages.at(-2).refused === true, false, 'historical turn remains retryable');
+    assert.equal(planR34SendCount(), 1);
+
+    if (currentText === '') {
+      planR34Type(fresh, ui, 'R34-CURRENT-EDIT-BEFORE-CLEAR');
+      planR34Type(fresh, ui, '', { inputType: 'deleteContentBackward' });
+    } else {
+      planR34Type(fresh, ui, currentText);
+    }
+    let savedAttachments = [];
+    if (hasAttachment) savedAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-current-attachment.txt', 'R34-CURRENT-ATTACHMENT-MARKER',
+    );
+    const draftBeforeRetry = fresh.draftText();
+    const visibleBeforeRetry = ui.input.value;
+    const bodyBeforeRetry = planR34BodySnapshot();
+    const messageAttachmentsBeforeRetry = planR34MessageAttachmentsSnapshot();
+    const stagedBeforeRetry = planR34AttachmentSnapshot(S.chat.attachments);
+    assert.ok(planR34SameValue(draftBeforeRetry, currentText), 'historical retry: draft before retry');
+    assert.ok(planR34SameValue(visibleBeforeRetry, currentText), 'historical retry: visible input before retry');
+    assert.ok(planR34SameValue(stagedBeforeRetry, [PLAN_R34_CURRENT_ATTACH]), 'R34-TGT-RETRY-STAGED-BEFORE');
+    assert.ok(planR34SameValue(bodyBeforeRetry, [
+      { role: 'user', content: PLAN_R34_HISTORICAL_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-RETRY-BODY-BEFORE');
+    assert.ok(planR34SameValue(messageAttachmentsBeforeRetry, [
+      [PLAN_R34_HISTORICAL_ATTACH],
+      [],
+    ]), 'R34-TGT-RETRY-MSGATT-BEFORE');
+    if (currentText === '') {
+      assert.ok(planR34SameValue(draftBeforeRetry, '') && planR34SameValue(visibleBeforeRetry, ''),
+        `${mode}: explicit clear leaves empty draft before retry`);
+    }
+
+    if (mode === 'command') {
+      let rejectRetry = null;
+      chatBehavior = () => new Promise((_, reject) => { rejectRetry = reject; });
+      const retryPending = fresh.actions['chat-retry']();
+      state = { settled: false, pending: retryPending, rejectChat: null };
+      retryPending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 2 && typeof rejectRetry === 'function',
+        'historical retry command reached the bridge',
+      );
+      state.rejectChat = rejectRetry;
+      rejectRetry(planR34RefusalJson());
+      await retryPending;
+    } else {
+      chatBehavior = () => 'r34-historical-retry-1';
+      const retryPending = fresh.actions['chat-retry']();
+      state = { settled: false, pending: retryPending };
+      retryPending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 2 && S.chat.id === 'r34-historical-retry-1',
+        'historical retry accepted with id',
+      );
+      await retryPending;
+      for (let i = 0; i < 4; i++) await planR34Settle();
+      emit(planR34RefusalEvent('r34-historical-retry-1'));
+      fresh.update('chat');
+    }
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.ok(planR34SameValue(fresh.draftText(), draftBeforeRetry), 'R34-TGT-RETRY-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, visibleBeforeRetry), 'R34-TGT-RETRY-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), stagedBeforeRetry), 'R34-TGT-RETRY-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), bodyBeforeRetry), 'R34-TGT-RETRY-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), messageAttachmentsBeforeRetry), 'R34-TGT-RETRY-MSGATT-AFTER');
+    // P2: the retry refusal must actually mark the retried user turn as refused (a missing mark must fail here).
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-RETRY-REFUSED-MARK');
+    // P2: each bridge copy must match the independent expected request exactly: count, order, role, body,
+    // attachment count and all fields; no smuggled current draft or current attachment can pass.
+    const retrySends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(retrySends.length, 2, 'R34-TGT-RETRY-WIRE-COUNT');
+    assert.ok(retrySends.length === 2 &&
+      planR34WireMessagesExact(retrySends[0].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-FIRST');
+    assert.ok(retrySends.length === 2 &&
+      planR34WireMessagesExact(retrySends[1].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-SECOND');
+    assert.equal(S.chat.busy, false, `${mode}: retry refusal releases busy`);
+    assert.equal(planR34SendCount(), 2, `${mode}: one historical send plus one retry only`);
+    assert.equal(planR34CancelCount(), 0, `${mode}: refusal retry does not cancel`);
+    await planR34Settle();
+    assert.equal(planR34SendCount(), 2, `${mode}: retry refusal triggers no automatic resend`);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'historical retry: shared cleanup clears draft, messages, attachments and recovery');
+    }
+  }
+}
+
+async function planR34RunExampleCase(mode) {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null, rejectChat: null };
+  let originalError = null;
+  let beforeRefusal = null;
+  try {
+    assert.equal(typeof fresh.refusalRecoveryChat, 'function', 'main #658 exports refusalRecoveryChat');
+    planR34Type(fresh, ui, 'R34-CURRENT-DRAFT-MARKER');
+    const exampleAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-example-attachment.txt', 'R34-EXAMPLE-ATTACHMENT-MARKER',
+    );
+    assert.equal(exampleAttachments.length, 1);
+    if (mode === 'command') {
+      chatBehavior = () => new Promise((_, reject) => { state.rejectChat = reject; });
+      const pending = fresh.actions['chat-suggest']({ dataset: { text: 'R34-EXAMPLE-TEXT-MARKER' } });
+      state.pending = pending;
+      pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 1 && typeof state.rejectChat === 'function',
+        'example shortcut command reached the bridge',
+      );
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
+      assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'shortcut must not clear current draft');
+      assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
+      state.rejectChat(planR34RefusalJson());
+      await pending;
+    } else {
+      chatBehavior = () => 'r34-example-event-1';
+      const pending = fresh.actions['chat-suggest']({ dataset: { text: 'R34-EXAMPLE-TEXT-MARKER' } });
+      state.pending = pending;
+      pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+      await planR34WaitFor(
+        () => planR34SendCount() === 1 && S.chat.id === 'r34-example-event-1',
+        'example shortcut accepted with id',
+      );
+      await pending;
+      for (let i = 0; i < 4; i++) await planR34Settle();
+      assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
+      emit(planR34RefusalEvent('r34-example-event-1'));
+      fresh.update('chat');
+    }
+    assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-DRAFT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.visible, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-INPUT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.staged, []), 'R34-TGT-EXAMPLE-STAGED-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.body, [
+      { role: 'user', content: PLAN_R34_EXAMPLE_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-EXAMPLE-BODY-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.messageAttachments, [
+      [PLAN_R34_EXAMPLE_ATTACH],
+      [],
+    ]), 'R34-TGT-EXAMPLE-MSGATT-BEFORE');
+    const exampleSends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(exampleSends.length, 1, 'R34-TGT-EXAMPLE-WIRE-COUNT');
+    const exampleWireId = mode === 'command' ? 'R34-TGT-EXAMPLE-WIRE-EXACT-COMMAND' : 'R34-TGT-EXAMPLE-WIRE-EXACT-EVENT';
+    assert.ok(exampleSends.length === 1 &&
+      planR34WireMessagesExact(exampleSends[0].messages, R34T_EXAMPLE_WIRE_MESSAGES), exampleWireId);
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.ok(planR34SameValue(fresh.draftText(), beforeRefusal.draft), 'R34-TGT-EXAMPLE-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, beforeRefusal.visible), 'R34-TGT-EXAMPLE-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), beforeRefusal.staged), 'R34-TGT-EXAMPLE-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), beforeRefusal.body), 'R34-TGT-EXAMPLE-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), beforeRefusal.messageAttachments), 'R34-TGT-EXAMPLE-MSGATT-AFTER');
+    assert.equal((S.chat.attachments || []).length, 0);
+    assert.equal(S.chat.busy, false);
+    assert.equal(S.chat.error?.code, 'chat_vision_required');
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-EXAMPLE-REFUSED-MARK');
+    assert.equal(fresh.refusalRecoveryChat(), null);
+    assert.equal(planR34SendCount(), 1, `${mode}: example shortcut sends once`);
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'example refusal: shared cleanup clears draft, messages, attachments and recovery');
+    }
+  }
+}
+
+test('planR34: ordinary command refusal restores an unchanged draft once and never sends again', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-COMMAND-ORIGINAL-MARKER',
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'unchanged draft restored after command refusal');
+      assert.equal(ui.input.value, originalText, 'visible input restored after command refusal');
+      assert.deepEqual(S.chat.attachments, [], 'no attachments are restored');
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: ordinary event refusal restores an unchanged draft once and never sends again', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-ORIGINAL-MARKER',
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'unchanged draft restored after event refusal');
+      assert.equal(ui.input.value, originalText, 'visible input restored after event refusal');
+      assert.deepEqual(S.chat.attachments, [], 'no attachments are restored');
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: ordinary command refusal with a staged attachment restores only the unchanged draft', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-STAGED-DRAFT-MARKER',
+    beforeSend: async (fresh) => {
+      await planR34AddCompleteAttachment(fresh, 'r34-staged-orig.txt', 'R34-STAGED-ATTACH-MARKER');
+      assert.equal(S.chat.attachments.length, 1);
+    },
+    whilePending: async () => {
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'send cleared staged attachments');
+    },
+    expect: async (fresh, ui, originalText) => {
+      assert.equal(fresh.draftText(), originalText, 'draft restored when only send itself cleared attachments');
+      assert.equal(ui.input.value, originalText);
+      assert.deepEqual(S.chat.attachments, [], 'staged attachments stay sent and are not put back');
+      assert.equal(JSON.stringify(S.chat.messages).includes('R34-STAGED-ATTACH-MARKER'), true);
+      assert.equal(S.chat.messages.at(-1).failed, true);
+    },
+  });
+});
+
+test('planR34: new edit after clear is kept on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-BEFORE-EDIT-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-NEW-EDIT-MARKER');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), 'R34-NEW-EDIT-MARKER', 'new edit must not be replaced by original');
+      assert.equal(ui.input.value, 'R34-NEW-EDIT-MARKER');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+    },
+  });
+});
+
+test('planR34: active clear after a new edit stays empty on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ACTIVE-CLEAR-ORIGINAL-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-TEMP-EDIT-MARKER');
+      planR34Type(fresh, ui, '', { inputType: 'deleteContentBackward' });
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'active clear must remain empty, not restore original');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+    },
+  });
+});
+
+test('planR34: undo back to empty after a new edit stays empty on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-UNDO-EMPTY-ORIGINAL-MARKER',
+    whilePending: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-TEMP-UNDO-MARKER');
+      planR34Type(fresh, ui, '', { inputType: 'historyUndo' });
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'undo to empty must remain empty, not restore original');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+    },
+  });
+});
+
+test('planR34: an attachment added after clear keeps its current state on ordinary command refusal', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ATTACH-ADD-ORIGINAL-MARKER',
+    whilePending: async (fresh) => {
+      const added = await planR34AddCompleteAttachment(fresh, 'r34-added.txt', 'R34-ADDED-MARKER');
+      assert.equal(added.length, 1);
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'attachment change must prevent draft restoration');
+      assert.equal(ui.input.value, '');
+      assert.equal(S.chat.attachments.length, 1, 'current attachment stays in the composer');
+      assert.equal(S.chat.attachments[0].name, 'r34-added.txt');
+    },
+  });
+});
+
+test('planR34: attachment add then remove back to the emptied set still prevents ordinary command restore', async () => {
+  await planR34RunCommandCase({
+    originalText: 'R34-ATTACH-ROUNDTRIP-ORIGINAL-MARKER',
+    whilePending: async (fresh) => {
+      const added = await planR34AddCompleteAttachment(fresh, 'r34-roundtrip.txt', 'R34-ROUNDTRIP-MARKER');
+      assert.equal(added.length, 1);
+      fresh.actions['chat-unattach']({ dataset: { i: '0' } });
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'attachment removed back to empty');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'add/remove round trip must still block restoration');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, [], 'final attachment state stays unchanged at empty');
+    },
+  });
+});
+
+test('planR34: event refusal after a new edit keeps the new edit and never sends again', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-BEFORE-EDIT-MARKER',
+    afterSendBeforeEvent: async (fresh, ui) => {
+      planR34Type(fresh, ui, 'R34-EVENT-NEW-EDIT-MARKER');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), 'R34-EVENT-NEW-EDIT-MARKER');
+      assert.equal(ui.input.value, 'R34-EVENT-NEW-EDIT-MARKER');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.busy, false);
+      assert.equal(S.chat.error?.code, 'chat_vision_required');
+    },
+  });
+});
+
+test('planR34: event refusal after attachment add and remove keeps the current empty composer', async () => {
+  await planR34RunLateEventCase({
+    originalText: 'R34-EVENT-ATTACH-ORIGINAL-MARKER',
+    afterSendBeforeEvent: async (fresh) => {
+      await planR34AddCompleteAttachment(fresh, 'r34-event-roundtrip.txt', 'R34-EVENT-ROUNDTRIP-MARKER');
+      fresh.actions['chat-unattach']({ dataset: { i: '0' } });
+      await planR34WaitFor(() => S.chat.attachments.length === 0, 'event-path attachment removed back to empty');
+    },
+    expect: async (fresh, ui) => {
+      assert.equal(fresh.draftText(), '', 'event refusal must not restore after attachment changes');
+      assert.equal(ui.input.value, '');
+      assert.deepEqual(S.chat.attachments, []);
+      assert.equal(S.chat.busy, false);
+    },
+  });
+});
+
+test('planR34: historical retry command refusal leaves the current draft and attachments untouched and sends no extra', async () => {
+  await planR34RunHistoricalRetry('command', 'R34-CURRENT-DRAFT-MARKER', true);
+});
+
+test('planR34: historical retry event refusal leaves an empty current draft and current attachments untouched', async () => {
+  await planR34RunHistoricalRetry('event', '', true);
+});
+
+test('planR34: a repeated refusal event cannot overwrite a later edit or trigger another send', async () => {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    planR34Type(fresh, ui, 'R34-DUPLICATE-ORIGINAL-MARKER');
+    chatBehavior = () => 'r34-duplicate-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-duplicate-1',
+      'duplicate-event send accepted with id',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34RefusalEvent('r34-duplicate-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), 'R34-DUPLICATE-ORIGINAL-MARKER');
+    assert.equal(ui.input.value, 'R34-DUPLICATE-ORIGINAL-MARKER');
+    planR34Type(fresh, ui, 'R34-LATER-EDIT-MARKER');
+    emit(planR34RefusalEvent('r34-duplicate-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), 'R34-LATER-EDIT-MARKER', 'repeated refusal event must not overwrite later edit');
+    assert.equal(ui.input.value, 'R34-LATER-EDIT-MARKER');
+    assert.deepEqual(S.chat.attachments, []);
+    assert.equal(planR34SendCount(), 1, 'repeated refusal event triggers no extra send');
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+});
+
+test('planR34: example shortcut command and event refusals never overwrite the current draft', async () => {
+  await planR34RunExampleCase('command');
+  await planR34RunExampleCase('event');
+});
+
+test('planR34: repeated refusal event restores once and cannot refill after the restored draft is cleared', async () => {
+  const { fresh, ui } = await planR34Setup();
+  const state = { settled: false, pending: null };
+  let originalError = null;
+  try {
+    assert.equal(typeof fresh.refusalRecoveryChat, 'function', 'main #658 exports refusalRecoveryChat');
+    const originalText = 'R34-RESTORE-ONCE-ORIGINAL-MARKER';
+    planR34Type(fresh, ui, originalText);
+    chatBehavior = () => 'r34-restore-once-1';
+    const pending = fresh.actions['chat-send'](ui.send);
+    state.pending = pending;
+    pending.then(() => { state.settled = true; }, () => { state.settled = true; });
+    await planR34WaitFor(
+      () => planR34SendCount() === 1 && S.chat.id === 'r34-restore-once-1',
+      'restore-once send accepted with id',
+    );
+    await pending;
+    for (let i = 0; i < 4; i++) await planR34Settle();
+    emit(planR34RefusalEvent('r34-restore-once-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), originalText, 'first refusal event restores the unchanged original draft once');
+    assert.equal(ui.input.value, originalText);
+    assert.equal(fresh.refusalRecoveryChat(), null, 'one-shot recovery record is consumed by the first refusal');
+    planR34Type(fresh, ui, '');
+    assert.equal(fresh.draftText(), '', 'user clears the restored draft');
+    emit(planR34RefusalEvent('r34-restore-once-1'));
+    fresh.update('chat');
+    for (let i = 0; i < 8; i++) await planR34Settle();
+    assert.equal(fresh.draftText(), '', 'repeated refusal event must not restore a second time');
+    assert.equal(ui.input.value, '');
+    assert.equal(fresh.refusalRecoveryChat(), null);
+    assert.equal(S.chat.messages.at(-1).failed, true);
+    assert.equal(S.chat.error?.code, 'chat_vision_required');
+    assert.equal(planR34SendCount(), 1, 'repeated refusal event triggers no extra send');
+    assert.equal(planR34CancelCount(), 0);
+  } catch (error) {
+    originalError = error;
+    throw error;
+  } finally {
+    await planR34Cleanup(fresh, ui, state, originalError);
+  }
+});
+
+// --- Synthetic same-page A Stop-pending gap regression (parameterized en / zh-CN) ---
+async function runPlanR51Variant(lang) {
+  const label = lang === 'zh-CN' ? 'ZH' : 'EN';
+  let i18n = null;
+  let originalLang = null;
+  let primaryError = null;
+  let restoreError = null;
+  let primaryFailed = false;
+  let restoreFailed = false;
+  try {
+    try {
+      reset();
+      i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+      originalLang = i18n.getLang();
+  const enDict = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+  const zhDict = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+  i18n.setCatalogs({ 'zh-CN': zhDict, en: enDict });
+  i18n.setLanguage(lang);
+  assert.equal(i18n.getLang(), lang, `R51-TGT-${label}-LANG-SET actual active language is ${lang} after setLanguage`);
+  const dict = lang === 'zh-CN' ? zhDict : enDict;
+  const other = lang === 'zh-CN' ? enDict : zhDict;
+  assert.equal(Object.prototype.hasOwnProperty.call(dict, 'chat.turn_wait'), true, `R51-TGT-${label}-WAIT-DICT-OWN raw ${lang} dictionary owns chat.turn_wait`);
+  assert.equal(Object.prototype.hasOwnProperty.call(dict, 'chat.byok_prior_uncertain'), true, `R51-TGT-${label}-PRIOR-DICT-OWN raw ${lang} dictionary owns chat.byok_prior_uncertain`);
+  const waitText = dict['chat.turn_wait'];
+  const priorText = dict['chat.byok_prior_uncertain'];
+  assert.equal(typeof waitText, 'string', `R51-TGT-${label}-WAIT-DICT-TYPE raw ${lang} chat.turn_wait is a string`);
+  assert.ok(waitText.length > 0, `R51-TGT-${label}-WAIT-DICT-NONEMPTY raw ${lang} chat.turn_wait is non-empty`);
+  assert.equal(typeof priorText, 'string', `R51-TGT-${label}-PRIOR-DICT-TYPE raw ${lang} chat.byok_prior_uncertain is a string`);
+  assert.ok(priorText.length > 0, `R51-TGT-${label}-PRIOR-DICT-NONEMPTY raw ${lang} chat.byok_prior_uncertain is non-empty`);
+  assert.notEqual(waitText, other['chat.turn_wait'], `R51-TGT-${label}-WAIT-DICT-DIFFERS-OTHER raw ${lang} chat.turn_wait differs from ${lang === 'zh-CN' ? 'English fallback' : 'other-language dictionary'}`);
+  assert.notEqual(priorText, other['chat.byok_prior_uncertain'], `R51-TGT-${label}-PRIOR-DICT-DIFFERS-OTHER raw ${lang} chat.byok_prior_uncertain differs from ${lang === 'zh-CN' ? 'English fallback' : 'other-language dictionary'}`);
+  assert.equal(i18n.t('chat.turn_wait'), waitText, `R51-TGT-${label}-WAIT-T-NOT-FALLBACK t(chat.turn_wait) returns raw ${lang} dictionary value`);
+  assert.equal(i18n.t('chat.byok_prior_uncertain'), priorText, `R51-TGT-${label}-PRIOR-T-NOT-FALLBACK t(chat.byok_prior_uncertain) returns raw ${lang} dictionary value`);
+  const expectedWaitStatus = waitText + ' ' + priorText;
+  assert.notEqual(expectedWaitStatus, other['chat.turn_wait'] + ' ' + other['chat.byok_prior_uncertain'], `R51-TGT-${label}-STATUS-DIFFERS-OTHER raw ${lang} composition differs from other-language composition`);
+  const view = fakeEl();
+  view.hidden = false;
+  const originalQuery = document.querySelector;
+  const originalInvoke = window.__TAURI__.core.invoke;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const waitFor = async (check, labelText, maxTurns = 120) => {
+    for (let i = 0; i < maxTurns; i++) {
+      if (check()) return;
+      await settle();
+    }
+    assert.fail(`bounded wait timed out: ${labelText}`);
+  };
+  const profile = { keyRef: 'ref-plan51', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let versionSeq = 0;
+  let prepareSeq = 0;
+  let releaseCancel = null;
+  let releaseAReview = null;
+  let releaseBReview = null;
+  let box = null;
+  let button = null;
+  let html = '';
+  Object.defineProperty(view, 'innerHTML', {
+    configurable: true,
+    get: () => html,
+    set(value) {
+      html = String(value);
+      box = html.includes('id="byok-text"') ? new EventTarget() : null;
+      if (box) box.value = '';
+      button = html.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => sel === '[data-view=chat]' ? view
+    : sel === '#byok-text' ? box
+    : sel === '#byok-review' ? button
+    : null;
+  const readOnly = () => /<textarea[^>]*\bid=["']byok-text["'][^>]*\breadonly\b/i.test(html);
+  const statusText = () => {
+    const match = html.match(/<p[^>]*data-byok-turn-status=["']turn["'][^>]*>([\s\S]*?)<\/p>/i);
+    return match ? match[1] : '';
+  };
+  const type = value => {
+    assert.ok(box && !readOnly(), 'R51 editable BYOK textarea before typing');
+    box.value = value;
+    box.dispatchEvent(new Event('input'));
+  };
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    const req = args?.req ?? null;
+    seen.push([cmd, req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return JSON.parse(JSON.stringify(profile));
+    if (cmd === 'chat_capabilities' || cmd === 'settings_get') return {};
+    if (cmd === 'byok_review_capabilities') return { reviewTurnMeta: false };
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, null, 'R51 version read carries no request');
+      versionSeq += 1;
+      return `plan51-v${versionSeq}`;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      prepareSeq += 1;
+      assert.ok(req && typeof req.expectedVersion === 'string' && req.expectedVersion === `plan51-v${prepareSeq}`,
+        'R51 prepare uses matching opaque version');
+      return `plan51-ticket-${prepareSeq}`;
+    }
+    if (cmd === 'byok_review_turn') {
+      if (req?.id === 'plan51-ticket-1') return new Promise(resolve => { releaseAReview = resolve; });
+      if (req?.id === 'plan51-ticket-2') return new Promise(resolve => { releaseBReview = resolve; });
+      throw new Error('R51 unexpected review ticket');
+    }
+    if (cmd === 'byok_cancel_turn') {
+      assert.equal(req?.id, 'plan51-ticket-1', 'R51 cancel targets A ticket');
+      return new Promise(resolve => { releaseCancel = resolve; });
+    }
+    throw new Error('R51 unexpected bridge command');
+  };
+  try {
+    S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null, error: null };
+    chat.clearChat();
+    actions['chat-local']();
+    await actions['chat-byok']();
+    await settle();
+    assert.ok(box && button && html.includes('example.invalid'), 'R51 verified BYOK preview rendered');
+
+    type('A draft');
+    button.click();
+    await waitFor(() => typeof releaseAReview === 'function' &&
+      seen.some(([cmd, req]) => cmd === 'byok_review_turn' && req?.id === 'plan51-ticket-1'), 'R51 A review pending at bridge');
+    assert.equal(readOnly(), true, 'R51 A busy textarea readonly');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 1, 'R51 A prepare exactly one');
+
+    // Stop A through the public #byok-review click; leave its cancel receipt pending.
+    button.click();
+    await waitFor(() => typeof releaseCancel === 'function' &&
+      seen.some(([cmd]) => cmd === 'byok_cancel_turn'), 'R51 A cancel captured pending');
+    assert.equal(readOnly(), false, 'R51 A stop leaves editable control while cancel pending');
+    assert.equal(box.value, 'A draft', 'R51 A draft retained while stopped');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 A cancel single pending call');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 1, 'R51 only A review so far');
+
+    // While A cancel receipt is still pending, start B through the public entry.
+    type('B draft');
+    button.click();
+    await waitFor(() => typeof releaseBReview === 'function' &&
+      seen.some(([cmd, req]) => cmd === 'byok_review_turn' && req?.id === 'plan51-ticket-2'), 'R51 B review starts while A cancel pending');
+    assert.equal(releaseCancel !== null && releaseAReview !== null && releaseBReview !== null, true,
+      'R51 all deferred receipts pending before old arrivals');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 A cancel still one call');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, 'R51 A and B review calls exactly two');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2, 'R51 A and B prepare calls exactly two');
+    const boxB = box;
+    const statusB = statusText();
+    const htmlB = html;
+    const callsB = seen.length;
+    assert.equal(readOnly(), true, 'R51 B busy textarea readonly');
+    assert.equal(boxB.value, 'B draft', 'R51 B draft visible while busy');
+    assert.equal(i18n.getLang(), lang, `R51-TGT-${label}-LANG-STATUS actual active language remains ${lang} at B waiting status`);
+    assert.ok(statusB.length > 0 && statusB === expectedWaitStatus && !htmlB.includes('LATE-A-ANSWER'),
+      `R51-TGT-${label}-WAIT-DICT-STATUS B wait status is exactly raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain without late A answer`);
+
+    // Old A cancel receipt reports false: must not touch B draft/status or add calls.
+    releaseCancel(false);
+    await settle(); await settle(); await settle();
+    assert.equal(seen.length, callsB, 'R51 old cancel false adds no calls');
+    assert.equal(box, boxB, 'R51 old cancel false does not rerender B');
+    assert.equal(box.value, 'B draft', `R51-TGT-${label}-CANCEL-FALSE-KEEP-DRAFT old cancel false keeps B draft`);
+    assert.equal(statusText(), statusB, 'R51 old cancel false keeps B status');
+    assert.equal(statusText(), expectedWaitStatus, `R51-TGT-${label}-CANCEL-FALSE-KEEP-WAIT old cancel false keeps exact raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain`);
+    assert.equal(html, htmlB, 'R51 old cancel false keeps B rendered state');
+    assert.equal(readOnly(), true, 'R51 old cancel false keeps B busy readonly');
+
+    // Old A review answer arrives late: must not touch B draft/status or add calls.
+    releaseAReview({ answer: 'LATE-A-ANSWER' });
+    await settle(); await settle(); await settle();
+    assert.equal(seen.length, callsB, 'R51 late A answer adds no calls');
+    assert.equal(box, boxB, 'R51 late A answer does not rerender B');
+    assert.equal(box.value, 'B draft', `R51-TGT-${label}-LATE-A-KEEP-DRAFT late A answer keeps B draft`);
+    assert.equal(statusText(), statusB, 'R51 late A answer keeps B status');
+    assert.equal(statusText(), expectedWaitStatus, `R51-TGT-${label}-LATE-A-KEEP-WAIT late A answer keeps exact raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain`);
+    assert.equal(html, htmlB, 'R51 late A answer keeps B rendered state');
+    assert.equal(html.includes('LATE-A-ANSWER'), false, 'R51 late A answer not rendered');
+    assert.equal(readOnly(), true, 'R51 late A answer keeps B busy readonly');
+
+    // B still completes normally after the stale arrivals.
+    releaseBReview({ answer: 'B SAFE ANSWER' });
+    await waitFor(() => html.includes('B SAFE ANSWER') && !readOnly(), 'R51 B completes normally');
+    assert.equal(html.includes('LATE-A-ANSWER'), false, 'R51 B result contains no late A answer');
+    assert.equal(seen.length, callsB, 'R51 B completion adds no calls');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, 'R51 reviews remain two');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 cancels remain one');
+  } finally {
+    try { if (releaseCancel) releaseCancel(false); } catch {}
+    try { if (releaseAReview) releaseAReview({ answer: 'CLEANUP-A' }); } catch {}
+    try { if (releaseBReview) releaseBReview({ answer: 'CLEANUP-B' }); } catch {}
+    for (let i = 0; i < 6; i++) await settle();
+    try { actions['chat-local'](); } catch {}
+    try { chat.clearChat(); } catch {}
+    try { chat.destroy(); } catch {}
+    window.__TAURI__.core.invoke = originalInvoke;
+    document.querySelector = originalQuery;
+  }
+    } catch (e) {
+      primaryError = e;
+      primaryFailed = true;
+    }
+  } finally {
+    if (i18n && originalLang !== null) {
+      try {
+        i18n.setLanguage(originalLang);
+        assert.equal(i18n.getLang(), originalLang, `R51-TGT-${label}-LANG-CLEANUP active language restored to ${originalLang}`);
+      } catch (e) {
+        restoreError = e;
+        restoreFailed = true;
+      }
+    }
+  }
+  if (primaryFailed && restoreFailed) {
+    throw new AggregateError([primaryError, restoreError], `R51-TGT-${label}-LANG-CLEANUP-DUAL both body and language restore/verify failed`);
+  }
+  if (primaryFailed) throw primaryError;
+  if (restoreFailed) throw restoreError;
+}
+
+test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated', async () => {
+  await runPlanR51Variant('en');
+});
+
+test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated - zh-CN', async () => {
+  await runPlanR51Variant('zh-CN');
 });

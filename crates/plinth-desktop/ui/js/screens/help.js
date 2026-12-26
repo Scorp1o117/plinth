@@ -32,6 +32,13 @@ export function render() {
     </div>
     <div class="guide-topics">${Object.entries(topics).map(([id, icon]) => `<button class="btn btn-ghost sm" data-action="guide-topic" data-topic="${id}">${ico(icon, true)}${t('guide.topic.' + id)}</button>`).join('')}</div>
   </section>
+  <section class="card help-byok" id="help-byok" aria-labelledby="h-byok-help">
+    <header><h2 class="t-card" id="h-byok-help">${t('help.byok.title')}</h2></header>
+    <p class="t-meta">${esc(t('help.byok.intro'))}</p>
+    <ol class="onb-list num">${[1, 2, 3, 4, 5, 6].map((n) => `<li><span>${esc(t('help.byok.step' + n))}</span></li>`).join('')}</ol>
+    <h3 class="t-card">${esc(t('help.byok.round_title'))}</h3>
+    <ol class="onb-list num">${[1, 2, 3].map((n) => `<li><span>${esc(t('help.byok.round' + n))}</span></li>`).join('')}</ol>
+  </section>
   <section class="card" aria-labelledby="h-gl">
     <header><h2 class="t-card" id="h-gl">${t('help.glossary')}</h2><div class="input-row help-search"><span class="si">${ico('search')}</span><input class="input" id="help-q" type="search" placeholder="${ta('help.search_for_example_vram')}" value="${esc(H.q)}" aria-label="${ta('help.search_terms')}" autocomplete="off"></div></header>
     ${terms.length ? `<div class="acc-list">${terms.map((t) => `<div class="acc" id="term-${t.id}"><button class="acc-head" aria-expanded="${H.open.has(t.id)}" aria-controls="tb-${t.id}" data-action="help-toggle" data-id="${t.id}"><span><b>${esc(t.name)}</b> <span class="t-meta">${esc(t.short)}</span></span>${ico('chevron-down')}</button><div class="acc-body${H.open.has(t.id) ? ' open' : ''}" id="tb-${t.id}"><div><div class="in"><p class="t-meta">${esc(t.long)}</p></div></div></div></div>`).join('')}</div>` : `<p class="t-meta">${th('help.nothing_found_for_try_another', { q: H.q })}</p>`}
