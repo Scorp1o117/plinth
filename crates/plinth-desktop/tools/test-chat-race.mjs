@@ -3135,3 +3135,179 @@ test('planR34: repeated refusal event restores once and cannot refill after the 
     await planR34Cleanup(fresh, ui, state, originalError);
   }
 });
+
+// --- Synthetic same-page A Stop-pending gap regression (independent test append) ---
+test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated', async () => {
+  reset();
+  const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+  const enDict = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+  const zhDict = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+  i18n.setCatalogs({ 'zh-CN': zhDict, en: enDict });
+  i18n.setLanguage('en');
+  const waitText = enDict['chat.turn_wait'];
+  const priorText = enDict['chat.byok_prior_uncertain'];
+  assert.equal(typeof waitText, 'string', 'R51-TGT-WAIT-DICT-TYPE actual dictionary chat.turn_wait is a string');
+  assert.ok(waitText.length > 0, 'R51-TGT-WAIT-DICT-NONEMPTY actual dictionary chat.turn_wait is non-empty');
+  assert.equal(typeof priorText, 'string', 'R51-TGT-PRIOR-DICT-TYPE actual dictionary chat.byok_prior_uncertain is a string');
+  assert.ok(priorText.length > 0, 'R51-TGT-PRIOR-DICT-NONEMPTY actual dictionary chat.byok_prior_uncertain is non-empty');
+  const expectedWaitStatus = waitText + ' ' + priorText;
+  const view = fakeEl();
+  view.hidden = false;
+  const originalQuery = document.querySelector;
+  const originalInvoke = window.__TAURI__.core.invoke;
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  const waitFor = async (check, label, maxTurns = 120) => {
+    for (let i = 0; i < maxTurns; i++) {
+      if (check()) return;
+      await settle();
+    }
+    assert.fail(`bounded wait timed out: ${label}`);
+  };
+  const profile = { keyRef: 'ref-plan51', baseUrl: 'https://example.invalid/v1', model: 'M' };
+  const seen = [];
+  let versionSeq = 0;
+  let prepareSeq = 0;
+  let releaseCancel = null;
+  let releaseAReview = null;
+  let releaseBReview = null;
+  let box = null;
+  let button = null;
+  let html = '';
+  Object.defineProperty(view, 'innerHTML', {
+    configurable: true,
+    get: () => html,
+    set(value) {
+      html = String(value);
+      box = html.includes('id="byok-text"') ? new EventTarget() : null;
+      if (box) box.value = '';
+      button = html.includes('id="byok-review"') ? new EventTarget() : null;
+      if (button) button.click = () => button.dispatchEvent(new Event('click'));
+    },
+  });
+  document.querySelector = sel => sel === '[data-view=chat]' ? view
+    : sel === '#byok-text' ? box
+    : sel === '#byok-review' ? button
+    : null;
+  const readOnly = () => /<textarea[^>]*\bid=["']byok-text["'][^>]*\breadonly\b/i.test(html);
+  const statusText = () => {
+    const match = html.match(/<p[^>]*data-byok-turn-status=["']turn["'][^>]*>([\s\S]*?)<\/p>/i);
+    return match ? match[1] : '';
+  };
+  const type = value => {
+    assert.ok(box && !readOnly(), 'R51 editable BYOK textarea before typing');
+    box.value = value;
+    box.dispatchEvent(new Event('input'));
+  };
+  window.__TAURI__.core.invoke = async (cmd, args) => {
+    const req = args?.req ?? null;
+    seen.push([cmd, req]);
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return JSON.parse(JSON.stringify(profile));
+    if (cmd === 'chat_capabilities' || cmd === 'settings_get') return {};
+    if (cmd === 'byok_review_capabilities') return { reviewTurnMeta: false };
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, null, 'R51 version read carries no request');
+      versionSeq += 1;
+      return `plan51-v${versionSeq}`;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      prepareSeq += 1;
+      assert.ok(req && typeof req.expectedVersion === 'string' && req.expectedVersion === `plan51-v${prepareSeq}`,
+        'R51 prepare uses matching opaque version');
+      return `plan51-ticket-${prepareSeq}`;
+    }
+    if (cmd === 'byok_review_turn') {
+      if (req?.id === 'plan51-ticket-1') return new Promise(resolve => { releaseAReview = resolve; });
+      if (req?.id === 'plan51-ticket-2') return new Promise(resolve => { releaseBReview = resolve; });
+      throw new Error('R51 unexpected review ticket');
+    }
+    if (cmd === 'byok_cancel_turn') {
+      assert.equal(req?.id, 'plan51-ticket-1', 'R51 cancel targets A ticket');
+      return new Promise(resolve => { releaseCancel = resolve; });
+    }
+    throw new Error('R51 unexpected bridge command');
+  };
+  try {
+    S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null, error: null };
+    chat.clearChat();
+    actions['chat-local']();
+    await actions['chat-byok']();
+    await settle();
+    assert.ok(box && button && html.includes('example.invalid'), 'R51 verified BYOK preview rendered');
+
+    type('A draft');
+    button.click();
+    await waitFor(() => typeof releaseAReview === 'function' &&
+      seen.some(([cmd, req]) => cmd === 'byok_review_turn' && req?.id === 'plan51-ticket-1'), 'R51 A review pending at bridge');
+    assert.equal(readOnly(), true, 'R51 A busy textarea readonly');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 1, 'R51 A prepare exactly one');
+
+    // Stop A through the public #byok-review click; leave its cancel receipt pending.
+    button.click();
+    await waitFor(() => typeof releaseCancel === 'function' &&
+      seen.some(([cmd]) => cmd === 'byok_cancel_turn'), 'R51 A cancel captured pending');
+    assert.equal(readOnly(), false, 'R51 A stop leaves editable control while cancel pending');
+    assert.equal(box.value, 'A draft', 'R51 A draft retained while stopped');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 A cancel single pending call');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 1, 'R51 only A review so far');
+
+    // While A cancel receipt is still pending, start B through the public entry.
+    type('B draft');
+    button.click();
+    await waitFor(() => typeof releaseBReview === 'function' &&
+      seen.some(([cmd, req]) => cmd === 'byok_review_turn' && req?.id === 'plan51-ticket-2'), 'R51 B review starts while A cancel pending');
+    assert.equal(releaseCancel !== null && releaseAReview !== null && releaseBReview !== null, true,
+      'R51 all deferred receipts pending before old arrivals');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 A cancel still one call');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, 'R51 A and B review calls exactly two');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 2, 'R51 A and B prepare calls exactly two');
+    const boxB = box;
+    const statusB = statusText();
+    const htmlB = html;
+    const callsB = seen.length;
+    assert.equal(readOnly(), true, 'R51 B busy textarea readonly');
+    assert.equal(boxB.value, 'B draft', 'R51 B draft visible while busy');
+    assert.ok(statusB.length > 0 && statusB === expectedWaitStatus && !htmlB.includes('LATE-A-ANSWER'),
+      'R51-TGT-WAIT-DICT-STATUS B wait status is exactly actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain without late A answer');
+
+    // Old A cancel receipt reports false: must not touch B draft/status or add calls.
+    releaseCancel(false);
+    await settle(); await settle(); await settle();
+    assert.equal(seen.length, callsB, 'R51 old cancel false adds no calls');
+    assert.equal(box, boxB, 'R51 old cancel false does not rerender B');
+    assert.equal(box.value, 'B draft', 'R51-TGT-CANCEL-FALSE-KEEP-DRAFT old cancel false keeps B draft');
+    assert.equal(statusText(), statusB, 'R51 old cancel false keeps B status');
+    assert.equal(statusText(), expectedWaitStatus, 'R51-TGT-CANCEL-FALSE-KEEP-WAIT old cancel false keeps exact actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain');
+    assert.equal(html, htmlB, 'R51 old cancel false keeps B rendered state');
+    assert.equal(readOnly(), true, 'R51 old cancel false keeps B busy readonly');
+
+    // Old A review answer arrives late: must not touch B draft/status or add calls.
+    releaseAReview({ answer: 'LATE-A-ANSWER' });
+    await settle(); await settle(); await settle();
+    assert.equal(seen.length, callsB, 'R51 late A answer adds no calls');
+    assert.equal(box, boxB, 'R51 late A answer does not rerender B');
+    assert.equal(box.value, 'B draft', 'R51-TGT-LATE-A-KEEP-DRAFT late A answer keeps B draft');
+    assert.equal(statusText(), statusB, 'R51 late A answer keeps B status');
+    assert.equal(statusText(), expectedWaitStatus, 'R51-TGT-LATE-A-KEEP-WAIT late A answer keeps exact actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain');
+    assert.equal(html, htmlB, 'R51 late A answer keeps B rendered state');
+    assert.equal(html.includes('LATE-A-ANSWER'), false, 'R51 late A answer not rendered');
+    assert.equal(readOnly(), true, 'R51 late A answer keeps B busy readonly');
+
+    // B still completes normally after the stale arrivals.
+    releaseBReview({ answer: 'B SAFE ANSWER' });
+    await waitFor(() => html.includes('B SAFE ANSWER') && !readOnly(), 'R51 B completes normally');
+    assert.equal(html.includes('LATE-A-ANSWER'), false, 'R51 B result contains no late A answer');
+    assert.equal(seen.length, callsB, 'R51 B completion adds no calls');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 2, 'R51 reviews remain two');
+    assert.equal(seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1, 'R51 cancels remain one');
+  } finally {
+    try { if (releaseCancel) releaseCancel(false); } catch {}
+    try { if (releaseAReview) releaseAReview({ answer: 'CLEANUP-A' }); } catch {}
+    try { if (releaseBReview) releaseBReview({ answer: 'CLEANUP-B' }); } catch {}
+    for (let i = 0; i < 6; i++) await settle();
+    try { actions['chat-local'](); } catch {}
+    try { chat.clearChat(); } catch {}
+    try { chat.destroy(); } catch {}
+    window.__TAURI__.core.invoke = originalInvoke;
+    document.querySelector = originalQuery;
+  }
+});
