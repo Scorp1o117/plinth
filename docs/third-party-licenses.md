@@ -32,3 +32,16 @@ packaging fix it no longer skips the vendor-neutral GL/EGL/GLX dispatch librarie
 and `libglvnd0` packages. Their copyright and license text ship inside the package at
 `licenses/libglvnd-MIT.txt` (next to `licenses/THIRD-PARTY-NOTICES.txt`, which is generated from `Cargo.lock` and does
 not cover system libraries). The `.deb` does not bundle them; it depends on the distribution packages instead.
+
+## Website
+
+The site in `site/` serves everything itself and carries these third-party files:
+
+| What | Where | Source and license |
+|---|---|---|
+| App and model icons | `site/assets/icons/`, symbols in `site/index.html` | `@lobehub/icons-static-svg` 1.107.0, MIT. Text in `site/assets/icons/LICENSE.txt` |
+| Ko-fi icon | symbol in `site/index.html` | `simple-icons` 16.41.0, CC0 1.0 |
+| Resource Han Rounded, subset | `site/assets/fonts/` | SIL Open Font License 1.1. Text in `site/assets/fonts/OFL.txt` |
+
+The Plinth marks, the engine and coming-soon icons and the chat bubble are Plinth's own. Product names and logos belong to their owners
+and only show that the app or model works with Plinth.

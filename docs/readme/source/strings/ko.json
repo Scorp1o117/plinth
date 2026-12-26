@@ -1,0 +1,6 @@
+{
+  "font": "../fonts/ResourceHanRoundedKR-{weight}.woff2",
+  "banner": ["받침대는 준비됐습니다", "이제 모델만 올리세요"],
+  "windowsButton": "Windows용 다운로드",
+  "check": { "header": "헤더", "fits": "들어갑니다: 15.9 GB 중 약 14.3 GB" }
+}

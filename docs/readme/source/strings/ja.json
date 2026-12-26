@@ -1,0 +1,6 @@
+{
+  "font": "../fonts/ResourceHanRoundedJP-{weight}.woff2",
+  "banner": ["台はできています", "あとはモデルだけ"],
+  "windowsButton": "Windows 版をダウンロード",
+  "check": { "header": "ヘッダー", "fits": "収まります：15.9 GB 中 約 14.3 GB" }
+}

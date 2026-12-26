@@ -485,6 +485,15 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         if !current {
             return;
         }
+        let runtime_warning = super::runtime_warning::for_running(
+            host.library.root(),
+            info.engine,
+            Some(&info.build),
+            &info.options,
+        );
+        if let Some(w) = &runtime_warning {
+            app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+        }
         *app.run_dir.lock().unwrap() = run_dir;
         if !workbench {
             *app.launch_spec.lock().unwrap() = None;
@@ -504,17 +513,24 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
             g.pid = pid;
             g.instance_id = info.instance;
             g.mmproj = info.options.mmproj;
+            g.runtime_warning = runtime_warning;
             g.message = Some(Coded::new(Code::InstRunning));
         }
         app.emit_instance(handle);
         return;
     }
     let status = host.supervisor.status().await;
-    let known_build = host.running().map(|r| r.build);
+    let known = host.running().map(|r| (r.build, r.options));
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
         match status {
             Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
+                let runtime_warning = known.as_ref().and_then(|(b, options)| {
+                    super::runtime_warning::for_running(host.library.root(), st.engine, Some(b), options)
+                });
+                if let Some(w) = &runtime_warning {
+                    app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+                }
                 *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
                 *app.launch_spec.lock().unwrap() = None;
                 {
@@ -522,11 +538,12 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                     g.state = "running";
                     g.alias = st.alias.clone();
                     g.engine = st.engine.to_string();
-                    g.build = known_build;
+                    g.build = known.as_ref().map(|(b, _)| b.clone());
                     g.port = st.port;
                     g.pid = st.pid.unwrap_or(0);
                     g.instance_id = st.id.clone();
                     g.started_ms = now_ms();
+                    g.runtime_warning = runtime_warning;
                     g.message = Some(Coded::new(Code::InstRunning));
                 }
             }

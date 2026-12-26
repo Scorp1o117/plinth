@@ -46,6 +46,7 @@ const REFUSAL = {
   instance_unreadable: { next: 'instances.next_unreadable', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
   instance_model_mismatch: { next: 'instances.next_model_mismatch', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
   instance_invalid: { next: 'instances.next_invalid', action: 'choose-engine', label: 'instances.go_engines', icon: 'cpu' },
+  instance_engine_unavailable: { next: 'instances.next_engine_unavailable', action: 'open-workspace', label: 'act.go_workspace', icon: 'start' },
   instance_failed: { next: 'instances.next_failed', action: 'ins-logs', label: 'common.logs', icon: 'logs' },
   instance_port_unowned: { next: 'instances.next_port_unowned', action: 'ins-start', label: 'common.start', icon: 'start' },
   generic: { next: 'instances.next_generic', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },

@@ -334,6 +334,8 @@ test('every refusal of §4.6 is one message with the next step, in both language
     ['instance_model_mismatch', { path: 'C:/models/a.gguf', expected: 'aa', found: 'bb' }, 'instances.next_model_mismatch'],
     // a start that ended without publishing: the runner's own refusal, and the log it left
     ['instance_failed', { alias: 'coder', detail: 'exit code 1' }, 'instances.next_failed'],
+    // an engine with no saved-instance launch bridge: start the model from Studio instead
+    ['instance_engine_unavailable', { engine: 'Strata' }, 'instances.next_engine_unavailable'],
   ];
   for (const [code, params, next] of cases) {
     for (const lang of ['zh-CN', 'en']) {

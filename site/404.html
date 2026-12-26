@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>没有这个页面 | Plinth</title>
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="#0c0c0d">
+<link rel="icon" href="/assets/brand/favicon.ico" sizes="32x32">
+<link rel="icon" type="image/svg+xml" href="/assets/brand/favicon.svg">
+<link rel="stylesheet" href="/styles.css">
+<style>
+.lost{min-height:100svh;display:flex;flex-direction:column;justify-content:flex-end;padding:120px var(--pad) clamp(44px,10svh,110px);position:relative;overflow:hidden}
+.lost picture img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:72% 88%}
+.lost::before{content:"";position:absolute;inset:0;z-index:1;background:linear-gradient(90deg,rgba(8,8,9,.75),rgba(8,8,9,.1) 70%)}
+.lost>*:not(picture){position:relative;z-index:2}
+.lost .get+.get{background:rgba(18,18,19,.9)}
+@media(max-width:760px){.lost::before{background:rgba(8,8,9,.68)}}
+</style>
+</head>
+<body>
+<main class="lost">
+  <picture><source type="image/avif" srcset="/assets/img/basalt-hall.avif"><img src="/assets/img/basalt-hall.webp" width="1448" height="1086" alt=""></picture>
+  <h1>石台上是空的</h1>
+  <p class="lead">这个网址没有对应的页面，可能是链接旧了</p>
+  <p class="lead" lang="en">There is nothing at this address. The link may be out of date.</p>
+  <div class="gets"><a class="get" href="/">回到首页</a><a class="get" href="/?lang=en" lang="en">Home</a></div>
+</main>
+</body>
+</html>

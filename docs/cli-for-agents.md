@@ -1,5 +1,7 @@
 # The plinth command for agents and scripts
 
+[中文摘要](cli-for-agents.zh-CN.md)
+
 `plinth` is meant to be driven by Claude Code, Codex, Kiro, shell scripts and people alike. This page is the
 contract: what every command prints, how it fails, what it may write, and which guards it keeps. Windows calls the
 program `plinth.exe`; on Linux it is `plinth`, installed by the `.deb` as `/usr/bin/plinth`. Both are the same
@@ -465,6 +467,7 @@ repository of the same name; `source` in the report and in every search hit says
 **Download.** Check first. The dry run asks the server for the size and hash and checks free space and the disk budget.
 
     plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --dry-run --json
+    plinth download <repo> <file> --modelscope-endpoint https://modelscope.cn   # honour the settings source order
     # exit 0: would_write_bytes, guards.ok true.  exit 2: a guard refuses (guards.disk / guards.budget say which)
     plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --json
 

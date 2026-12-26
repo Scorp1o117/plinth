@@ -10,7 +10,7 @@ import { S, running, applyChat } from '../store.js';
 import { api, byokChanges } from '../api.js';
 import { chatTarget } from './chat-target.mjs';
 import { t, th, ta, lz, raw } from '../i18n.js';
-import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, addToList, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
+import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
 
 import { compact, context, canCompact } from '../chat-context.js';
 import { composing } from '../compose.js';
@@ -36,6 +36,103 @@ const h = { t, ico, esc, size: sizeLabel };
 const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT].map((e) => `.${e}`).join(',');
 /** The text in the composer, kept across a redraw (attaching a file redraws the card, and the words must stay). */
 let draft = '';
+/** Per-chat draft/attachment revision counters and the active ordinary-send refusal recovery record. */
+const editGenerations = new WeakMap();
+function editGeneration(c) {
+  let g = editGenerations.get(c);
+  if (!g) { g = { draft: 0, attachments: 0 }; editGenerations.set(c, g); }
+  return g;
+}
+let refusalRecovery = null;
+/** Per-session pending/failed attachment entries, bounded reads and selection-order commits. Memory only. */
+const ATTACH_READ_LIMIT = 2;
+const attachSessions = new WeakMap();
+function attachSession(c) {
+  let st = attachSessions.get(c);
+  if (!st) {
+    st = { nextId: 1, nextOrder: 1, active: 0, inFlight: 0, entries: [], queue: [], orders: new WeakMap() };
+    attachSessions.set(c, st);
+  }
+  return st;
+}
+/** True while any accepted-in-progress entry is still counted or any failed entry needs explicit removal. */
+function attachBlocked(c) {
+  const st = attachSessions.get(c);
+  return !!st && (st.active > 0 || st.entries.length > 0);
+}
+/** Toast only for the same local session while its Chat view is actually visible; UI failure cannot break state flow. */
+function notifyAttach(c, problem) {
+  try {
+    if (S.chat === c && local() && el() && !el().hidden) toast(t(problem.key, problem.params), 'error');
+  } catch {}
+}
+/** Give pre-staged attachments earlier selection ordinals than new reads in this session. */
+function ensureAttachmentOrders(c, st) {
+  for (const att of c.attachments || []) {
+    if (!st.orders.has(att)) st.orders.set(att, st.nextOrder++);
+  }
+}
+/** Last remaining failed entry's real refusal reason, or null when none remain. */
+function attachFailureProblem(st) {
+  if (!st) return null;
+  for (let i = st.entries.length - 1; i >= 0; i -= 1) {
+    const entry = st.entries[i];
+    if (entry.status === 'failed') {
+      return entry.problem || { key: 'chat.attach_read_failed', params: { name: entry.name } };
+    }
+  }
+  return null;
+}
+/** Release a bounded read slot once; a removed running entry releases its own slot immediately. */
+function releaseAttachSlot(job, pump = true) {
+  if (!job.slot) return;
+  job.slot = false;
+  job.st.inFlight = Math.max(0, job.st.inFlight - 1);
+  if (pump && S.chat === job.c) pumpAttachQueue(job.c, job.st);
+}
+/** Start queued reads up to the per-session limit, skipping entries removed before they start. */
+function pumpAttachQueue(c, st) {
+  if (S.chat !== c) return;
+  while (st.inFlight < ATTACH_READ_LIMIT && st.queue.length) {
+    const job = st.queue.shift();
+    if (job.entry.cancelled || !st.entries.includes(job.entry)) continue;
+    job.slot = true;
+    st.inFlight += 1;
+    void runAttachmentJob(job).catch(() => {});
+  }
+}
+/** Cancel a registered abortable read (FileReader) once; late callbacks stay inert. */
+function abortAttachRead(job) {
+  if (!job || !job.cancelRead) return;
+  const cancel = job.cancelRead;
+  job.cancelRead = null;
+  try { cancel(); } catch {}
+}
+/** Cancel all attachment work for a cleared session: drop waiting Files, abort started readers, mark stale. */
+function cancelAttachSession(c) {
+  const st = attachSessions.get(c);
+  if (!st) return;
+  for (const job of st.queue) {
+    job.file = null;
+    job.entry = null;
+  }
+  st.queue.length = 0;
+  for (const entry of st.entries) {
+    entry.cancelled = true;
+    const job = entry.job;
+    if (job) {
+      job.file = null;
+      abortAttachRead(job);
+      releaseAttachSlot(job, false);
+    }
+    entry.job = null;
+    if (entry.counted) {
+      entry.counted = false;
+      st.active = Math.max(0, st.active - 1);
+    }
+  }
+  st.entries.length = 0;
+}
 /** The model the capability answer belongs to: asking again on every redraw would be a loop, asking again for another
  *  model is the point. */
 let capsFor = null;
@@ -79,7 +176,9 @@ const ERROR_ACTIONS = { retry: 'chat-retry' };
  *  back), but it is never sent again with the history — otherwise one refused picture would make every later plain
  *  text turn fail too — and its words come back to the box, so nothing typed is lost. The files stay on the refused
  *  message: putting them back in the composer would send them again with the next turn, which is the very thing that
- *  was just refused.
+ *  was just refused. Restoration is one-shot and only for an ordinary composer send whose chat, draft revision,
+ *  attachment revision and input state (including an open composition) are unchanged; retry and example sends never
+ *  establish a recovery record.
  *  Returns whether anything changed, so the caller redraws once. */
 export function adoptRefusal(c) {
   const code = c?.error?.code;
@@ -87,12 +186,24 @@ export function adoptRefusal(c) {
   const m = c.messages[c.messages.length - 2];
   if (!m || m.role !== 'user' || m.refused) return false;
   m.refused = true;
-  if (m.content) draft = m.content;
+  const recovery = refusalRecovery && refusalRecovery.chat === c && refusalRecovery.user === m
+    ? refusalRecovery
+    : null;
+  if (recovery) refusalRecovery = null;
+  if (recovery && S.chat === c && m.content) {
+    const g = editGeneration(c);
+    const input = $('#chat-in');
+    const imeOpen = !!input && composing(null, input);
+    if (g.draft === recovery.draft && g.attachments === recovery.attachments && !imeOpen) draft = m.content;
+  }
   return true;
 }
 
 /** The words in the composer, kept across a redraw. The page writes it through `onInput`; a test reads it here. */
 export function draftText() { return draft; }
+
+/** The chat whose ordinary-send refusal can still be restored, or null once consumed or cleared. Tests read it here. */
+export function refusalRecoveryChat() { return refusalRecovery?.chat ?? null; }
 
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
 function attachmentsHtml(m) {
@@ -148,21 +259,64 @@ export function statsHtml() {
     <span class="chip">${ico('terminal', true)}${th('chat.wrote_tokens', { tokens: raw(s?.tokens ?? 0) })}</span></div>`;
 }
 
+/** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
+function attachEntryHtml(e) {
+  const failed = e.status === 'failed';
+  const problem = failed ? (e.problem || { key: 'chat.attach_read_failed', params: { name: e.name } }) : null;
+  const label = failed
+    ? t(problem.key, problem.params)
+    : t('chat.attach_reading_named', { name: e.name });
+  return `<li class="attach-chip ${failed ? 'attach-failed' : 'attach-reading'}"><span class="attach-glyph">${ico('file', true)}</span><span class="attach-text"><span class="attach-name" title="${esc(e.name)}">${esc(e.name)}</span><span class="t-meta">${esc(label)}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-attach-entry-remove" data-id="${e.id}" aria-label="${esc(t('chat.attach_remove_named', { name: e.name }))}">${ico('close', true)}</button></li>`;
+}
+/** Chips, synchronous read placeholders/failed rows, the reading status and the persistent refusal. */
+function attachmentAreaHtml(c) {
+  const atts = c.attachments || [];
+  const st = attachSessions.get(c);
+  const entries = st ? st.entries.slice() : [];
+  const rows = `${atts.map((a, i) => chipHtml(a, i, h)).join('')}${entries.map(attachEntryHtml).join('')}`;
+  const list = rows ? `<ul class="attach-list" aria-label="${ta('chat.attachments')}">${rows}</ul>` : '';
+  const reading = st && st.active > 0
+    ? `<p class="t-meta attach-reading" role="status">${ico('clock', true)}<span>${esc(t('chat.attach_reading'))}</span></p>`
+    : '';
+  // The refusal stays on screen while any failed entry remains; removal recomputes the remaining failure.
+  const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
+  return `${list}${reading}${err}`;
+}
+/** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
+function refreshAttachments(c) {
+  if (S.chat !== c || !local()) return;
+  try {
+    if (!el() || el().hidden) return;
+    const area = $('#chat-attach-area');
+    if (area) area.innerHTML = attachmentAreaHtml(c);
+    const space = $('#chat-space');
+    if (space) space.innerHTML = spaceHtml();
+    const locked = attachBlocked(c);
+    const send = $('#chat-send');
+    if (send && send.dataset?.action === 'chat-send') {
+      if (locked) {
+        send.disabled = true;
+        send.setAttribute?.('aria-disabled', 'true');
+      } else {
+        send.disabled = false;
+        if (running()) send.removeAttribute?.('aria-disabled');
+        else send.setAttribute?.('aria-disabled', 'true');
+      }
+    }
+    const suggests = el().querySelectorAll?.('[data-action="chat-suggest"]');
+    if (suggests) suggests.forEach((button) => { button.disabled = locked || !running() || c.busy; });
+  } catch {}
+}
 /** The composer's own row: the attach button, the preview chips, the refusal in words, and the field. */
 function composerHtml(on) {
   const c = S.chat;
-  const atts = c.attachments || [];
-  const chips = atts.length
-    ? `<ul class="attach-list" aria-label="${ta('chat.attachments')}">${atts.map((a, i) => chipHtml(a, i, h)).join('')}</ul>`
-    : '';
-  // The refusal stays on screen until the next file that works: a toast alone disappears before it can be read twice.
-  const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
-  return `${chips}${err}
+  const locked = attachBlocked(c);
+  return `<div id="chat-attach-area">${attachmentAreaHtml(c)}</div>
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}" ${on ? '' : 'aria-disabled="true"'}>${ico('attach')}</button>
       <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}" ${on ? '' : 'disabled'}>${esc(draft)}</textarea>
-      ${c.busy ? `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>` : `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${on ? '' : 'aria-disabled="true"'}>${ico('send', true)}${t('common.send')}</button>`}
+      ${c.busy ? `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>` : `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${on && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`}
     </div>`;
 }
 
@@ -170,7 +324,7 @@ const modelKey = () => JSON.stringify([S.instance?.alias, S.instance?.file, S.in
 function spaceHtml() {
   const c = S.chat;
   const same = !c.modelKey || c.modelKey === modelKey();
-  const pendingFiles = !!c.attachments?.length;
+  const pendingFiles = !!c.attachments?.length || attachBlocked(c);
   const info = context(same ? c.messages : [], S.instance.ctx, draft);
   const n = v => raw(v ?? '—');
   return `<p class="t-meta">${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</p>
@@ -793,7 +947,7 @@ export function render() {
         ${known && !vision() ? `<p class="t-meta attach-hint">${t('chat.pictures_need_a_vision_model')}</p>` : ''}
       </section>
       <section class="card"><h2 class="t-card">${t('chat.examples')}</h2>
-        <div class="chips">${SUGGEST.map((s,j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${on && !c.busy ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>
+        <div class="chips">${SUGGEST.map((s,j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${on && !c.busy && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>
       </section>
     </aside>
     </div>`;
@@ -838,6 +992,8 @@ export function stopChat() {
 /** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
  *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
 export function clearChat() {
+  refusalRecovery = null;
+  cancelAttachSession(S.chat);
   destroy();
   dropParked();
   stopChat();
@@ -846,13 +1002,16 @@ export function clearChat() {
   draft = '';
 }
 
-export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }, replay = null) {
+/** `replay` is a history retry; `ordinary` is false for the example shortcut so its refusal never restores its text. */
+export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }, replay = null, ordinary = true) {
   const c = S.chat;
   if (!local()) return false;
+  if (!replay && attachBlocked(c)) return false;
   const atts = replay ? (replay.attachments || []) : (c.attachments || []);
   if (!text.trim() && !atts.length) return;
   if (c.busy) return;
   if (!running()) return false;
+  refusalRecovery = null;
   c.summaryError = null;
   c.modelKey = modelKey();
   c.error = null;
@@ -862,13 +1021,17 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
   // The message keeps the one copy of the file's bytes (its text, or its `data:` URL): the composer's list is the same
   // objects, and it lets go of them here. History and the request read that one copy; nothing is stored twice.
   // A retried turn brings its own attachments and leaves the composer's current draft and staged files untouched.
-  c.messages.push({ role: 'user', content: text, done: true, _new: true, ...(atts.length ? { attachments: atts } : {}) });
+  const user = { role: 'user', content: text, done: true, _new: true, ...(atts.length ? { attachments: atts } : {}) };
+  c.messages.push(user);
+  const g = editGeneration(c);
   if (!replay) {
     c.attachments = [];
     c.attachError = null;
+    g.attachments += 1;
   }
   const reply = { role: 'assistant', model: S.instance.name, content: '', thinking: '', done: false, _new: true };
   c.messages.push(reply);
+  if (!replay && ordinary) refusalRecovery = { chat: c, user, draft: g.draft, attachments: g.attachments };
   c.stopPending = false;
   c.busy = true;
   // The request goes out now and the id comes back over the same bridge the events arrive on (issue #83): an early
@@ -909,43 +1072,154 @@ export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats'
 /* ---------- files ---------- */
 
 /** A file's bytes as the `data:` URL the request carries (the CSP allows `data:` images, and so does the engine). */
-const dataUrl = (file) => new Promise((resolve, reject) => {
+const dataUrl = (file, onReader) => new Promise((resolve, reject) => {
   const r = new FileReader();
-  r.onload = () => resolve(String(r.result));
-  r.onerror = () => reject(r.error || new Error('read failed'));
-  r.readAsDataURL(file);
+  let settled = false;
+  const finish = (fn, value) => {
+    if (settled) return;
+    settled = true;
+    try { onReader?.(null); } catch {}
+    fn(value);
+  };
+  const abort = () => {
+    if (settled) return;
+    try { r.abort(); } catch {}
+    finish(reject, new Error('read cancelled'));
+  };
+  try { onReader?.(abort); } catch {}
+  r.onload = () => finish(resolve, String(r.result));
+  r.onerror = () => finish(reject, r.error || new Error('read failed'));
+  r.onabort = () => finish(reject, new Error('read cancelled'));
+  try { r.readAsDataURL(file); } catch (e) { finish(reject, e); }
 });
 
 /** Reads one accepted file into the attachment the message keeps. Text is read up to the included part only. */
-async function readAttachment(f) {
+async function readAttachment(f, onReader) {
   const kind = kindOf(f.name, f.type);
-  if (kind === 'image') return { kind, name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f) };
+  if (kind === 'image') return { kind, name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
   // A few bytes past the cap, so the backend's cut can land on a character boundary instead of splitting a letter.
   const text = await f.slice(0, ATTACH.include_bytes + 4).text();
   return { kind, name: f.name, size: f.size, mime: f.type || '', text };
 }
 
-/** Adds files the person picked, dropped or pasted, refusing each with the reason in words. */
+/** Reads one reserved file; successful merge commits in selection order and removes its placeholder only after merge. */
+async function runAttachmentJob(job) {
+  const { c, st, entry, file } = job;
+  let att = null;
+  let problem = null;
+  let committed = false;
+  try {
+    try {
+      att = await readAttachment(file, (cancel) => {
+        if (!cancel) { job.cancelRead = null; return; }
+        if (entry.cancelled || S.chat !== c || !st.entries.includes(entry)) {
+          try { cancel(); } catch {}
+          return;
+        }
+        job.cancelRead = cancel;
+      });
+    } catch {
+      problem = { key: 'chat.attach_read_failed', params: { name: entry.name } };
+    }
+    if (S.chat !== c || entry.cancelled || !st.entries.includes(entry)) return;
+    if (!problem) {
+      const current = c.attachments || [];
+      if (current.length >= ATTACH.count) {
+        problem = { key: 'chat.attach_too_many', params: { count: ATTACH.count } };
+      } else {
+        ensureAttachmentOrders(c, st);
+        const candidate = current.slice();
+        let at = candidate.length;
+        for (let i = 0; i < candidate.length; i += 1) {
+          const ord = st.orders.get(candidate[i]);
+          if (ord !== undefined && ord > entry.order) { at = i; break; }
+        }
+        candidate.splice(at, 0, att);
+        st.orders.set(att, entry.order);
+        c.attachments = candidate;
+        editGeneration(c).attachments += 1;
+        committed = true;
+        const entryIndex = st.entries.indexOf(entry);
+        if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
+        return;
+      }
+    }
+    entry.status = 'failed';
+    entry.problem = problem;
+    c.attachError = problem;
+    editGeneration(c).attachments += 1;
+    notifyAttach(c, problem);
+  } catch {
+    if (committed) {
+      const entryIndex = st.entries.indexOf(entry);
+      if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
+    } else if (!entry.cancelled && st.entries.includes(entry)) {
+      if (!problem) problem = { key: 'chat.attach_add_failed', params: { name: entry.name } };
+      entry.status = 'failed';
+      entry.problem = problem;
+      c.attachError = problem;
+      editGeneration(c).attachments += 1;
+      notifyAttach(c, problem);
+    }
+  } finally {
+    job.cancelRead = null;
+    if (entry.counted) {
+      entry.counted = false;
+      st.active = Math.max(0, st.active - 1);
+    }
+    if (S.chat !== c) {
+      const entryIndex = st.entries.indexOf(entry);
+      if (entryIndex >= 0) {
+        st.entries.splice(entryIndex, 1);
+        editGeneration(c).attachments += 1;
+      }
+    }
+    releaseAttachSlot(job);
+    if (S.chat === c && !entry.cancelled) refreshAttachments(c);
+  }
+}
+
+/** Adds files picked/dropped/pasted. Valid files synchronously reserve visible entries, then queued reads start. */
 async function addFiles(files) {
   if (!local() || !files?.length) return;
   if (!running()) { toast(t('chat.no_model_is_running_yet'), 'error'); return; }
   const c = S.chat;
-  let list = c.attachments || [];
+  const st = attachSession(c);
+  ensureAttachmentOrders(c, st);
   let refused = null;
+  let added = 0;
+  let count = (c.attachments || []).length + st.entries.filter((e) => e.status === 'reading').length;
   for (const f of files) {
-    const problem = problemOf(f, { vision: vision(), count: list.length });
-    if (problem) { refused = problem; toast(t(problem.key, problem.params), 'error'); continue; }
-    try {
-      list = addToList(list, await readAttachment(f));
-    } catch {
-      refused = { key: 'chat.attach_read_failed', params: { name: f.name } };
-      toast(t(refused.key, refused.params), 'error');
+    const problem = problemOf(f, { vision: vision(), count });
+    if (problem) {
+      refused = problem;
+      c.attachError = problem;
+      notifyAttach(c, problem);
+      continue;
     }
+    const entry = {
+      id: st.nextId++,
+      name: String(f?.name || ''),
+      status: 'reading',
+      cancelled: false,
+      counted: true,
+      order: st.nextOrder++,
+      problem: null,
+      job: null,
+    };
+    st.entries.push(entry);
+    st.active += 1;
+    count += 1;
+    added += 1;
+    const job = { c, st, entry, file: f, slot: false, cancelRead: null };
+    entry.job = job;
+    st.queue.push(job);
   }
-  c.attachments = list;
-  c.attachError = refused;
-  render();
+  if (added > 0 || refused !== null) editGeneration(c).attachments += 1;
+  if (refused === null && added > 0 && !st.entries.some((e) => e.status === 'failed')) c.attachError = null;
+  refreshAttachments(c);
   $('#chat-in')?.focus();
+  pumpAttachQueue(c, st);
 }
 
 /* A drop anywhere on the chat card attaches; the window's own handler is off (tauri.conf.json dragDropEnabled:
@@ -978,13 +1252,13 @@ document.addEventListener('paste', (e) => {
 export async function summarize() {
   if (!local()) return;
   const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
-  if (c.attachments?.length || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
+  if (c.attachments?.length || attachBlocked(c) || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
   const job = { cancelled: false, receive() {}, cancel() {
     this.cancelled = true;
     if (this.id) api.chatCancel(this.id).catch(() => {});
     this.reject?.(new Error('cancelled'));
   } };
-  const current = () => !c.attachments?.length && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
+  const current = () => !c.attachments?.length && !attachBlocked(c) && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
   const draw = () => { if (S.chat === c && el() && !el().hidden) render(); };
   c.summary = job;
   c.busy = true;
@@ -1153,6 +1427,7 @@ export const actions = {
   async 'chat-send'(b) {
     if (!local()) return;
     if (S.chat.busy) return;
+    if (attachBlocked(S.chat)) return;
     const box = $('#chat-in'); const text = box.value;
     if (!text.trim() && !(S.chat.attachments || []).length) return bad(box);
     if (!running()) { bad(b, t('chat.no_model_is_running_yet')); return; }
@@ -1186,8 +1461,8 @@ export const actions = {
   'chat-stop'() { stopChat(); },
   'chat-clear'() { clearChat(); render(); },
   async 'chat-suggest'(b) {
-    if (!local()) return;
-    const request = send(b.dataset.text);
+    if (!local() || attachBlocked(S.chat)) return;
+    const request = send(b.dataset.text, undefined, null, false);
     render();
     $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
     $('#chat-in')?.focus();
@@ -1196,9 +1471,45 @@ export const actions = {
   },
   'chat-attach'() { $('#chat-file')?.click(); },
   'chat-unattach'(b) {
-    S.chat.attachments = removeAt(S.chat.attachments, Number(b.dataset.i));
-    S.chat.attachError = null;
+    const next = removeAt(S.chat.attachments, Number(b.dataset.i));
+    if (next !== S.chat.attachments) {
+      S.chat.attachments = next;
+      editGeneration(S.chat).attachments += 1;
+    }
+    S.chat.attachError = attachFailureProblem(attachSessions.get(S.chat));
     render();
+    $('#chat-in')?.focus();
+  },
+  'chat-attach-entry-remove'(b) {
+    const c = S.chat;
+    const st = attachSessions.get(c);
+    const id = Number(b?.dataset?.id);
+    if (!st) return;
+    const at = st.entries.findIndex((e) => e.id === id);
+    if (at < 0) return;
+    const entry = st.entries[at];
+    entry.cancelled = true;
+    st.entries.splice(at, 1);
+    editGeneration(c).attachments += 1;
+    if (entry.counted) {
+      entry.counted = false;
+      st.active = Math.max(0, st.active - 1);
+    }
+    c.attachError = attachFailureProblem(st);
+    const job = entry.job;
+    entry.job = null;
+    if (job) {
+      const queuedAt = st.queue.indexOf(job);
+      if (queuedAt >= 0) {
+        st.queue.splice(queuedAt, 1);
+        job.entry = null;
+      }
+      job.file = null;
+      abortAttachRead(job);
+      releaseAttachSlot(job);
+    }
+    refreshAttachments(c);
+    pumpAttachQueue(c, st);
     $('#chat-in')?.focus();
   },
 };
@@ -1227,6 +1538,7 @@ export function onChange(e) {
 /** Keeps what was typed across a redraw (attaching a file rebuilds the card). */
 export function onInput(e) {
   if (e.target?.id === 'chat-in') {
+    if (S.chat) editGeneration(S.chat).draft += 1;
     draft = e.target.value;
     const box = $('#chat-space');
     if (box) box.innerHTML = spaceHtml();

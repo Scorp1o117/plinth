@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod builds;
 pub mod catalog;
+pub mod gpu_warning;
 pub(crate) mod extra;
 
 use std::collections::BTreeMap;
@@ -2188,6 +2189,45 @@ mod tests {
         assert!(preview.plan.effective.indices.is_empty(), "{:?}", preview.plan);
         assert!(!preview.spec.args.windows(2).any(|w| w == ["--device", "CUDA0,CUDA1"]), "no second device: {:?}", preview.spec.args);
         assert!(preview.spec.args.windows(2).any(|w| w == ["-dev", "CUDA1"]), "{:?}", preview.spec.args);
+    }
+
+    /// Zero GPU layers is not `force_cpu`: the card is still chosen and named with `--device`, and the plan still
+    /// sizes with that card, as on origin/main (the fallback notice only stays silent for it).
+    #[test]
+    fn zero_gpu_layers_with_a_chosen_card_keeps_the_device_argument_and_card_plan() {
+        use crate::devices::{remember_devices, BackendDevice};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        std::fs::create_dir_all(&root).unwrap();
+        let exe = root.join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        crate::multigpu::remember_help(&exe, crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>          comma-separated list of devices to use for offloading (none = don't\n"));
+        remember_devices(&exe, vec![BackendDevice { id: "CUDA0".into(), name: "RTX 4080 SUPER".into() }]);
+        let opts = LaunchOptions {
+            gpu_layers: Some(0),
+            tuning: Tuning { devices: Some(crate::hardware::Devices::Cards(vec![0])), ..Default::default() },
+            ..Default::default()
+        };
+        let mut p = prepared(small_dense_facts(), 12_000 * MIB, Backend::Cuda12, opts);
+        p.build.root = root.clone();
+        p.build.bin_dir = root.clone();
+        p.build.server_exe = exe;
+        let card = GpuFacts { name: "RTX 4080 SUPER".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: Some(31_000), compute_capability: Some((8, 9)), driver_version: Some("617.42".into()) };
+        let hw = HardwareFacts { gpus: vec![card], ram_total_bytes: 137 << 30, ram_free_bytes: Some(100 << 30) };
+        let lib = Library::new(t.path().join("lib"));
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let a = LlamaCppAdapter::new(lib, dl);
+        let preset = a.presets().into_iter().find(|x| x.id == PresetId::Balanced).unwrap();
+        let preview = a.launch_spec_preview(&p, &preset, &hw);
+        let launch = a.launch_spec(&p, &preset, &hw);
+        assert_eq!(preview.plan.effective.indices, [0], "the chosen card stays in the plan: {:?}", preview.plan);
+        assert_eq!(preview.plan.binding.ids().iter().map(String::as_str).collect::<Vec<_>>(), ["CUDA0"]);
+        assert!(launch.args.windows(2).any(|w| w == ["--device", "CUDA0"]), "{:?}", launch.args);
+        assert!(launch.args.windows(2).any(|w| w == ["-ngl", "0"]), "{:?}", launch.args);
+        assert_eq!(launch.env.get(crate::devices::CUDA_ORDER.0).map(String::as_str), Some(crate::devices::CUDA_ORDER.1));
+        assert_eq!(preview.spec.args, launch.args, "the preview shows the same zero-layer launch");
+        assert_eq!(preview.spec.env, launch.env);
+        assert!(preview.probes.is_empty(), "the remembered help and CUDA0 answer need no probe: {:?}", preview.probes);
     }
 
     #[test]
