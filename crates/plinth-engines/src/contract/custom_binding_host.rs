@@ -22,10 +22,11 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::custom::Description;
 use super::custom_binding::{
-    BindingError, BindingSupport, BindingSummary, LocalBindingPlan,
+    BindingError, BindingSupport, BindingSummary, ConfirmedLocalBinding, LocalBindingPlan,
 };
 use super::{Capabilities, ModelFormat};
 
@@ -118,6 +119,69 @@ impl HostBindingSummary {
 pub struct HostBindingOffer {
     pub handle: PlanHandle,
     pub summary: HostBindingSummary,
+}
+
+/// Process-local monotonic ordering shared by confirmation issuance and explicit session
+/// revocation. It stores no binding data and is not persistent; it only lets revocations
+/// reject confirmations issued before the revocation while accepting confirmations issued after.
+static NEXT_BINDING_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn next_binding_sequence() -> u64 {
+    NEXT_BINDING_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+}
+
+/// One completed read-only confirmation bound to the window instance that performed it.
+/// It contains no path in its public surface and never registers, authorizes, executes or
+/// persists anything by itself; an explicit independent consent through the session
+/// registration layer is still required before any in-memory session registration exists.
+pub struct ConfirmedHostBinding {
+    summary: HostBindingSummary,
+    confirmed: ConfirmedLocalBinding,
+    window_label: String,
+    window_generation: u64,
+    issued_sequence: u64,
+}
+
+impl fmt::Debug for ConfirmedHostBinding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmedHostBinding")
+            .field("window_label", &self.window_label)
+            .field("window_generation", &self.window_generation)
+            .field("summary", &self.summary)
+            .finish()
+    }
+}
+
+impl ConfirmedHostBinding {
+    /// Safe host summary; no path, raw description, engine id or arguments.
+    pub fn summary(&self) -> &HostBindingSummary {
+        &self.summary
+    }
+
+    /// The underlying read-only confirmed local binding. It is not authorization or registration.
+    pub fn confirmed(&self) -> &ConfirmedLocalBinding {
+        &self.confirmed
+    }
+
+    /// Window label/generation this confirmation was made for. A confirmation cannot be used
+    /// to satisfy a newer or destroyed window generation in the session registration layer.
+    pub fn window(&self) -> HostWindow {
+        HostWindow::new(self.window_label.clone(), self.window_generation)
+    }
+
+    pub fn window_label(&self) -> &str {
+        &self.window_label
+    }
+
+    pub fn window_generation(&self) -> u64 {
+        self.window_generation
+    }
+
+    /// Process-local issuance order used by the session registration layer to invalidate
+    /// confirmations that predate an explicit revocation. Numeric and non-sensitive.
+    pub(crate) fn issued_sequence(&self) -> u64 {
+        self.issued_sequence
+    }
 }
 
 /// Fixed, sanitized host errors. No variant carries a path, window label, description or input.
@@ -386,6 +450,26 @@ impl HostBindingSession {
         current_description_json: &str,
         current_format: ModelFormat,
     ) -> Result<HostBindingSummary, HostBindingError> {
+        self.confirm_binding(window, handle, current_description_json, current_format)
+            .map(|confirmed| confirmed.summary().clone())
+    }
+
+    /// Same single confirmation/recheck as [`confirm`](Self::confirm), but returns the
+    /// confirmed local binding together with the window incarnation that performed it. It still
+    /// does not register, authorize, execute, persist or start anything; the read-only
+    /// confirmation alone must never register a binding. A separate explicit consent through
+    /// [`super::custom_binding_registration::SessionBindingRegistration`] is required.
+    pub fn confirm_binding(
+        &mut self,
+        window: &HostWindow,
+        handle: PlanHandle,
+        current_description_json: &str,
+        current_format: ModelFormat,
+    ) -> Result<ConfirmedHostBinding, HostBindingError> {
+        // Reserve the ordering point before rechecking. If a revoke happens while this
+        // confirmation is being computed, its sequence is earlier than the revoke's watermark
+        // and the registration layer rejects it; confirmations started after a revoke sort after.
+        let issued_sequence = next_binding_sequence();
         let sync = self.sync_window(window)?;
         if matches!(sync, WindowSync::Reopened) {
             return Err(HostBindingError::StaleWindow);
@@ -411,7 +495,14 @@ impl HostBindingSession {
             .plan
             .confirm(current_description_json, current_format, &confirmation)
             .map_err(HostBindingError::Binding)?;
-        Ok(HostBindingSummary::from_binding(confirmed.summary()))
+        let summary = HostBindingSummary::from_binding(confirmed.summary());
+        Ok(ConfirmedHostBinding {
+            summary,
+            confirmed,
+            window_label: window.label().to_string(),
+            window_generation: window.generation(),
+            issued_sequence,
+        })
     }
 
     /// Cancel/clear any pending selection or plan for the initiating window label. A wrong-label

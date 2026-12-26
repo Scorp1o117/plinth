@@ -60,6 +60,7 @@
 pub mod custom;
 pub mod custom_binding;
 pub mod custom_binding_host;
+pub mod custom_binding_registration;
 pub mod fake;
 pub mod runner;
 
