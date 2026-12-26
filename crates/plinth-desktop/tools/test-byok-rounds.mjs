@@ -63,6 +63,7 @@ cpSync(path.join(js, 'screens'), path.join(dir, 'screens'), { recursive: true })
 writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
 const store = await import(pathToFileURL(path.join(dir, 'store.js')).href);
 const chat = await import(pathToFileURL(path.join(dir, 'screens/chat.js')).href);
+const { byokChanges } = await import(pathToFileURL(path.join(dir, 'api.js')).href);
 const roundsModule = await import(pathToFileURL(path.join(dir, 'screens/byok-rounds.mjs')).href);
 const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')).href);
 const { S } = store;
@@ -416,4 +417,82 @@ test('same-target recheck clears stale selection/preview and defaults to no hist
   assert.equal(after.length, before + 1);
   assert.equal(after.at(-1)[1].text, 'Question two');
   assert.equal(after.at(-1)[1].text.includes('Question one'), false);
+});
+
+test('keyRef-only saved profile replacement clears old rounds after re-preview while unchanged reference keeps previous round selectable', async () => {
+  // Synthetic UI regression only: byokChanges is the existing public mutation event;
+  // no Rust byok_save/byok_delete command, credential store, or real target check is exercised.
+  const saved = await openVerifiedFixture('Answer alpha');
+  typeInBox(saved.view, 'Question alpha');
+  saved.view.button.click();
+  await flush();
+  assert.ok(saved.view.html.includes('Answer alpha'));
+
+  typeInBox(saved.view, 'Question beta');
+  togglePrevious(saved.view, true);
+  assert.ok(saved.view.html.includes('id="byok-round-preview-text"'));
+  assert.ok(saved.view.html.includes('Question alpha'));
+  assert.ok(saved.view.html.includes('Answer alpha'));
+
+  // Leave Chat for Settings and save a profile whose baseUrl and model are unchanged
+  // while only keyRef changes. The existing public change event models the save mutation.
+  chat.destroy();
+  const resaved = { keyRef: 'ref-round-round-resaved', baseUrl: profile.baseUrl, model: profile.model };
+  saved.setProfile(resaved);
+  byokChanges.dispatchEvent(new Event('change'));
+  const beforeResaveReturn = calls.length;
+  await actions['chat-byok']();
+  await flush();
+  const resaveRecheck = calls.slice(beforeResaveReturn);
+  assert.deepEqual(resaveRecheck.map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], 'returning to a resaved profile checks the target without any automatic turn call');
+  assert.deepEqual(resaveRecheck[1][1], { keyRef: resaved.keyRef }, 'target check uses the new saved-profile reference');
+  assert.ok(saved.view.box, 'new reference verifies to the BYOK preview instead of a failed target page');
+  assert.equal(saved.view.html.includes(en['chat.target_verified']), true);
+  assert.equal(saved.view.html.includes(en['chat.target_failed']), false);
+  assert.equal(resaveRecheck.some(([cmd]) => cmd === 'byok_get_turn_version' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chat_send'), false, 're-preview does not automatically prepare, review, or send');
+  assert.equal(saved.view.box.value, '');
+  assert.equal(saved.view.html.includes('id="byok-use-previous"'), false);
+  assert.equal(saved.view.html.includes('id="byok-use-previous" checked'), false);
+  assert.equal(saved.view.html.includes('id="byok-round-preview-text"'), false);
+  for (const stale of ['Question alpha', 'Answer alpha', 'Question beta']) {
+    assert.equal(saved.view.html.includes(stale), false, `keyRef-only replacement must not carry ${stale}`);
+  }
+
+  // Control: leave Chat and return without saving again. The original reference still verifies,
+  // so the completed round remains available but the old tick/preview are cleared and the Q&A is not
+  // injected until the user explicitly selects it again.
+  const same = await openVerifiedFixture('Answer control');
+  typeInBox(same.view, 'Question control');
+  same.view.button.click();
+  await flush();
+  typeInBox(same.view, 'Question next');
+  togglePrevious(same.view, true);
+  assert.ok(same.view.html.includes('id="byok-round-preview-text"'));
+  assert.ok(same.view.html.includes('Question control'));
+  assert.ok(same.view.html.includes('Answer control'));
+
+  chat.destroy();
+  const beforeSameReturn = calls.length;
+  await actions['chat-byok']();
+  await flush();
+  const sameRecheck = calls.slice(beforeSameReturn);
+  assert.deepEqual(sameRecheck.map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], 'returning to the unchanged reference checks the target without any automatic turn call');
+  assert.deepEqual(sameRecheck[1][1], { keyRef: profile.keyRef }, 'unchanged reference keeps its original target check');
+  assert.ok(same.view.box, 'unchanged reference verifies');
+  assert.equal(same.view.html.includes(en['chat.target_verified']), true);
+  assert.equal(same.view.html.includes(en['chat.target_failed']), false);
+  assert.equal(sameRecheck.some(([cmd]) => cmd === 'byok_get_turn_version' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chat_send'), false, 'returning to the unchanged reference does not automatically prepare, review, or send');
+  assert.equal(same.view.box.value, 'Question next', 'unchanged same target restores its unsent draft');
+  assert.equal(same.view.html.includes('id="byok-use-previous"'), true);
+  assert.equal(same.view.html.includes('id="byok-use-previous" checked'), false);
+  assert.equal(same.view.html.includes('id="byok-round-preview-text"'), false);
+  assert.equal(same.view.html.includes('Question control'), false, 'previous Q&A is not injected before explicit reselection');
+
+  const beforeReselect = calls.length;
+  togglePrevious(same.view, true);
+  assert.ok(same.view.html.includes('id="byok-round-preview-text"'));
+  assert.ok(same.view.html.includes('Question control'));
+  assert.ok(same.view.html.includes('Answer control'));
+  assert.ok(same.view.html.includes('Question next'));
+  assert.equal(calls.length, beforeReselect, 'explicit reselection after unchanged recheck performs no prepare, review, or send');
 });
