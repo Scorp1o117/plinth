@@ -597,6 +597,38 @@ where
     }
 
     #[cfg(test)]
+    pub(crate) fn review_reply_with_root(
+        &self,
+        caller: &Window,
+        id: &str,
+        root_der: &[u8],
+    ) -> Result<TurnReply> {
+        let (pending, handed) = self.take(caller, id)?;
+        let live_owner = self.main.owner.clone();
+        let deadline = pending.expires;
+        let generation = pending.generation;
+        let live = self.main.session.generation.subscribe();
+        let hwnd = caller.hwnd.get();
+        let alive: Live = Arc::new(move || {
+            !live_owner.destroyed() && Instant::now() < deadline && *live.borrow() == generation
+        });
+        let turn = Turn {
+            session: self.main.session.as_ref(),
+            generation,
+            expires: deadline,
+            target: pending.target,
+            endpoint: pending.endpoint,
+            text: pending.text,
+            handed: handed.clone(),
+        };
+        let result = turn.send_https_reply_with_root(
+            |doc| (self.present)(hwnd, &doc.units, alive),
+            root_der,
+        );
+        self.finish(id, handed, result)
+    }
+
+    #[cfg(test)]
     fn review_with<Wait>(
         &self,
         caller: &Window,
