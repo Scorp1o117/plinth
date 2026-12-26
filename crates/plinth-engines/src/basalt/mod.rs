@@ -2187,6 +2187,44 @@ pub(crate) fn config_json_with(pack: &Path, alias: &str, ctx: u32, port: u16, bu
     .expect("json")
 }
 
+/// Forked resident-expert controls for native Basalt packs. The upstream writer deliberately kept
+/// `resident-experts: false` + `mmap-experts: true` for every machine; on an 8 GB card with 32 GB of
+/// system RAM that leaves most experts on the SSD and makes verification windows miss their deadline.
+///
+/// These keys are written only when the person set the corresponding tuning field, so a launch
+/// without them stays byte-for-byte the upstream configuration.
+pub(crate) fn apply_resident_tuning(contents: &str, tuning: &Tuning) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(contents) else {
+        return contents.to_string();
+    };
+    let Some(engine) = root.get_mut("engine").and_then(Value::as_object_mut) else {
+        return contents.to_string();
+    };
+    if let Some(on) = tuning.resident_experts {
+        if on {
+            // The resident copy replaces the plain file mapping. Leaving both would let the
+            // mapping switch win and silently disable the RAM tier.
+            engine.remove("mmap-experts");
+            engine.insert("resident-experts".into(), json!(true));
+        } else {
+            engine.insert("resident-experts".into(), json!(false));
+        }
+    }
+    if let Some(gib) = tuning.resident_budget_gib {
+        engine.insert("resident-budget-gib".into(), json!(gib));
+    }
+    if let Some(mib) = tuning.checkpoint_pool_mib {
+        engine.insert("checkpoint-pool-mib".into(), json!(mib));
+    }
+    if let Some(on) = tuning.fit_max_tokens {
+        engine.insert("fit-max-tokens".into(), json!(on));
+    }
+    if let Some(n) = tuning.spec {
+        engine.insert("spec".into(), json!(n));
+    }
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| contents.to_string())
+}
+
 /// What the generated config says about one instance's request slots (`max-running`, 1..64), in the engine's own words for
 /// this build: the person's own number when they set one, or the fact that nothing is written and the engine's own default
 /// decides. `parallel` is the v0.6.2 name of the same count, not a second setting and never the number of model instances.
@@ -3363,6 +3401,7 @@ impl BasaltAdapter {
             decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
             contents = write(decision.word.unwrap_or("fp16"));
         }
+        contents = apply_resident_tuning(&contents, &prepared.options.tuning);
         let mut args = vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")];
         // v0.8's official serve launcher accepts --python. Bind the actual launch (and its retry)
         // to the interpreter which passed uv.lock, rather than searching PATH a second time.
@@ -3674,6 +3713,33 @@ mod tests {
         assert_eq!(v["engine"]["mmap-experts"], true);
         assert_eq!(v["engine"]["resident-experts"], false);
         assert_eq!(v["server"]["port"], 4000);
+    }
+
+    #[test]
+    fn resident_tuning_reaches_the_generated_basalt_config() {
+        let base = config_json_for(Path::new(r"D:\p\m.basalt"), "alias", 2048, 4000, None, false, false, 0, false);
+        // No tuning: byte-for-byte the upstream writer, so old profiles are not changed.
+        assert_eq!(apply_resident_tuning(&base, &Tuning::default()), base);
+        let tuning = Tuning {
+            resident_experts: Some(true),
+            resident_budget_gib: Some(10),
+            checkpoint_pool_mib: Some(512),
+            fit_max_tokens: Some(true),
+            spec: Some(0),
+            ..Default::default()
+        };
+        let v: Value = serde_json::from_str(&apply_resident_tuning(&base, &tuning)).unwrap();
+        assert_eq!(v["engine"]["resident-experts"], true);
+        assert!(v["engine"].get("mmap-experts").is_none(), "the resident copy replaces the plain mapping");
+        assert_eq!(v["engine"]["resident-budget-gib"], 10);
+        assert_eq!(v["engine"]["checkpoint-pool-mib"], 512);
+        assert_eq!(v["engine"]["fit-max-tokens"], true);
+        assert_eq!(v["engine"]["spec"], 0);
+        // Explicitly turning the resident copy off keeps the upstream mmap configuration.
+        let off = Tuning { resident_experts: Some(false), ..Default::default() };
+        let v: Value = serde_json::from_str(&apply_resident_tuning(&base, &off)).unwrap();
+        assert_eq!(v["engine"]["resident-experts"], false);
+        assert_eq!(v["engine"]["mmap-experts"], true);
     }
 
     #[test]

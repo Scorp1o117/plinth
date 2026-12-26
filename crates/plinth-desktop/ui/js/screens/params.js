@@ -57,7 +57,7 @@ const NINFER_BOOL = ['ninfer_cuda_graphs', 'ninfer_disk_kv_restore', 'ninfer_kv_
 const NINFER_TEXT = ['ninfer_kv_dtype', 'ninfer_disk_kv_path', 'ninfer_reasoning_effort', 'ninfer_vision_residency', 'ninfer_context_cache_policy'];
 const NINFER_FIELDS = [...NINFER_INT, ...NINFER_FLOAT, ...NINFER_BOOL, ...NINFER_TEXT];
 const NINFER_DEFAULTS = Object.fromEntries(NINFER_FIELDS.map((k) => [k, '']));
-const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [], ...NINFER_DEFAULTS };
+const NUM_DEFAULTS = { ctx: null, ngl: 99, cpu_moe: false, kv: '', fa: '', batch: '', threads: '', parallel: '', vram_reserve_mib: '', ram_keep_gib: '', pool_workers: '', prefill: '', conversation_cache_mib: '', mmap_experts: '', vision_gpu: '', vision_max_tokens: '', resident_experts: '', resident_budget_gib: '', checkpoint_pool_mib: '', fit_max_tokens: '', spec: '', projector_on_cpu: '', drafting: '', devices: '', alias: '', embedding: false, yarn: '', extra_args: [], ...NINFER_DEFAULTS };
 
 // Which engines the catalog was made for, when the endpoint is not there (a management API of another build): the
 // adapter list of 0.1.9, so a screen never offers a control the engine does not have.
@@ -68,7 +68,7 @@ const TUNING_OF = {
   // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates (issue #279),
   // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
-  basalt: { kv: true, devices: true, parallel: true },
+  basalt: { kv: true, devices: true, parallel: true, resident_experts: true, resident_budget_gib: true, checkpoint_pool_mib: true, fit_max_tokens: true, spec: true },
   ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
 };
 
@@ -214,6 +214,11 @@ function fromFile(file) {
   v.ngl = file.gpu_layers ?? 99;
   v.cpu_moe = file.n_cpu_moe != null;
   v.kv = tu.cache_type || '';
+  v.resident_experts = tu.resident_experts === true ? 'on' : tu.resident_experts === false ? 'off' : '';
+  v.resident_budget_gib = tu.resident_budget_gib ?? '';
+  v.checkpoint_pool_mib = tu.checkpoint_pool_mib ?? '';
+  v.fit_max_tokens = tu.fit_max_tokens === true ? 'on' : tu.fit_max_tokens === false ? 'off' : '';
+  v.spec = tu.spec ?? '';
   v.fa = tu.flash_attn === true ? 'on' : tu.flash_attn === false ? 'off' : '';
   v.batch = tu.batch ?? '';
   v.threads = tu.threads ?? '';
@@ -316,9 +321,11 @@ function toFile() {
 function tuningOf(v) {
   const sup = tuningSupport(), tu = {};
   if ((sup.kv || catOk('tuning.cache_type')) && v.kv) tu.cache_type = v.kv;
+  if (sup.resident_experts && v.resident_experts) tu.resident_experts = v.resident_experts === 'on';
+  if (sup.fit_max_tokens && v.fit_max_tokens) tu.fit_max_tokens = v.fit_max_tokens === 'on';
   if (sup.fa && v.fa) tu.flash_attn = v.fa === 'on';
   if (sup.projector_on_cpu && v.projector_on_cpu) tu.projector_on_cpu = v.projector_on_cpu === 'on';
-  const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib', vision_max_tokens: 'vision_max_tokens' };
+  const nums = { batch: 'batch', threads: 'threads', parallel: 'parallel', vram_reserve_mib: 'vram_reserve_mib', ram_keep_gib: 'ram_keep_gib', pool_workers: 'pool_workers', prefill: 'prefill', conversation_cache_mib: 'conversation_cache_mib', vision_max_tokens: 'vision_max_tokens', resident_budget_gib: 'resident_budget_gib', checkpoint_pool_mib: 'checkpoint_pool_mib', spec: 'spec' };
   for (const [k, field] of Object.entries(nums)) {
     if (!sup[k] || v[k] === '' || v[k] == null) continue;
     const text = String(v[k]).trim();
@@ -831,6 +838,16 @@ function controlFor(p, v, c, d) {
       : '';
     return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>${foreign}`, 'kv');
   }
+  // Forked Basalt resident-memory controls. They write keys of the generated basalt_config.json and stay
+  // opt-in: a default (empty) value leaves that config exactly as upstream Plinth wrote it.
+  if (key === 'tuning.resident_experts') return param(key, label, why, boolControl('resident_experts', v.resident_experts, dis, t('tuning.on'), t('tuning.off')));
+  if (key === 'tuning.fit_max_tokens') return param(key, label, why, boolControl('fit_max_tokens', v.fit_max_tokens, dis, t('tuning.on'), t('tuning.off')));
+  if (key === 'tuning.resident_budget_gib' || key === 'tuning.checkpoint_pool_mib' || key === 'tuning.spec') {
+    const ui = key.replace('tuning.', '');
+    const min = ui === 'spec' ? 0 : ui === 'resident_budget_gib' ? 1 : 0;
+    const max = ui === 'spec' ? 64 : ui === 'resident_budget_gib' ? 1024 : 1048576;
+    return param(key, label, why, `<input class="input" id="p-${ui}" type="number" min="${min}" max="${max}" step="1" value="${esc(String(v[ui] ?? ''))}" placeholder="${ta('params.default')}" data-p="${ui}" ${dis}>`);
+  }
   if (key === 'tuning.flash_attn') return param(key, label, why, boolControl('fa', v.fa, dis, t('tuning.on'), t('tuning.off')));
   if (key === 'tuning.batch') return param(key, label, why, `<select class="input" id="p-batch" data-p="batch" ${dis}><option value=""${v.batch === '' ? ' selected' : ''}>${t('params.default')}</option>${['128', '256', '512', '1024', '2048'].map((n) => `<option value="${n}"${String(v.batch) === n ? ' selected' : ''}>${n}</option>`).join('')}</select>`);
   if (key === 'tuning.threads') return param(key, label, why, `<input class="input" id="p-threads" type="number" min="0" max="64" value="${esc(v.threads)}" placeholder="${ta('params.all_cores')}" data-p="threads" ${dis}>`);
@@ -885,6 +902,7 @@ const UI_KEY = {
   'tuning.pool_workers': 'pool_workers', 'tuning.prefill': 'prefill', 'tuning.conversation_cache_mib': 'conversation_cache_mib',
   'tuning.projector_on_cpu': 'projector_on_cpu', 'tuning.drafting': 'drafting', 'tuning.devices': 'devices', 'tuning.yarn_target': 'yarn',
   'tuning.mmap_experts': 'mmap_experts', 'tuning.vision_gpu': 'vision_gpu', 'tuning.vision_max_tokens': 'vision_max_tokens',
+  'tuning.resident_experts': 'resident_experts', 'tuning.resident_budget_gib': 'resident_budget_gib', 'tuning.checkpoint_pool_mib': 'checkpoint_pool_mib', 'tuning.fit_max_tokens': 'fit_max_tokens', 'tuning.spec': 'spec',
   extra_args: 'extra_args',
 };
 for (const k of NINFER_FIELDS) UI_KEY[`tuning.${k}`] = k;
