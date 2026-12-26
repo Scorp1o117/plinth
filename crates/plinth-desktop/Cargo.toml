@@ -58,3 +58,8 @@ tar.workspace = true
 mock-backend = []
 # Set by `tauri build`: serve the embedded UI instead of the dev URL.
 custom-protocol = ["tauri/custom-protocol"]
+
+[[test]]
+name = "mcp_stdio_process"
+path = "tests/mcp_stdio_process.rs"
+harness = false
