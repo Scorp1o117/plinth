@@ -3623,3 +3623,92 @@ fn cfg_explicit_root_hostturns_round2_edit_reconfirm_and_cancel_zero_post() {
     assert!(seen[3].contains(new_text));
     assert!(!seen.iter().any(|text| text.contains(old_text)));
 }
+
+#[test]
+fn late_handed_finish_preserves_new_confirmation_or_completed_decline() {
+    use std::sync::mpsc::channel;
+    const LIMIT: Duration = Duration::from_secs(5);
+    for approve_b in [true, false] {
+        let (_dir, session, profile) = lifecycle_session();
+        let (waiting_tx, waiting_rx) = channel();
+        let (resume_tx, resume_rx) = channel();
+        let (shown_tx, shown_rx) = channel();
+        let (accept_tx, accept_rx) = channel();
+        let accept_rx = Mutex::new(accept_rx);
+        let questions = AtomicUsize::new(0);
+        let posts = Mutex::new(Vec::new());
+        let host = TurnHost::new_with(|_: usize, doc: &[u16], live: Live| {
+            assert!(live());
+            match questions.fetch_add(1, Ordering::SeqCst) {
+                0 => Some(doc.to_vec()),
+                1 if approve_b => {
+                    shown_tx.send(()).unwrap();
+                    accept_rx.lock().unwrap().recv_timeout(LIMIT).unwrap();
+                    assert!(live(), "late A finish must leave B live");
+                    Some(doc.to_vec())
+                }
+                1 => None,
+                _ => panic!("unexpected confirmation"),
+            }
+        });
+        let instance = host.attach("main", "main", 42, || session.clone()).unwrap();
+        let prepare = |text: &str| {
+            let version = instance.turn_version().unwrap();
+            let mut draft = versioned_draft(&profile, Some(&version));
+            draft.text = text.to_owned();
+            instance.prepare_versioned(draft).unwrap()
+        };
+        let record = |body: &[u8]| {
+            let wire: Value = serde_json::from_slice(body).unwrap();
+            posts.lock().unwrap().push(wire["messages"].clone());
+        };
+        let a = prepare("first A");
+        std::thread::scope(|scope| {
+            let old = scope.spawn(|| instance.review_with(&a, |_, _, body| {
+                record(body);
+                Ok(move || {
+                    // The handoff guard has been released before this wait.
+                    waiting_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(LIMIT).unwrap();
+                    Ok((200, answer("late A").into_bytes()))
+                })
+            }));
+            waiting_rx.recv_timeout(LIMIT).unwrap();
+            assert_eq!(instance.cancel(&a), Ok(true));
+            let b = prepare("edited B");
+            assert_ne!(a, b);
+            let current = &instance;
+            let ticket = b.clone();
+            let new = scope.spawn(move || current.review_with(&ticket, |_, _, body| {
+                record(body);
+                Ok(|| Ok((200, answer("only B").into_bytes())))
+            }));
+            let pending = if approve_b {
+                shown_rx.recv_timeout(LIMIT).unwrap();
+                Some(new)
+            } else {
+                assert_eq!(new.join().unwrap(), Err(CANCELLED));
+                None
+            };
+            assert_eq!(posts.lock().unwrap().len(), 1);
+            let before = instance.turn_version().unwrap();
+            resume_tx.send(()).unwrap();
+            assert_eq!(old.join().unwrap(), Err("byok_after_handoff"));
+            assert_eq!(instance.turn_version().unwrap(), before);
+            if let Some(review) = pending {
+                accept_tx.send(()).unwrap();
+                assert_eq!(review.join().unwrap(), Ok("only B".into()));
+            }
+            for id in [&a, &b] {
+                assert_eq!(instance.review_with(id, never), Err(STALE));
+                assert_eq!(instance.cancel(id), Err(STALE));
+            }
+        });
+        let mut expected = vec![json!([{"role":"user","content":"first A"}])];
+        if approve_b {
+            expected.push(json!([{"role":"user","content":"edited B"}]));
+        }
+        assert_eq!(*posts.lock().unwrap(), expected);
+        assert_eq!(questions.load(Ordering::SeqCst), 2);
+    }
+}
