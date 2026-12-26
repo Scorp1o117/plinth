@@ -3961,6 +3961,36 @@ fn cfg_explicit_root_quiet_window(
     }
 }
 
+#[test]
+fn nul_reply_is_rejected_after_handoff_and_later_turns_still_work() {
+    let (_dir, session, profile) = lifecycle_session();
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let host = HostTurns::new(main.clone(), approve_units);
+    let owner = main.owner.clone();
+
+    host.stage(&owner, turn_draft(&profile), "a-ok".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "a-ok", |_, _, _| Ok(|| Ok((200, answer("A-ok").into_bytes())))),
+        Ok("A-ok".into())
+    );
+
+    host.stage(&owner, turn_draft(&profile), "b-nul".into()).unwrap();
+    let raw = answer_with_finish("B前\u{0}B后", json!("length"));
+    assert!(raw.contains("\\u0000"));
+    assert_eq!(
+        host.review_with(&owner, "b-nul", move |_, _, _| Ok(move || Ok((200, raw.into_bytes())))),
+        Err("byok_after_handoff")
+    );
+    assert_eq!(host.cancel(&owner, "b-nul"), Err(STALE));
+
+    host.stage(&owner, turn_draft(&profile), "c-ok".into()).unwrap();
+    assert_eq!(
+        host.review_with(&owner, "c-ok", |_, _, _| Ok(|| Ok((200, answer("C-ok").into_bytes())))),
+        Ok("C-ok".into())
+    );
+}
+
 #[cfg(windows)]
 #[test]
 #[ignore = "requires supervised isolated Windows loopback singleton with --include-ignored"]

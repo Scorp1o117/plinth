@@ -213,7 +213,7 @@ impl Turn<'_> {
             if message["role"] != "assistant" || diag::contains_known_secret(answer) {
                 return Err(FAILED);
             }
-            if answer.trim().is_empty() {
+            if answer.trim().is_empty() || answer.contains('\0') {
                 return Err(FAILED);
             }
             let finish_reason = match choice["finish_reason"].as_str() {

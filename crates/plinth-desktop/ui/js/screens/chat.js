@@ -709,7 +709,7 @@ async function reviewTurn() {
     // Only the host's native question can authorize the immutable snapshot.
     const reply = normalizeReplyResult(await api.reviewTurn(id));
     if (!same()) return;
-    try { byokRounds.completeRound(snapshot, reply.answer, reply.truncated); } catch { /* stale preview remains unsent in memory */ }
+    byokRounds.completeRound(snapshot, reply.answer, reply.truncated);
     external = { text: '', answer: reply.answer, status: 'chat.turn_reply', ...(reply.truncated ? { truncated: true } : {}) };
   } catch (e) {
     if (!same()) return;
