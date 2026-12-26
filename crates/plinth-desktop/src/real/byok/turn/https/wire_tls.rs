@@ -1568,6 +1568,320 @@ fn confirmed_post_307_reports_fixed_failure_once_without_follow_or_body_replay()
 }
 
 #[test]
+fn three_confirmed_rounds_fixed_vector_use_actual_reqwest_loopback_once_per_post() {
+    const REQUEST_HEX: [&str; 3] = [
+        "7b226d65737361676573223a5b7b22636f6e74656e74223a22554e53454c45435445442d4f4c4445522d524f554e442d41534b2d53454e54494e454c2d3533302d353534222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22e6a8a1e59e8b2fe794b22d5c22415c22222c2273747265616d223a66616c73657d",
+        "7b226d65737361676573223a5b7b22636f6e74656e74223a22e7acace4b880e8bdaee997aee9a298efbc9a5c22e5bc95e58fb7e9878ce79a84e997aee6b3955c2220e4bf9de7959920433a5c5c73796e7468657469635c5c726f756e645c5c706174685c6ee7acace4ba8ce8a18cefbc9af0a0aeb7f09f98bc20e5a49ae5ad97e88a82222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22e6a8a1e59e8b2fe794b22d5c22415c22222c2273747265616d223a66616c73657d",
+        "7b226d65737361676573223a5b7b22636f6e74656e74223a2250726576696f757320726f756e64202873656c656374656420512641295c6e557365723a5c6ee7acace4b880e8bdaee997aee9a298efbc9a5c22e5bc95e58fb7e9878ce79a84e997aee6b3955c2220e4bf9de7959920433a5c5c73796e7468657469635c5c726f756e645c5c706174685c6ee7acace4ba8ce8a18cefbc9af0a0aeb7f09f98bc20e5a49ae5ad97e88a825c6e417373697374616e743a5c6ee7acace4b880e8bdaee59b9ee7ad94efbc9ae4bf9de79599204c4620e4b88e205c22e5bc95e58fb75c22e380815c5ce58f8de6969ce7babf5c5c20e58f8ae5ad97e99da25c5c6ee5ba8fe588975c6ee69cabe8a18cefbc9ae4b8ade69687f09f98bcf0a0aeb75c6e43757272656e74206d6573736167652028726f756e642033293a5c6e2020e5bd93e5898de8bdaeefbc9ae9a696e8a18c204c4620e69687e69cac20f09f98bcf0a0aeb75c6ee7acace4ba8ce8a18c205c22e58f8ce5bc95e58fb75c2220e4b88e20433a5c5c73796e7468657469635c5c63757272656e745c5c706174685c5c66696c652e7478745c6ee7acace4b889e8a18ce5ad97e99da25c5c6ee4b88de698afe68da2e8a18ce38081e58f8de6969ce7babf5c5c5c5ce7bb93e5b0bee5928ce5bc95e58fb75c2220205c6ee7acace59b9be8a18c20e5b0bee7a9bae6a0bc2020222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22e6a8a1e59e8b2fe794b22d5c22415c22222c2273747265616d223a66616c73657d",
+    ];
+    const REPLY_HEX: [&str; 3] = [
+        "7b2263686f69636573223a5b7b226d657373616765223a7b22636f6e74656e74223a22554e53454c45435445442d4f4c4445522d524f554e442d414e535745522d53454e54494e454c2d3533302d353534222c22726f6c65223a22617373697374616e74227d7d5d7d",
+        "7b2263686f69636573223a5b7b226d657373616765223a7b22636f6e74656e74223a22e7acace4b880e8bdaee59b9ee7ad94efbc9ae4bf9de79599204c4620e4b88e205c22e5bc95e58fb75c22e380815c5ce58f8de6969ce7babf5c5c20e58f8ae5ad97e99da25c5c6ee5ba8fe588975c6ee69cabe8a18cefbc9ae4b8ade69687f09f98bcf0a0aeb7222c22726f6c65223a22617373697374616e74227d7d5d7d",
+        "7b2263686f69636573223a5b7b226d657373616765223a7b22636f6e74656e74223a2266697865642d766563746f722d7265636569766564222c22726f6c65223a22617373697374616e74227d7d5d7d",
+    ];
+    const REQUEST_LEN: [usize; 3] = [128, 191, 572];
+    const REPLY_LEN: [usize; 3] = [105, 161, 80];
+    const REQUEST_SHA: [&str; 3] = [
+        "3c03a33a2e0d8b9cb3136c85cc159d221ec5a6c52e0b422d1fb3959cbcb99f3f",
+        "ee70d7e2296e89eb239b3f845cccc6bf3f86403537519e44e4a8ba77c2966f43",
+        "a349d3bc04a78803134a2e278de5ee25923f2e714f411020a386c6316b8bd823",
+    ];
+    const REPLY_SHA: [&str; 3] = [
+        "955b9d0e0a8b010552d36526413ded426489b58696c5c46bdc2eade1002ed416",
+        "d17e2fcfed9e67e7578d5e0c8f9e78c02c4d3d9d5fbc579275b67f67ade4e54a",
+        "92c5dde610c76c3a28f7f45f69bdbe1ea4acce23f126f2dce6fea3cb3071168e",
+    ];
+
+    fn decode_hex(value: &str) -> Vec<u8> {
+        let bytes = value.as_bytes();
+        assert_eq!(bytes.len() % 2, 0);
+        let digit = |byte: u8| -> u8 {
+            match byte {
+                b'0'..=b'9' => byte - b'0',
+                b'a'..=b'f' => byte - b'a' + 10,
+                _ => panic!("hex digit"),
+            }
+        };
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            out.push((digit(pair[0]) << 4) | digit(pair[1]));
+        }
+        out
+    }
+
+    fn serve_one_fixed_round(
+        listener: &TcpListener,
+        config: Arc<rustls::ServerConfig>,
+        expected_request: &[u8],
+        expected_sha: &str,
+        forbidden_history: &[&[u8]],
+        reply_body: &[u8],
+        counts: &Counts,
+    ) {
+        let tcp = accept_one(listener);
+        counts.connections.fetch_add(1, Ordering::SeqCst);
+        tcp.set_nonblocking(false).unwrap();
+        tcp.set_read_timeout(Some(TIMEOUT)).unwrap();
+        tcp.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut tls =
+            rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), tcp);
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            assert!(head.len() < 16384);
+            let mut byte = [0];
+            tls.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let mut lines = std::str::from_utf8(&head).unwrap().lines();
+        assert_eq!(
+            lines.next(),
+            Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1")
+        );
+        let fields: Vec<_> = lines
+            .filter(|line| !line.is_empty())
+            .map(|line| line.split_once(':').unwrap())
+            .collect();
+        let header = |name: &str| {
+            let mut matches = fields
+                .iter()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+            let value = matches.next().unwrap().1.trim();
+            assert!(matches.next().is_none());
+            value
+        };
+        assert_eq!(
+            header("host"),
+            listener.local_addr().unwrap().to_string()
+        );
+        let authorization = format!("Bearer {KEY}");
+        assert_eq!(header("authorization"), authorization.as_str());
+        assert_eq!(header("content-type"), "application/json");
+        assert!(!fields
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")));
+        assert_eq!(
+            header("content-length").parse::<usize>().unwrap(),
+            expected_request.len()
+        );
+        let mut body = vec![0; expected_request.len()];
+        tls.read_exact(&mut body).unwrap();
+        counts.posts.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(body.len(), expected_request.len());
+        assert_eq!(
+            plinth_core::hash::sha256_bytes(&body),
+            expected_sha,
+            "received raw POST body must match independent fixed SHA-256"
+        );
+        for token in forbidden_history {
+            assert!(
+                !body.windows(token.len()).any(|window| window == *token),
+                "received raw POST body excludes unselected history"
+            );
+        }
+        assert_eq!(
+            body, expected_request,
+            "raw POST body must equal independent fixed bytes"
+        );
+        let response_head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            reply_body.len()
+        );
+        tls.write_all(response_head.as_bytes()).unwrap();
+        tls.write_all(reply_body).unwrap();
+        tls.flush().unwrap();
+        assert!(match tls.read(&mut [0]) {
+            Ok(0) => true,
+            Ok(_) => false,
+            Err(error) => matches!(
+                error.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset
+            ),
+        });
+    }
+
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../tools/byok-rounds-fixed-vector.json"
+    ))
+    .expect("fixed round vector JSON");
+    let texts = [
+        vector["unselectedOlderRoundAsk"]
+            .as_str()
+            .expect("round 1 text")
+            .to_owned(),
+        vector["previousAsk"]
+            .as_str()
+            .expect("round 2 text")
+            .to_owned(),
+        vector["expectedPreview"]
+            .as_str()
+            .expect("round 3 preview")
+            .to_owned(),
+    ];
+    let expected_answers = [
+        vector["unselectedOlderRoundAnswer"]
+            .as_str()
+            .expect("round 1 answer")
+            .to_owned(),
+        vector["previousAnswer"]
+            .as_str()
+            .expect("round 2 answer")
+            .to_owned(),
+        "fixed-vector-received".to_owned(),
+    ];
+    let forbidden_history: Vec<&[u8]> = vec![
+        vector["unselectedHistorySentinel"].as_str().unwrap().as_bytes(),
+        vector["unselectedOlderRoundAsk"].as_str().unwrap().as_bytes(),
+        vector["unselectedOlderRoundAnswer"].as_str().unwrap().as_bytes(),
+        b"LOCAL-HISTORY-MUST-STAY-OUTSIDE",
+        b"LOCAL-DRAFT-MUST-STAY-OUTSIDE",
+    ];
+    let expected_display_body = vector["expectedDisplayBody"]
+        .as_str()
+        .expect("expectedDisplayBody")
+        .to_owned();
+    let requests: Vec<Vec<u8>> = REQUEST_HEX.iter().map(|value| decode_hex(*value)).collect();
+    let replies: Vec<Vec<u8>> = REPLY_HEX.iter().map(|value| decode_hex(*value)).collect();
+    for index in 0..3 {
+        assert_eq!(requests[index].len(), REQUEST_LEN[index]);
+        assert_eq!(replies[index].len(), REPLY_LEN[index]);
+        assert_eq!(
+            plinth_core::hash::sha256_bytes(&requests[index]),
+            REQUEST_SHA[index]
+        );
+        assert_eq!(
+            plinth_core::hash::sha256_bytes(&replies[index]),
+            REPLY_SHA[index]
+        );
+    }
+
+    let (ca, cfg) = super::models::tickets::wire_tls::identity();
+    let cfg = Arc::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let session = Arc::new(Session {
+        gate: Gate::new(temp.path(), "SyntheticOnly/fixed-three-round-tls").unwrap(),
+        store: MemorySecrets::default(),
+        generation: tokio::sync::watch::channel(0).0,
+    });
+    let req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: MODEL.into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = session.locked(|v| save(v, req, "q".repeat(43))).unwrap();
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let presented_displays = Arc::new(Mutex::new(Vec::<Vec<u16>>::new()));
+    let mut current = None;
+    let main = Main::attach(&mut current, "main", "main", 42, || session.clone()).unwrap();
+    let owner = main.owner.clone();
+    let confirmation_count = confirmations.clone();
+    let presented_presenter = presented_displays.clone();
+    let host = HostTurns::new(main.clone(), move |owner: usize, units: &[u16], live: Live| {
+        assert_eq!(owner, 42);
+        assert!(live());
+        assert!(!units.is_empty());
+        let count = confirmation_count.clone();
+        let presented = presented_presenter.clone();
+        presenter::confirm_with(owner, units, live, move |owner, doc, live| {
+            assert_eq!(owner, 42);
+            assert!(live());
+            assert!(!doc.units.is_empty());
+            count.fetch_add(1, Ordering::SeqCst);
+            presented.lock().unwrap().push(doc.units.clone());
+            Some(doc.units.clone())
+        })
+    });
+    let counts = Arc::new(Counts::default());
+    let counts_server = counts.clone();
+    let expected_r3_display: Vec<u16> = format!(
+        "POST https://{addr}/team/%E7%94%B2/v1/chat/completions\r\n模型 / Model: \"模型/甲-\\\"A\\\"\"\r\n单条文本 / Only this text:\r\n{expected_display_body}\r\n--- 全文结束 / END ---"
+    )
+    .encode_utf16()
+    .collect();
+    let results = std::thread::scope(|scope| {
+        let listener_ref = &listener;
+        let requests_server = &requests;
+        let replies_server = &replies;
+        let forbidden_server = &forbidden_history;
+        let server = scope.spawn(move || {
+            for index in 0..3 {
+                let forbidden: &[&[u8]] = if index == 0 {
+                    &[]
+                } else {
+                    forbidden_server.as_slice()
+                };
+                serve_one_fixed_round(
+                    listener_ref,
+                    cfg.clone(),
+                    &requests_server[index],
+                    REQUEST_SHA[index],
+                    forbidden,
+                    &replies_server[index],
+                    &counts_server,
+                );
+                assert_eq!(
+                    counts_server.connections.load(Ordering::SeqCst),
+                    index + 1,
+                    "cumulative connections after completed round"
+                );
+                assert_eq!(
+                    counts_server.posts.load(Ordering::SeqCst),
+                    index + 1,
+                    "cumulative POSTs after completed round"
+                );
+            }
+        });
+        let mut answers = Vec::new();
+        for index in 0..3 {
+            super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
+            let id = format!("fixed-three-round-{}", index + 1);
+            host.stage(
+                &owner,
+                Draft {
+                    key_ref: profile.key_ref.clone(),
+                    text: texts[index].clone(),
+                    expected_version: None,
+                },
+                id.clone(),
+            )
+            .unwrap();
+            let answer = host.review(&owner, &id).unwrap();
+            assert_eq!(
+                confirmations.load(Ordering::SeqCst),
+                index + 1,
+                "one explicit confirmation per round"
+            );
+            {
+                let displays = presented_displays.lock().unwrap();
+                assert_eq!(displays.len(), index + 1, "one display captured per round");
+                if index == 2 {
+                    assert_eq!(
+                        displays[index].as_slice(),
+                        expected_r3_display.as_slice(),
+                        "round 3 display body must equal frozen expectedDisplayBody"
+                    );
+                }
+            }
+            assert_eq!(
+                answer, expected_answers[index],
+                "parsed answer must match the fixed round answer"
+            );
+            answers.push(answer);
+        }
+        server.join().unwrap();
+        answers
+    });
+    assert_eq!(results, expected_answers);
+    assert_eq!(confirmations.load(Ordering::SeqCst), 3);
+    assert_eq!(counts.connections.load(Ordering::SeqCst), 3);
+    assert_eq!(counts.posts.load(Ordering::SeqCst), 3);
+    no_connections(&listener);
+}
+
+#[test]
 fn selected_previous_round_fixed_vector_display_and_single_json_post_body_match() {
     // One fixed vector is shared with tools/test-byok-rounds-fixed-vector.mjs.
     // Its expected display body is pre-written independently, not generated by Document::new.
