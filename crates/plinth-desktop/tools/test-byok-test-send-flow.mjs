@@ -842,3 +842,577 @@ test('pending old cancel false late after same-URL model resave keeps new draft 
     bridge.invoke = originalInvoke;
   }
 });
+
+// --- Single saved profile A to B reopen and verified target invalidation (pure synthetic) ---
+test('saved profile A edited to B in either same-model-new-address or same-address-new-model reopens showing B and does not reuse A verified state', async () => {
+  const cases = [
+    { key: 'same-model-new-address', a: { baseUrl: 'https://a-address.invalid/v1', model: 'shared-model' }, b: { baseUrl: 'https://b-address.invalid/v1', model: 'shared-model' } },
+    { key: 'same-address-new-model', a: { baseUrl: 'https://shared-address.invalid/v1', model: 'model-A' }, b: { baseUrl: 'https://shared-address.invalid/v1', model: 'model-B' } },
+  ];
+  for (const { key, a, b } of cases) {
+    if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    resetBridge();
+    keySeq = 0;
+    await saveProfile({ baseUrl: a.baseUrl, model: a.model, key: `synthetic-${key}-a` });
+    const profileA = structuredClone(binding.profile);
+    assert.equal(profileA.keyRef, 'ref-1');
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${key}: saving A before initial preview adds no automatic check`);
+    calls.length = 0;
+    await chat.actions['chat-byok']();
+    assert.deepEqual(commandNames(), ['byok_get', 'byok_check_target']);
+    assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')));
+    assert.ok(chatView.innerHTML.includes(a.model));
+    assert.ok(chatView.innerHTML.includes(`${a.baseUrl}/chat/completions`));
+    assert.ok(previewBox && previewButton);
+    assert.deepEqual(sendCommands(), []);
+
+    calls.length = 0;
+    await byok['byok-open']();
+    assert.equal(dlg.open, true);
+    assert.equal(byokNodes['#byok-base'].value, a.baseUrl);
+    assert.equal(byokNodes['#byok-model'].value, a.model);
+    assert.equal(byokNodes['#byok-key'].value, '');
+    assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.configured'));
+    assert.equal(byokNodes['#byok-remove'].hidden, false);
+    assert.equal(byokNodes['#byok-save'].textContent, I.t('byok.replace'));
+    byokNodes['#byok-base'].value = b.baseUrl;
+    byokNodes['#byok-model'].value = b.model;
+    byokNodes['#byok-key'].value = `synthetic-${key}-b`;
+    await byok['byok-save']();
+    const saveCall = calls.find(([cmd]) => cmd === 'byok_save');
+    assert.ok(saveCall);
+    assert.equal(saveCall[1].previousRef, profileA.keyRef);
+    assert.equal(saveCall[1].baseUrl, b.baseUrl);
+    assert.equal(saveCall[1].model, b.model);
+    assert.equal(saveCall[1].apiKey, '<redacted>');
+    assert.equal(dlg.open, false);
+    assert.deepEqual(binding.profile, { baseUrl: b.baseUrl, model: b.model, keyRef: 'ref-2' });
+    assert.notEqual(binding.profile.keyRef, profileA.keyRef);
+    assert.equal(JSON.stringify([byokNodes, notices]).includes(`synthetic-${key}-b`), false);
+    assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')));
+    assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false);
+    assert.equal(previewBox, null);
+    assert.deepEqual(sendCommands(), []);
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${key}: saving changed address/model adds no automatic check before count reset`);
+
+    calls.length = 0;
+    await byok['byok-open']();
+    assert.deepEqual(commandNames(), ['byok_get']);
+    assert.equal(dlg.open, true);
+    assert.equal(byokNodes['#byok-base'].value, b.baseUrl);
+    assert.equal(byokNodes['#byok-model'].value, b.model);
+    assert.equal(byokNodes['#byok-key'].value, '');
+    assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.configured'));
+    assert.equal(byokNodes['#byok-remove'].hidden, false);
+    assert.equal(byokNodes['#byok-save'].textContent, I.t('byok.replace'));
+    assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${key}: reopening saved target adds no automatic check before count reset`);
+    assert.deepEqual(sendCommands(), [], `${key}: reopening saved target sends no service request`);
+    dlg.open = false;
+    dlg.onclose?.();
+
+    calls.length = 0;
+    await chat.actions['chat-byok']();
+    assert.deepEqual(commandNames(), ['byok_get', 'byok_check_target']);
+    assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')));
+    assert.ok(chatView.innerHTML.includes(b.model));
+    assert.ok(chatView.innerHTML.includes(`${b.baseUrl}/chat/completions`));
+    assert.ok(previewBox && previewButton);
+    assert.deepEqual(sendCommands(), []);
+    if (a.model === b.model) assert.equal(chatView.innerHTML.includes(a.baseUrl), false);
+    if (a.baseUrl === b.baseUrl) assert.equal(chatView.innerHTML.includes(a.model), false);
+    assert.deepEqual(calls.filter(([cmd]) => cmd === 'byok_check_target').map(([, req]) => req.keyRef), ['ref-2']);
+  }
+});
+
+// --- Same-profile key-only replacement old-check invalidation matrix (pure synthetic) ---
+function keyResaveTick() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function keyBoundedWait(promise, label, limit = 64) {
+  let state = 0;
+  let value;
+  promise.then((v) => { state = 1; value = v; }, (e) => { state = 2; value = e; });
+  for (let n = 0; n < limit && state === 0; n += 1) await keyResaveTick();
+  if (state === 0) throw new Error(`bounded wait failed: ${label}`);
+  if (state === 2) throw value;
+  return value;
+}
+
+test('saved profile same address and model with only a replaced placeholder key invalidates old verified or pending check before manual recheck across success and unconfirmed saves', async () => {
+  const oldKeySentinel = 'SYNTHETIC-OLD-KEY-SENTINEL-NOT-OUTPUT';
+  const newKeySentinel = 'SYNTHETIC-NEW-KEY-SENTINEL-NOT-OUTPUT';
+  const visibleStateHasSentinel = (s) => JSON.stringify([byokNodes, notices, chatView.innerHTML, dlg.textContent]).includes(s);
+  const cases = [
+    ['verified', 'success'],
+    ['verified', 'unconfirmed'],
+    ['pending', 'success'],
+    ['pending', 'unconfirmed'],
+  ];
+  for (const [oldCheck, saveOutcome] of cases) {
+    if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    resetBridge();
+    keySeq = 0;
+    checkGate = null;
+    await keyBoundedWait(saveProfile({ baseUrl: 'https://same-target.invalid/v1', model: 'same-model', key: oldKeySentinel }), 'setup-profile');
+    calls.length = 0;
+    notices.length = 0;
+
+    let releaseOldCheck = null;
+    let oldPreview = null;
+    if (oldCheck === 'pending') {
+      checkGate = (ref, profile) => {
+      checkGate = null;
+      return new Promise((resolve) => { releaseOldCheck = () => resolve(profile); });
+    };
+      oldPreview = chat.actions['chat-byok']();
+      await keyResaveTick();
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_checking')), `${oldCheck}/${saveOutcome}: old preview is waiting`);
+      assert.equal(typeof releaseOldCheck, 'function');
+    } else {
+      await keyBoundedWait(chat.actions['chat-byok'](), 'initial-preview');
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')), `${oldCheck}/${saveOutcome}: old preview verified`);
+    }
+
+    await keyBoundedWait(byok['byok-open'](), 'open-profile');
+    assert.equal(dlg.open, true);
+    assert.equal(byokNodes['#byok-base'].value, 'https://same-target.invalid/v1');
+    assert.equal(byokNodes['#byok-model'].value, 'same-model');
+    byokNodes['#byok-key'].value = newKeySentinel;
+    calls.length = 0;
+
+    const originalInvoke = window.__TAURI__.core.invoke;
+    const saveGate = Promise.withResolvers();
+    const saveStarted = Promise.withResolvers();
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      if (cmd === 'byok_save') {
+        if (args?.req?.apiKey === newKeySentinel) replacementKeyExactCount += 1;
+        else replacementKeyOtherCount += 1;
+        if (saveOutcome === 'unconfirmed') calls.push([cmd, sanitized(args?.req)]);
+        saveStarted.resolve();
+        await saveGate.promise;
+        if (saveOutcome === 'unconfirmed') throw 'byok_failed';
+        return await originalInvoke(cmd, args);
+      }
+      return originalInvoke(cmd, args);
+    };
+
+    let saving = null;
+    let replacementKeyExactCount = 0;
+    let replacementKeyOtherCount = 0;
+    try {
+      saving = byok['byok-save']();
+      await keyBoundedWait(saveStarted.promise, 'save-started');
+      assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false, `${oldCheck}/${saveOutcome}: save submission invalidates old verified state`);
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')), `${oldCheck}/${saveOutcome}: old target shows failed while save is pending`);
+      assert.equal(previewBox, null);
+      assert.deepEqual(sendCommands(), []);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${oldCheck}/${saveOutcome}: save submission adds no check`);
+      assert.equal(calls.filter(([cmd]) => ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd)).length, 0, `${oldCheck}/${saveOutcome}: save submission sends no service request`);
+      assert.equal(visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: synthetic new-key sentinel absent from visible state while save pending`);
+      assert.equal(replacementKeyExactCount, 1, `${oldCheck}/${saveOutcome}: save invocation receives the synthetic replacement key value`);
+      assert.equal(replacementKeyOtherCount, 0, `${oldCheck}/${saveOutcome}: save invocation receives no other replacement key value`);
+      assert.equal(JSON.stringify(calls).includes(newKeySentinel), false, `${oldCheck}/${saveOutcome}: recorded calls never contain the synthetic replacement key value while save pending`);
+
+      saveGate.resolve();
+      await keyBoundedWait(saving, 'saving');
+      await keyResaveTick();
+      if (saveOutcome === 'success') {
+        assert.equal(dlg.open, false, `${oldCheck}/success: confirmed save closes dialog`);
+        assert.ok(notices.includes(I.t('common.saved')), `${oldCheck}/success: success toast visible`);
+      } else {
+        assert.equal(dlg.open, true, `${oldCheck}/unconfirmed: dialog stays open`);
+        assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.failed'), `${oldCheck}/unconfirmed: visible unconfirmed error`);
+        assert.equal(byokNodes['#byok-save'].disabled, true, `${oldCheck}/unconfirmed: save requires fresh read`);
+        assert.equal(byokNodes['#byok-base'].disabled, true, `${oldCheck}/unconfirmed: inputs disabled pending fresh read`);
+        assert.equal(byokNodes['#byok-base'].value, '', `${oldCheck}/unconfirmed: fields cleared, not same-display success`);
+        assert.equal(byokNodes['#byok-model'].value, '');
+        assert.equal(notices.includes(I.t('common.saved')), false, `${oldCheck}/unconfirmed: no success toast`);
+      }
+      assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: synthetic sentinels absent from visible state after save result`);
+      const savedCalls = calls.filter(([cmd]) => cmd === 'byok_save');
+      assert.equal(savedCalls.length, 1, `${oldCheck}/${saveOutcome}: exactly one synthetic save call is recorded for the outcome`);
+      assert.equal(savedCalls.every(([, req]) => req?.apiKey === '<redacted>'), true, `${oldCheck}/${saveOutcome}: recorded save call redacts the synthetic key value after the result`);
+      assert.equal(JSON.stringify(savedCalls).includes(newKeySentinel), false, `${oldCheck}/${saveOutcome}: recorded save call contains no synthetic replacement key value after the result`);
+      assert.equal(byokNodes['#byok-key'].value === '', true, `${oldCheck}/${saveOutcome}: synthetic key input is cleared at save result`);
+      if (saveOutcome === 'success') {
+        assert.equal(binding.key === newKeySentinel, true, `${oldCheck}/success: confirmed save stores the synthetic replacement key value`);
+      } else {
+        assert.equal(binding.key === oldKeySentinel, true, `${oldCheck}/unconfirmed: rejected save keeps the synthetic old key value`);
+        assert.equal(binding.key === newKeySentinel, false, `${oldCheck}/unconfirmed: rejected save stores no synthetic replacement key value`);
+      }
+
+      if (oldCheck === 'pending') {
+        releaseOldCheck();
+        await keyBoundedWait(oldPreview, 'old-preview');
+        await keyResaveTick();
+      }
+      if (saveOutcome === 'success') {
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${oldCheck}/success: reopen setup adds no automatic check`);
+        await keyBoundedWait(byok['byok-open'](), 'reopen-profile');
+        assert.equal(dlg.open, true);
+        assert.equal(byokNodes['#byok-base'].value, 'https://same-target.invalid/v1');
+        assert.equal(byokNodes['#byok-model'].value, 'same-model');
+        assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.configured'));
+        assert.equal(byokNodes['#byok-remove'].hidden, false);
+        assert.equal(byokNodes['#byok-save'].textContent, I.t('byok.replace'));
+        assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/success: synthetic sentinels absent from visible state after reopen`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${oldCheck}/success: reopen adds no target check`);
+        dlg.open = false;
+        dlg.onclose?.();
+      }
+      assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false, `${oldCheck}/${saveOutcome}: old target remains invalid after result and old callback`);
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')), `${oldCheck}/${saveOutcome}: target remains failed before manual check`);
+      assert.equal(previewBox, null);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${oldCheck}/${saveOutcome}: no automatic stub check before manual recheck`);
+      assert.deepEqual(sendCommands(), [], `${oldCheck}/${saveOutcome}: no service request before manual recheck`);
+
+      if (saveOutcome === 'success') {
+        calls.length = 0;
+        await keyBoundedWait(chat.actions['chat-byok'](), 'manual-check');
+        await keyResaveTick();
+        assert.deepEqual(commandNames(), ['byok_get', 'byok_check_target']);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 1, `${oldCheck}/success: manual check adds exactly one offline check`);
+        assert.deepEqual(sendCommands(), [], `${oldCheck}/success: offline check sends no service request`);
+        assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')));
+        assert.ok(previewBox && previewButton);
+      } else {
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0);
+        assert.deepEqual(sendCommands(), []);
+      }
+    } finally {
+      window.__TAURI__.core.invoke = originalInvoke;
+      if (releaseOldCheck && oldCheck === 'pending') {
+        try { releaseOldCheck(); } catch {}
+      }
+      try { saveGate.resolve(); } catch {}
+      try { if (saving) await keyBoundedWait(saving, 'cleanup-saving'); } catch {}
+      try { if (oldPreview) await keyBoundedWait(oldPreview, 'cleanup-old-preview'); } catch {}
+      checkGate = null;
+      if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    }
+    assert.equal(JSON.stringify(calls).includes(newKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: cleanup leaves no synthetic replacement key in recorded calls or visible state`);
+    assert.equal(byokNodes['#byok-key'].value === '', true, `${oldCheck}/${saveOutcome}: cleanup clears the synthetic key input`);
+  }
+});
+
+// --- Distinguishable old/new target unconfirmed readback and delayed reopen read (pure synthetic) ---
+test('saved profile distinguishable target old pending check stays invalid while save is pending and pre-write or post-write unconfirmed close/reopen presents only the actual stored O or N after one delayed read', async () => {
+  const modes = ['pre-write-reject', 'post-write-unconfirmed', 'post-write-unconfirmed-late-old-check'];
+  for (const mode of modes) {
+    if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    resetBridge();
+    keySeq = 0;
+    checkGate = null;
+    const oldTarget = { baseUrl: 'https://old-visible-target.invalid/v1', model: 'old-visible-model' };
+    const newTarget = { baseUrl: 'https://new-visible-target.invalid/v1', model: 'new-visible-model' };
+    const oldKeySentinel = 'SYNTHETIC-OLD-KEY-O-NOT-OUTPUT';
+    const newKeySentinel = 'SYNTHETIC-NEW-KEY-N-NOT-OUTPUT';
+    const visibleStateHasSentinel = (s) => JSON.stringify([byokNodes, notices, chatView.innerHTML, dlg.textContent]).includes(s);
+    const expectedStored = mode === 'pre-write-reject' ? oldTarget : newTarget;
+    const expectedWrites = (mode === 'post-write-unconfirmed' || mode === 'post-write-unconfirmed-late-old-check') ? 1 : 0;
+
+    await keyBoundedWait(saveProfile({ baseUrl: oldTarget.baseUrl, model: oldTarget.model, key: oldKeySentinel }), 'setup-profile');
+    calls.length = 0;
+    notices.length = 0;
+    let releaseOldCheck = null;
+    checkGate = (ref, profile) => {
+      checkGate = null;
+      return new Promise((resolve) => { releaseOldCheck = () => resolve(profile); });
+    };
+    const oldPreview = chat.actions['chat-byok']();
+    await keyResaveTick();
+    assert.ok(chatView.innerHTML.includes(I.t('chat.target_checking')), `${mode}: old target check is pending`);
+    assert.equal(typeof releaseOldCheck, 'function');
+
+    await keyBoundedWait(byok['byok-open'](), 'open-profile');
+    assert.equal(dlg.open, true);
+    assert.equal(byokNodes['#byok-base'].value, oldTarget.baseUrl);
+    assert.equal(byokNodes['#byok-model'].value, oldTarget.model);
+    byokNodes['#byok-base'].value = newTarget.baseUrl;
+    byokNodes['#byok-model'].value = newTarget.model;
+    byokNodes['#byok-key'].value = newKeySentinel;
+    calls.length = 0;
+
+    const originalInvoke = window.__TAURI__.core.invoke;
+    const saveGate = Promise.withResolvers();
+    const saveStarted = Promise.withResolvers();
+    let readGate = null;
+    let readStarted = null;
+    let activeReadGate = null;
+    let saveAttempts = 0;
+    let actualWrites = 0;
+    let readCalls = 0;
+    let saving = null;
+    let reopening = null;
+    window.__TAURI__.core.invoke = async (cmd, args) => {
+      if (cmd === 'byok_save') {
+        saveAttempts += 1;
+        saveStarted.resolve();
+        await saveGate.promise;
+        if (mode === 'post-write-unconfirmed' || mode === 'post-write-unconfirmed-late-old-check') {
+          await originalInvoke(cmd, args);
+          actualWrites += 1;
+        }
+        throw 'byok_failed';
+      }
+      if (cmd === 'byok_get' && readGate) {
+        const gate = readGate;
+        readGate = null;
+        activeReadGate = gate;
+        readCalls += 1;
+        readStarted.resolve();
+        await gate.promise;
+        return await originalInvoke(cmd, args);
+      }
+      return originalInvoke(cmd, args);
+    };
+
+    try {
+      saving = byok['byok-save']();
+      await keyBoundedWait(saveStarted.promise, 'save-started');
+      assert.equal(saveAttempts, 1, `${mode}: one save attempt while pending`);
+      assert.equal(actualWrites, 0, `${mode}: no memory write while save pending`);
+      assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false, `${mode}: save submission invalidates old verified state`);
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')), `${mode}: old target failed while save pending`);
+      assert.equal(previewBox, null);
+      assert.deepEqual(sendCommands(), []);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0);
+
+      if (mode !== 'post-write-unconfirmed-late-old-check') {
+        releaseOldCheck();
+        await keyBoundedWait(oldPreview, 'old-preview');
+        await keyResaveTick();
+        assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false, `${mode}: old pending callback cannot restore verified`);
+        assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')));
+        assert.equal(previewBox, null);
+        assert.equal(saveAttempts, 1, `${mode}: old callback adds no save attempt`);
+        assert.equal(actualWrites, 0, `${mode}: old callback does not write memory`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: old callback adds no check`);
+        assert.deepEqual(sendCommands(), [], `${mode}: old callback sends no service request`);
+      } else {
+        assert.equal(typeof releaseOldCheck, 'function', `${mode}: old pending check remains pending while save is underway`);
+        assert.equal(saveAttempts, 1, `${mode}: no extra save while old check stays pending`);
+        assert.equal(actualWrites, 0, `${mode}: no write while old check stays pending`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: no extra check while old check stays pending`);
+        assert.deepEqual(sendCommands(), [], `${mode}: no service request while old check stays pending`);
+      }
+
+      saveGate.resolve();
+      await keyBoundedWait(saving, 'saving');
+      await keyResaveTick();
+      assert.equal(saveAttempts, 1, `${mode}: unconfirmed save attempt counted once`);
+      assert.equal(actualWrites, expectedWrites, `${mode}: memory writes distinguish pre-write 0 and post-write 1`);
+      assert.equal(binding.profile.baseUrl, expectedStored.baseUrl, `${mode}: stored target address is actual O or N`);
+      assert.equal(binding.profile.model, expectedStored.model, `${mode}: stored target model is actual O or N`);
+      assert.equal(dlg.open, true, `${mode}: unconfirmed save does not masquerade as success`);
+      assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.failed'));
+      assert.equal(byokNodes['#byok-save'].disabled, true);
+      assert.equal(byokNodes['#byok-base'].disabled, true);
+      assert.equal(byokNodes['#byok-base'].value, '');
+      assert.equal(byokNodes['#byok-model'].value, '');
+      assert.equal(notices.includes(I.t('common.saved')), false);
+      assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${mode}: synthetic sentinels absent from visible state after unconfirmed`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: unconfirmed save adds no automatic check`);
+      assert.deepEqual(sendCommands(), [], `${mode}: unconfirmed save sends no service request`);
+
+      dlg.open = false;
+      dlg.onclose?.();
+      calls.length = 0;
+      readGate = Promise.withResolvers();
+      activeReadGate = readGate;
+      readStarted = Promise.withResolvers();
+      readCalls = 0;
+      reopening = byok['byok-open']();
+      await keyBoundedWait(readStarted.promise, 'read-started');
+      assert.equal(readCalls, 1, `${mode}: close/reopen adds exactly one pending offline read`);
+      assert.equal(dlg.open, true, `${mode}: dialog opens waiting for read per real open behavior`);
+      assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.loading'));
+      assert.equal(byokNodes['#byok-base'].value, '', `${mode}: pending reopen does not show stale stored O/N before read returns`);
+      assert.equal(byokNodes['#byok-model'].value, '');
+      assert.equal(byokNodes['#byok-base'].disabled, true);
+      assert.equal(byokNodes['#byok-save'].disabled, true);
+      assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${mode}: sentinels absent while reopen read pending`);
+      assert.equal(saveAttempts, 1, `${mode}: reopen pending adds no save attempt`);
+      assert.equal(actualWrites, expectedWrites, `${mode}: reopen pending adds no memory write`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: reopen pending adds no target check`);
+      assert.deepEqual(sendCommands(), [], `${mode}: reopen pending sends no service request`);
+      assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false);
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')));
+
+      activeReadGate.resolve();
+      await keyBoundedWait(reopening, 'reopening');
+      await keyResaveTick();
+      assert.equal(byokNodes['#byok-base'].value, expectedStored.baseUrl, `${mode}: released read presents actual stored O or N address`);
+      assert.equal(byokNodes['#byok-model'].value, expectedStored.model, `${mode}: released read presents actual stored O or N model`);
+      assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.configured'));
+      assert.equal(byokNodes['#byok-remove'].hidden, false);
+      assert.equal(byokNodes['#byok-save'].textContent, I.t('byok.replace'));
+      assert.equal(readCalls, 1, `${mode}: reopen performs one read total`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_get').length, 1);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 0, `${mode}: reopen does not resubmit save`);
+      assert.equal(saveAttempts, 1, `${mode}: no automatic resubmit after reopen`);
+      assert.equal(actualWrites, expectedWrites, `${mode}: no automatic memory write after reopen`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: no automatic target check after reopen`);
+      assert.deepEqual(sendCommands(), [], `${mode}: no automatic service request after reopen`);
+      assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${mode}: synthetic sentinels absent after read result`);
+      assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false);
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')));
+      assert.equal(previewBox, null);
+
+      if (mode === 'post-write-unconfirmed-late-old-check') {
+        const checksBeforeLate = calls.filter(([cmd]) => cmd === 'byok_check_target').length;
+        const savesBeforeLate = calls.filter(([cmd]) => cmd === 'byok_save').length;
+        const getsBeforeLate = calls.filter(([cmd]) => cmd === 'byok_get').length;
+        const readCallsBeforeLate = readCalls;
+        const writesBeforeLate = actualWrites;
+        releaseOldCheck();
+        await keyBoundedWait(oldPreview, 'late-old-preview');
+        await keyResaveTick();
+        assert.equal(dlg.open, true, `${mode}: late old callback leaves dialog open`);
+        assert.equal(byokNodes['#byok-base'].value, newTarget.baseUrl, `${mode}: late old callback still shows stored N address`);
+        assert.equal(byokNodes['#byok-model'].value, newTarget.model, `${mode}: late old callback still shows stored N model`);
+        assert.equal(byokNodes['#byok-status'].textContent, I.t('byok.configured'));
+        assert.equal(byokNodes['#byok-remove'].hidden, false);
+        assert.equal(byokNodes['#byok-save'].textContent, I.t('byok.replace'));
+        assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${mode}: sentinels absent after late old callback`);
+        assert.equal(chatView.innerHTML.includes(I.t('chat.target_verified')), false, `${mode}: late old callback revives no old verification`);
+        assert.ok(chatView.innerHTML.includes(I.t('chat.target_failed')), `${mode}: late old callback keeps target failed`);
+        assert.equal(previewBox, null);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, checksBeforeLate, `${mode}: late old callback adds no target check`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, savesBeforeLate, `${mode}: late old callback adds no save`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_get').length, getsBeforeLate, `${mode}: late old callback adds no read`);
+        assert.deepEqual(sendCommands(), [], `${mode}: late old callback adds no service request`);
+        assert.equal(readCalls, readCallsBeforeLate, `${mode}: late old callback adds no reopen read`);
+        assert.equal(actualWrites, writesBeforeLate, `${mode}: late old callback adds no memory write`);
+        assert.equal(saveAttempts, 1, `${mode}: late old callback keeps one save attempt`);
+        assert.equal(readCalls, 1, `${mode}: cumulative reopen read stays one`);
+        assert.equal(actualWrites, 1, `${mode}: cumulative actual writes stays one`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 0, `${mode}: reopen has no save call after late callback`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${mode}: reopen has no check call after late callback`);
+        assert.equal(calls.filter(([cmd]) => cmd === 'byok_get').length, 1, `${mode}: reopen has exactly one read call after late callback`);
+      }
+    } finally {
+      window.__TAURI__.core.invoke = originalInvoke;
+      try { saveGate.resolve(); } catch {}
+      try { if (readGate) readGate.resolve(); } catch {}
+      try { if (activeReadGate) activeReadGate.resolve(); } catch {}
+      try { if (saving) await keyBoundedWait(saving, 'cleanup-saving'); } catch {}
+      try { if (reopening) await keyBoundedWait(reopening, 'cleanup-reopening'); } catch {}
+      try { if (releaseOldCheck) releaseOldCheck(); } catch {}
+      try { await keyBoundedWait(oldPreview, 'cleanup-old-preview'); } catch {}
+      checkGate = null;
+      if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    }
+  }
+});
+// Pure-synthetic appended regression fragment (do not apply to candidate in this task).
+// Uses the existing common fake bridge and R3 bounded-wait helpers; no wrapper override,
+// no real service and no external send. The two key constants are local synthetic placeholders.
+
+test('old target A check returning after new target B is verified keeps B verified and adds no extra requests', async () => {
+  const keyA = 'local-synthetic-key-A-placeholder';
+  const keyB = 'local-synthetic-key-B-placeholder';
+  const visibleStateHasLocalKey = (s) => JSON.stringify([byokNodes, notices, chatView.innerHTML, dlg.textContent]).includes(s);
+  const oldBase = 'https://a-target.invalid/v1';
+  const oldModel = 'model-A-old';
+  const newBase = 'https://b-target.invalid/v1';
+  const newModel = 'model-B-new';
+
+  for (const oldOutcome of ['resolve', 'reject']) {
+    resetBridge();
+    keySeq = 0;
+    checkGate = null;
+    let resolveOldCheck = null;
+    let rejectOldCheck = null;
+    let oldGateAudit = null;
+    let oldPreview = null;
+    try {
+      await keyBoundedWait(saveProfile({ baseUrl: oldBase, model: oldModel, key: keyA }), 'setup-A');
+      const profileA = structuredClone(binding.profile);
+      calls.length = 0;
+
+      checkGate = (ref, profile) => {
+        checkGate = null;
+        const gate = new Promise((resolve, reject) => {
+          resolveOldCheck = () => resolve(profile);
+          rejectOldCheck = (error) => reject(error);
+        });
+        oldGateAudit = gate.then(
+          () => ({ kind: 'resolved', exactRejection: false }),
+          (error) => ({ kind: 'rejected', exactRejection: error === 'byok_old_check_failed' }),
+        );
+        return gate;
+      };
+      oldPreview = chat.actions['chat-byok']();
+      await keyResaveTick();
+      assert.equal(typeof resolveOldCheck, 'function');
+      assert.equal(typeof rejectOldCheck, 'function');
+      assert.equal(checkGate, null, 'old A check consumes the single-use gate');
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_checking')), 'old A check is pending');
+
+      await keyBoundedWait(saveProfile({ baseUrl: newBase, model: newModel, key: keyB }), 'save-B');
+      assert.equal(binding.profile.baseUrl, newBase);
+      assert.equal(binding.profile.model, newModel);
+      assert.notEqual(binding.profile.keyRef, profileA.keyRef);
+
+      calls.length = 0;
+      await keyBoundedWait(chat.actions['chat-byok'](), 'new-B-check');
+      await keyResaveTick();
+      assert.deepEqual(commandNames(), ['byok_get', 'byok_check_target'], 'explicit new check uses ordinary fake bridge once');
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')), 'B is verified before old A returns');
+      assert.ok(chatView.innerHTML.includes(newModel));
+      assert.ok(chatView.innerHTML.includes(`${newBase}/chat/completions`));
+      assert.equal(chatView.innerHTML.includes(oldModel), false);
+      assert.equal(chatView.innerHTML.includes(oldBase), false);
+      assert.ok(previewBox && previewButton, 'B preview controls exist');
+      previewBox.value = 'B-local-preview-draft';
+      previewBox.dispatchEvent(new Event('input'));
+      assert.equal(visibleStateHasLocalKey(keyA) || visibleStateHasLocalKey(keyB), false);
+      assert.deepEqual(sendCommands(), [], 'no service request before old A returns');
+
+      calls.length = 0;
+      if (oldOutcome === 'resolve') {
+        resolveOldCheck();
+        const innerResult = await keyBoundedWait(oldGateAudit, 'old-A-inner-resolve');
+        assert.equal(innerResult.kind, 'resolved', 'inner old A check resolves when the synthetic bridge resolves');
+        await keyBoundedWait(oldPreview, 'old-A-resolve');
+      } else {
+        rejectOldCheck('byok_old_check_failed');
+        const innerResult = await keyBoundedWait(oldGateAudit, 'old-A-inner-reject');
+        assert.equal(innerResult.kind, 'rejected', 'inner old A check rejects instead of resolving or remaining pending');
+        assert.equal(innerResult.exactRejection, true, 'inner old A check rejects with the specified synthetic bridge error');
+        let outerSettlement = 'pending';
+        try {
+          await keyBoundedWait(oldPreview, 'old-A-outer-settlement');
+          outerSettlement = 'resolved';
+        } catch (error) {
+          outerSettlement = error instanceof Error && error.message.startsWith('bounded wait failed:')
+            ? 'bounded-timeout'
+            : 'unexpected-rejection';
+        }
+        assert.equal(outerSettlement, 'resolved', 'outer old A preview returns normally for handled inner rejection; timeout or unexpected rejection fails');
+      }
+      await keyResaveTick();
+
+      assert.ok(chatView.innerHTML.includes(I.t('chat.target_verified')), 'B remains verified after old A settles');
+      assert.ok(chatView.innerHTML.includes(newModel));
+      assert.ok(chatView.innerHTML.includes(`${newBase}/chat/completions`));
+      assert.equal(chatView.innerHTML.includes(oldModel), false);
+      assert.equal(chatView.innerHTML.includes(oldBase), false);
+      assert.ok(previewBox && previewButton && previewBox.value === 'B-local-preview-draft', 'B preview stays and is not replaced by old A result');
+      assert.equal(calls.length, 0, 'old A settlement adds no bridge calls');
+      assert.deepEqual(sendCommands(), [], 'old A settlement adds no service request');
+      assert.equal(visibleStateHasLocalKey(keyA) || visibleStateHasLocalKey(keyB), false);
+    } finally {
+      if (rejectOldCheck) {
+        try { rejectOldCheck('cleanup_old_check'); } catch {}
+      }
+      if (oldPreview) {
+        try { await keyBoundedWait(oldPreview.catch(() => {}), 'cleanup-old-A'); } catch {}
+      }
+      checkGate = null;
+      if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
+    }
+  }
+});
