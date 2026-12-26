@@ -119,6 +119,11 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.ram_keep_gib", "number", "memory", "params.ram_keep", "params.ram_keep_why", "GiB", json!(null), true, &["strata"], strata_formats, true),
         // ---- speed: makes a launch faster or smaller, never changes what it produces ----
         with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt"], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
+        // Forked for 8 GB / 32 GB Windows machines: Basalt reads these as keys of its generated config.
+        // They stay opt-in, so a launch that does not set them writes the upstream config unchanged.
+        spec("tuning.resident_experts", "bool", "memory", "params.resident_experts", "params.resident_experts_why", "none", json!(null), true, &["basalt"], &["basalt"], false),
+        spec("tuning.resident_budget_gib", "number", "memory", "params.resident_budget", "params.resident_budget_why", "GiB", json!(null), true, &["basalt"], &["basalt"], true),
+        spec("tuning.spec", "number", "speed", "params.spec", "params.spec_why", "tokens", json!(null), true, &["basalt"], &["basalt"], true),
         // An explicit, on-demand YaRN extension (issue #279). llama.cpp is the one engine whose flags Plinth has read;
         // the others are not offered here and a saved value for them is a plan warning, never a silent second scaling.
         spec("tuning.yarn_target", "number", "speed", "params.yarn_target", "params.yarn_target_why", "tokens", json!(null), true, &["llama_cpp"], &["gguf"], true),
@@ -132,6 +137,8 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.devices", "cards", "speed", "params.devices", "params.devices_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         spec("tuning.projector_on_cpu", "bool", "advanced", "params.projector_on_cpu", "params.projector_on_cpu_why", "none", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
         with_options(spec("tuning.conversation_cache_mib", "number", "advanced", "params.conversation_cache", "params.conversation_cache_why", "MiB", json!(null), true, &["strata", "polystrata"], &["gguf", "strata"], false), &["auto"]),
+        spec("tuning.checkpoint_pool_mib", "number", "advanced", "params.checkpoint_pool", "params.checkpoint_pool_why", "MiB", json!(null), true, &["basalt"], &["basalt"], true),
+        spec("tuning.fit_max_tokens", "bool", "advanced", "params.fit_max_tokens", "params.fit_max_tokens_why", "none", json!(null), true, &["basalt"], &["basalt"], true),
         // Issue #377: the Strata GGUF route's own two options. `--mmap-experts` has been passed on every start until now, so it
         // is a memory choice here (mapped, or every expert loaded into RAM); the external picture reader's device and its
         // per-picture image limit are the advanced reader choices. The native pack route reads pictures inside the engine and
