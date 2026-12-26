@@ -2769,8 +2769,9 @@ async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
     const retrySends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
     assert.equal(retrySends.length, 2, 'R34-TGT-RETRY-WIRE-COUNT');
     assert.ok(retrySends.length === 2 &&
-      planR34WireMessagesExact(retrySends[0].messages, R34T_RETRY_WIRE_MESSAGES) &&
-      planR34WireMessagesExact(retrySends[1].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-EXACT');
+      planR34WireMessagesExact(retrySends[0].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-FIRST');
+    assert.ok(retrySends.length === 2 &&
+      planR34WireMessagesExact(retrySends[1].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-SECOND');
     assert.equal(S.chat.busy, false, `${mode}: retry refusal releases busy`);
     assert.equal(planR34SendCount(), 2, `${mode}: one historical send plus one retry only`);
     assert.equal(planR34CancelCount(), 0, `${mode}: refusal retry does not cancel`);
@@ -2854,8 +2855,9 @@ async function planR34RunExampleCase(mode) {
     ]), 'R34-TGT-EXAMPLE-MSGATT-BEFORE');
     const exampleSends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
     assert.equal(exampleSends.length, 1, 'R34-TGT-EXAMPLE-WIRE-COUNT');
+    const exampleWireId = mode === 'command' ? 'R34-TGT-EXAMPLE-WIRE-EXACT-COMMAND' : 'R34-TGT-EXAMPLE-WIRE-EXACT-EVENT';
     assert.ok(exampleSends.length === 1 &&
-      planR34WireMessagesExact(exampleSends[0].messages, R34T_EXAMPLE_WIRE_MESSAGES), 'R34-TGT-EXAMPLE-WIRE-EXACT');
+      planR34WireMessagesExact(exampleSends[0].messages, R34T_EXAMPLE_WIRE_MESSAGES), exampleWireId);
     for (let i = 0; i < 8; i++) await planR34Settle();
     assert.ok(planR34SameValue(fresh.draftText(), beforeRefusal.draft), 'R34-TGT-EXAMPLE-DRAFT-AFTER');
     assert.ok(planR34SameValue(ui.input.value, beforeRefusal.visible), 'R34-TGT-EXAMPLE-INPUT-AFTER');
