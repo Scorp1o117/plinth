@@ -1671,3 +1671,200 @@ test('R3 existing independent risk is preserved when late false clears only the 
   assert.equal(active.html.includes('OLD INDEPENDENT RISK ANSWER MUST NOT SURFACE'), false);
   assert.equal(noSendOrSettings(), true);
 });
+
+function previewOnly(profile) {
+  return async (cmd) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+}
+
+async function parkEmptyRiskStatus(active, text, profile) {
+  let releaseReview = null;
+  let cancelCalls = 0;
+  const cancel = deferred();
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text']);
+      assert.equal(req.keyRef, profile.keyRef);
+      assert.equal(req.text, text);
+      return 'ticket-status-empty';
+    }
+    if (cmd === 'byok_review_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      assert.equal(req.id, 'ticket-status-empty');
+      return new Promise((resolve) => { releaseReview = resolve; });
+    }
+    if (cmd === 'byok_cancel_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      assert.equal(req.id, 'ticket-status-empty');
+      cancelCalls += 1;
+      return cancel.promise;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  await actions['chat-byok']();
+  await flush();
+  active.box.value = text;
+  active.box.dispatchEvent(new Event('input'));
+  await flush();
+  active.button.click();
+  await flush();
+  assert.ok(releaseReview, 'busy review reached bridge with a pending ticket');
+  assert.equal(cancelCalls, 0);
+  chat.destroy();
+  chat.render();
+  assert.equal(active.box, null);
+  assert.equal(cancelCalls, 1);
+  return { active, cancel, releaseReview, cancelCalls: () => cancelCalls };
+}
+
+async function restoreAndRecheckEmptyRisk(active, profile) {
+  handler = previewOnly(profile);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '', 'empty risk restores without old body text');
+  assert.ok(active.status, 'restored preview has a persistent status node');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true, 'restored warning present');
+  handler = previewOnly(profile);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '', 'same-target recheck restores empty body');
+  assert.ok(active.status, 'rechecked preview has a persistent status node');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true, 'warning survives same-target recheck');
+  return { box: active.box, button: active.button, status: active.status };
+}
+
+function assertLiveStatusOnly(live, context) {
+  assert.equal(live.status.textContent.includes(en['chat.turn_stopped']), true, `${context}: warning remains in the same status node`);
+  assert.equal(live.status.textContent.includes(en['chat.turn_failed']), false, `${context}: no turn_failed`);
+  assert.equal(live.status.textContent.includes(en['chat.turn_cancelled']), false, `${context}: no turn_cancelled`);
+  assert.equal(live.status.textContent.includes(en['chat.byok_prior_uncertain']), false, `${context}: no prior_uncertain`);
+  assert.equal(live.status.textContent.includes(en['chat.byok_cancelled_after_uncertain']), false, `${context}: no cancelled_after_uncertain`);
+}
+
+test('S1 same-node status clears transient warning on late false after empty-risk recheck without replacing box or button', async () => {
+  resetFixture();
+  const active = await openPreview('en', async () => profileA);
+  await flush();
+  const parked = await parkEmptyRiskStatus(active, 'STATUS-OLD-BUSY-TEXT', profileA);
+  const nodes = await restoreAndRecheckEmptyRisk(active, profileA);
+  assertLiveStatusOnly(nodes, 'S1 after recheck');
+  const before = calls.length;
+  parked.cancel.resolve(false);
+  await flush();
+  assert.equal(calls.length, before, 'late false adds zero bridge calls');
+  assert.equal(active.box, nodes.box, 'status update does not replace the textarea');
+  assert.equal(active.button, nodes.button, 'status update does not replace the review button');
+  assert.equal(active.status, nodes.status, 'status update uses the same status node');
+  assert.equal(active.box.value, '', 'old busy body never returns');
+  assert.equal(nodes.box.value.includes('STATUS-OLD-BUSY-TEXT'), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_stopped']), false, 'transient warning cleared in the same node');
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_failed']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_cancelled']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.byok_prior_uncertain']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.byok_cancelled_after_uncertain']), false);
+  assert.equal(nodes.status.textContent, '');
+  parked.releaseReview('S1-LATE-REPLY');
+  await flush();
+  assert.equal(active.box.value, '');
+});
+
+for (const mode of ['true', 'pending', 'reject']) {
+  test(`S2 same-node status keeps warning on late ${mode} receipt with zero bridge calls`, async () => {
+    resetFixture();
+    const active = await openPreview('en', async () => profileA);
+    await flush();
+    const parked = await parkEmptyRiskStatus(active, 'STATUS-TRUE-OLD-BUSY', profileA);
+    const nodes = await restoreAndRecheckEmptyRisk(active, profileA);
+    assertLiveStatusOnly(nodes, `S2 ${mode} after recheck`);
+    const before = calls.length;
+    if (mode === 'true') parked.cancel.resolve(true);
+    if (mode === 'reject') parked.cancel.reject(new Error('synthetic cancel rejection'));
+    await flush();
+    assert.equal(calls.length, before, 'late true, pending, or rejected receipt adds zero bridge calls');
+    assert.equal(active.box, nodes.box, 'box node is preserved');
+    assert.equal(active.button, nodes.button, 'button node is preserved');
+    assert.equal(active.status, nodes.status, 'status node is preserved');
+    assertLiveStatusOnly(nodes, `S2 ${mode} after receipt`);
+    assert.equal(active.box.value, '', 'old busy body never returns');
+    assert.equal(nodes.box.value.includes('STATUS-TRUE-OLD-BUSY'), false);
+    i18n.setLanguage('zh-CN');
+    chat.render();
+    assert.ok(active.status, 'zh redraw keeps a status node present');
+    assert.equal(active.status.textContent.includes(zh['chat.turn_stopped']), true, 'zh warning displayed');
+    assert.equal(active.status.textContent.includes(zh['chat.turn_failed']), false, 'zh no turn_failed false positive');
+    assert.equal(active.box.value, '');
+    parked.releaseReview('S2-LATE-REPLY');
+    await flush();
+    assert.equal(active.box.value, '');
+  });
+}
+
+test('S3 same-node status retains independent prior risk after late false while clearing only transient warning', async () => {
+  resetFixture();
+  const releaseReview = { value: null };
+  const cancel = deferred();
+  let cancelCalls = 0;
+  let ticketSeq = 0;
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text']);
+      assert.equal(req.keyRef, profileA.keyRef);
+      ticketSeq += 1;
+      return 'ticket-status-prior-' + ticketSeq;
+    }
+    if (cmd === 'byok_review_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      if (req.id === 'ticket-status-prior-1') throw 'byok_after_handoff';
+      if (req.id === 'ticket-status-prior-2') return new Promise((resolve) => { releaseReview.value = resolve; });
+      throw new Error('unexpected review ticket');
+    }
+    if (cmd === 'byok_cancel_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      assert.equal(req.id, 'ticket-status-prior-2');
+      cancelCalls += 1;
+      return cancel.promise;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreview('en', handler);
+  await flush();
+  typeInBox(active, 'STATUS-PRIOR-BUSY');
+  active.button.click();
+  await flush();
+  assert.equal(ticketSeq, 1);
+  assert.equal(active.status.textContent.includes(en['chat.turn_discarded']), true, 'independent prior warning shown');
+  active.button.click();
+  await flush();
+  assert.equal(ticketSeq, 2);
+  assert.ok(releaseReview.value, 'busy second review reached bridge with a pending ticket');
+  assert.equal(cancelCalls, 0);
+  chat.destroy();
+  chat.render();
+  assert.equal(active.box, null);
+  assert.equal(cancelCalls, 1);
+  // The parked risk now has an independent prior source plus the transient token.
+  const nodes = await restoreAndRecheckEmptyRisk(active, profileA);
+  assertLiveStatusOnly(nodes, 'S3 after recheck');
+  const before = calls.length;
+  cancel.resolve(false);
+  await flush();
+  assert.equal(calls.length, before, 'late false adds zero bridge calls');
+  assert.equal(active.box, nodes.box, 'box node is preserved');
+  assert.equal(active.button, nodes.button, 'button node is preserved');
+  assert.equal(active.status, nodes.status, 'status node is preserved');
+  assert.equal(active.box.value, '', 'old busy body never returns');
+  assert.equal(nodes.box.value.includes('STATUS-PRIOR-BUSY'), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_stopped']), false, 'transient warning cleared');
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_failed']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.turn_cancelled']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.byok_prior_uncertain']), false);
+  assert.equal(nodes.status.textContent.includes(en['chat.byok_cancelled_after_uncertain']), true, 'independent prior risk stays in the same node');
+  assert.equal(nodes.status.textContent, en['chat.byok_cancelled_after_uncertain']);
+  releaseReview.value('S3-LATE-REPLY');
+  await flush();
+  assert.equal(active.box.value, '');
+});
