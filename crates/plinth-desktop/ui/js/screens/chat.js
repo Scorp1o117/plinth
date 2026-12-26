@@ -1389,7 +1389,10 @@ export const actions = {
     const before = external;
     if (target.state.kind === 'verified') {
       const inheritedDraftMark = cancelMarkOf(before)?.draft === true ? cancelMarkOf(before) : null;
-      draft = before.text ? {
+      const beforeRisk = (before.sources && before.sources.length > 0) ||
+        cautionStatus(before.status) !== null || before.tokenWarning === true ||
+        (before.busy && before.id);
+      draft = (before.text || beforeRisk) ? {
         keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
         status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
         ...(before.sources && before.sources.length ? { sources: before.sources.slice() } : {}),

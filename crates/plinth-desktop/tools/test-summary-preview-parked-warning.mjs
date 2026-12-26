@@ -1039,3 +1039,150 @@ test('C6i resolved pending summary prompt can be canceled without automatic prev
   assert.equal(active.box, null);
   assert.equal(active.html.includes('C6-I-LATE-REPLY-MUST-NOT-SURFACE'), false);
 });
+
+async function restoreEmptyRisk(active, profile) {
+  handler = previewOnly(profile);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '', 'empty risk restores without old body text');
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'empty risk warning is present');
+}
+
+function assertStoppedOnlyLiveWarning(active, context) {
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true, `${context}: turn_stopped risk stays live`);
+  assert.equal(active.html.includes(en['chat.turn_cancelled']), false, `${context}: no turn_cancelled false positive`);
+  assert.equal(active.html.includes(en['chat.byok_prior_uncertain']), false, `${context}: no prior_uncertain false positive`);
+  assert.equal(active.html.includes(en['chat.byok_cancelled_after_uncertain']), false, `${context}: no cancelled_after_uncertain false positive`);
+}
+
+function assertNoFalseDeliveryWarnings(active, context) {
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false, `${context}: no turn_stopped false positive`);
+  assert.equal(active.html.includes(en['chat.turn_cancelled']), false, `${context}: no turn_cancelled false positive`);
+  assert.equal(active.html.includes(en['chat.byok_prior_uncertain']), false, `${context}: no prior_uncertain false positive`);
+  assert.equal(active.html.includes(en['chat.byok_cancelled_after_uncertain']), false, `${context}: no cancelled_after_uncertain false positive`);
+}
+
+for (const mode of ['true', 'pending', 'reject']) {
+  test(`D1 empty delivery risk survives same-target recheck and late ${mode} receipt stays live`, async () => {
+    const summary = 'D1-' + mode.toUpperCase() + '-SUMMARY';
+    const active = resetChat({ summary, draft: 'LOCAL-KEEP-D1' });
+    const parked = await parkEmptyRisk(active, 'D1-OLD-BUSY-TEXT', profileA, 'pending');
+    await restoreEmptyRisk(active, profileA);
+    const beforeRecheck = calls.length;
+    handler = previewOnly(profileA);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, '', 'same-target recheck never restores the old busy body');
+    assertStoppedOnlyLiveWarning(active, 'D1 after recheck');
+    const recheckCalls = calls.slice(beforeRecheck).map(([cmd]) => cmd);
+    assert.equal(recheckCalls.includes('byok_check_target'), true);
+    assert.equal(recheckCalls.every((cmd) => cmd === 'byok_get' || cmd === 'byok_check_target'), true);
+    assert.equal(calls.slice(beforeRecheck).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(chat.draftText(), 'LOCAL-KEEP-D1');
+    const beforeReceipt = calls.length;
+    if (mode === 'true') parked.cancel.resolve(true);
+    if (mode === 'reject') parked.cancel.reject(new Error('synthetic cancel rejection'));
+    await flush();
+    assert.equal(calls.length, beforeReceipt, 'late receipt adds zero bridge calls');
+    assert.equal(active.box.value, '', 'late receipt does not start an automatic summary preview or restore old body text');
+    assert.equal(active.html.includes('D1-OLD-BUSY-TEXT'), false);
+    assertStoppedOnlyLiveWarning(active, 'D1 after receipt');
+    assert.equal(chat.draftText(), 'LOCAL-KEEP-D1');
+    parked.releaseReview('D1-LATE-REPLY-MUST-NOT-SURFACE');
+    await flush();
+    assert.equal(active.html.includes('D1-LATE-REPLY-MUST-NOT-SURFACE'), false);
+  });
+}
+
+test('D2 explicit false after recheck clears this attempt warning live and restores no body', async () => {
+  const summary = 'D2-FALSE-SUMMARY';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-D2' });
+  const parked = await parkEmptyRisk(active, 'D2-OLD-BUSY-TEXT', profileA, 'pending');
+  await restoreEmptyRisk(active, profileA);
+  handler = previewOnly(profileA);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '');
+  assertStoppedOnlyLiveWarning(active, 'D2 after recheck');
+  const before = calls.length;
+  parked.cancel.resolve(false);
+  await flush();
+  assert.equal(calls.length, before, 'late false adds zero bridge calls');
+  assert.equal(active.box.value, '', 'late false does not open an automatic summary preview');
+  assert.equal(active.html.includes('D2-OLD-BUSY-TEXT'), false, 'old busy body is never restored');
+  assertNoFalseDeliveryWarnings(active, 'D2 after explicit false');
+  assert.equal(chat.draftText(), 'LOCAL-KEEP-D2');
+  parked.releaseReview('D2-LATE-REPLY');
+  await flush();
+  assert.equal(active.html.includes('D2-LATE-REPLY'), false);
+});
+
+test('D3 explicit false after recheck clears only transient warning and keeps independent prior risk live', async () => {
+  const summary = 'D3-PRIOR-RISK-SUMMARY';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-D3' });
+  const parked = await parkEmptyRiskWithPrior(active, 'D3-OLD-BUSY-TEXT', profileA);
+  await restoreEmptyRisk(active, profileA);
+  handler = previewOnly(profileA);
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '');
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true);
+  const before = calls.length;
+  parked.cancel.resolve(false);
+  await flush();
+  assert.equal(calls.length, before, 'late false adds zero bridge calls');
+  assert.equal(active.box.value, '', 'late false does not open an automatic summary preview');
+  assert.equal(active.html.includes('D3-OLD-BUSY-TEXT'), false, 'old busy body is never restored');
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false, 'transient warning cleared live');
+  assert.equal(active.html.includes(en['chat.turn_cancelled']), false);
+  assert.equal(active.html.includes(en['chat.byok_prior_uncertain']), false);
+  assert.equal(active.html.includes(en['chat.byok_cancelled_after_uncertain']), true, 'independent prior risk retained live');
+  assert.equal(chat.draftText(), 'LOCAL-KEEP-D3');
+  parked.releaseReview('D3-LATE-REPLY');
+  await flush();
+  assert.equal(active.html.includes('D3-LATE-REPLY'), false);
+});
+
+for (const mode of ['false', 'true']) {
+  test(`D4 same-target recheck completes before target switch and late ${mode} receipt does not leak warnings`, async () => {
+    const summary = 'D4-' + mode.toUpperCase() + '-TARGET-SWITCH-SUMMARY';
+    const active = resetChat({ summary, draft: 'LOCAL-KEEP-D4' });
+    const parked = await parkEmptyRisk(active, 'D4-OLD-BUSY-TEXT', profileA, 'pending');
+    await restoreEmptyRisk(active, profileA);
+    const beforeRecheck = calls.length;
+    handler = previewOnly(profileA);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, '', 'same-target recheck completes on the old target');
+    assertStoppedOnlyLiveWarning(active, 'D4 after same-target recheck');
+    const recheckCalls = calls.slice(beforeRecheck).map(([cmd]) => cmd);
+    assert.equal(recheckCalls.includes('byok_check_target'), true);
+    assert.equal(recheckCalls.every((cmd) => cmd === 'byok_get' || cmd === 'byok_check_target'), true);
+    api.byokChanges.dispatchEvent(new Event('change'));
+    assertNoFalseDeliveryWarnings(active, 'D4 after target change');
+    const beforeSwitch = calls.length;
+    handler = previewOnly(profileB);
+    await actions['chat-byok']();
+    await flush();
+    const switchCalls = calls.slice(beforeSwitch).map(([cmd]) => cmd);
+    assert.equal(switchCalls.includes('byok_check_target'), true);
+    assert.equal(switchCalls.every((cmd) => cmd === 'byok_get' || cmd === 'byok_check_target'), true);
+    assert.equal(calls.slice(beforeSwitch).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(active.box.value, '', 'new target has an empty box');
+    assert.match(active.html, /b\.invalid\/v1/);
+    assert.doesNotMatch(active.html, /a\.invalid|Model-A|D4-OLD-BUSY-TEXT/);
+    assertNoFalseDeliveryWarnings(active, 'D4 on new target');
+    const beforeReceipt = calls.length;
+    if (mode === 'false') parked.cancel.resolve(false);
+    else parked.cancel.resolve(true);
+    await flush();
+    assert.equal(calls.length, beforeReceipt, 'late receipt after switch adds zero calls');
+    assert.equal(active.box.value, '');
+    assert.match(active.html, /b\.invalid\/v1/);
+    assertNoFalseDeliveryWarnings(active, 'D4 after late receipt');
+    assert.equal(chat.draftText(), 'LOCAL-KEEP-D4');
+    parked.releaseReview('D4-LATE-REPLY');
+    await flush();
+    assert.equal(active.html.includes('D4-LATE-REPLY'), false);
+  });
+}
