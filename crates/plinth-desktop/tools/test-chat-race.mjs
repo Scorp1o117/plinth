@@ -3136,32 +3136,52 @@ test('planR34: repeated refusal event restores once and cannot refill after the 
   }
 });
 
-// --- Synthetic same-page A Stop-pending gap regression (independent test append) ---
-test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated', async () => {
-  reset();
-  const i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+// --- Synthetic same-page A Stop-pending gap regression (parameterized en / zh-CN) ---
+async function runPlanR51Variant(lang) {
+  const label = lang === 'zh-CN' ? 'ZH' : 'EN';
+  let i18n = null;
+  let originalLang = null;
+  let primaryError = null;
+  let restoreError = null;
+  let primaryFailed = false;
+  let restoreFailed = false;
+  try {
+    try {
+      reset();
+      i18n = await import(pathToFileURL(path.join(dir, 'i18n.js')));
+      originalLang = i18n.getLang();
   const enDict = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
   const zhDict = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
   i18n.setCatalogs({ 'zh-CN': zhDict, en: enDict });
-  i18n.setLanguage('en');
-  const waitText = enDict['chat.turn_wait'];
-  const priorText = enDict['chat.byok_prior_uncertain'];
-  assert.equal(typeof waitText, 'string', 'R51-TGT-WAIT-DICT-TYPE actual dictionary chat.turn_wait is a string');
-  assert.ok(waitText.length > 0, 'R51-TGT-WAIT-DICT-NONEMPTY actual dictionary chat.turn_wait is non-empty');
-  assert.equal(typeof priorText, 'string', 'R51-TGT-PRIOR-DICT-TYPE actual dictionary chat.byok_prior_uncertain is a string');
-  assert.ok(priorText.length > 0, 'R51-TGT-PRIOR-DICT-NONEMPTY actual dictionary chat.byok_prior_uncertain is non-empty');
+  i18n.setLanguage(lang);
+  assert.equal(i18n.getLang(), lang, `R51-TGT-${label}-LANG-SET actual active language is ${lang} after setLanguage`);
+  const dict = lang === 'zh-CN' ? zhDict : enDict;
+  const other = lang === 'zh-CN' ? enDict : zhDict;
+  assert.equal(Object.prototype.hasOwnProperty.call(dict, 'chat.turn_wait'), true, `R51-TGT-${label}-WAIT-DICT-OWN raw ${lang} dictionary owns chat.turn_wait`);
+  assert.equal(Object.prototype.hasOwnProperty.call(dict, 'chat.byok_prior_uncertain'), true, `R51-TGT-${label}-PRIOR-DICT-OWN raw ${lang} dictionary owns chat.byok_prior_uncertain`);
+  const waitText = dict['chat.turn_wait'];
+  const priorText = dict['chat.byok_prior_uncertain'];
+  assert.equal(typeof waitText, 'string', `R51-TGT-${label}-WAIT-DICT-TYPE raw ${lang} chat.turn_wait is a string`);
+  assert.ok(waitText.length > 0, `R51-TGT-${label}-WAIT-DICT-NONEMPTY raw ${lang} chat.turn_wait is non-empty`);
+  assert.equal(typeof priorText, 'string', `R51-TGT-${label}-PRIOR-DICT-TYPE raw ${lang} chat.byok_prior_uncertain is a string`);
+  assert.ok(priorText.length > 0, `R51-TGT-${label}-PRIOR-DICT-NONEMPTY raw ${lang} chat.byok_prior_uncertain is non-empty`);
+  assert.notEqual(waitText, other['chat.turn_wait'], `R51-TGT-${label}-WAIT-DICT-DIFFERS-OTHER raw ${lang} chat.turn_wait differs from ${lang === 'zh-CN' ? 'English fallback' : 'other-language dictionary'}`);
+  assert.notEqual(priorText, other['chat.byok_prior_uncertain'], `R51-TGT-${label}-PRIOR-DICT-DIFFERS-OTHER raw ${lang} chat.byok_prior_uncertain differs from ${lang === 'zh-CN' ? 'English fallback' : 'other-language dictionary'}`);
+  assert.equal(i18n.t('chat.turn_wait'), waitText, `R51-TGT-${label}-WAIT-T-NOT-FALLBACK t(chat.turn_wait) returns raw ${lang} dictionary value`);
+  assert.equal(i18n.t('chat.byok_prior_uncertain'), priorText, `R51-TGT-${label}-PRIOR-T-NOT-FALLBACK t(chat.byok_prior_uncertain) returns raw ${lang} dictionary value`);
   const expectedWaitStatus = waitText + ' ' + priorText;
+  assert.notEqual(expectedWaitStatus, other['chat.turn_wait'] + ' ' + other['chat.byok_prior_uncertain'], `R51-TGT-${label}-STATUS-DIFFERS-OTHER raw ${lang} composition differs from other-language composition`);
   const view = fakeEl();
   view.hidden = false;
   const originalQuery = document.querySelector;
   const originalInvoke = window.__TAURI__.core.invoke;
   const settle = () => new Promise(resolve => setImmediate(resolve));
-  const waitFor = async (check, label, maxTurns = 120) => {
+  const waitFor = async (check, labelText, maxTurns = 120) => {
     for (let i = 0; i < maxTurns; i++) {
       if (check()) return;
       await settle();
     }
-    assert.fail(`bounded wait timed out: ${label}`);
+    assert.fail(`bounded wait timed out: ${labelText}`);
   };
   const profile = { keyRef: 'ref-plan51', baseUrl: 'https://example.invalid/v1', model: 'M' };
   const seen = [];
@@ -3266,17 +3286,18 @@ test('planR51: same-page B starts while A stop receipt is pending and late old c
     const callsB = seen.length;
     assert.equal(readOnly(), true, 'R51 B busy textarea readonly');
     assert.equal(boxB.value, 'B draft', 'R51 B draft visible while busy');
+    assert.equal(i18n.getLang(), lang, `R51-TGT-${label}-LANG-STATUS actual active language remains ${lang} at B waiting status`);
     assert.ok(statusB.length > 0 && statusB === expectedWaitStatus && !htmlB.includes('LATE-A-ANSWER'),
-      'R51-TGT-WAIT-DICT-STATUS B wait status is exactly actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain without late A answer');
+      `R51-TGT-${label}-WAIT-DICT-STATUS B wait status is exactly raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain without late A answer`);
 
     // Old A cancel receipt reports false: must not touch B draft/status or add calls.
     releaseCancel(false);
     await settle(); await settle(); await settle();
     assert.equal(seen.length, callsB, 'R51 old cancel false adds no calls');
     assert.equal(box, boxB, 'R51 old cancel false does not rerender B');
-    assert.equal(box.value, 'B draft', 'R51-TGT-CANCEL-FALSE-KEEP-DRAFT old cancel false keeps B draft');
+    assert.equal(box.value, 'B draft', `R51-TGT-${label}-CANCEL-FALSE-KEEP-DRAFT old cancel false keeps B draft`);
     assert.equal(statusText(), statusB, 'R51 old cancel false keeps B status');
-    assert.equal(statusText(), expectedWaitStatus, 'R51-TGT-CANCEL-FALSE-KEEP-WAIT old cancel false keeps exact actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain');
+    assert.equal(statusText(), expectedWaitStatus, `R51-TGT-${label}-CANCEL-FALSE-KEEP-WAIT old cancel false keeps exact raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain`);
     assert.equal(html, htmlB, 'R51 old cancel false keeps B rendered state');
     assert.equal(readOnly(), true, 'R51 old cancel false keeps B busy readonly');
 
@@ -3285,9 +3306,9 @@ test('planR51: same-page B starts while A stop receipt is pending and late old c
     await settle(); await settle(); await settle();
     assert.equal(seen.length, callsB, 'R51 late A answer adds no calls');
     assert.equal(box, boxB, 'R51 late A answer does not rerender B');
-    assert.equal(box.value, 'B draft', 'R51-TGT-LATE-A-KEEP-DRAFT late A answer keeps B draft');
+    assert.equal(box.value, 'B draft', `R51-TGT-${label}-LATE-A-KEEP-DRAFT late A answer keeps B draft`);
     assert.equal(statusText(), statusB, 'R51 late A answer keeps B status');
-    assert.equal(statusText(), expectedWaitStatus, 'R51-TGT-LATE-A-KEEP-WAIT late A answer keeps exact actual dictionary chat.turn_wait plus one space plus chat.byok_prior_uncertain');
+    assert.equal(statusText(), expectedWaitStatus, `R51-TGT-${label}-LATE-A-KEEP-WAIT late A answer keeps exact raw ${lang} chat.turn_wait plus one space plus chat.byok_prior_uncertain`);
     assert.equal(html, htmlB, 'R51 late A answer keeps B rendered state');
     assert.equal(html.includes('LATE-A-ANSWER'), false, 'R51 late A answer not rendered');
     assert.equal(readOnly(), true, 'R51 late A answer keeps B busy readonly');
@@ -3310,4 +3331,32 @@ test('planR51: same-page B starts while A stop receipt is pending and late old c
     window.__TAURI__.core.invoke = originalInvoke;
     document.querySelector = originalQuery;
   }
+    } catch (e) {
+      primaryError = e;
+      primaryFailed = true;
+    }
+  } finally {
+    if (i18n && originalLang !== null) {
+      try {
+        i18n.setLanguage(originalLang);
+        assert.equal(i18n.getLang(), originalLang, `R51-TGT-${label}-LANG-CLEANUP active language restored to ${originalLang}`);
+      } catch (e) {
+        restoreError = e;
+        restoreFailed = true;
+      }
+    }
+  }
+  if (primaryFailed && restoreFailed) {
+    throw new AggregateError([primaryError, restoreError], `R51-TGT-${label}-LANG-CLEANUP-DUAL both body and language restore/verify failed`);
+  }
+  if (primaryFailed) throw primaryError;
+  if (restoreFailed) throw restoreError;
+}
+
+test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated', async () => {
+  await runPlanR51Variant('en');
+});
+
+test('planR51: same-page B starts while A stop receipt is pending and late old cancel false and review answer keep B draft and state isolated - zh-CN', async () => {
+  await runPlanR51Variant('zh-CN');
 });
