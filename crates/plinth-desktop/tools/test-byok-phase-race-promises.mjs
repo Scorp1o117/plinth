@@ -478,7 +478,13 @@ for (const mode of ['false-after-restore', 'true-after-restore', 'never-settles'
     if (mode !== 'never-settles') {
       cancel1.resolve(mode === 'true-after-restore');
       await flush();
-      assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'late cancel receipt after restore leaves conservative warning');
+      assert.ok(active.status, 'restored status node remains present after late cancel receipt');
+      assert.equal(active.status.textContent.includes(en['chat.turn_stopped']),
+        mode === 'true-after-restore',
+        mode === 'true-after-restore'
+          ? 'late handed receipt keeps conservative warning on current status node'
+          : 'late explicit not-handed receipt clears warning on current status node');
+      assert.equal(active.status.textContent.includes(en['chat.turn_cancelled']), false);
       assert.deepEqual(state.prepares, ['busy target draft']);
       assert.deepEqual(state.reviews, ['ticket-1']);
     }
@@ -1335,3 +1341,333 @@ for (const oldCallback of ['chat-byok', 'stop']) {
     assert.equal(noSendOrSettings(), true, 'no automatic outbound or settings call after old callback release');
   });
 }
+
+async function setupBusyTarget() {
+  resetFixture();
+  const review1 = deferred();
+  const review2 = deferred();
+  const cancel1 = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], checks: 0, current: profileA };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get') return state.current;
+    if (cmd === 'byok_check_target') { state.checks += 1; return state.current; }
+    if (cmd === 'byok_prepare_turn') {
+      state.prepares.push(req.text);
+      return state.prepares.length === 1 ? 'ticket-1' : 'ticket-2';
+    }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-1') return review1.promise;
+      if (req.id === 'ticket-2') return review2.promise;
+      throw new Error('unexpected review ticket');
+    }
+    if (cmd === 'byok_cancel_turn') {
+      state.cancels.push(req.id);
+      return cancel1.promise;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreview('en', handler);
+  await flush();
+  typeInBox(active, 'same-target busy draft');
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.reviews, ['ticket-1']);
+  const pendingRecheck = actions['chat-byok']();
+  await flush();
+  await pendingRecheck;
+  await flush();
+  assert.equal(active.box.value, 'same-target busy draft');
+  assert.equal(controlsOperable(active, en), true);
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+    'before receipt the restored draft keeps the possible-send warning');
+  return { active, state, review1, review2, cancel1 };
+}
+
+test('B1 late explicit false receipt after same-target restore clears warning in place', async () => {
+  const { active, state, cancel1 } = await setupBusyTarget();
+  const box = active.box;
+  const status = active.status;
+  cancel1.resolve(false);
+  await flush();
+  assert.equal(active.box, box, 'receipt updates status in place, not the textarea');
+  assert.equal(active.status, status, 'receipt updates existing status node');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false,
+    'explicit not-handed receipt clears the restored possible-send warning');
+  assert.equal(active.status.textContent, '', 'no prior uncertainty leaves empty status');
+  assert.equal(active.box.value, 'same-target busy draft');
+  assert.equal(controlsOperable(active, en), true);
+  assert.deepEqual(state.prepares, ['same-target busy draft']);
+  assert.deepEqual(state.reviews, ['ticket-1']);
+  assert.deepEqual(state.cancels, ['ticket-1']);
+  assert.equal(noSendOrSettings(), true);
+});
+
+for (const mode of ['true', 'reject', 'never']) {
+  test(`B2 late ${mode} cancel receipt after restore keeps conservative warning`, async () => {
+    const { active, review1, cancel1 } = await setupBusyTarget();
+    if (mode === 'true') cancel1.resolve(true);
+    if (mode === 'reject') cancel1.reject(new Error('synthetic cancel failure'));
+    await flush();
+    assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+      'handed off or unknown cancel retains the warning');
+    assert.equal(active.box.value, 'same-target busy draft');
+    review1.resolve('OLD ANSWER');
+    await flush();
+    assert.equal(active.html.includes('OLD ANSWER'), false);
+  });
+}
+
+test('B3 late false receipt does not pollute an edit of the restored draft', async () => {
+  const { active, state, cancel1 } = await setupBusyTarget();
+  typeInBox(active, 'edited after restore');
+  await flush();
+  assert.equal(active.box.value, 'edited after restore');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+    'edit itself keeps the current warning before the receipt');
+  cancel1.resolve(false);
+  await flush();
+  assert.equal(active.box.value, 'edited after restore', 'edited draft stays intact');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+    'old ticket does not clear the edited draft warning');
+  assert.deepEqual(state.prepares, ['same-target busy draft']);
+  assert.deepEqual(state.reviews, ['ticket-1']);
+  assert.equal(noSendOrSettings(), true);
+});
+
+for (const mode of ['resend-pending', 'new-round-reply']) {
+  test(`B4 late false receipt does not pollute ${mode}`, async () => {
+    const { active, state, review1, review2, cancel1 } = await setupBusyTarget();
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.prepares, ['same-target busy draft', 'same-target busy draft'],
+      'same-text explicit resend starts a second attempt');
+    assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+    assert.equal(active.status.textContent.includes(en['chat.turn_wait']), true);
+    if (mode === 'new-round-reply') {
+      review2.resolve('NEW ROUND ANSWER');
+      await flush();
+      assert.equal(active.html.includes('NEW ROUND ANSWER'), true);
+      assert.equal(active.status.textContent.includes(en['chat.turn_reply']), true);
+    }
+    cancel1.resolve(false);
+    await flush();
+    if (mode === 'resend-pending') {
+      assert.equal(active.status.textContent.includes(en['chat.turn_wait']), true,
+        'old receipt leaves the new resend waiting');
+      assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false);
+      assert.equal(active.box.value, 'same-target busy draft');
+    } else {
+      assert.equal(active.html.includes('NEW ROUND ANSWER'), true, 'new reply stays visible');
+      assert.equal(active.status.textContent.includes(en['chat.turn_reply']), true,
+        'old receipt leaves the new round reply status untouched');
+      assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false);
+    }
+    review1.resolve('OLD ANSWER MUST NOT SURFACE');
+    await flush();
+    assert.equal(active.html.includes('OLD ANSWER MUST NOT SURFACE'), false);
+    assert.equal(noSendOrSettings(), true);
+  });
+}
+
+test('B5 late false receipt does not leak across a config switch', async () => {
+  const { active, state, cancel1 } = await setupBusyTarget();
+  state.current = profileB;
+  byokChanges.dispatchEvent(new Event('change'));
+  await flush();
+  await actions['chat-byok']();
+  await flush();
+  assert.match(active.html, /race-b\.invalid\/v1/);
+  assert.equal(active.box.value, '');
+  const callsBefore = calls.length;
+  cancel1.resolve(false);
+  await flush();
+  assert.match(active.html, /race-b\.invalid\/v1/);
+  assert.equal(active.box.value, '', 'old receipt does not restore the old draft');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false);
+  assert.equal(active.status.textContent.includes(en['chat.turn_cancelled']), false);
+  assert.equal(calls.length, callsBefore, 'late receipt sends no bridge calls');
+  assert.equal(noSendOrSettings(), true);
+});
+
+test('B6 false receipt while the recheck is pending still updates the restored draft', async () => {
+  resetFixture();
+  const review1 = deferred();
+  const cancel1 = deferred();
+  const check1 = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], checks: 0 };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get') return profileA;
+    if (cmd === 'byok_check_target') { state.checks += 1; return state.checks === 1 ? profileA : check1.promise; }
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return 'ticket-1'; }
+    if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review1.promise; }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel1.promise; }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreview('en', handler);
+  await flush();
+  typeInBox(active, 'pending recheck draft');
+  active.button.click();
+  await flush();
+  assert.equal(state.checks, 1);
+  const pendingRecheck = actions['chat-byok']();
+  await flush();
+  assert.deepEqual(state.cancels, ['ticket-1']);
+  cancel1.resolve(false);
+  await flush();
+  check1.resolve(profileA);
+  await pendingRecheck;
+  await flush();
+  assert.equal(active.box.value, 'pending recheck draft');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false);
+  assert.equal(active.status.textContent, '');
+  assert.equal(noSendOrSettings(), true);
+});
+
+for (const mode of ['false-after-return', 'false-while-away', 'true-after-return', 'reject-after-return']) {
+  test(`R1 same unchanged attempt keeps identity across navigation away and return (${mode})`, async () => {
+    const { active, state, cancel1 } = await setupBusyTarget();
+    chat.destroy();
+    chat.render();
+    await flush();
+    assert.equal(active.box, null, 'navigation away leaves the local view');
+    if (mode === 'false-while-away') {
+      cancel1.resolve(false);
+      await flush();
+    }
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, 'same-target busy draft');
+    assert.equal(controlsOperable(active, en), true);
+    assert.equal(active.status.textContent.includes(en['chat.turn_stopped']),
+      mode !== 'false-while-away',
+      mode === 'false-while-away'
+        ? 'early explicit false receipt clears warning before return'
+        : 'returned unchanged attempt keeps warning before the late receipt');
+    assert.deepEqual(state.prepares, ['same-target busy draft']);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, ['ticket-1'], 'navigation and return add no cancel');
+    const callsAfterReturn = calls.length;
+    if (mode === 'false-after-return') cancel1.resolve(false);
+    if (mode === 'true-after-return') cancel1.resolve(true);
+    if (mode === 'reject-after-return') cancel1.reject(new Error('synthetic unknown cancel failure'));
+    await flush();
+    assert.ok(active.status, 'current status node still exists after late receipt');
+    const live = active.status.textContent;
+    if (mode.startsWith('false')) {
+      assert.equal(live.includes(en['chat.turn_stopped']), false,
+        'explicit not-handed receipt clears only the current warning across navigation');
+      assert.equal(live, '', 'no independent prior risk leaves empty status');
+    } else {
+      assert.equal(live.includes(en['chat.turn_stopped']), true,
+        'handed or unknown cancel keeps conservative warning across navigation');
+    }
+    assert.equal(active.box.value, 'same-target busy draft');
+    assert.deepEqual(state.prepares, ['same-target busy draft']);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, ['ticket-1']);
+    assert.equal(calls.length, callsAfterReturn, 'late receipt adds zero bridge calls');
+    assert.equal(noSendOrSettings(), true);
+  });
+}
+
+for (const mode of ['false', 'true', 'reject']) {
+  test(`R2 repeated Check again keeps the same attempt identity (${mode})`, async () => {
+    const { active, state, cancel1 } = await setupBusyTarget();
+    const callsBefore = calls.length;
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, 'same-target busy draft');
+    assert.equal(controlsOperable(active, en), true);
+    assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+      'repeated same-target recheck keeps warning before receipt');
+    assert.equal(state.checks, 3, 'initial preview plus two same-target rechecks');
+    assert.deepEqual(state.prepares, ['same-target busy draft']);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, ['ticket-1'], 'repeated recheck reuses the one issued cancel');
+    const addedCommands = calls.slice(callsBefore).map(([cmd]) => cmd)
+      .filter((cmd) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn'].includes(cmd));
+    assert.deepEqual(addedCommands, [], 'repeated recheck adds no send or cancel bridge call');
+    const callsAfterRepeat = calls.length;
+    if (mode === 'false') cancel1.resolve(false);
+    if (mode === 'true') cancel1.resolve(true);
+    if (mode === 'reject') cancel1.reject(new Error('synthetic unknown cancel failure'));
+    await flush();
+    assert.ok(active.status, 'status node exists after repeated-recheck receipt');
+    if (mode === 'false') {
+      assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false,
+        'late explicit false clears the warning after repeated recheck');
+      assert.equal(active.status.textContent, '');
+    } else {
+      assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+        'true or unknown cancel keeps conservative warning after repeated recheck');
+    }
+    assert.equal(active.box.value, 'same-target busy draft');
+    assert.deepEqual(state.prepares, ['same-target busy draft']);
+    assert.deepEqual(state.reviews, ['ticket-1']);
+    assert.deepEqual(state.cancels, ['ticket-1']);
+    assert.equal(calls.length, callsAfterRepeat, 'late receipt adds zero bridge calls');
+    assert.equal(noSendOrSettings(), true);
+  });
+}
+
+test('R3 existing independent risk is preserved when late false clears only the transient warning', async () => {
+  resetFixture();
+  const review2 = deferred();
+  const cancel2 = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], checks: 0 };
+  let ticketSeq = 0;
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+    if (cmd === 'byok_prepare_turn') {
+      ticketSeq += 1;
+      state.prepares.push(req.text);
+      return 'ticket-' + ticketSeq;
+    }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-1') throw 'byok_after_handoff';
+      if (req.id === 'ticket-2') return review2.promise;
+      throw new Error('unexpected ticket');
+    }
+    if (cmd === 'byok_cancel_turn') {
+      state.cancels.push(req.id);
+      if (req.id === 'ticket-2') return cancel2.promise;
+      throw new Error('unexpected cancel');
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreview('en', handler);
+  await flush();
+  typeInBox(active, 'independent prior risk draft');
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.reviews, ['ticket-1']);
+  assert.equal(active.status.textContent.includes(en['chat.turn_discarded']), true,
+    'first independent possible-send warning is shown');
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.prepares, ['independent prior risk draft', 'independent prior risk draft']);
+  assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+  assert.equal(state.cancels.length, 0);
+  await actions['chat-byok']();
+  await flush();
+  assert.deepEqual(state.cancels, ['ticket-2']);
+  assert.equal(active.box.value, 'independent prior risk draft');
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), true,
+    'stacked transient warning is visible before receipt');
+  cancel2.resolve(false);
+  await flush();
+  assert.equal(active.status.textContent.includes(en['chat.turn_stopped']), false,
+    'late explicit false clears the transient stopped warning');
+  assert.equal(active.status.textContent.includes(en['chat.byok_cancelled_after_uncertain']), true,
+    'existing independent risk remains visible as prior-uncertain warning');
+  assert.equal(active.box.value, 'independent prior risk draft');
+  assert.deepEqual(state.prepares, ['independent prior risk draft', 'independent prior risk draft']);
+  assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2']);
+  assert.deepEqual(state.cancels, ['ticket-2']);
+  review2.resolve('OLD INDEPENDENT RISK ANSWER MUST NOT SURFACE');
+  await flush();
+  assert.equal(active.html.includes('OLD INDEPENDENT RISK ANSWER MUST NOT SURFACE'), false);
+  assert.equal(noSendOrSettings(), true);
+});

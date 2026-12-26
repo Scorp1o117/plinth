@@ -414,6 +414,11 @@ function reuseCancelMark(holder) {
   const existing = holder[CANCEL_MARK];
   return existing !== undefined ? existing : attachCancelMark(holder, {});
 }
+function reuseDraftCancelMark(holder) {
+  const mark = reuseCancelMark(holder);
+  mark.draft = true;
+  return mark;
+}
 function cancelMarkOf(holder) {
   return holder ? holder[CANCEL_MARK] : undefined;
 }
@@ -427,15 +432,23 @@ function cancelStopReceipt(mark) {
     }
   };
 }
-function cancelDraftReceipt(clearedMark, draftMark) {
+function cancelDraftReceipt(draftMark) {
   return (handed) => {
-    if (cancelMarkOf(external) !== clearedMark || cancelMarkOf(parked) !== draftMark) return;
-    if (!handed) {
-      parked.status = parked.sources && parked.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
-      if (!parked.sources && parked.tokenWarning) delete parked.tokenWarning;
+    let state = null;
+    if (cancelMarkOf(parked) === draftMark) {
+      state = parked;
+    } else if (!parked && cancelMarkOf(external) === draftMark) {
+      state = external;
     } else {
-      parked.status = 'chat.turn_stopped';
+      return;
     }
+    if (!handed) {
+      state.status = state.sources && state.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
+      if (!state.sources && state.tokenWarning) delete state.tokenWarning;
+    } else {
+      state.status = 'chat.turn_stopped';
+    }
+    if (state === external) updateTurnStatusOnly();
   };
 }
 // Page-local, in-memory only explicit-Review intent counter. Allocated once per
@@ -508,6 +521,7 @@ export function destroy() {
   summaryReplace = null;
   summaryCheck = null;
   let newToken = null;
+  const inheritedDraftMark = cancelMarkOf(external)?.draft === true ? cancelMarkOf(external) : null;
   if (target.state.kind === 'verified') {
     const state = target.state;
     const busy = external.busy === true;
@@ -530,6 +544,7 @@ export function destroy() {
         ...(parkedSources.length ? { sources: parkedSources } : {}),
         ...((possibleSent || (!priorOnly && external.tokenWarning === true)) ? { tokenWarning: true } : {}),
       };
+      if (inheritedDraftMark) attachCancelMark(parked, inheritedDraftMark);
     } else {
       parked = null;
     }
@@ -845,6 +860,7 @@ function renderPreview() {
         if (!live()) return;
         if (box.value === external.text) return;
         external.text = box.value;
+        if (cancelMarkOf(external)?.draft === true) delete external[CANCEL_MARK];
         const had = !!byokRounds.state.preview;
         const changed = byokRounds.editDraft(external.text);
         // Only a committed text change invalidates the shown preview; keep focus/caret in the box.
@@ -1354,6 +1370,7 @@ export const actions = {
     let draft = null;
     const before = external;
     if (target.state.kind === 'verified') {
+      const inheritedDraftMark = cancelMarkOf(before)?.draft === true ? cancelMarkOf(before) : null;
       draft = before.text ? {
         keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
         status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
@@ -1361,6 +1378,7 @@ export const actions = {
         ...(!before.busy && before.tokenWarning === true ? { tokenWarning: true } : {}),
       } : null;
       parked = draft;
+      if (parked && inheritedDraftMark) attachCancelMark(parked, inheritedDraftMark);
       parkedEpoch++;
     } else if (local() || target.state.kind === 'unavailable' || (parked && summaryProtected === parked)) {
       draft = parked;
@@ -1371,11 +1389,10 @@ export const actions = {
     const canceling = forgetTurn();
     const cleared = external;
     if (canceling && draft && before.busy && before.id) {
-      const draftMark = reuseCancelMark(draft);
-      const clearedMark = attachCancelMark(cleared, {});
+      const draftMark = reuseDraftCancelMark(draft);
       // Update the parked draft only if that exact recheck intent is still current;
       // never wait for the old cancel receipt before restoring the draft/actions.
-      void canceling.then(cancelDraftReceipt(clearedMark, draftMark)).catch(ignoreCancelError);
+      void canceling.then(cancelDraftReceipt(draftMark)).catch(ignoreCancelError);
     }
     const pending = target.preview();
     render();
@@ -1388,6 +1405,7 @@ export const actions = {
         if (draft.status) external.status = draft.status;
         if (draft.sources && draft.sources.length) external.sources = draft.sources.slice();
         if (draft.tokenWarning === true) external.tokenWarning = true;
+        attachCancelMark(external, reuseDraftCancelMark(draft));
         // This branch consumed the parked stash into external; keep those just-transferred
         // sources/tokenWarning. Default dropParked remains the real clear on leave/switch/config/clear.
         dropParked(false, true);
