@@ -175,6 +175,7 @@ jobs:
               'real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_summary_reaches_private_tls_body_once',
               'real::byok::turn::https::wire_tls::controlled_tls_failures_count_connections_posts_and_never_retry',
+              'real::byok::turn::https::wire_tls::confirmed_post_307_reports_fixed_failure_once_without_follow_or_body_replay',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reuses_ticket',
               'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
@@ -250,7 +251,7 @@ jobs:
             return Number(footer[2])
           }
           function sharedHarness() {
-            if (tests.length !== 60 || new Set(tests).size !== 60 || tests.includes(isolated))
+            if (tests.length !== 61 || new Set(tests).size !== 61 || tests.includes(isolated))
               stop('SELECTION')
             // Metadata does not compile. Bind the package ID and library shape to this checkout.
             const meta = JSON.parse(cargo(['metadata', '--format-version=1', '--no-deps', '--locked', '--offline']))
@@ -265,7 +266,7 @@ jobs:
                 canonical(targets[0].src_path) !== canonical(path.join(cwd, 'src/lib.rs')))
               stop('LIB_TARGET')
 
-            // One Cargo test invocation builds and runs the shared 60 exact tests, and identifies the harness.
+            // One Cargo test invocation builds and runs the shared 61 exact tests, and identifies the harness.
             const lines = cargo(['test', '--locked', '--offline', '-p', pkg, '--lib',
               '--message-format=json', '--', ...flags, ...tests]).split(/\r?\n/)
             const records = []
@@ -290,8 +291,8 @@ jobs:
                 !/^plinth_desktop_lib-[a-f0-9]+\.exe$/i.test(path.basename(binary)) ||
                 !a.filenames.some(f => canonical(f) === binary.toLowerCase())) stop('ARTIFACT_PATH')
             const filtered = verify(lines.slice(end + 1), tests)
-            console.log('BYOK shared exact passes: 60')
-            // Same libtest universe: going from 60 selected to one filters out 59 more.
+            console.log('BYOK shared exact passes: 61')
+            // Same libtest universe: going from 61 selected to one filters out 60 more.
             return { binary, expectedFiltered: filtered + tests.length - 1 }
           }
 
