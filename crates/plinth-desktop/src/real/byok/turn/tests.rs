@@ -3712,3 +3712,438 @@ fn late_handed_finish_preserves_new_confirmation_or_completed_decline() {
         assert_eq!(questions.load(Ordering::SeqCst), 2);
     }
 }
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CfgExtraRead {
+    Eof,
+    TransportClosed,
+    Timeout,
+    ExtraData,
+    OtherError,
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_transport_closed(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        kind,
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    )
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_probe_no_extra(
+    tls: &mut rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
+    window: std::time::Duration,
+) -> CfgExtraRead {
+    use std::io::{ErrorKind, Read};
+    if tls.sock.set_read_timeout(Some(window)).is_err() {
+        return CfgExtraRead::OtherError;
+    }
+    let mut extra = [0u8; 1];
+    match tls.read(&mut extra) {
+        Ok(0) => CfgExtraRead::Eof,
+        Ok(_) => CfgExtraRead::ExtraData,
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            CfgExtraRead::Timeout
+        }
+        Err(e) if cfg_explicit_root_transport_closed(e.kind()) => CfgExtraRead::TransportClosed,
+        Err(_) => CfgExtraRead::OtherError,
+    }
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_receive_checked(
+    listener: std::net::TcpListener,
+    cfg: Arc<rustls::ServerConfig>,
+    expected_text: String,
+    reply: String,
+    connections: Arc<AtomicUsize>,
+    posts: Arc<AtomicUsize>,
+    request_read: Option<std::sync::mpsc::SyncSender<()>>,
+    release_response: Option<std::sync::mpsc::Receiver<()>>,
+) -> std::result::Result<(), &'static str> {
+    use std::io::{ErrorKind, Read, Write};
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (socket, peer) = loop {
+        match listener.accept() {
+            Ok(pair) => break pair,
+            Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return Err("expected one loopback connection within bound"),
+        }
+    };
+    if !peer.ip().is_loopback() {
+        return Err("accepted peer is not loopback");
+    }
+    connections.fetch_add(1, Ordering::SeqCst);
+    socket.set_nonblocking(false).map_err(|_| "server socket nonblocking reset failed")?;
+    socket.set_read_timeout(Some(Duration::from_secs(5))).map_err(|_| "server read timeout setup failed")?;
+    socket.set_write_timeout(Some(Duration::from_secs(5))).map_err(|_| "server write timeout setup failed")?;
+    let mut tls = rustls::StreamOwned::new(
+        rustls::ServerConnection::new(cfg).map_err(|_| "server TLS config rejected")?,
+        socket,
+    );
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= 16384 {
+            return Err("request headers exceed bounded length");
+        }
+        let mut byte = [0];
+        tls.read_exact(&mut byte).map_err(|_| "request header read failed")?;
+        head.push(byte[0]);
+    }
+    let mut lines = std::str::from_utf8(&head)
+        .map_err(|_| "request headers are not UTF-8")?
+        .lines();
+    if lines.next() != Some("POST /team/%E7%94%B2/v1/chat/completions HTTP/1.1") {
+        return Err("unexpected request line");
+    }
+    let fields: Vec<_> = lines
+        .filter(|line| !line.is_empty())
+        .map(|line| line.split_once(':').ok_or("malformed request header"))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let header = |name: &str| {
+        let mut matches = fields.iter().filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let value = matches.next().ok_or("missing request header")?.1.trim();
+        if matches.next().is_some() {
+            return Err("duplicate request header");
+        }
+        Ok(value)
+    };
+    let authority = listener.local_addr().map_err(|_| "server local address unavailable")?.to_string();
+    if header("host")? != authority.as_str() {
+        return Err("request Host does not match loopback listener");
+    }
+    let auth = format!("Bearer {KEY}");
+    if header("authorization")? != auth.as_str() {
+        return Err("request Authorization mismatch");
+    }
+    if header("content-type")? != "application/json" {
+        return Err("request Content-Type mismatch");
+    }
+    if fields.iter().any(|(key, _)| key.eq_ignore_ascii_case("transfer-encoding")) {
+        return Err("unexpected Transfer-Encoding");
+    }
+    let size = header("content-length")?.parse::<usize>().map_err(|_| "invalid Content-Length")?;
+    if size == 0 || size > 4096 {
+        return Err("Content-Length outside bounded body size");
+    }
+    let mut bytes = vec![0; size];
+    tls.read_exact(&mut bytes).map_err(|_| "request body read failed")?;
+    posts.fetch_add(1, Ordering::SeqCst);
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| "request body is not JSON")?;
+    let expected_body = serde_json::to_vec(&json!({
+        "model": "Model-A",
+        "stream": false,
+        "messages": [{"role": "user", "content": expected_text}]
+    }))
+    .map_err(|_| "expected request JSON serialization failed")?;
+    if bytes != expected_body {
+        return Err("actual TLS received request bytes do not equal confirmed text JSON");
+    }
+    if value["messages"][0]["content"].as_str() != Some(expected_text.as_str()) {
+        return Err("decoded request content mismatch");
+    }
+    // Probe before response: catches extra application data already buffered
+    // with this request. Timeout means only that none was readable in 30 ms.
+    let before_response = cfg_explicit_root_probe_no_extra(&mut tls, Duration::from_millis(30));
+    if !matches!(before_response, CfgExtraRead::Eof | CfgExtraRead::TransportClosed | CfgExtraRead::Timeout) {
+        return Err("extra application data or unexpected read error at the request boundary");
+    }
+    if let Some(tx) = request_read {
+        tx.send(()).map_err(|_| "request-read observer unavailable")?;
+    }
+    if let Some(rx) = release_response {
+        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "bounded late-response release timed out")?;
+    }
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    );
+    let write_result = tls.write_all(response.as_bytes());
+    let flush_result = tls.flush();
+    let write_ok = match &write_result {
+        Ok(_) => true,
+        Err(e) => cfg_explicit_root_transport_closed(e.kind()),
+    };
+    let flush_ok = match &flush_result {
+        Ok(_) => true,
+        Err(e) => cfg_explicit_root_transport_closed(e.kind()),
+    };
+    if !write_ok || !flush_ok {
+        return Err("TLS response write or flush failed with an unexpected error");
+    }
+    let after_response = cfg_explicit_root_probe_no_extra(&mut tls, Duration::from_millis(150));
+    match after_response {
+        CfgExtraRead::Eof | CfgExtraRead::TransportClosed | CfgExtraRead::Timeout => Ok(()),
+        CfgExtraRead::ExtraData => Err("extra application data observed after response within bounded window"),
+        CfgExtraRead::OtherError => Err("other TLS read error after response"),
+    }
+}
+
+#[cfg(windows)]
+fn cfg_explicit_root_quiet_window(
+    listener: &std::net::TcpListener,
+    connections: &Arc<AtomicUsize>,
+    action: impl FnOnce(),
+) -> std::result::Result<(), &'static str> {
+    use std::io::ErrorKind;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    const WINDOW: Duration = Duration::from_millis(150);
+    let observer_listener = listener.try_clone().map_err(|_| "quiet-window listener clone failed")?;
+    observer_listener.set_nonblocking(true).map_err(|_| "quiet-window observer nonblocking setup failed")?;
+    let observed = connections.clone();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
+    let (done_tx, done_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _observer = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let _ = ready_tx.send(());
+        let result = loop {
+            match stop_rx.try_recv() {
+                Ok(()) => {
+                    break match observer_listener.accept() {
+                        Ok(_) => {
+                            observed.fetch_add(1, Ordering::SeqCst);
+                            Err("unexpected loopback connection during quiet window")
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+                        Err(_) => Err("quiet-window accept failed"),
+                    };
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => break Err("quiet-window stop channel closed"),
+            }
+            match observer_listener.accept() {
+                Ok(_) => {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    break Err("unexpected loopback connection during quiet window");
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        break Err("quiet-window deadline exceeded before stop");
+                    }
+                    std::thread::yield_now();
+                }
+                Err(_) => break Err("quiet-window accept failed"),
+            }
+        };
+        let _ = done_tx.send(result);
+    });
+    if ready_rx.recv_timeout(Duration::from_secs(2)).is_err() {
+        return Err("quiet-window observer not ready");
+    }
+    action();
+    std::thread::sleep(WINDOW);
+    let stop_sent = stop_tx.send(()).is_ok();
+    let completion = done_rx.recv_timeout(Duration::from_secs(2));
+    match completion {
+        Ok(Err(observer_error)) => Err(observer_error),
+        Ok(Ok(())) if stop_sent => Ok(()),
+        Ok(Ok(())) => Err("quiet-window observer stopped before explicit stop"),
+        Err(mpsc::RecvTimeoutError::Timeout) if stop_sent => {
+            Err("quiet-window observer did not acknowledge stop")
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) if stop_sent => {
+            Err("quiet-window observer completion channel closed")
+        }
+        Err(_) => Err("quiet-window observer stopped before explicit stop"),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires supervised isolated Windows loopback singleton with --include-ignored"]
+fn cfg_explicit_root_post_handoff_cancel_late_same_text_fresh_ticket_and_bounded_quiet() {
+    // Bounds and scope: channel waits are <= 5 s; listener quiet windows are 150 ms
+    // with a 3 s observer deadline and 2 s acknowledgement; TLS socket timeouts are 5 s;
+    // extra-application-data probes are 30 ms before and 150 ms after response. No
+    // blocking join is used on server, review, cancel, or observer threads. A failed
+    // bound leaves detached threads whose socket operations remain time-bounded; the
+    // test itself still needs an external process timeout (for example a 60 s local
+    // wrapper). The CI Windows job timeout-minutes: 40 is job-level only, not per-test.
+    // Assertions cover only: one Content-Length-bounded request per expected connection,
+    // no extra application byte readable during the bounded probes, and no extra
+    // listener accept during the 150 ms quiet windows. EOF/transport-close and timeout
+    // mean no extra data was observed in that window, not absence outside it or at
+    // kernel dial/queue level.
+    use std::sync::mpsc;
+    use std::time::Duration;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (root_der, server_cfg) = cfg_explicit_root_identity();
+    let server_cfg = Arc::new(server_cfg);
+    let dir = tempfile::tempdir().unwrap();
+    let gate = Gate::new(dir.path(), "SyntheticOnly/cfg-explicit-root-post-handoff").unwrap();
+    let store = MemorySecrets::default();
+    let save_req = Save {
+        base_url: format!("https://{addr}/team/甲/v1/"),
+        model: "Model-A".into(),
+        api_key: KEY.into(),
+        previous_ref: None,
+    };
+    let profile = gate.run(|| save(&store, save_req, "a".repeat(43))).unwrap();
+    let session = Arc::new(Session {
+        gate,
+        store,
+        generation: watch::channel(0).0,
+    });
+    let presented = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let p = presented.clone();
+    let s = seen.clone();
+    let host = TurnHost::new_with(move |owner: usize, units: &[u16], live: Live| {
+        p.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(owner, 42);
+        assert!(live());
+        s.lock().unwrap().push(String::from_utf16(units).unwrap());
+        Some(units.to_vec())
+    });
+    let instance = Arc::new(
+        host.attach("main", "main", 42, || session.clone()).unwrap(),
+    );
+    let connections = Arc::new(AtomicUsize::new(0));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let draft = |text: &str| {
+        let version = instance.turn_version().unwrap();
+        super::super::Draft {
+            key_ref: profile.key_ref.clone(),
+            text: text.into(),
+            expected_version: Some(version),
+        }
+    };
+    let text = "同一请求迟到后新票只发一次";
+    let ticket1 = instance.prepare_versioned(draft(text)).unwrap();
+    let (request_read_tx, request_read_rx) = mpsc::sync_channel::<()>(1);
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let (server1_tx, server1_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _server1 = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        std::thread::spawn(move || {
+            let outcome = cfg_explicit_root_receive_checked(
+                listener,
+                cfg,
+                text.to_string(),
+                cfg_explicit_root_reply("late-first-response-must-not-surface"),
+                c,
+                p,
+                Some(request_read_tx),
+                Some(release_rx),
+            );
+            let _ = server1_tx.send(outcome);
+        })
+    };
+    let (review1_tx, review1_rx) = mpsc::channel::<std::result::Result<TurnReply, &'static str>>();
+    let _review1 = {
+        let review_inst = instance.clone();
+        let root = root_der.clone();
+        let ticket = ticket1.clone();
+        std::thread::spawn(move || {
+            let outcome = review_inst.review_reply_with_root(&ticket, &root);
+            let _ = review1_tx.send(outcome);
+        })
+    };
+    request_read_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("first TLS POST was not received within bound");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+    let cancel_inst = instance.clone();
+    let cancel_ticket = ticket1.clone();
+    let quiet = cfg_explicit_root_quiet_window(&listener, &connections, move || {
+        let (cancel_tx, cancel_rx) = mpsc::channel::<std::result::Result<bool, &'static str>>();
+        let _cancel_worker = std::thread::spawn(move || {
+            let outcome = cancel_inst.cancel(&cancel_ticket);
+            let _ = cancel_tx.send(outcome);
+        });
+        let cancelled = cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("post-handoff cancel did not return within bound");
+        assert_eq!(cancelled, Ok(true));
+        release_tx.send(()).expect("first server exited before late response release");
+        let server_outcome = server1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first server did not return within bound");
+        assert_eq!(server_outcome, Ok(()), "first connection must have one complete request boundary and no extra application data in bounded probes");
+        let late = review1_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first review did not return within bound");
+        assert_eq!(late, Err("byok_after_handoff"));
+    });
+    assert_eq!(quiet, Ok(()));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (1, 1));
+    assert_eq!(instance.review_reply_with_root(&ticket1, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket1), Err(STALE));
+
+    // Fresh ticket for the same request text: exactly one new exact POST.
+    let ticket2 = instance.prepare_versioned(draft(text)).unwrap();
+    assert_ne!(ticket1, ticket2, "fresh ticket identifier must differ from the cancelled old ticket");
+    let (server2_tx, server2_rx) = mpsc::channel::<std::result::Result<(), &'static str>>();
+    let _server2 = {
+        let listener = listener.try_clone().unwrap();
+        let cfg = server_cfg.clone();
+        let c = connections.clone();
+        let p = posts.clone();
+        std::thread::spawn(move || {
+            let outcome = cfg_explicit_root_receive_checked(
+                listener,
+                cfg,
+                text.to_string(),
+                cfg_explicit_root_reply("same-text-ok"),
+                c,
+                p,
+                None,
+                None,
+            );
+            let _ = server2_tx.send(outcome);
+        })
+    };
+    let (review2_tx, review2_rx) = mpsc::channel::<std::result::Result<TurnReply, &'static str>>();
+    let _review2 = {
+        let review_inst = instance.clone();
+        let root = root_der.clone();
+        let ticket = ticket2.clone();
+        std::thread::spawn(move || {
+            let outcome = review_inst.review_reply_with_root(&ticket, &root);
+            let _ = review2_tx.send(outcome);
+        })
+    };
+    let reply = review2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second review did not return within bound")
+        .expect("second review failed unexpectedly");
+    let server2_outcome = server2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("second server did not return within bound");
+    assert_eq!(server2_outcome, Ok(()), "fresh connection must have one complete request boundary and no extra application data in bounded probes");
+    assert_eq!(reply.answer, "same-text-ok");
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    let seen_texts = seen.lock().unwrap().clone();
+    assert_eq!(seen_texts.len(), 2);
+    assert!(seen_texts.iter().all(|value| value.contains(text)));
+    assert_eq!(instance.review_reply_with_root(&ticket1, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket1), Err(STALE));
+
+    // Bounded same-listener observation after the fresh-ticket response: no extra accept/POST.
+    let quiet_after_fresh = cfg_explicit_root_quiet_window(&listener, &connections, || {});
+    assert_eq!(quiet_after_fresh, Ok(()));
+    assert_eq!((connections.load(Ordering::SeqCst), posts.load(Ordering::SeqCst)), (2, 2));
+    assert_eq!(instance.review_reply_with_root(&ticket2, &root_der), Err(STALE));
+    assert_eq!(instance.cancel(&ticket2), Err(STALE));
+    assert_eq!(presented.load(Ordering::SeqCst), 2);
+    assert_ne!(ticket1, ticket2, "old and fresh ticket identifiers remain distinct");
+}
