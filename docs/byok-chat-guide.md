@@ -50,7 +50,7 @@
 - If you see “Correct the address in Settings → Network”: fix and save it in **Settings → Network and downloads → Bring your own API key**, then choose **Check again**.
 - If you see “Could not verify this profile”: check Settings and whether Windows Credential Manager is usable, then choose **Check again**.
 - **Check again** ends any earlier confirmation that is still waiting. For the same profile that still verifies, unsent text can be kept; if the profile changed or the check fails for a reason other than the system credential store being temporarily unavailable, the external draft is cleared. Do not choose it while the Windows confirmation dialog is open.
-- If a local conversation has a collapsed summary card, **Preview this summary with BYOK** puts the summary into the external message box; this button is disabled while local Chat is busy sending a message, waiting for its reply, or making a summary, so wait for that local activity to finish. If another external draft already exists, Plinth first asks whether to **Keep external draft** or **Replace with summary**; your local input is unaffected, and nothing is sent automatically.
+- If a local conversation has a collapsed summary card, **Preview this summary with BYOK** puts the summary into the external message box; this button is disabled while local Chat is busy sending a message, waiting for its reply, or making a summary, so wait for that local activity to finish. If another external draft already exists, Plinth first asks whether to **Keep external draft** or **Replace with summary**; your local input is unaffected, and nothing is sent automatically. If the external message box is empty but an earlier risk warning is still attached, Plinth instead explains that the box is empty and offers **Keep earlier warning** or **Replace warning with summary**; only after successful verification does the selected summary replace and clear that warning, without withdrawing any earlier request. If an earlier risk warning clears while that prompt is open, it becomes a pending summary-preview prompt with **Cancel** or **Continue to verify summary**; nothing is previewed or sent automatically, and your local chat draft stays here.
 
 ### 5. Confirming, cancelling, and retrying
 
@@ -150,7 +150,7 @@
 - 看到提示要求到“设置 → 网络”中修正地址：到**设置 → 网络与下载 → 自带 API 密钥**修改并重新保存，再点**重新核对**。
 - 看到“未能核对配置”：检查设置和 Windows 凭据管理器是否可用，修正后再点**重新核对**。
 - **重新核对**会结束之前还在等待的确认。同一配置仍核对成功时，尚未发出的文字可以保留；配置变了或核对失败（系统凭据库暂时不可用除外）时，外发草稿会被清除。Windows 确认框还开着时，不要点重新核对。
-- 如果本地对话里有折叠的摘要卡片，可以点**用这份摘要预览自带 API**把摘要放进外发输入框；本地聊天正在发送消息、等待回复或整理摘要时该按钮会禁用，请等这项本地操作结束。已有另一份外发草稿时会先问你**保留外发草稿**还是**替换为摘要**；本地输入框的内容不受影响，也不会自动发送。
+- 如果本地对话里有折叠的摘要卡片，可以点**用这份摘要预览自带 API**把摘要放进外发输入框；本地聊天正在发送消息、等待回复或整理摘要时该按钮会禁用，请等这项本地操作结束。已有另一份外发草稿时会先问你**保留外发草稿**还是**替换为摘要**；本地输入框的内容不受影响，也不会自动发送。如果外发输入框为空但仍带有此前风险提示，Plinth 会说明输入框为空，并提供**保留此前风险提示**或**用摘要替换并清除提示**；只有核对成功后才会用所选摘要替换并清除该提示，这不会撤销之前的请求。如果该提示打开期间此前的风险提示已解除，会改为待确认的摘要预览提示，提供**取消**或**继续核对摘要**；不会自动预览或发送，本地聊天草稿仍保留在本机。
 
 ### 5. 确认、取消与重试
 
