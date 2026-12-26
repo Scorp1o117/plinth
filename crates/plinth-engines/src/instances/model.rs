@@ -7,6 +7,8 @@
 //! 1. the content store (`<library>/store/sha256/…`, [`plinth_core::cas::Cas`]) —
 //!    `has_blob(sha256, size_bytes)` and its blob path. An imported or downloaded file has a blob
 //!    when it lives on this volume; that copy is the identity already, so nothing is read;
+//!    a native Basalt pack uses its registered library hardlink instead of the unnamed blob,
+//!    provided both paths refer to the same physical file;
 //! 2. otherwise the file `model.library_id` names (`<library>/models/<id>`, or the file an import
 //!    referenced in place), checked against the digest record `<library>/derived/.model-digests.json`
 //!    ([`crate::model_digest`]): a record that fits the file as it is now (same size, same
@@ -52,7 +54,7 @@ pub enum IdentitySource {
 pub struct ModelIdentity {
     /// The content hash (64 lowercase hex), from the record or from the one hashing pass.
     pub sha256: String,
-    /// The file holding those bytes: the store blob when there is one, else the library file.
+    /// The file holding those bytes: the store blob (or its verified named Basalt hardlink), else the library file.
     pub path: PathBuf,
     pub source: IdentitySource,
     /// The record carried no hash (`model.sha256: null`): the caller writes `sha256` into it, and
@@ -107,7 +109,31 @@ fn hash_once(library: &Library, path: &std::path::Path, sink: &dyn Progress) -> 
 /// `sink` receives the progress of the one hashing pass (done once per file, never per start).
 pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> StoreResult<ModelIdentity> {
     if let Some(expected) = model.sha256.as_deref() {
-        if let Some(path) = store_blob(library, expected, model.size_bytes) {
+        if let Some(mut path) = store_blob(library, expected, model.size_bytes) {
+            // Basalt needs the registered file name, not just the bytes: its native
+            // dispatch and adapter both use the .basalt extension. Keep the CAS
+            // identity, but use the named library hardlink when it is the very same
+            // physical file. Do not guess a format or use a different file merely
+            // because it has the expected name.
+            if crate::EngineId::for_native_pack(std::path::Path::new(&model.library_id))
+                == Some(crate::EngineId::Basalt)
+            {
+                let named = crate::manage::resolve_model(library, &model.library_id)?;
+                let library_models = library.root().join("models");
+                let within_models = named.canonicalize().ok().zip(library_models.canonicalize().ok())
+                    .is_some_and(|(p, root)| p.starts_with(root));
+                let same_file = plinth_runtime::filelock::identity_of(&path).ok()
+                    .zip(plinth_runtime::filelock::identity_of(&named).ok())
+                    .is_some_and(|(blob, named)| blob == named);
+                if !within_models || !same_file {
+                    return Err(ManageError::new(
+                        422,
+                        Code::InstanceInvalid,
+                        "the registered Basalt file no longer names the stored model; nothing was started",
+                    ).with("id", model.library_id.clone()));
+                }
+                path = named;
+            }
             return Ok(ModelIdentity {
                 sha256: expected.to_ascii_lowercase(),
                 path,
@@ -269,6 +295,73 @@ mod tests {
         assert_eq!(got.path, blob);
         assert!(!got.hashed_now);
         assert!(got.path.is_file());
+    }
+
+    /// A native pack in CAS needs its registered name, even though its identity is the blob.
+    fn basalt_fixture() -> (tempfile::TempDir, Library, ModelRef, PathBuf, PathBuf) {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let bytes = b"BASALTMF";
+        let sha = sha_of(bytes);
+        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+        let blob = cas.blob_path(&sha).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, bytes).unwrap();
+        let mut index = plinth_core::cas::Index::default();
+        index.blobs.insert(
+            sha.clone(),
+            plinth_core::cas::BlobEntry {
+                size: bytes.len() as u64,
+                storage: plinth_core::cas::Storage::Copy,
+                added_unix: 0,
+                manifests: Default::default(),
+            },
+        );
+        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+        let mut model = model_ref(Some(sha), bytes.len() as u64);
+        model.library_id = "owner/repo/rev/model.basalt".into();
+        model.name = "model.basalt".into();
+        let named = lib.root().join("models").join(&model.library_id);
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::hard_link(&blob, &named).unwrap();
+        (t, lib, model, blob, named)
+    }
+
+    #[test]
+    fn a_native_basalt_cas_blob_uses_its_verified_named_hardlink() {
+        let (_t, lib, model, blob, named) = basalt_fixture();
+        let sink = CountingSink { events: Arc::new(AtomicUsize::new(0)), allow: false };
+        let got = resolve(&lib, &model, &sink).unwrap();
+        assert_eq!(got.path, named);
+        assert_eq!(got.source, IdentitySource::ContentStore);
+        assert_eq!(got.sha256, model.sha256.unwrap());
+        assert!(!got.hashed_now);
+        assert_eq!(sink.events.load(Ordering::SeqCst), 0);
+        assert_eq!(plinth_runtime::filelock::identity_of(&blob).unwrap(),
+                   plinth_runtime::filelock::identity_of(&named).unwrap());
+        let opened = crate::types::ModelFiles::open(&got.path).unwrap();
+        assert_eq!(opened.first(), &named);
+    }
+
+    #[test]
+    fn a_replaced_basalt_library_name_cannot_substitute_for_a_cas_blob() {
+        let (_t, lib, model, blob, named) = basalt_fixture();
+        std::fs::remove_file(&named).unwrap();
+        // Identical length but different physical file and bytes.
+        std::fs::write(&named, b"REPLACED").unwrap();
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.code, "instance_invalid");
+        assert_eq!(std::fs::read(&blob).unwrap(), b"BASALTMF");
+        assert_eq!(std::fs::read(&named).unwrap(), b"REPLACED");
+    }
+
+    #[test]
+    fn a_missing_basalt_library_name_does_not_guess_a_native_pack() {
+        let (_t, lib, model, blob, named) = basalt_fixture();
+        std::fs::remove_file(named).unwrap();
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.code, "model_not_found");
+        assert_eq!(std::fs::read(blob).unwrap(), b"BASALTMF");
     }
 
     #[test]
