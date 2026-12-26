@@ -1616,6 +1616,13 @@ fn selected_previous_round_fixed_vector_display_and_single_json_post_body_match(
     assert!(expected_wire.windows(2).any(|w| w == b"\\\\"), "JSON wire bytes contain escaped backslash sequence");
     let expected_wire_len = expected_wire.len();
     assert_eq!(expected_wire_len, 572, "fixed vector compact JSON body byte length");
+    // Independent 572-byte oracle: fixed vector expectedPreview + wire_tls MODEL,
+    // compact JSON with default sorted object keys (no preserve_order), UTF-8, no BOM/newline.
+    assert_eq!(
+        plinth_core::hash::sha256_bytes(&expected_wire),
+        "a349d3bc04a78803134a2e278de5ee25923f2e714f411020a386c6316b8bd823",
+        "fixed vector compact JSON body SHA-256"
+    );
     let wire_text = String::from_utf8(expected_wire.clone()).expect("JSON wire bytes are UTF-8");
     for sentinel in sentinels {
         assert!(!wire_text.contains(sentinel), "JSON wire body excludes unselected sentinel");
