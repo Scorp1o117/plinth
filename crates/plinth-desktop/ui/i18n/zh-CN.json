@@ -238,6 +238,7 @@
   "chat.round_previous_available": "可显式选入上一轮已完成的问答。",
   "chat.round_include_previous": "在本次预览中选入上一轮问答",
   "chat.round_preview": "预览本轮内容",
+  "chat.round_cr_display_hint": "页面预览中 CRLF 和单独的回车（CR）可能显示成与 LF 相同的换行；原文会原样保留。可在 Windows 确认框中核对转义显示的回车。",
   "chat.target_return": "返回本地聊天",
   "chat.target_retry": "重新核对",
   "chat.intro": "每条回复下方显示本轮的耗时、速度和 token 用量，缺少的数据以横线标记。",
