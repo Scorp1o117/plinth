@@ -986,6 +986,8 @@ test('saved profile same address and model with only a replaced placeholder key 
     const saveStarted = Promise.withResolvers();
     window.__TAURI__.core.invoke = async (cmd, args) => {
       if (cmd === 'byok_save') {
+        if (args?.req?.apiKey === newKeySentinel) replacementKeyExactCount += 1;
+        else replacementKeyOtherCount += 1;
         if (saveOutcome === 'unconfirmed') calls.push([cmd, sanitized(args?.req)]);
         saveStarted.resolve();
         await saveGate.promise;
@@ -996,6 +998,8 @@ test('saved profile same address and model with only a replaced placeholder key 
     };
 
     let saving = null;
+    let replacementKeyExactCount = 0;
+    let replacementKeyOtherCount = 0;
     try {
       saving = byok['byok-save']();
       await keyBoundedWait(saveStarted.promise, 'save-started');
@@ -1006,6 +1010,9 @@ test('saved profile same address and model with only a replaced placeholder key 
       assert.equal(calls.filter(([cmd]) => cmd === 'byok_check_target').length, 0, `${oldCheck}/${saveOutcome}: save submission adds no check`);
       assert.equal(calls.filter(([cmd]) => ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd)).length, 0, `${oldCheck}/${saveOutcome}: save submission sends no service request`);
       assert.equal(visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: synthetic new-key sentinel absent from visible state while save pending`);
+      assert.equal(replacementKeyExactCount, 1, `${oldCheck}/${saveOutcome}: save invocation receives the synthetic replacement key value`);
+      assert.equal(replacementKeyOtherCount, 0, `${oldCheck}/${saveOutcome}: save invocation receives no other replacement key value`);
+      assert.equal(JSON.stringify(calls).includes(newKeySentinel), false, `${oldCheck}/${saveOutcome}: recorded calls never contain the synthetic replacement key value while save pending`);
 
       saveGate.resolve();
       await keyBoundedWait(saving, 'saving');
@@ -1023,6 +1030,17 @@ test('saved profile same address and model with only a replaced placeholder key 
         assert.equal(notices.includes(I.t('common.saved')), false, `${oldCheck}/unconfirmed: no success toast`);
       }
       assert.equal(visibleStateHasSentinel(oldKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: synthetic sentinels absent from visible state after save result`);
+      const savedCalls = calls.filter(([cmd]) => cmd === 'byok_save');
+      assert.equal(savedCalls.length, 1, `${oldCheck}/${saveOutcome}: exactly one synthetic save call is recorded for the outcome`);
+      assert.equal(savedCalls.every(([, req]) => req?.apiKey === '<redacted>'), true, `${oldCheck}/${saveOutcome}: recorded save call redacts the synthetic key value after the result`);
+      assert.equal(JSON.stringify(savedCalls).includes(newKeySentinel), false, `${oldCheck}/${saveOutcome}: recorded save call contains no synthetic replacement key value after the result`);
+      assert.equal(byokNodes['#byok-key'].value === '', true, `${oldCheck}/${saveOutcome}: synthetic key input is cleared at save result`);
+      if (saveOutcome === 'success') {
+        assert.equal(binding.key === newKeySentinel, true, `${oldCheck}/success: confirmed save stores the synthetic replacement key value`);
+      } else {
+        assert.equal(binding.key === oldKeySentinel, true, `${oldCheck}/unconfirmed: rejected save keeps the synthetic old key value`);
+        assert.equal(binding.key === newKeySentinel, false, `${oldCheck}/unconfirmed: rejected save stores no synthetic replacement key value`);
+      }
 
       if (oldCheck === 'pending') {
         releaseOldCheck();
@@ -1073,6 +1091,8 @@ test('saved profile same address and model with only a replaced placeholder key 
       checkGate = null;
       if (dlg.open) { dlg.open = false; dlg.onclose?.(); }
     }
+    assert.equal(JSON.stringify(calls).includes(newKeySentinel) || visibleStateHasSentinel(newKeySentinel), false, `${oldCheck}/${saveOutcome}: cleanup leaves no synthetic replacement key in recorded calls or visible state`);
+    assert.equal(byokNodes['#byok-key'].value === '', true, `${oldCheck}/${saveOutcome}: cleanup clears the synthetic key input`);
   }
 });
 
@@ -1305,6 +1325,7 @@ test('old target A check returning after new target B is verified keeps B verifi
     checkGate = null;
     let resolveOldCheck = null;
     let rejectOldCheck = null;
+    let oldGateAudit = null;
     let oldPreview = null;
     try {
       await keyBoundedWait(saveProfile({ baseUrl: oldBase, model: oldModel, key: keyA }), 'setup-A');
@@ -1313,10 +1334,15 @@ test('old target A check returning after new target B is verified keeps B verifi
 
       checkGate = (ref, profile) => {
         checkGate = null;
-        return new Promise((resolve, reject) => {
+        const gate = new Promise((resolve, reject) => {
           resolveOldCheck = () => resolve(profile);
           rejectOldCheck = (error) => reject(error);
         });
+        oldGateAudit = gate.then(
+          () => ({ kind: 'resolved', exactRejection: false }),
+          (error) => ({ kind: 'rejected', exactRejection: error === 'byok_old_check_failed' }),
+        );
+        return gate;
       };
       oldPreview = chat.actions['chat-byok']();
       await keyResaveTick();
@@ -1348,12 +1374,24 @@ test('old target A check returning after new target B is verified keeps B verifi
       calls.length = 0;
       if (oldOutcome === 'resolve') {
         resolveOldCheck();
+        const innerResult = await keyBoundedWait(oldGateAudit, 'old-A-inner-resolve');
+        assert.equal(innerResult.kind, 'resolved', 'inner old A check resolves when the synthetic bridge resolves');
         await keyBoundedWait(oldPreview, 'old-A-resolve');
       } else {
         rejectOldCheck('byok_old_check_failed');
+        const innerResult = await keyBoundedWait(oldGateAudit, 'old-A-inner-reject');
+        assert.equal(innerResult.kind, 'rejected', 'inner old A check rejects instead of resolving or remaining pending');
+        assert.equal(innerResult.exactRejection, true, 'inner old A check rejects with the specified synthetic bridge error');
+        let outerSettlement = 'pending';
         try {
-          await keyBoundedWait(oldPreview, 'old-A-reject');
-        } catch {}
+          await keyBoundedWait(oldPreview, 'old-A-outer-settlement');
+          outerSettlement = 'resolved';
+        } catch (error) {
+          outerSettlement = error instanceof Error && error.message.startsWith('bounded wait failed:')
+            ? 'bounded-timeout'
+            : 'unexpected-rejection';
+        }
+        assert.equal(outerSettlement, 'resolved', 'outer old A preview returns normally for handled inner rejection; timeout or unexpected rejection fails');
       }
       await keyResaveTick();
 
