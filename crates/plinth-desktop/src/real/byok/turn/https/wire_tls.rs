@@ -1569,6 +1569,7 @@ fn confirmed_post_307_reports_fixed_failure_once_without_follow_or_body_replay()
 
 #[test]
 fn three_confirmed_rounds_fixed_vector_use_actual_reqwest_loopback_once_per_post() {
+    fn run_case(required_path: bool) {
     const REQUEST_HEX: [&str; 3] = [
         "7b226d65737361676573223a5b7b22636f6e74656e74223a22554e53454c45435445442d4f4c4445522d524f554e442d41534b2d53454e54494e454c2d3533302d353534222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22e6a8a1e59e8b2fe794b22d5c22415c22222c2273747265616d223a66616c73657d",
         "7b226d65737361676573223a5b7b22636f6e74656e74223a22e7acace4b880e8bdaee997aee9a298efbc9a5c22e5bc95e58fb7e9878ce79a84e997aee6b3955c2220e4bf9de7959920433a5c5c73796e7468657469635c5c726f756e645c5c706174685c6ee7acace4ba8ce8a18cefbc9af0a0aeb7f09f98bc20e5a49ae5ad97e88a82222c22726f6c65223a2275736572227d5d2c226d6f64656c223a22e6a8a1e59e8b2fe794b22d5c22415c22222c2273747265616d223a66616c73657d",
@@ -1838,16 +1839,30 @@ fn three_confirmed_rounds_fixed_vector_use_actual_reqwest_loopback_once_per_post
         for index in 0..3 {
             super::NEXT_TURN_CA.with(|slot| slot.set(Some(ca.clone())));
             let id = format!("fixed-three-round-{}", index + 1);
-            host.stage(
-                &owner,
-                Draft {
-                    key_ref: profile.key_ref.clone(),
-                    text: texts[index].clone(),
-                    expected_version: None,
-                },
-                id.clone(),
-            )
-            .unwrap();
+            if required_path {
+                let version = host.slot_version(&owner).unwrap();
+                host.stage_expected(
+                    &owner,
+                    Draft {
+                        key_ref: profile.key_ref.clone(),
+                        text: texts[index].clone(),
+                        expected_version: Some(version),
+                    },
+                    id.clone(),
+                )
+                .unwrap();
+            } else {
+                host.stage(
+                    &owner,
+                    Draft {
+                        key_ref: profile.key_ref.clone(),
+                        text: texts[index].clone(),
+                        expected_version: None,
+                    },
+                    id.clone(),
+                )
+                .unwrap();
+            }
             let answer = host.review(&owner, &id).unwrap();
             assert_eq!(
                 confirmations.load(Ordering::SeqCst),
@@ -1879,6 +1894,10 @@ fn three_confirmed_rounds_fixed_vector_use_actual_reqwest_loopback_once_per_post
     assert_eq!(counts.connections.load(Ordering::SeqCst), 3);
     assert_eq!(counts.posts.load(Ordering::SeqCst), 3);
     no_connections(&listener);
+    }
+
+    run_case(false);
+    run_case(true);
 }
 
 #[test]
