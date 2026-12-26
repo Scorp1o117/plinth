@@ -1309,7 +1309,8 @@ export async function summarize() {
 }
 
 function summaryReplaceNeeded(text) {
-  return typeof parked?.text === 'string' && parked.text.length > 0 && parked.text !== text;
+  return typeof parked?.text === 'string' && parked.text !== text &&
+    (parked.text.length > 0 || hasPriorUncertain(parked) || parked.tokenWarning === true);
 }
 
 async function previewSummary(text) {

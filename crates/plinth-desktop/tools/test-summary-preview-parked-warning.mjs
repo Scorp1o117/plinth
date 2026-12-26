@@ -480,3 +480,202 @@ test('late old summary verification does not overwrite a newly edited external p
   assert.equal(calls.slice(beforeConfirm).every(([cmd]) => cmd === 'byok_get' || cmd === 'byok_check_target'), true);
   assert.equal(JSON.stringify(calls.slice(beforeConfirm)).includes(external), false);
 });
+
+function emptyDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function parkEmptyRisk(active, text, profile, cancelMode) {
+  let releaseReview = null;
+  let versionSeq = 0;
+  let lastVersion = null;
+  let cancelCalls = 0;
+  const cancel = emptyDeferred();
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
+    if (cmd === 'byok_get_turn_version') {
+      assert.equal(req, undefined, 'version read carries no request fields');
+      versionSeq += 1;
+      lastVersion = 'opaque-version-' + versionSeq;
+      return lastVersion;
+    }
+    if (cmd === 'byok_prepare_turn') {
+      assert.deepEqual(Object.keys(req).sort(), ['expectedVersion', 'keyRef', 'text']);
+      assert.equal(req.expectedVersion, lastVersion);
+      assert.equal(req.keyRef, profile.keyRef);
+      assert.equal(req.text, text);
+      return 'ticket-empty-risk';
+    }
+    if (cmd === 'byok_review_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      assert.equal(req.id, 'ticket-empty-risk');
+      return new Promise((resolve) => { releaseReview = resolve; });
+    }
+    if (cmd === 'byok_cancel_turn') {
+      assert.deepEqual(Object.keys(req), ['id']);
+      assert.equal(req.id, 'ticket-empty-risk');
+      cancelCalls += 1;
+      return cancel.promise;
+    }
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  await actions['chat-byok']();
+  await flush();
+  active.box.value = text;
+  active.box.dispatchEvent(new Event('input'));
+  await flush();
+  active.button.click();
+  await flush();
+  assert.ok(releaseReview, 'busy review reached bridge with a pending ticket');
+  assert.equal(cancelCalls, 0);
+  chat.destroy();
+  chat.render();
+  assert.equal(active.box, null, 'destroy leaves the local chat view');
+  assert.equal(cancelCalls, 1, 'destroy sends the existing ticket cancel');
+  if (cancelMode === 'true') cancel.resolve(true);
+  if (cancelMode === 'reject') cancel.reject(new Error('synthetic cancel rejection'));
+  if (cancelMode === 'false') cancel.resolve(false);
+  await flush();
+  return { active, cancel, releaseReview, cancelCalls: () => cancelCalls };
+}
+
+for (const mode of ['true', 'pending', 'reject']) {
+  test(`C1 empty parked risk shows bilingual warning prompt on local summary entry (${mode})`, async () => {
+    const summary = 'EXISTING-SUMMARY-TEXT';
+    const active = resetChat({ summary, draft: 'LOCAL-KEEP' });
+    await parkEmptyRisk(active, 'OLD-BUSY-TEXT', profileA, mode);
+    const callsBefore = calls.length;
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await flush();
+    assert.equal(calls.length, callsBefore, 'prompt entry adds zero bridge calls');
+    assert.match(active.html, /id="chat-summary-replace"/);
+    assert.equal(active.html.includes(en['chat.summary_replace_prompt']), true);
+    assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'en prompt shows the old stopped warning');
+    i18n.setLanguage('zh-CN');
+    chat.render();
+    assert.equal(active.html.includes(zh['chat.summary_replace_prompt']), true);
+    assert.equal(active.html.includes(zh['chat.turn_stopped']), true, 'zh prompt shows the old stopped warning');
+    i18n.setLanguage('en');
+    chat.render();
+    const beforeCancel = calls.length;
+    actions['chat-summary-replace-cancel']();
+    assert.equal(calls.length, beforeCancel, 'cancel adds zero bridge calls');
+    assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    assert.equal(calls.length, beforeCancel, 'risk remains parked after cancel and prompts again without calls');
+    assert.match(active.html, /id="chat-summary-replace"/);
+    assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'warning remains parked after cancel');
+    actions['chat-summary-replace-cancel']();
+    const beforeRestore = calls.length;
+    handler = previewOnly(profileA);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.box.value, '', 'empty risk draft still restores to empty text');
+    assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'empty risk draft restores with warning');
+    assert.deepEqual(calls.slice(beforeRestore).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+    assert.equal(calls.slice(beforeRestore).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  });
+}
+
+test('C2 false cancel with no prior risk leaves no prompt on summary entry', async () => {
+  const summary = 'NO-RISK-SUMMARY';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-FALSE' });
+  await parkEmptyRisk(active, 'OLD-BUSY-FALSE', profileA, 'false');
+  const before = calls.length;
+  handler = previewOnly(profileA);
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  await flush();
+  assert.equal(active.html.includes('id="chat-summary-replace"'), false,
+    'empty draft with explicit false cancel and no prior risk does not prompt');
+  assert.equal(active.box.value, summary);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false);
+  assert.equal(active.html.includes(en['chat.turn_cancelled']), false);
+  assert.deepEqual(calls.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.slice(before).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(chat.draftText(), 'LOCAL-KEEP-FALSE');
+});
+
+test('C3 confirmed replacement uses only get/check_target and late cancel/reply do not pollute new summary', async () => {
+  const summary = 'NEW-SUMMARY-SUCCESS';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-SUCCESS' });
+  const parked = await parkEmptyRisk(active, 'OLD-BUSY-SUCCESS', profileA, 'pending');
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true);
+  const beforeConfirm = calls.length;
+  handler = previewOnly(profileA);
+  await actions['chat-summary-replace-confirm']();
+  await flush();
+  assert.equal(active.box.value, summary);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false, 'new summary does not inherit old warning');
+  assert.deepEqual(calls.slice(beforeConfirm).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.slice(beforeConfirm).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(chat.draftText(), 'LOCAL-KEEP-SUCCESS');
+  const callsAfterConfirm = calls.length;
+  parked.cancel.resolve(false);
+  parked.releaseReview('LATE-OLD-REPLY-MUST-NOT-SURFACE');
+  await flush();
+  assert.equal(active.box.value, summary, 'late cancel and old reply leave the new summary draft untouched');
+  assert.equal(active.html.includes('LATE-OLD-REPLY-MUST-NOT-SURFACE'), false);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false);
+  assert.equal(active.html.includes(en['chat.turn_cancelled']), false);
+  assert.equal(calls.length, callsAfterConfirm, 'late callbacks add zero bridge calls');
+});
+
+test('C4 failed confirmation keeps empty parked warning for retry and never sends', async () => {
+  const summary = 'FAILED-SUMMARY';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-FAIL' });
+  await parkEmptyRisk(active, 'OLD-BUSY-FAIL', profileA, 'true');
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  const beforeConfirm = calls.length;
+  handler = async (cmd) => {
+    if (cmd === 'byok_get') return profileA;
+    if (cmd === 'byok_check_target') throw new Error('synthetic offline target failure');
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  await actions['chat-summary-replace-confirm']();
+  await flush();
+  assert.equal(active.box, null);
+  assert.equal(active.html.includes(en['chat.target_failed']), true);
+  assert.deepEqual(calls.slice(beforeConfirm).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.slice(beforeConfirm).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  handler = previewOnly(profileA);
+  actions['chat-local']();
+  chat.render();
+  const beforeRestore = calls.length;
+  await actions['chat-byok']();
+  await flush();
+  assert.equal(active.box.value, '');
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true, 'failed check kept the empty caution draft for retry');
+  assert.deepEqual(calls.slice(beforeRestore).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.slice(beforeRestore).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+  assert.equal(chat.draftText(), 'LOCAL-KEEP-FAIL');
+});
+
+test('C5 target change drops empty risk and does not leak warning to new target summary', async () => {
+  const summary = 'CROSS-TARGET-SUMMARY';
+  const active = resetChat({ summary, draft: 'LOCAL-KEEP-CROSS' });
+  await parkEmptyRisk(active, 'OLD-BUSY-CROSS', profileA, 'true');
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  assert.match(active.html, /id="chat-summary-replace"/);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), true);
+  const beforeChange = calls.length;
+  api.byokChanges.dispatchEvent(new Event('change'));
+  assert.equal(active.html.includes('id="chat-summary-replace"'), false);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false);
+  assert.equal(calls.length, beforeChange);
+  handler = previewOnly(profileB);
+  const beforeSummary = calls.length;
+  await actions['chat-summary-byok']({ dataset: { i: '0' } });
+  await flush();
+  assert.equal(active.box.value, summary);
+  assert.match(active.html, /b\.invalid\/v1/);
+  assert.doesNotMatch(active.html, /a\.invalid|Model-A/);
+  assert.equal(active.html.includes(en['chat.turn_stopped']), false);
+  assert.deepEqual(calls.slice(beforeSummary).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
+  assert.equal(calls.slice(beforeSummary).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+});
