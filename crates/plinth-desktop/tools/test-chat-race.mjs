@@ -62,7 +62,9 @@ let chatBehavior = null; // (messages) => id | throws; set per test
 globalThis.window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
-      calls.push([cmd, args?.req]);
+      // P2: record a synchronous deep copy at the bridge entry, so a later in-place mutation of a page
+      // object can never rewrite what the bridge actually received.
+      calls.push([cmd, args?.req === undefined ? undefined : JSON.parse(JSON.stringify(args.req))]);
       if (cmd === 'chat_send') return chatBehavior(args.req.messages);
       if (cmd === 'chat_cancel') return undefined;
       if (cmd === 'settings_get') return {};
@@ -2600,11 +2602,82 @@ async function planR34AddCompleteAttachment(fresh, name, text) {
   return S.chat.attachments.slice();
 }
 
+function planR34SameValue(left, right) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function planR34AttachmentSnapshot(list) {
+  return (list || []).map(a => ({
+    kind: a?.kind, name: a?.name, size: a?.size, mime: a?.mime, text: a?.text, url: a?.url,
+  }));
+}
+
+function planR34BodySnapshot() {
+  return S.chat.messages.map(m => ({ role: m.role, content: m.content }));
+}
+
+function planR34MessageAttachmentsSnapshot() {
+  return S.chat.messages.map(m => planR34AttachmentSnapshot(m.attachments));
+}
+
+// P2: independent synthetic expectations, fixed before any page operation and never derived from the
+// live page objects (a same-source object could itself be mutated in place).
+const PLAN_R34_HISTORICAL_BODY = 'R34-HISTORICAL-ORIGINAL-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH_TEXT = 'R34-HISTORICAL-ATTACHMENT-MARKER';
+const PLAN_R34_CURRENT_ATTACH_TEXT = 'R34-CURRENT-ATTACHMENT-MARKER';
+const PLAN_R34_EXAMPLE_BODY = 'R34-EXAMPLE-TEXT-MARKER';
+const PLAN_R34_EXAMPLE_ATTACH_TEXT = 'R34-EXAMPLE-ATTACHMENT-MARKER';
+const PLAN_R34_HISTORICAL_ATTACH = {
+  kind: 'text', name: 'r34-historical-attachment.txt', size: PLAN_R34_HISTORICAL_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_HISTORICAL_ATTACH_TEXT,
+};
+const PLAN_R34_CURRENT_ATTACH = {
+  kind: 'text', name: 'r34-current-attachment.txt', size: PLAN_R34_CURRENT_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_CURRENT_ATTACH_TEXT,
+};
+const PLAN_R34_EXAMPLE_ATTACH = {
+  kind: 'text', name: 'r34-example-attachment.txt', size: PLAN_R34_EXAMPLE_ATTACH_TEXT.length,
+  mime: 'text/plain', text: PLAN_R34_EXAMPLE_ATTACH_TEXT,
+};
+
+// Independent expected bridge copies: exact message count, order, role, body, attachment count and all fields.
+const R34T_RETRY_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_HISTORICAL_BODY, attachments: [PLAN_R34_HISTORICAL_ATTACH],
+}];
+const R34T_EXAMPLE_WIRE_MESSAGES = [{
+  role: 'user', content: PLAN_R34_EXAMPLE_BODY, attachments: [PLAN_R34_EXAMPLE_ATTACH],
+}];
+
+function planR34CanonicalValue(value) {
+  if (Array.isArray(value)) return value.map(planR34CanonicalValue);
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = planR34CanonicalValue(value[key]);
+    return out;
+  }
+  return value;
+}
+
+function planR34WireMessagesExact(actual, expected) {
+  return JSON.stringify(planR34CanonicalValue(actual)) === JSON.stringify(planR34CanonicalValue(expected));
+}
+
+function planR34CleanupStateOk(fresh) {
+  return planR34SameValue(fresh.draftText(), '') &&
+    S.chat.messages.length === 0 &&
+    (S.chat.attachments || []).length === 0 &&
+    fresh.refusalRecoveryChat() === null;
+}
+
 async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
   const { fresh, ui } = await planR34Setup();
   let state = null;
   let originalError = null;
   try {
+    const historicalAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-historical-attachment.txt', 'R34-HISTORICAL-ATTACHMENT-MARKER',
+    );
+    assert.equal(historicalAttachments.length, 1);
     planR34Type(fresh, ui, 'R34-HISTORICAL-ORIGINAL-MARKER');
     chatBehavior = () => 'r34-historical-failed-1';
     const initial = fresh.actions['chat-send'](ui.send);
@@ -2625,13 +2698,36 @@ async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
     assert.equal(S.chat.messages.at(-2).refused === true, false, 'historical turn remains retryable');
     assert.equal(planR34SendCount(), 1);
 
-    planR34Type(fresh, ui, currentText);
+    if (currentText === '') {
+      planR34Type(fresh, ui, 'R34-CURRENT-EDIT-BEFORE-CLEAR');
+      planR34Type(fresh, ui, '', { inputType: 'deleteContentBackward' });
+    } else {
+      planR34Type(fresh, ui, currentText);
+    }
     let savedAttachments = [];
     if (hasAttachment) savedAttachments = await planR34AddCompleteAttachment(
       fresh, 'r34-current-attachment.txt', 'R34-CURRENT-ATTACHMENT-MARKER',
     );
-    assert.equal(fresh.draftText(), currentText);
-    assert.deepEqual(S.chat.attachments, savedAttachments);
+    const draftBeforeRetry = fresh.draftText();
+    const visibleBeforeRetry = ui.input.value;
+    const bodyBeforeRetry = planR34BodySnapshot();
+    const messageAttachmentsBeforeRetry = planR34MessageAttachmentsSnapshot();
+    const stagedBeforeRetry = planR34AttachmentSnapshot(S.chat.attachments);
+    assert.ok(planR34SameValue(draftBeforeRetry, currentText), 'historical retry: draft before retry');
+    assert.ok(planR34SameValue(visibleBeforeRetry, currentText), 'historical retry: visible input before retry');
+    assert.ok(planR34SameValue(stagedBeforeRetry, [PLAN_R34_CURRENT_ATTACH]), 'R34-TGT-RETRY-STAGED-BEFORE');
+    assert.ok(planR34SameValue(bodyBeforeRetry, [
+      { role: 'user', content: PLAN_R34_HISTORICAL_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-RETRY-BODY-BEFORE');
+    assert.ok(planR34SameValue(messageAttachmentsBeforeRetry, [
+      [PLAN_R34_HISTORICAL_ATTACH],
+      [],
+    ]), 'R34-TGT-RETRY-MSGATT-BEFORE');
+    if (currentText === '') {
+      assert.ok(planR34SameValue(draftBeforeRetry, '') && planR34SameValue(visibleBeforeRetry, ''),
+        `${mode}: explicit clear leaves empty draft before retry`);
+    }
 
     if (mode === 'command') {
       let rejectRetry = null;
@@ -2661,9 +2757,20 @@ async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
       fresh.update('chat');
     }
     for (let i = 0; i < 8; i++) await planR34Settle();
-    assert.equal(fresh.draftText(), currentText, `${mode}: retry refusal must not overwrite current draft`);
-    assert.equal(ui.input.value, currentText, `${mode}: retry refusal must not overwrite visible input`);
-    assert.deepEqual(S.chat.attachments, savedAttachments, `${mode}: retry refusal must not touch current attachments`);
+    assert.ok(planR34SameValue(fresh.draftText(), draftBeforeRetry), 'R34-TGT-RETRY-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, visibleBeforeRetry), 'R34-TGT-RETRY-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), stagedBeforeRetry), 'R34-TGT-RETRY-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), bodyBeforeRetry), 'R34-TGT-RETRY-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), messageAttachmentsBeforeRetry), 'R34-TGT-RETRY-MSGATT-AFTER');
+    // P2: the retry refusal must actually mark the retried user turn as refused (a missing mark must fail here).
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-RETRY-REFUSED-MARK');
+    // P2: each bridge copy must match the independent expected request exactly: count, order, role, body,
+    // attachment count and all fields; no smuggled current draft or current attachment can pass.
+    const retrySends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(retrySends.length, 2, 'R34-TGT-RETRY-WIRE-COUNT');
+    assert.ok(retrySends.length === 2 &&
+      planR34WireMessagesExact(retrySends[0].messages, R34T_RETRY_WIRE_MESSAGES) &&
+      planR34WireMessagesExact(retrySends[1].messages, R34T_RETRY_WIRE_MESSAGES), 'R34-TGT-RETRY-WIRE-EXACT');
     assert.equal(S.chat.busy, false, `${mode}: retry refusal releases busy`);
     assert.equal(planR34SendCount(), 2, `${mode}: one historical send plus one retry only`);
     assert.equal(planR34CancelCount(), 0, `${mode}: refusal retry does not cancel`);
@@ -2674,6 +2781,9 @@ async function planR34RunHistoricalRetry(mode, currentText, hasAttachment) {
     throw error;
   } finally {
     await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'historical retry: shared cleanup clears draft, messages, attachments and recovery');
+    }
   }
 }
 
@@ -2681,9 +2791,14 @@ async function planR34RunExampleCase(mode) {
   const { fresh, ui } = await planR34Setup();
   const state = { settled: false, pending: null, rejectChat: null };
   let originalError = null;
+  let beforeRefusal = null;
   try {
     assert.equal(typeof fresh.refusalRecoveryChat, 'function', 'main #658 exports refusalRecoveryChat');
     planR34Type(fresh, ui, 'R34-CURRENT-DRAFT-MARKER');
+    const exampleAttachments = await planR34AddCompleteAttachment(
+      fresh, 'r34-example-attachment.txt', 'R34-EXAMPLE-ATTACHMENT-MARKER',
+    );
+    assert.equal(exampleAttachments.length, 1);
     if (mode === 'command') {
       chatBehavior = () => new Promise((_, reject) => { state.rejectChat = reject; });
       const pending = fresh.actions['chat-suggest']({ dataset: { text: 'R34-EXAMPLE-TEXT-MARKER' } });
@@ -2693,7 +2808,14 @@ async function planR34RunExampleCase(mode) {
         () => planR34SendCount() === 1 && typeof state.rejectChat === 'function',
         'example shortcut command reached the bridge',
       );
-      assert.equal(fresh.draftText(), 'R34-CURRENT-DRAFT-MARKER', 'shortcut must not clear current draft');
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
+      assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'shortcut must not clear current draft');
       assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
       state.rejectChat(planR34RefusalJson());
       await pending;
@@ -2709,16 +2831,41 @@ async function planR34RunExampleCase(mode) {
       await pending;
       for (let i = 0; i < 4; i++) await planR34Settle();
       assert.equal(fresh.refusalRecoveryChat(), null, 'example shortcut never records recovery');
+      beforeRefusal = {
+        draft: fresh.draftText(),
+        visible: ui.input.value,
+        staged: planR34AttachmentSnapshot(S.chat.attachments),
+        body: planR34BodySnapshot(),
+        messageAttachments: planR34MessageAttachmentsSnapshot(),
+      };
       emit(planR34RefusalEvent('r34-example-event-1'));
       fresh.update('chat');
     }
+    assert.ok(planR34SameValue(beforeRefusal.draft, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-DRAFT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.visible, 'R34-CURRENT-DRAFT-MARKER'), 'R34-TGT-EXAMPLE-INPUT-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.staged, []), 'R34-TGT-EXAMPLE-STAGED-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.body, [
+      { role: 'user', content: PLAN_R34_EXAMPLE_BODY },
+      { role: 'assistant', content: '' },
+    ]), 'R34-TGT-EXAMPLE-BODY-BEFORE');
+    assert.ok(planR34SameValue(beforeRefusal.messageAttachments, [
+      [PLAN_R34_EXAMPLE_ATTACH],
+      [],
+    ]), 'R34-TGT-EXAMPLE-MSGATT-BEFORE');
+    const exampleSends = calls.filter(([name]) => name === 'chat_send').map(([, req]) => req);
+    assert.equal(exampleSends.length, 1, 'R34-TGT-EXAMPLE-WIRE-COUNT');
+    assert.ok(exampleSends.length === 1 &&
+      planR34WireMessagesExact(exampleSends[0].messages, R34T_EXAMPLE_WIRE_MESSAGES), 'R34-TGT-EXAMPLE-WIRE-EXACT');
     for (let i = 0; i < 8; i++) await planR34Settle();
-    assert.equal(fresh.draftText(), 'R34-CURRENT-DRAFT-MARKER', `${mode}: example refusal must not overwrite current draft`);
-    assert.equal(ui.input.value, 'R34-CURRENT-DRAFT-MARKER', `${mode}: visible input keeps current draft`);
-    assert.deepEqual(S.chat.attachments, []);
+    assert.ok(planR34SameValue(fresh.draftText(), beforeRefusal.draft), 'R34-TGT-EXAMPLE-DRAFT-AFTER');
+    assert.ok(planR34SameValue(ui.input.value, beforeRefusal.visible), 'R34-TGT-EXAMPLE-INPUT-AFTER');
+    assert.ok(planR34SameValue(planR34AttachmentSnapshot(S.chat.attachments), beforeRefusal.staged), 'R34-TGT-EXAMPLE-STAGED-AFTER');
+    assert.ok(planR34SameValue(planR34BodySnapshot(), beforeRefusal.body), 'R34-TGT-EXAMPLE-BODY-AFTER');
+    assert.ok(planR34SameValue(planR34MessageAttachmentsSnapshot(), beforeRefusal.messageAttachments), 'R34-TGT-EXAMPLE-MSGATT-AFTER');
+    assert.equal((S.chat.attachments || []).length, 0);
     assert.equal(S.chat.busy, false);
     assert.equal(S.chat.error?.code, 'chat_vision_required');
-    assert.equal(S.chat.messages.at(-2).refused, true, `${mode}: example turn is still marked refused`);
+    assert.equal(S.chat.messages.at(-2)?.refused, true, 'R34-TGT-EXAMPLE-REFUSED-MARK');
     assert.equal(fresh.refusalRecoveryChat(), null);
     assert.equal(planR34SendCount(), 1, `${mode}: example shortcut sends once`);
     assert.equal(planR34CancelCount(), 0);
@@ -2727,6 +2874,9 @@ async function planR34RunExampleCase(mode) {
     throw error;
   } finally {
     await planR34Cleanup(fresh, ui, state, originalError);
+    if (originalError === null) {
+      assert.ok(planR34CleanupStateOk(fresh), 'example refusal: shared cleanup clears draft, messages, attachments and recovery');
+    }
   }
 }
 
