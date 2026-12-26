@@ -109,7 +109,8 @@ test('the first-run folder step only changes the path, and its undo forgets with
 // the welcome card reloads both after picking and after undoing, like Settings -> Storage's path-only switch.
 test('switching or undoing the folder reloads the library and engine state', () => {
   const onboarding = read('onboarding.js');
-  assert.match(onboarding, /import \{ S, notify, refresh \} from '\.\/store\.js'/, 'refresh comes from the store');
+  assert.match(onboarding, /import \{[^}]*\brefresh\b[^}]*\} from '\.\/store\.js'/, 'refresh comes from the store');
+  assert.match(onboarding, /import \{[^}]*\binvalidateInstancesScope\b[^}]*\} from '\.\/store\.js'/, 'library scope invalidation comes from the store');
   assert.match(onboarding, /S\.settings = r\.settings;[\s\S]{0,400}?await refresh\(\['library', 'engines'\]\)\.catch\(\(\) => \{\}\);/, 'a pick reloads the library and engines for the new folder');
   assert.equal((onboarding.match(/await refresh\(\['library', 'engines'\]\)\.catch/g) || []).length, 2, 'both pick and undo reload');
 });

@@ -3,7 +3,7 @@ import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, 
 import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
-import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection, buildKeyOf, buildsArray, parseBuilds, buildRoles } from '../store.js';
+import { S, selectedCard, librarySelection, fileOf, newRun, setCurrent, notify, isRunningSelection, buildKeyOf, buildsArray, parseBuilds, buildRoles, invalidateInstancesScope } from '../store.js';
 import { liveDownloads } from '../store.js';
 import { duplicateOf } from '../downloadreg.js';
 import { launchNotice } from '../launchcheck.js';
@@ -879,6 +879,7 @@ export async function onChange(e) {
     try {
       S.settings = await api.setSettings({ library_root: select.value });
       P.root = S.settings.library_root;
+      invalidateInstancesScope();
     } catch (error) {
       P.root = null;
       select.value = S.settings?.library_root || '';

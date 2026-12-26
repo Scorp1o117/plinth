@@ -1,6 +1,6 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go } from '../util.js';
-import { S, refresh, notify, refreshRemote } from '../store.js';
+import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
@@ -657,7 +657,11 @@ listen('library://move', (p) => {
   const kept = moveKeptText(p);
   const withKept = (text) => kept ? `${text} ${kept}` : text;
   MOVE.run = null; MOVE.target = null; MOVE.plan = null; MOVE.err = null; MOVE.errCode = null;
-  if (done) { toast(withKept(t('storage.move_done'))); refresh(['settings', 'library', 'engines']).catch(() => {}); }
+  if (done) {
+    invalidateInstancesScope();
+    toast(withKept(t('storage.move_done')));
+    refresh(['settings', 'library', 'engines']).catch(() => {});
+  }
   else if (cancelled) toast(withKept(t('storage.move_cancelled')), 'info');
   else toast(withKept(p.message ? msgText(p.message) : t('storage.move_failed')), 'error');
   notify('move');
@@ -1374,6 +1378,7 @@ export const actions = {
     try {
       const r = await api.libraryRootActivate(path, 'path');
       S.settings = r.settings;
+      invalidateInstancesScope();
       await refresh(['library', 'engines']).catch(() => {});
       toast(t('storage.path_changed'), 'success');
     } catch (e) { toast(e.message || String(e), 'error'); }

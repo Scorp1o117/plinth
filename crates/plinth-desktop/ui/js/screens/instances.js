@@ -4,7 +4,7 @@
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
 import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
-import { S, loadInstances, loadInstanceLogs } from '../store.js';
+import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
 import { gatewayErrorHtml } from './logs.js';
@@ -67,7 +67,7 @@ function refusalBlock(e) {
   const params = e?.params || {};
   const alias = params.alias || '';
   const button = r.action
-    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''}>${ico(r.icon, true)}${esc(t(r.label))}</button>`
+    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''} data-scope="${instancesScopeToken()}">${ico(r.icon, true)}${esc(t(r.label))}</button>`
     : '';
   return `<div class="err-block ins-err" role="alert" data-code="${esc(code)}">${ico('error')}<div class="grow">
     <p class="t-item">${esc(what)}</p>
@@ -136,10 +136,10 @@ function rowHtml(row) {
       ${processId}
     </span>
     <span class="ins-act"><span class="chips">
-      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
-      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
+      <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
     </span></span>
   </div>`;
 }
@@ -147,9 +147,10 @@ function rowHtml(row) {
 function listHtml() {
   const i = S.instances;
   if (!i.loaded) return `<p class="t-meta">${t('common.reading')}</p>`;
-  // A list that could not be read is not an empty library: the refusal above is the whole answer, and saying "no
-  // instances yet" beside it would be two answers to one question.
-  if (!i.rows.length) return i.error ? '' : `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
+  // A failed read must not show earlier rows/actions as if they were still the current library's answer: the refusal
+  // above is the whole answer (an empty library is not shown beside it either).
+  if (i.error) return '';
+  if (!i.rows.length) return `<div class="empty" id="ins-empty"><p class="t-item">${t('instances.empty_title')}</p><p class="t-meta">${t('instances.empty_note')}</p>
     <div class="chips"><button class="btn btn-ghost sm" type="button" data-action="copy" data-copy="plinth instance list" data-done="${esc(t('common.copied'))}">${ico('copy', true)}${esc(t('instances.copy_cli'))}</button></div></div>`;
   const migrated = i.migration?.created
     ? `<p class="t-meta ins-migrated">${esc(th('instances.migrated', { alias: raw(esc(i.migration.alias || 'default')), backup: raw(esc(i.migration.backup_dir || t('common.none'))) }))}</p>`
@@ -214,11 +215,11 @@ function logsCard() {
     ? refusalBlock(l.error)
     : l.loading
       ? `<p class="t-meta">${t('common.reading')}</p>`
-      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
+      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}" data-scope="${instancesScopeToken()}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
         ${l.tail ? `<pre class="code ins-log" tabindex="0">${esc(l.tail)}</pre>` : `<p class="t-meta">${t('instances.logs_empty')}</p>`}`;
   return `<section class="card span-all ins-logs" id="ins-logs" aria-labelledby="h-inslogs">
     <header><h2 class="t-card" id="h-inslogs" tabindex="-1">${esc(t('instances.logs_title', { alias: l.alias }))}</h2>
-      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close">${ico('close', true)}${esc(t('common.close'))}</button></header>
+      <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" data-scope="${instancesScopeToken()}">${ico('close', true)}${esc(t('common.close'))}</button></header>
     <p class="t-meta">${esc(t('instances.logs_note'))}</p>
     ${body}
   </section>`;
@@ -247,10 +248,9 @@ export function render() {
 }
 
 function load() {
-  S.instances.reading = true;
+  // loadInstances owns the loading flag so a superseded read cannot clear a newer one.
   loadInstances()
-    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ })
-    .finally(() => { S.instances.reading = false; });
+    .catch(() => { /* loadInstances keeps the failure in S.instances.error; the page words it */ });
 }
 
 /** Anything else that changed: the definitions, their logs, or the gateway address the header shows. */
@@ -267,22 +267,34 @@ async function operate(btn, kind) {
   if (S.instances.busy || !CALLS[kind]) return;
   const alias = btn?.dataset.alias;
   if (!alias) return;
+  const renderedScope = btn?.dataset?.scope;
+  const scope = instancesScopeToken();
+  const sameScope = () => scope === instancesScopeToken() && renderedScope === String(scope);
+  const rowCurrent = () => S.instances.loaded && !S.instances.error && S.instances.rows.some((r) => r.alias === alias);
+  if (!sameScope() || !rowCurrent()) return;
   S.instances.busy = { alias, op: kind };
   S.instances.opError = null;
   render();
   try {
+    // Re-check immediately before the actual dispatch: an action held across an async confirmation or a library switch
+    // must not reach a new library's same-alias instance.
+    if (!sameScope() || !rowCurrent()) return;
     await CALLS[kind](alias);
+    if (scope !== instancesScopeToken()) return;
     toast(t(DONE[kind], { alias }), kind === 'stop' ? 'stop' : 'start');
     await loadInstances();
   } catch (e) {
+    if (scope !== instancesScopeToken()) return;
     // The refusal stays on the page (with its next step) until the person acts again; the list is re-read anyway, so
     // the row shows the state the operation left behind.
     S.instances.opError = e.coded || { code: null };
     bad(null, e.coded ? e.message : t('instances.unavailable'));
     await loadInstances();
   } finally {
-    S.instances.busy = null;
-    render();
+    if (scope === instancesScopeToken()) {
+      S.instances.busy = null;
+      render();
+    }
   }
 }
 
@@ -295,14 +307,27 @@ export const actions = {
   async 'ins-logs'(b) {
     const alias = b?.dataset.alias;
     if (!alias) return;
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
     S.instances.logs = { alias, loading: true, tail: '', run_dir: null, error: null };
     render();
     await loadInstanceLogs(alias);
+    if (scope !== instancesScopeToken()) return;
     render();
     document.getElementById('h-inslogs')?.focus({ preventScroll: true });
   },
-  'ins-logs-close'() { S.instances.logs = null; render(); },
+  'ins-logs-close'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
+    S.instances.logs = null;
+    render();
+  },
   async 'ins-reveal'(b) {
+    const scope = instancesScopeToken();
+    const renderedScope = b?.dataset?.scope;
+    if (renderedScope !== String(scope)) return;
     try { await api.reveal(b.dataset.path); } catch (e) { bad(b, e.coded ? e.message : t('instances.unavailable')); }
   },
 };
