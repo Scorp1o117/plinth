@@ -936,3 +936,181 @@ for (const finishedA of [false, true]) {
     assert.deepEqual(calls, expected, 'no automatic retry, legacy review or local send');
   });
 }
+
+test('planR52: B reported success after escaped-NUL answer must not retain or reuse stale A selection or preview', async () => {
+  const countCallsByCmd = () => {
+    const counts = {};
+    for (const c of calls) counts[c.cmd] = (counts[c.cmd] || 0) + 1;
+    return counts;
+  };
+  const assertCallDelta = (before, after, expected, label) => {
+    const keys = new Set([...Object.keys(before), ...Object.keys(after), ...Object.keys(expected)]);
+    for (const cmd of keys) {
+      assert.equal((after[cmd] || 0) - (before[cmd] || 0), expected[cmd] || 0,
+        `${label} ${cmd}`);
+    }
+  };
+  await api.probeReviewCapabilities();
+  chat.clearChat();
+  await settle();
+  i18n.setCatalogs({ 'zh-CN': zh, en });
+  i18n.setLanguage('en');
+  calls.length = 0;
+  prepared.length = 0;
+  reviewQueue = [];
+  ticketSeq = 0;
+  versionSeq = 0;
+  lastVersion = null;
+  usedVersions.clear();
+  chat.onInput({ target: { id: 'chat-in', value: 'LOCAL_DRAFT' } });
+  await chat.actions['chat-byok']();
+  await settle();
+  assert.equal(query('#byok-review') !== null, true, 'R52-TGT-A-PRECONDITION BYOK verified preview available');
+
+  reviewQueue.push({ answer: 'A ANSWER FOR HISTORY' });
+  typeDraft('A draft');
+  click('#byok-review');
+  await settle();
+  assert.ok(root.innerHTML.includes(answerDiv('A ANSWER FOR HISTORY')), 'R52-TGT-A-NOT-COMPLETED A reply should render');
+  assert.equal(statusTexts.includes(en['chat.turn_reply']), true, 'R52-TGT-A-NOT-REPLY A turn_reply status expected');
+  assert.equal(query('#byok-use-previous') !== null, true, 'R52-TGT-A-NO-PREVIOUS checkbox for completed A expected');
+  assert.equal(query('#byok-use-previous').checked, false, 'R52-TGT-A-CHECKED-INITIAL completed A starts unchecked');
+  const preparedAfterA = prepared.length;
+  const ticketA = preparedAfterA ? prepared[preparedAfterA - 1].id : null;
+  assert.ok(preparedAfterA >= 1 && ticketA, 'R52-TGT-A-PREPARED A must have one prepared ticket');
+  await settle();
+  const countsAfterA = countCallsByCmd();
+  assertCallDelta(countsAfterA, countCallsByCmd(), {}, 'R52-TGT-A-STABLE-NO-CALLS');
+
+  const B_TEXT = 'B draft';
+  const expectedBPreview = `Previous round (selected Q&A)
+User:
+A draft
+Assistant:
+A ANSWER FOR HISTORY
+Current message (round 2):
+${B_TEXT}`;
+  const countsBeforeBSetup = countCallsByCmd();
+  typeDraft(B_TEXT);
+  togglePrevious(true);
+  await settle();
+  assertCallDelta(countsBeforeBSetup, countCallsByCmd(), {}, 'R52-TGT-B-SETUP-NO-CALLS');
+  assert.equal(query('#byok-use-previous').checked, true, 'R52-TGT-B-SELECTED A selected before B');
+  assert.equal(visiblePreviewText(), expectedBPreview, 'R52-TGT-B-PREVIEW-EXACT selected A+B preview before B');
+
+  const countsBeforeBReview = countCallsByCmd();
+  const preparedBeforeB = prepared.length;
+  const NUL = '\u0000';
+  const bNulAnswer = `B前${NUL}B后`;
+  assert.equal(bNulAnswer.includes('\u0000'), true, 'R52-TGT-B-NUL-STRING non-empty escaped NUL answer prepared');
+  assert.ok(bNulAnswer.length > 3, 'R52-TGT-B-NUL-NONEMPTY escaped NUL answer is non-empty');
+  reviewQueue.push({ answer: bNulAnswer });
+  assert.equal(reviewQueue.length, 1, 'R52-TGT-B-NUL-QUEUED synthetic NUL answer queued once');
+  click('#byok-review');
+  await settle();
+  const countsAfterB = countCallsByCmd();
+  assertCallDelta(countsBeforeBReview, countsAfterB, {
+    byok_get_turn_version: 1,
+    byok_prepare_turn: 1,
+    byok_review_turn_meta: 1,
+  }, 'R52-TGT-B-EXACT-CALLS');
+  assert.equal(reviewQueue.length, 0, 'R52-TGT-B-NUL-DELIVERED synthetic NUL answer consumed by bridge');
+  assert.equal(prepared.length, preparedBeforeB + 1, 'R52-TGT-B-NEW-TICKET one new prepared ticket for B');
+  const bTicket = prepared[prepared.length - 1];
+  assert.notEqual(bTicket.id, ticketA, 'R52-TGT-B-NEW-TICKET B ticket differs from A ticket');
+  assert.equal(bTicket.text, expectedBPreview, 'R52-TGT-B-NEW-TICKET B prepare text is exact A+B preview');
+  assert.equal(calls[calls.length - 1].cmd, 'byok_review_turn_meta', 'R52-TGT-B-REVIEW-CALL review meta is final B call');
+  assert.equal(calls[calls.length - 1].req.id, bTicket.id, 'R52-TGT-B-REVIEW-CALL review meta uses B new ticket');
+  const totalCallsAfterBCompletion = calls.length;
+  await settle();
+  const countsAfterBStable = countCallsByCmd();
+  assertCallDelta(countsAfterB, countsAfterBStable, {}, 'R52-TGT-B-STABLE-NO-CALLS');
+  const noAutoAfterB = calls.length === totalCallsAfterBCompletion;
+  assert.equal(noAutoAfterB, true, 'R52-TGT-B-NO-AUTO-AFTER-COMPLETION no calls arrive after B completion settles');
+  const totalCallsAfterB = calls.length;
+
+  const bStatusTexts = statusTexts.slice();
+  const bHtml = root.innerHTML;
+  const bBox = query('#byok-text');
+  const bBoxValue = bBox ? bBox.value : null;
+  const bSelection = query('#byok-use-previous');
+  const bSelectionChecked = bSelection ? bSelection.checked === true : false;
+  const bPreviewText = visiblePreviewText();
+  const bPreviewButton = query('#byok-round-preview');
+  const bPreviewButtonEnabled = !!bPreviewButton && bPreviewButton.disabled === false;
+  const reportedSuccess = bStatusTexts.includes(en['chat.turn_reply']);
+  const draftClearedAfterB = bBoxValue === '';
+  const staleSelectionAfterB = bSelectionChecked;
+  const stalePreviewAfterB = bPreviewText !== null;
+
+  const C_TEXT = 'C draft after NUL response';
+  const expectedCPreview = `Previous round (selected Q&A)
+User:
+A draft
+Assistant:
+A ANSWER FOR HISTORY
+Current message (round 2):
+${C_TEXT}`;
+  typeDraft(C_TEXT);
+  await settle();
+  const countsAfterCEdit = countCallsByCmd();
+  assertCallDelta(countsAfterBStable, countsAfterCEdit, {}, 'R52-TGT-C-EDIT-NO-CALLS');
+  await settle();
+  assertCallDelta(countsAfterCEdit, countCallsByCmd(), {}, 'R52-TGT-C-EDIT-STABLE-NO-CALLS');
+  const cEditPreviewGone = visiblePreviewText() === null;
+  const staleSelectionAfterCEdit = query('#byok-use-previous')?.checked === true;
+  const previewButton = query('#byok-round-preview');
+  const previewButtonEnabled = !!previewButton && previewButton.disabled === false;
+  let cPreviewText = null;
+  let cPreviewCarriesA = false;
+  let cPreviewCarriesC = false;
+  if (previewButtonEnabled) {
+    click('#byok-round-preview');
+    await settle();
+    cPreviewText = visiblePreviewText();
+    cPreviewCarriesA = !!cPreviewText && (cPreviewText.includes('A draft') || cPreviewText.includes('A ANSWER FOR HISTORY'));
+    cPreviewCarriesC = !!cPreviewText && cPreviewText.includes(C_TEXT);
+  }
+  const countsAfterCPreview = countCallsByCmd();
+  assertCallDelta(countsAfterCEdit, countsAfterCPreview, {}, 'R52-TGT-C-PREVIEW-NO-CALLS');
+  await settle();
+  assertCallDelta(countsAfterCPreview, countCallsByCmd(), {}, 'R52-TGT-C-STABLE-NO-CALLS');
+  const noAutoResend = noAutoAfterB && calls.length === totalCallsAfterB;
+
+  let target = '';
+  if (!noAutoResend) target = 'R52-TGT-AUTO-RESEND';
+  else if (reportedSuccess && (staleSelectionAfterB || stalePreviewAfterB || !draftClearedAfterB) && cPreviewCarriesA) {
+    target = 'R52-TGT-SUCCESS-STALE-A-AND-C-PREVIEW';
+  } else if (reportedSuccess && (staleSelectionAfterB || stalePreviewAfterB || !draftClearedAfterB)) {
+    target = 'R52-TGT-SUCCESS-STALE-A-STATE';
+  } else if (reportedSuccess && cPreviewCarriesA) {
+    target = 'R52-TGT-SUCCESS-C-PREVIEW-CARRIES-A';
+  }
+  assert.equal(target, '',
+    `${target || 'R52-TGT-NONE'} reportedSuccess=${reportedSuccess} staleSelectionAfterB=${staleSelectionAfterB} stalePreviewAfterB=${stalePreviewAfterB} draftClearedAfterB=${draftClearedAfterB} staleSelectionAfterCEdit=${staleSelectionAfterCEdit} previewButtonEnabled=${previewButtonEnabled} cPreviewCarriesA=${cPreviewCarriesA} cPreviewCarriesC=${cPreviewCarriesC} noAutoResend=${noAutoResend}`);
+
+  assert.equal(reportedSuccess, false, 'R52-TGT-B-NOT-REPLY-STATUS B completion must not report turn_reply success');
+  assert.equal(bStatusTexts.includes(en['chat.turn_failed']), true, 'R52-TGT-B-TURN-FAILED-WARNING local completion failure shows uncertain turn_failed warning');
+  assert.equal(bStatusTexts.includes(en['chat.turn_discarded']), false, 'R52-TGT-B-NOT-TURN-DISCARDED local completion failure is not host turn_discarded');
+  assert.equal(bStatusTexts.includes(en['chat.turn_reply']), false, 'R52-TGT-B-NO-REPLY-STATUS reconstructed status remains non-success');
+  assert.equal(bBoxValue, B_TEXT, 'R52-TGT-B-DRAFT-PRESERVED B draft body remains in visible textarea');
+  assert.equal(bSelectionChecked, true, 'R52-TGT-B-A-SELECTION-RETAINED A checkbox selection remains checked');
+  assert.equal(bPreviewText, expectedBPreview, 'R52-TGT-B-A-PREVIEW-RETAINED valid A+B preview remains exact after B failure');
+  assert.equal(bPreviewButtonEnabled, true, 'R52-TGT-B-PREVIEW-BUTTON-ENABLED manual preview button remains available after B failure');
+  const aReplyInHistory = !!bPreviewText && bPreviewText.includes('A ANSWER FOR HISTORY');
+  const aReplyStandalone = bHtml.includes(answerDiv('A ANSWER FOR HISTORY'));
+  assert.equal(aReplyInHistory, true, 'R52-TGT-B-A-REPLY-HISTORY A original reply remains visible in retained previous-round preview');
+  assert.equal(aReplyStandalone || aReplyInHistory, true, 'R52-TGT-B-A-REPLY-VISIBLE A original reply visible standalone or via history preview');
+  assert.equal(bHtml.includes('B前') || bHtml.includes('B后') || bHtml.includes('\u0000'), false, 'R52-TGT-B-NO-B-NUL-REPLY B escaped-NUL answer text is not rendered');
+  assert.equal(bHtml.includes(answerDiv('B前\u0000B后')), false, 'R52-TGT-B-NO-B-ANSWER-DIV no B answer div is rendered');
+
+  assert.equal(cEditPreviewGone, true, 'R52-TGT-C-EDIT-INVALIDATES-PREVIEW editing to C removes old preview');
+  assert.equal(staleSelectionAfterCEdit, true, 'R52-TGT-C-EDIT-A-SELECTION-RETAINED A selection remains checked after C edit');
+  assert.equal(previewButtonEnabled, true, 'R52-TGT-C-PREVIEW-BUTTON-ENABLED manual preview button is enabled and usable after C edit');
+  assert.equal(cPreviewText, expectedCPreview, 'R52-TGT-C-PREVIEW-EXACT manual re-preview is exact A+C composition');
+  assert.equal(cPreviewCarriesA, true, 'R52-TGT-C-PREVIEW-CARRIES-A manual A+C preview carries retained A history');
+  assert.equal(cPreviewCarriesC, true, 'R52-TGT-C-PREVIEW-CARRIES-C manual A+C preview carries current C draft');
+  assert.equal(!!cPreviewText && (cPreviewText.includes('B draft') || cPreviewText.includes('B前') || cPreviewText.includes('B后') || cPreviewText.includes('\u0000')), false, 'R52-TGT-C-PREVIEW-NO-B-POLLUTION manual C preview has no B draft or B NUL-answer pollution');
+  assert.equal(query('#byok-use-previous').checked, true, 'R52-TGT-C-PREVIEW-A-SELECTION-RETAINED A selection remains checked after C re-preview');
+  assert.equal(noAutoResend, true, 'R52-TGT-B-C-NO-AUTO-RESEND no automatic resend across B completion, C edit and C preview');
+});
