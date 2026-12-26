@@ -613,11 +613,15 @@ function applySourceRemoval(state, token, unknown, isParked) {
 
 function applyCancelReceipt(token, unknown) {
   let externalChanged = false;
+  let parkedChanged = false;
   if (parked && parked.sources && parked.sources.includes(token)) {
     const result = applySourceRemoval(parked, token, unknown, true);
     if (result === 'clear-parked') {
       parked = null;
       parkedEpoch++;
+      parkedChanged = true;
+    } else if (result) {
+      parkedChanged = true;
     }
   }
   if (external.sources && external.sources.includes(token)) {
@@ -627,6 +631,7 @@ function applyCancelReceipt(token, unknown) {
     externalChanged = beforeStatus !== external.status || beforePrior !== showPriorWarning(external);
   }
   if (externalChanged) updateTurnStatusOnly();
+  if (parkedChanged && summaryReplace?.target && local() && el() && !el().hidden) render();
 }
 
 function validTurnVersion(value) {
@@ -935,6 +940,8 @@ export function render() {
   const badge = (enabled, pending = false) => `<span class="badge ${enabled ? 'sage' : 'mist'} plain">${pending ? '—' : enabled ? t('chat.available') : t('chat.unsupported')}</span>`;
   const old = $('#chat-list');
   const scroll = old && old.clientHeight && old.scrollHeight - old.scrollTop - old.clientHeight > 36 ? old.scrollTop : null;
+  const summaryResolved = summaryReplaceResolved();
+  const emptyRisk = summaryEmptyRisk();
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
     <div class="page-head">
@@ -952,7 +959,7 @@ export function render() {
       </header>
       ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
       <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
-      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}${showPriorWarning(parked) ? `<p class="t-meta">${t(PRIOR_UNCERTAIN)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
+      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_prompt' : emptyRisk ? 'chat.summary_replace_empty_risk_prompt' : 'chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}${showPriorWarning(parked) ? `<p class="t-meta">${t(PRIOR_UNCERTAIN)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_cancel' : emptyRisk ? 'chat.summary_replace_empty_risk_cancel' : 'chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t(summaryResolved ? 'chat.summary_replace_empty_risk_resolved_confirm' : emptyRisk ? 'chat.summary_replace_empty_risk_confirm' : 'chat.summary_replace_confirm')}</button></div></div></div>` : ''}
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
       ${composerHtml(on)}
     </section>
@@ -1324,12 +1331,22 @@ export async function summarize() {
   }
 }
 
+function summaryEmptyRisk() {
+  return typeof parked?.text === 'string' && parked.text === '' &&
+    (hasPriorUncertain(parked) || parked.tokenWarning === true);
+}
+
+function summaryReplaceResolved() {
+  return !!summaryReplace?.target &&
+    (parked === null || (parked === summaryReplace.riskDraft && !summaryEmptyRisk()));
+}
+
 function summaryReplaceNeeded(text) {
   return typeof parked?.text === 'string' && parked.text !== text &&
     (parked.text.length > 0 || hasPriorUncertain(parked) || parked.tokenWarning === true);
 }
 
-async function previewSummary(text) {
+async function previewSummary(text, expectedTarget = null) {
   const draft = parked;
   const revision = parkedEpoch;
   if (draft) summaryProtected = draft;
@@ -1343,7 +1360,8 @@ async function previewSummary(text) {
   if (summaryCheck === job) summaryCheck = null;
   if (external !== cleared) return;
   if (target.state.kind === 'verified') {
-    if (draft && !sameParked(target.state, draft)) {
+    const targetOwner = expectedTarget || draft;
+    if (targetOwner && !sameParked(target.state, targetOwner)) {
       if (parkedEpoch === revision) dropParked();
       else if (summaryProtected === draft) summaryProtected = null;
     } else {
@@ -1428,7 +1446,13 @@ export const actions = {
     const m = S.chat.messages[i];
     if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
     if (summaryReplaceNeeded(m.content)) {
-      summaryReplace = { index: i, content: m.content };
+      const emptyTarget = summaryEmptyRisk()
+        ? { keyRef: parked.keyRef, baseUrl: parked.baseUrl, model: parked.model }
+        : null;
+      summaryReplace = {
+        index: i, content: m.content, target: emptyTarget,
+        riskDraft: emptyTarget ? parked : null,
+      };
       render();
       return;
     }
@@ -1447,6 +1471,13 @@ export const actions = {
     if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') { render(); return; }
     const m = S.chat.messages[choice.index];
     if (!m || m.role !== 'system' || m.content !== choice.content) { render(); return; }
+    if (choice.target) {
+      if (parked !== null && parked !== choice.riskDraft) { render(); return; }
+      const resolved = parked === null || !summaryEmptyRisk();
+      if (!summaryReplaceNeeded(m.content) && !resolved) { render(); return; }
+      await previewSummary(m.content, choice.target);
+      return;
+    }
     if (!summaryReplaceNeeded(m.content)) { render(); return; }
     await previewSummary(m.content);
   },
