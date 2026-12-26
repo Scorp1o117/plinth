@@ -2067,6 +2067,121 @@ mod tests {
         }
     }
 
+    /// Bound for fixture handshakes only; normal synchronization is event-driven, not a fixed wait.
+    #[cfg(windows)]
+    const RETRY_GATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// Creates the competing target only at the first retry pause after the first move attempt failed.
+    ///
+    /// `poll == 6` is a dependency on the current production call chain after `arm()`: the check after
+    /// the finish/body step, the check before replacement, `replace_into_place_when`'s entry check, the
+    /// retry loop's pre-attempt check, its post-failure check, then the first `wait_or_cancel` poll in
+    /// the first retry pause. That pause is only entered after the first move failed as in-use. If the
+    /// chain changes, the gate fails the OS183 assertion (early target becomes Unsupported at precheck)
+    /// or never fires; every handshake has a five-second bound and the join guard cleans up the holder,
+    /// so the failure is bounded rather than hanging.
+    #[cfg(windows)]
+    struct WaitRetryTargetSink {
+        armed: std::sync::atomic::AtomicBool,
+        polls: std::sync::atomic::AtomicUsize,
+        triggered: std::sync::atomic::AtomicBool,
+        target: PathBuf,
+        trigger: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        released: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    #[cfg(windows)]
+    impl WaitRetryTargetSink {
+        fn new(target: PathBuf) -> (
+            Self,
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::Sender<()>,
+        ) {
+            let (trigger_tx, trigger_rx) = std::sync::mpsc::channel();
+            let (released_tx, released_rx) = std::sync::mpsc::channel();
+            (
+                Self {
+                    armed: std::sync::atomic::AtomicBool::new(false),
+                    polls: std::sync::atomic::AtomicUsize::new(0),
+                    triggered: std::sync::atomic::AtomicBool::new(false),
+                    target,
+                    trigger: std::sync::Mutex::new(Some(trigger_tx)),
+                    released: std::sync::Mutex::new(Some(released_rx)),
+                },
+                trigger_rx,
+                released_tx,
+            )
+        }
+
+        fn arm(&self) {
+            use std::sync::atomic::Ordering;
+            self.polls.store(0, Ordering::SeqCst);
+            self.armed.store(true, Ordering::SeqCst);
+        }
+
+        fn triggered(&self) -> bool {
+            self.triggered.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Lets the holder leave if the install returned before the gate fired.
+        fn release_if_untriggered(&self) {
+            if self.triggered.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            if let Some(tx) = self.trigger.lock().unwrap().as_ref() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.released.lock().unwrap().as_ref() {
+                let _ = rx.recv_timeout(RETRY_GATE_TIMEOUT);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Progress for WaitRetryTargetSink {
+        fn event(&self, _: crate::adapter::ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            use std::sync::atomic::Ordering;
+            if !self.armed.load(Ordering::SeqCst) {
+                return false;
+            }
+            let poll = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            if poll == 6 && !self.triggered.swap(true, Ordering::SeqCst) {
+                std::fs::create_dir_all(&self.target).expect("create competing target");
+                std::fs::write(self.target.join("concurrent.txt"), b"keep").expect("write competing target");
+                self.trigger.lock().unwrap().as_ref().expect("retry target trigger").send(()).expect("fixture thread is waiting for the gate");
+                self.released.lock().unwrap().as_ref().expect("fixture release acknowledgement").recv_timeout(RETRY_GATE_TIMEOUT).expect("fixture handle was not released after the first failed move");
+            }
+            false
+        }
+    }
+
+    /// Joins a fixture thread on normal exit and on panic unwinding, so no fixture stays blocked.
+    #[cfg(windows)]
+    struct JoinOnDrop(Option<std::thread::JoinHandle<()>>);
+
+    #[cfg(windows)]
+    impl JoinOnDrop {
+        fn new(handle: std::thread::JoinHandle<()>) -> Self {
+            Self(Some(handle))
+        }
+
+        fn join(mut self) {
+            if let Some(handle) = self.0.take() {
+                handle.join().expect("fixture thread failed");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for JoinOnDrop {
+        fn drop(&mut self) {
+            if let Some(handle) = self.0.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
     /// Simulates a cancel request that is already true as soon as the final folder has appeared: a move that
     /// succeeded must still be reported as success, never converted to a cancellation afterwards.
     struct AfterMoveSink(PathBuf);
@@ -2257,23 +2372,31 @@ mod tests {
         let lib = Library::new(t.path().join("lib"));
         let zip = a_poly_engine_zip();
         let dest = poly_dest(&lib);
-        let thread_dest = dest.clone();
+        let (sink, trigger_rx, released_tx) = WaitRetryTargetSink::new(dest.clone());
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let holder = JoinOnDrop::new(std::thread::spawn(move || {
+            let held = held_rx.recv_timeout(RETRY_GATE_TIMEOUT).expect("fixture handle was not opened");
+            trigger_rx.recv_timeout(RETRY_GATE_TIMEOUT).expect("retry gate was not reached");
+            drop(held);
+            released_tx.send(()).expect("retry gate stopped waiting for the release");
+        }));
         let t0 = std::time::Instant::now();
-        let err = install_poly_engine(&lib, &zip, |staging| {
+        let res = install_poly_engine_with_sink(&lib, &zip, &sink, |staging| {
             let held = std::fs::OpenOptions::new().read(true).share_mode(7).open(staging.join("held.bin")).unwrap();
-            let target = thread_dest.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                std::fs::create_dir_all(&target).unwrap();
-                std::fs::write(target.join("concurrent.txt"), b"keep").unwrap();
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                drop(held);
-            });
+            held_tx.send(held).expect("fixture thread is waiting for the handle");
+            sink.arm();
             Ok((poly_engine_meta(), "0.1.66-cuda13".into()))
-        })
-        .unwrap_err();
+        });
         let waited = t0.elapsed();
+        let gate_fired = sink.triggered();
+        sink.release_if_untriggered();
+        holder.join();
         assert!(waited < std::time::Duration::from_secs(3), "an existing target is refused at once, not retried like a lock: {waited:?}");
+        assert!(gate_fired, "the competing target was not created at the first retry pause after the first failed move");
+        let err = match res {
+            Err(err) => err,
+            Ok(_) => panic!("expected the concurrent target to refuse the move, got Ok"),
+        };
         match &err {
             Error::InstallMove { operation, to, os_error, source, .. } => {
                 assert_eq!(*operation, "move the engine build into place");
